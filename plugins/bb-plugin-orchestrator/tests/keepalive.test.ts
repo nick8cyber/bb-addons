@@ -17,11 +17,16 @@ import {
   selectProfile,
   warmEnabled,
   warmRoles,
+  sizeThresholds,
+  pauseMsOf,
+  commandWritesFile,
+  formatSizeReadyLine,
   type KeepAliveJournalEvent,
   type KeepAliveProviderUsage,
   type KeepAliveThreadDto,
 } from "../src/keepalive.js";
 import { createWatchdog, type WatchdogDeps, type WatchdogThreadDto } from "../src/watchdog.js";
+import { deliverReleaseNotice } from "../src/release.js";
 import { createT } from "../src/i18n/index.js";
 
 const T0 = 1_700_000_000_000;
@@ -60,15 +65,41 @@ function createCtx(opts: {
   now?: number;
   usage?: Record<string, KeepAliveProviderUsage> | null;
   warm?: Record<string, unknown>;
+  /** PLUG-564: modelContextWindow of threads.context (default 1 000 000, null → unknown). */
+  window?: number | null;
+  /** PLUG-564: Class A HANDOFF is fresh on every new keepalive row (default true). */
+  freshHandoff?: boolean;
 } = {}) {
   let now = opts.now ?? T0;
   let warmSettings: Record<string, unknown> | undefined = opts.warm;
   const store = makeStore();
+  if (opts.freshHandoff !== false) {
+    // §36.12 PLUG-564 «Прежние тесты Л2»: HANDOFF of Class A is fresh.
+    const upsert = store.keepAliveUpsert.bind(store);
+    store.keepAliveUpsert = ((row: Parameters<typeof upsert>[0], at?: number) => {
+      if (!store.keepAliveGet(row.thread_id) && row.handoff_written_at === undefined) {
+        return upsert({ ...row, handoff_written_at: 9_000_000_000_000_000 }, at);
+      }
+      return upsert(row, at);
+    }) as typeof store.keepAliveUpsert;
+  }
   let keepAliveRaw: string | undefined = JSON.stringify(opts.keepAlive ?? { enabled: true });
+  // §36.12 PLUG-564: the old L2 threshold X = 300000 moves into compactRoles
+  // pauseTokens with alwaysTokens 950000 (no numeric ceiling field).
+  const X_ROLES = {
+    orchestrator: { pauseTokens: 300000, alwaysTokens: 950000 },
+    architect: { pauseTokens: 300000, alwaysTokens: 950000 },
+    "*": { pauseTokens: 300000, alwaysTokens: 950000 },
+  };
   let cacheProfilesRaw: string | undefined = JSON.stringify(opts.profiles ?? {
-    "pa": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactAtTokens: 300000, compactOnSleep: true },
-    "pa/fast": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactAtTokens: 300000 },
+    "pa": { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactRoles: X_ROLES, compactOnSleep: true },
+    "pa/fast": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactRoles: X_ROLES },
   });
+  const windows = new Map<string, number | null>();
+  const defaultWindow = opts.window === undefined ? 1_000_000 : opts.window;
+  const interactions = new Map<string, unknown[]>();
+  const pushes: Array<{ threadId: string; title: string; body: string }> = [];
+  const logs: string[] = [];
   store.metaSet("keepalive_enabled_last", "true");
   store.metaSet("keepalive_installed_at", String(now - 120 * MIN));
 
@@ -77,9 +108,12 @@ function createCtx(opts: {
   const options = new Map<string, { model?: string }>();
   const snapshotModels = new Map<string, string | undefined>();
   const journal = new Map<string, JE[]>();
-  const sends: Array<{ threadId: string; text: string }> = [];
+  const sends: Array<{ threadId: string; text: string; originPluginId?: string }> = [];
+  /** PLUG-564: per-thread compact failure (e.g. a 409 for one chat). */
+  const compactErrors = new Map<string, Error>();
   const compacts: string[] = [];
   const markReads: string[] = [];
+  const retries: string[] = [];
   const contextCalls: string[] = [];
   const usageCalls: Array<{ refresh?: boolean; providerId?: string; hasSignal?: boolean }> = [];
   let currentUsage = opts.usage;
@@ -126,11 +160,17 @@ function createCtx(opts: {
       const usedTokens = contexts.get(threadId);
       if (usedTokens == null) return null;
       const model = snapshotModels.has(threadId) ? snapshotModels.get(threadId) : options.get(threadId)?.model;
-      return { usage: { usedTokens, snapshot: { model } } };
+      const w = windows.has(threadId) ? windows.get(threadId) : defaultWindow;
+      return { usage: { usedTokens, ...(w != null ? { modelContextWindow: w } : {}), snapshot: { model } } };
+    },
+    interactions: {
+      list: async ({ threadId }: { threadId: string }) => interactions.get(threadId) ?? [],
     },
     defaultExecutionOptions: async ({ threadId }: { threadId: string }) => options.get(threadId) ?? null,
     compact: async ({ threadId }: { threadId: string }) => {
       if (compactError) throw compactError;
+      const perThread = compactErrors.get(threadId);
+      if (perThread) throw perThread;
       compacts.push(threadId);
       return {};
     },
@@ -138,9 +178,14 @@ function createCtx(opts: {
       markReads.push(threadId);
       return {};
     },
-    send: async ({ threadId, input }: { threadId: string; input: Array<{ text: string }> }) => {
+    /** PLUG-564 С8: the plugin must never call threads.retry. */
+    retry: async ({ threadId }: { threadId: string }) => {
+      retries.push(threadId);
+      return {};
+    },
+    send: async ({ threadId, input, originPluginId }: { threadId: string; input: Array<{ text: string }>; originPluginId?: string }) => {
       if (sendError) throw sendError;
-      sends.push({ threadId, text: input[0]?.text ?? "" });
+      sends.push({ threadId, text: input[0]?.text ?? "", ...(originPluginId !== undefined ? { originPluginId } : {}) });
       return {};
     },
     events: {
@@ -173,8 +218,10 @@ function createCtx(opts: {
     keepAliveRaw: () => keepAliveRaw,
     cacheProfilesRaw: () => cacheProfilesRaw,
     warmSettingsRaw: () => warmSettings,
+    notifyOwner: async (threadId: string, title: string, body: string) => { pushes.push({ threadId, title, body }); },
     t,
     now: () => now,
+    log: { info: (m: string) => { logs.push(m); }, warn: (m: string) => { logs.push(m); } },
   });
 
   return {
@@ -190,6 +237,12 @@ function createCtx(opts: {
     markReads,
     contextCalls,
     usageCalls,
+    windows,
+    interactions,
+    pushes,
+    compactErrors,
+    retries,
+    logs,
     addThread,
     addEvents,
     now: () => now,
@@ -225,7 +278,9 @@ test("§36.2 settings and profiles: defaults, precedence, invalid entries", () =
     "p/m": { ttlMinutes: 30, marginMinutes: 5, minContextTokens: 10, maxWarmHours: 4, compactAtTokens: null },
     bad: { ttlMinutes: 1, marginMinutes: 1, minContextTokens: 0, maxWarmHours: 1 },
   }));
-  assert.equal(profiles.profiles.p?.compactAtTokens, 700000);
+  // PLUG-564 item 1: no compactAtTokens field → no ceiling (the old 700000 default is gone).
+  assert.equal(profiles.profiles.p?.compactAtTokens, undefined);
+  assert.equal("compactAtTokens" in profiles.profiles.p!, false);
   assert.equal(profiles.profiles["p/m"]?.compactAtTokens, null);
   assert.equal(selectProfile(profiles.profiles, "p", "m")?.key, "p/m");
   assert.equal(selectProfile(profiles.profiles, "p", "other")?.key, "p");
@@ -462,13 +517,11 @@ test("§36.4 L2 size compaction is once per turn end and does not sleep", async 
   seedWarm(ctx, "coord", turnEnd);
   ctx.store.insertTask({ taskKey: "X-L2", projectId: "project-a", coordinatorThreadId: "coord", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, turnEnd);
   ctx.contexts.set("coord", 310000);
-  ctx.advance(10 * MIN);
+  // PLUG-564: checks before due moved to turnEnd + pauseMs − 1 s (Р1 pause window).
+  ctx.advance(10 * MIN - 1000);
   await ctx.service.keepAlivePass();
-  assert.equal(ctx.compacts.length, 0, "no L2 before due (10 min)");
-  ctx.advance(44 * MIN);
-  await ctx.service.keepAlivePass();
-  assert.equal(ctx.compacts.length, 0, "no L2 before due (54 min)");
-  ctx.advance(MIN);
+  assert.equal(ctx.compacts.length, 0, "no L2 before due (pause − 1 s)");
+  ctx.advance(45 * MIN + 1000);
   await ctx.service.keepAlivePass();
   assert.equal(ctx.compacts.length, 1);
   assert.equal(ctx.sends.length, 0);
@@ -483,12 +536,10 @@ test("§36.4 L2 size compaction is once per turn end and does not sleep", async 
   interrupted.addEvents("coord-int", [ev(1, "turn/completed", turnEnd, { status: "interrupted" }, "turn-int")]);
   interrupted.store.insertTask({ taskKey: "X-L2I", projectId: "project-a", coordinatorThreadId: "coord-int", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, turnEnd);
   interrupted.contexts.set("coord-int", 310000);
-  interrupted.advance(10 * MIN);
-  await interrupted.service.keepAlivePass();
-  interrupted.advance(44 * MIN);
+  interrupted.advance(10 * MIN - 1000);
   await interrupted.service.keepAlivePass();
   assert.equal(interrupted.compacts.length, 0, "interrupted turn does not trigger L2 before due");
-  interrupted.advance(MIN);
+  interrupted.advance(45 * MIN + 1000);
   await interrupted.service.keepAlivePass();
   assert.equal(interrupted.compacts.length, 1, "L2 fires at due");
   assert.equal(interrupted.store.keepAliveGet("coord-int")?.mode, "warm");
@@ -662,11 +713,11 @@ test("review #4853: Rule 14 skips repeat compact when last_compact_turn_end === 
   seedWarm(ctx, "coord", T0);
   ctx.store.insertTask({ taskKey: "R-4853", projectId: "project-a", coordinatorThreadId: "coord", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, T0);
   ctx.contexts.set("coord", 350000);
-  ctx.advance(10 * MIN);
+  ctx.advance(10 * MIN - 1000);
   await ctx.service.keepAlivePass();
   assert.equal(ctx.compacts.length, 0, "L2 does not fire before due");
 
-  ctx.advance(45 * MIN);
+  ctx.advance(45 * MIN + 1000);
   await ctx.service.keepAlivePass();
   assert.equal(ctx.compacts.length, 1);
   assert.equal(ctx.store.keepAliveGet("coord")?.last_compact_turn_end, T0);
@@ -1164,11 +1215,12 @@ test("§36.12 (26,30,36,37,38,39) compaction correlation, negative outcomes, pag
   assert.equal(st.turn_end_at, T0, "tail does not move turnEnd");
   assert.equal(st.last_event_at, T0, "tail does not move last_event_at");
 
-  // Still 350k inside [due, cold) at T0 + 57m -> 0 repeated L2 compacts; warm ping fires
+  // Still 350k inside [due, cold) at T0 + 57m -> 0 repeated L2 compacts and,
+  // PLUG-564 rule 15, 0 pings after the own compaction of this turn end.
   ctx.advance(57 * MIN - (ctx.now() - T0));
   await ctx.service.keepAlivePass();
   assert.equal(ctx.compacts.length, 1);
-  assert.equal(ctx.sends.length, 1);
+  assert.equal(ctx.sends.length, 0);
 
   // Real owner turn O + background turn W after tail -> closes episode_pre_seq=null, counts W, keeps R-live excluded forever
   const oAt = ctx.now() + 2000;
@@ -1541,7 +1593,7 @@ test("review #4881: status texts are localized via keepalive.status.* (§18.1)",
   store.keepAliveUpsert({ thread_id: "warm", role: "architect", profile_key: "pa", mode: "warm", turn_end_at: T0, context_tokens: 200000 }, T0);
   const profiles = JSON.stringify({ pa: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12 } });
   const byId = (lang: "ru" | "en") => Object.fromEntries(
-    getKeepAliveStatus(store, JSON.stringify({ enabled: true }), profiles, [], createT(lang)).threads.map((x) => [x.threadId, x.statusText]),
+    getKeepAliveStatus(store, JSON.stringify({ enabled: true }), profiles, [], createT(lang), undefined, T0).threads.map((x) => [x.threadId, x.statusText]),
   );
   const en = byId("en");
   assert.equal(en["no-prof"], "no profile");
@@ -1802,18 +1854,21 @@ test("PLUG-504 (P1) L2 size compaction fires strictly in [due, cold) without har
   ] as const;
 
   for (const c of cases) {
-    // Profile omits compactAtTokens -> parseCacheProfiles default 700000
+    // PLUG-564: the pause threshold 700000 moves into compactRoles (W = 2 000 000,
+    // alwaysTokens 950000, no numeric ceiling field), HANDOFF fresh.
+    const X700 = { pauseTokens: 700000, alwaysTokens: 950000 };
     const profiles = {
       [c.providerId]: {
         ttlMinutes: c.ttlMinutes,
         marginMinutes: c.marginMinutes,
         minContextTokens: 1000,
         maxWarmHours: 12,
+        compactRoles: { orchestrator: X700, architect: X700, "*": X700 },
       },
     };
 
-    // (a) 650000 < default 700000 -> 0 compacts at due, regular warm ping
-    const below = createCtx({ profiles });
+    // (a) 650000 < 700000 -> 0 compacts at due, regular warm ping
+    const below = createCtx({ profiles, window: 2_000_000 });
     below.store.setThreadRole("coord-below", "orchestrator", "owner");
     below.addThread("coord-below", { providerId: c.providerId });
     below.addEvents("coord-below", [ev(1, "turn/completed", T0, { status: "completed" }, "t-below")]);
@@ -1830,7 +1885,7 @@ test("PLUG-504 (P1) L2 size compaction fires strictly in [due, cold) without har
     // (b)-(c) 750000 >= 700000: 0 compacts/sends before due (5s, 1m, due-1s) for both completed & interrupted;
     // exactly 1 compact (reason: size, mode: warm) at due, and no repeat on same turnEnd.
     for (const status of ["completed", "interrupted"] as const) {
-      const ctx = createCtx({ profiles });
+      const ctx = createCtx({ profiles, window: 2_000_000 });
       const id = `coord-${c.ttlMinutes}-${status}`;
       ctx.store.setThreadRole(id, "orchestrator", "owner");
       ctx.addThread(id, { providerId: c.providerId });
@@ -1841,7 +1896,7 @@ test("PLUG-504 (P1) L2 size compaction fires strictly in [due, cold) without har
       }, T0);
       ctx.contexts.set(id, 750000);
 
-      for (const offsetMs of [5_000, MIN, c.dueMin * MIN - 1_000]) {
+      for (const offsetMs of [5_000, MIN, 10 * MIN - 1_000]) {
         ctx.advance(T0 + offsetMs - ctx.now());
         await ctx.service.keepAlivePass();
         assert.equal(ctx.compacts.length, 0, `${c.name} (${status}) at +${offsetMs}ms: 0 compacts before due`);
@@ -1863,7 +1918,7 @@ test("PLUG-504 (P1) L2 size compaction fires strictly in [due, cold) without har
     }
 
     // (d) 750000 at now >= cold without prior pass in [due, cold) -> 0 compacts, cache-expired skip
-    const coldCtx = createCtx({ profiles });
+    const coldCtx = createCtx({ profiles, window: 2_000_000 });
     coldCtx.store.setThreadRole("coord-cold", "orchestrator", "owner");
     coldCtx.addThread("coord-cold", { providerId: c.providerId });
     coldCtx.addEvents("coord-cold", [ev(1, "turn/completed", T0, { status: "completed" }, "t-cold")]);
@@ -1889,53 +1944,74 @@ test("PLUG-504 (P2) visible root Class B threads without human turn compact once
     { id: "root-no-row", expectedRole: "none" },
   ];
 
-  // Part 1: without human turn -> [due, cold) warm compaction before sleep;
-  // Wake on the next owner turn, recording last_human_turn_at without sending a ping.
+  // Part 1 (PLUG-564, test 44): default compactRoles (W = 1 000 000: pauseAt
+  // 400k, alwaysAt 600k for Class B). Below pauseAt — sleep WITHOUT compaction
+  // at due; 800k — one Р2 compaction on onThreadIdle; 450k — not by silence,
+  // one Р1 п.3 compaction at due, then sleep without a second one.
+  const P44 = { pa: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactOnSleep: true } };
+  const seed44 = (c: ReturnType<typeof createCtx>, v: (typeof variants)[number], tokens: number) => {
+    if (v.role && v.source) c.store.setThreadRole(v.id, v.role, v.source);
+    c.addThread(v.id, { providerId: "pa" });
+    c.contexts.set(v.id, tokens);
+    c.addEvents(v.id, [ev(1, "turn/completed", T0, { status: "completed" }, "t-1")]);
+  };
   for (const v of variants) {
-    const ctx = createCtx();
-    if (v.role && v.source) ctx.store.setThreadRole(v.id, v.role, v.source);
-    ctx.addThread(v.id, { providerId: "pa" });
-    ctx.contexts.set(v.id, 800000);
-    ctx.addEvents(v.id, [ev(1, "turn/completed", T0, { status: "completed" }, "t-1")]);
-
+    const ctx = createCtx({ profiles: P44 });
+    seed44(ctx, v, 800000);
     // (a) Before onThreadIdle, keepAlivePass ignores Class B completely
     ctx.advance(55 * MIN);
     await ctx.service.keepAlivePass();
     assert.equal(ctx.store.keepAliveGet(v.id), null, `${v.id}: untouched before onThreadIdle`);
     assert.equal(ctx.compacts.length + ctx.sends.length, 0);
 
-    // Reset clock to T0 + 1m and register via onThreadIdle
-    const fresh = createCtx();
-    if (v.role && v.source) fresh.store.setThreadRole(v.id, v.role, v.source);
-    fresh.addThread(v.id, { providerId: "pa" });
-    fresh.contexts.set(v.id, 800000);
-    fresh.addEvents(v.id, [ev(1, "turn/completed", T0, { status: "completed" }, "t-1")]);
-
-    // (b) onThreadIdle registers Class B in keepalive_state as warm (no human request -> last_human_turn_at is null)
-    await fresh.service.onThreadIdle({ id: v.id });
-    const reg = fresh.store.keepAliveGet(v.id);
+    // (b) 350k: registration, no human request → last_human_turn_at null; 0/0 before due; sleep without compaction at due
+    const small = createCtx({ profiles: P44 });
+    seed44(small, v, 350000);
+    await small.service.onThreadIdle({ id: v.id });
+    const reg = small.store.keepAliveGet(v.id);
     assert.ok(reg, `${v.id}: registered after onThreadIdle`);
     assert.equal(reg.mode, "warm");
     assert.equal(reg.role, v.expectedRole);
     assert.equal(reg.last_human_turn_at, null, `${v.id}: no human request in journal -> last_human_turn_at is null`);
+    small.advance(54 * MIN);
+    await small.service.keepAlivePass();
+    assert.equal(small.compacts.length + small.sends.length, 0, `${v.id}: 0 compacts/sends before due`);
+    small.advance(MIN);
+    await small.service.keepAlivePass();
+    assert.equal(small.compacts.length, 0, `${v.id}: Class B sleeps without compaction`);
+    assert.equal(small.sends.length, 0);
+    assert.equal(small.store.keepAliveGet(v.id)?.mode, "asleep");
+    assert.equal(small.store.keepAliveGet(v.id)?.sleep_reason, "no-open-work");
+    assert.ok(small.store.eventsForSummary(0).some((e) => e.kind === "keepalive.sleep" && e.payload.includes('"compactRequested":false')));
+    assert.ok(!small.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact"));
 
-    // (c) Before due (even at 800k tokens): 0 compacts, 0 sends
-    fresh.advance(54 * MIN);
+    // (c) 800k: one Р2 compaction (trigger turn-end) on onThreadIdle, 0 pings, 0 on passes before pause
+    const big = createCtx({ profiles: P44 });
+    seed44(big, v, 800000);
+    await big.service.onThreadIdle({ id: v.id });
+    assert.equal(big.compacts.length, 1, `${v.id}: Р2 compacts on the turn end`);
+    assert.ok(big.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"trigger":"turn-end"')));
+    for (const at of [5 * MIN, 10 * MIN - 1000]) {
+      big.advance(T0 + at - big.now());
+      await big.service.keepAlivePass();
+    }
+    assert.equal(big.compacts.length, 1);
+    assert.equal(big.sends.length, 0);
+
+    // (d) 450k: 0 by silence at 10 and 30 min, one due compaction, then sleep without a second
+    const fresh = createCtx({ profiles: P44 });
+    seed44(fresh, v, 450000);
+    await fresh.service.onThreadIdle({ id: v.id });
+    for (const at of [10 * MIN, 30 * MIN]) {
+      fresh.advance(T0 + at - fresh.now());
+      await fresh.service.keepAlivePass();
+    }
+    assert.equal(fresh.compacts.length, 0, `${v.id}: Class B is not compacted by silence`);
+    fresh.advance(T0 + 55 * MIN - fresh.now());
     await fresh.service.keepAlivePass();
-    assert.equal(fresh.compacts.length, 0, `${v.id}: 0 compacts before due`);
-    assert.equal(fresh.sends.length, 0, `${v.id}: 0 sends before due`);
-
-    // (d) In [due, cold) without human turn: 1 warm compact (no-open-work), mode = asleep, 0 sends
-    fresh.advance(MIN);
-    await fresh.service.keepAlivePass();
-    assert.equal(fresh.compacts.length, 1, `${v.id}: 1 warm compact at due`);
-    assert.equal(fresh.sends.length, 0, `${v.id}: 0 pings without human turn`);
-    const asleepState = fresh.store.keepAliveGet(v.id)!;
-    assert.equal(asleepState.mode, "asleep");
-    assert.equal(asleepState.sleep_reason, "no-open-work");
-    assert.ok(fresh.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"reason":"no-open-work"')));
-
-    // Confirm compaction in journal + idle
+    assert.equal(fresh.compacts.length, 1, `${v.id}: Р1 п.3 at due`);
+    assert.ok(fresh.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"trigger":"due"')));
+    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "warm");
     const cAt = fresh.now() + 1000;
     fresh.advance(2000);
     fresh.addEvents(v.id, [
@@ -1945,10 +2021,14 @@ test("PLUG-504 (P2) visible root Class B threads without human turn compact once
       ev(5, "turn/completed", cAt + 30, { status: "completed" }, "turn-c1"),
     ]);
     await fresh.service.onThreadIdle({ id: v.id });
-    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "asleep", `${v.id}: compact turn does not wake`);
+    fresh.advance(MIN);
+    await fresh.service.keepAlivePass();
+    assert.equal(fresh.compacts.length, 1, `${v.id}: no second compaction`);
+    assert.equal(fresh.sends.length, 0);
+    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "asleep", `${v.id}: sleeps on the next tick`);
 
-    // (f) Next real owner turn wakes back to warm, records last_human_turn_at,
-    // and stays warm without sending or compacting in the next [due, cold) window.
+    // (f) Next real owner turn wakes back to warm, records last_human_turn_at;
+    // the next [due, cold) window: 0 pings, sleep without compaction.
     fresh.contexts.set(v.id, 150_000);
     fresh.advance(10 * MIN);
     const ownerReqAt = fresh.now();
@@ -1968,9 +2048,9 @@ test("PLUG-504 (P2) visible root Class B threads without human turn compact once
 
     fresh.advance(55 * MIN);
     await fresh.service.keepAlivePass();
-    assert.equal(fresh.compacts.length, 1, `${v.id}: no sleep compaction in Phase 1 after owner wake`);
+    assert.equal(fresh.compacts.length, 1, `${v.id}: no compaction after owner wake`);
     assert.equal(fresh.sends.length, 0, `${v.id}: no ping after owner wake`);
-    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "warm");
+    assert.equal(fresh.store.keepAliveGet(v.id)?.mode, "asleep");
   }
 
   // Part 2 (d + e): L1 stage 1 at 88% fires strictly inside [due, cold) -> 1 compact (reason: limit), asleep;
@@ -1982,7 +2062,7 @@ test("PLUG-504 (P2) visible root Class B threads without human turn compact once
     });
     if (v.role && v.source) ctx.store.setThreadRole(v.id, v.role, v.source);
     ctx.addThread(v.id, { providerId: "pa" });
-    ctx.contexts.set(v.id, 800000);
+    ctx.contexts.set(v.id, 200000);
     ctx.addEvents(v.id, [ev(1, "turn/completed", T0, { status: "completed" }, "t-l1")]);
 
     await ctx.service.onThreadIdle({ id: v.id });
@@ -1999,12 +2079,13 @@ test("PLUG-504 (P2) visible root Class B threads without human turn compact once
     const usageCallsBeforeSleep = ctx.usageCalls.length;
     await ctx.service.keepAlivePass();
 
-    assert.equal(ctx.compacts.length, 1, `${v.id}: L1 stage 1 compacts inside [due, cold) at 88%`);
+    // PLUG-564: L1 stage 1 for Class B is sleep `limit` without compaction.
+    assert.equal(ctx.compacts.length, 0, `${v.id}: L1 stage 1 sleeps Class B without compaction`);
     assert.equal(ctx.sends.length, 0, `${v.id}: 0 sends on L1`);
     const st = ctx.store.keepAliveGet(v.id)!;
     assert.equal(st.mode, "asleep");
     assert.equal(st.sleep_reason, "limit");
-    assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact" && e.payload.includes('"reason":"limit"')));
+    assert.ok(ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.sleep" && e.payload.includes('"compactRequested":false')));
 
     // After reset time with 5% usage: asleep Class B does NOT trigger usageLimits and NEVER gets L3
     ctx.advance(30 * MIN);
@@ -2132,10 +2213,12 @@ test("PLUG-504 (P3) all 7 child, hidden, delegated, helper and plugin-originated
     const id2 = `pre-${tr.name.replace(/[^a-z0-9]/gi, "-")}`;
     existing.store.setThreadRole(id2, "executor", "owner");
     existing.addThread(id2);
-    existing.contexts.set(id2, 800000);
+    existing.contexts.set(id2, 500000);
     existing.addEvents(id2, [ev(1, "turn/completed", T0, { status: "completed" }, "t-1")]);
     await existing.service.onThreadIdle({ id: id2 });
     assert.ok(existing.store.keepAliveGet(id2), `${tr.name}: row created while valid`);
+    // PLUG-564: 800k only after registration (a valid 800k turn end is Р2's).
+    existing.contexts.set(id2, 800000);
 
     tr.mutateAfterRegister(existing, id2);
     existing.advance(55 * MIN);
@@ -2226,6 +2309,8 @@ test("PLUG-504 (P4) historical and asleep Class B threads spend zero get/context
   }
 
   prio.advance(10 * MIN);
+  // PLUG-564: onThreadIdle reads its own threads.context (outside the pass budget).
+  prio.contextCalls.length = 0;
   await prio.service.keepAlivePass();
   assert.equal(prio.contextCalls.length, 20, "budget cap 20");
   assert.ok(prio.contextCalls.slice(0, 10).every((id) => id.startsWith("o-")), "first 10 are orchestrators");
@@ -2448,7 +2533,8 @@ test("PLUG-509 (P4) Class A threads with fresh human turn keep warm pings up to 
   await ctxB.service.keepAlivePass();
   assert.equal(ctxB.sends.length, 0, "Class B with fresh human turn stays quiet");
   assert.equal(ctxB.compacts.length, 0, "Class B with fresh human turn does not compact on first due");
-  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.mode, "warm");
+  // PLUG-564 rule 13: a switched-off Class B role sleeps at due without compaction.
+  assert.equal(ctxB.store.keepAliveGet("t-class-b")?.mode, "asleep");
 
   // Class B without human turn after keepalive_installed_at: still sleeps with no-open-work on first due
   const ctxBNoHuman = createCtx({ profiles: profile45 });
@@ -2463,7 +2549,7 @@ test("PLUG-509 (P4) Class A threads with fresh human turn keep warm pings up to 
   ctxBNoHuman.advance(40 * MIN + 2);
   await ctxBNoHuman.service.keepAlivePass();
   assert.equal(ctxBNoHuman.sends.length, 0, "Class B without human turn gets 0 pings");
-  assert.equal(ctxBNoHuman.compacts.length, 1, "Class B without human turn compacts on first due");
+  assert.equal(ctxBNoHuman.compacts.length, 0, "PLUG-564: Class B sleeps without compaction on first due");
   assert.equal(ctxBNoHuman.store.keepAliveGet("t-class-b-nh")?.mode, "asleep");
   assert.equal(ctxBNoHuman.store.keepAliveGet("t-class-b-nh")?.sleep_reason, "no-open-work");
 });
@@ -2533,10 +2619,11 @@ test("PLUG-509 (P5) compactAtTokens null with compactOnSleep false guarantees ze
   assert.equal(ctxBWarm.compacts.length, 0);
   ctxBWarm.advance(30 * MIN + 2);
   await ctxBWarm.service.keepAlivePass();
-  assert.equal(ctxBWarm.store.keepAliveGet("b-warm")?.mode, "warm");
+  // PLUG-564 rule 13: Class B sleeps at due without compaction.
+  assert.equal(ctxBWarm.store.keepAliveGet("b-warm")?.mode, "asleep");
   ctxBWarm.advance(5 * MIN);
   await ctxBWarm.service.keepAlivePass();
-  assert.equal(ctxBWarm.store.keepAliveGet("b-warm"), null);
+  assert.equal(ctxBWarm.store.keepAliveGet("b-warm")?.mode, "asleep");
   assert.equal(ctxBWarm.sends.length, 0);
   assert.equal(ctxBWarm.compacts.length, 0);
 
@@ -2717,7 +2804,7 @@ test("PLUG-523 (C1) KeepAlive registers only the marked handoff successor", asyn
 // PLUG-529 acceptance tests (K1, K2, K3, K4; §36.12 test 50)
 // ---------------------------------------------------------------------------
 
-test("PLUG-568: warm Class B roots with a fresh human turn stay quiet until cache-expired", async () => {
+test("PLUG-568 + PLUG-564 (rule 13): warm Class B roots with a fresh human turn and the switch off sleep at due without compaction", async () => {
   const variants = [
     { id: "executor", role: "executor", source: "owner" },
     { id: "auditor", role: "auditor", source: "hook" },
@@ -2745,18 +2832,19 @@ test("PLUG-568: warm Class B roots with a fresh human turn stay quiet until cach
   assert.deepEqual(ctx.sends, []);
   assert.deepEqual(ctx.compacts, []);
   assert.equal(ctx.store.eventsForSummary(0).some(({ kind }) => kind === "keepalive.ping"), false);
-  for (const { id } of variants) assert.equal(ctx.store.keepAliveGet(id)?.mode, "warm", id);
+  // PLUG-564 rule 13: a switched-off Class B role sleeps at due without compaction.
+  for (const { id } of variants) assert.equal(ctx.store.keepAliveGet(id)?.mode, "asleep", id);
+  const sleeps = ctx.store.eventsForSummary(0)
+    .filter(({ kind }) => kind === "keepalive.sleep")
+    .map(({ payload }) => JSON.parse(payload));
+  assert.deepEqual(sleeps.map(({ threadId }) => threadId).sort(), variants.map(({ id }) => id).sort());
+  assert.ok(sleeps.every((p) => p.compactRequested === false && p.reason === "no-open-work"));
 
   ctx.advance(5 * MIN);
   await ctx.service.keepAlivePass();
   assert.deepEqual(ctx.sends, []);
   assert.deepEqual(ctx.compacts, []);
-  for (const { id } of variants) assert.equal(ctx.store.keepAliveGet(id), null, id);
-  const expired = ctx.store.eventsForSummary(0)
-    .filter(({ kind }) => kind === "keepalive.skip")
-    .map(({ payload }) => JSON.parse(payload))
-    .filter(({ reason }) => reason === "cache-expired");
-  assert.deepEqual(expired.map(({ threadId }) => threadId).sort(), variants.map(({ id }) => id).sort());
+  for (const { id } of variants) assert.equal(ctx.store.keepAliveGet(id)?.mode, "asleep", id);
 });
 
 test("PLUG-568 (§36.12 test 50 «Происхождение хода»): orchestrator and automations requests do not start or extend a human session; owner window and other plugins do", async () => {
@@ -2794,7 +2882,7 @@ test("PLUG-568 (§36.12 test 50 «Происхождение хода»): orches
   }
 });
 
-test("Class B compacts once and sleeps when its warm window starts after maxWarmHours, then wakes on owner turn", async () => {
+test("Class B sleeps without compaction (PLUG-564) when its warm window starts after maxWarmHours, then wakes on owner turn", async () => {
   const variants: Array<{ id: string; role?: string; source?: "owner" | "hook" }> = [
     { id: "k2-exec", role: "executor", source: "owner" },
     { id: "k2-aud", role: "auditor", source: "hook" },
@@ -2837,27 +2925,17 @@ test("Class B compacts once and sleeps when its warm window starts after maxWarm
     ctx.advance(1);
     await ctx.service.keepAlivePass();
     assert.equal(ctx.sends.length, 0);
-    assert.equal(ctx.compacts.length, 1, `${v.id}: exactly 1 warm compact on Phase 2 sleep`);
+    // PLUG-564 rule 13: Class B sleeps (max-warm) WITHOUT compaction.
+    assert.equal(ctx.compacts.length, 0, `${v.id}: Phase 2 sleep without compaction`);
     const asleep = ctx.store.keepAliveGet(v.id)!;
     assert.equal(asleep.mode, "asleep");
     assert.equal(asleep.sleep_reason, "max-warm");
+    assert.ok(!ctx.store.eventsForSummary(0).some((e) => e.kind === "keepalive.compact"), `${v.id}: no keepalive.compact`);
     assert.ok(ctx.store.eventsForSummary(0).some((e) =>
-      e.kind === "keepalive.compact" && e.payload.includes('"reason":"max-warm"') && e.payload.includes('"outcome":"requested"'),
-    ), `${v.id}: keepalive.compact reason=max-warm recorded`);
-    assert.ok(ctx.store.eventsForSummary(0).some((e) =>
-      e.kind === "keepalive.sleep" && e.payload.includes('"reason":"max-warm"') && e.payload.includes('"compactRequested":true'),
+      e.kind === "keepalive.sleep" && e.payload.includes('"reason":"max-warm"') && e.payload.includes('"compactRequested":false'),
     ), `${v.id}: keepalive.sleep reason=max-warm recorded`);
 
-    // Confirm compaction in journal + idle -> stays asleep, compact markers cleared
-    const cAt = ctx.now() + 1000;
-    ctx.advance(2000);
-    ctx.addEvents(v.id, [
-      compactRequest(seq++, cAt, `req-k2-c-${v.id}`),
-      ev(seq++, "turn/input/accepted", cAt + 10, { clientRequestId: `req-k2-c-${v.id}` }, "turn-k2-c"),
-      ev(seq++, "thread/compacted", cAt + 20, {}, "turn-k2-c"),
-      ev(seq++, "turn/completed", cAt + 30, { status: "completed" }, "turn-k2-c"),
-    ]);
-    await ctx.service.onThreadIdle({ id: v.id });
+    // PLUG-564: no own compaction was requested, so no markers are open.
     assert.equal(ctx.store.keepAliveGet(v.id)?.mode, "asleep");
     assert.equal(ctx.store.keepAliveGet(v.id)?.compact_requested_at, null);
 
@@ -2898,7 +2976,12 @@ test("PLUG-529 (K3) Class B non-human start sleeps with no-open-work, L2 runs in
       marginMinutes: 5,
       minContextTokens: 1000,
       maxWarmHours: 3,
-      compactAtTokens: 300_000,
+      // PLUG-564: X = 300000 moved into compactRoles (no numeric ceiling field).
+      compactRoles: {
+        orchestrator: { pauseTokens: 300_000, alwaysTokens: 950_000 },
+        architect: { pauseTokens: 300_000, alwaysTokens: 950_000 },
+        "*": { pauseTokens: 300_000, alwaysTokens: 950_000 },
+      },
       compactOnSleep: true,
     },
   };
@@ -2948,7 +3031,7 @@ test("PLUG-529 (K3) Class B non-human start sleeps with no-open-work, L2 runs in
     ctx.advance(40 * MIN + 2);
     await ctx.service.keepAlivePass();
     assert.equal(ctx.sends.length, 0, `${c.name}: 0 pings`);
-    assert.equal(ctx.compacts.length, 1, `${c.name}: 1 compact on first due`);
+    assert.equal(ctx.compacts.length, 0, `${c.name}: PLUG-564 — Class B sleeps without compaction`);
     assert.equal(ctx.store.keepAliveGet(id)?.mode, "asleep");
     assert.equal(ctx.store.keepAliveGet(id)?.sleep_reason, "no-open-work");
   }
@@ -2957,7 +3040,7 @@ test("PLUG-529 (K3) Class B non-human start sleeps with no-open-work, L2 runs in
   const ctxL2 = createCtx({ profiles: profile45 });
   ctxL2.store.setThreadRole("k3-l2", "none", "hook");
   ctxL2.addThread("k3-l2", { providerId: "prov-alpha" });
-  ctxL2.contexts.set("k3-l2", 350_000); // >= compactAtTokens (300_000)
+  ctxL2.contexts.set("k3-l2", 350_000); // >= pauseTokens (300_000)
   let seq = 1;
   ctxL2.addEvents("k3-l2", [
     request(seq++, T0, "long owner discussion", "req-l2-h"),
@@ -3007,7 +3090,8 @@ test("PLUG-529 (K3) Class B non-human start sleeps with no-open-work, L2 runs in
   await ctxL2.service.keepAlivePass();
   assert.equal(ctxL2.compacts.length, 1, "last_compact_turn_end prevents repeat L2");
   assert.equal(ctxL2.sends.length, 0, "no ping after L2");
-  assert.equal(ctxL2.store.keepAliveGet("k3-l2")?.mode, "warm");
+  // PLUG-564 rule 13: switched-off Class B sleeps without a second compaction.
+  assert.equal(ctxL2.store.keepAliveGet("k3-l2")?.mode, "asleep");
 });
 
 test("PLUG-529 (K4) 7 negative traits with genuine human turns are rejected and historical/asleep Class B threads spend zero get/context/usageLimits and no L3", async () => {
@@ -3119,6 +3203,8 @@ test("PLUG-529 (K4) 7 negative traits with genuine human turns are rejected and 
   ]);
   await ctx.service.onThreadIdle({ id: "k4-warm-b" });
   getCalls.length = 0;
+  // PLUG-564: onThreadIdle reads its own threads.context (outside the pass).
+  ctx.contextCalls.length = 0;
 
   ctx.advance(55 * MIN + 2);
   await ctx.service.keepAlivePass();
@@ -3205,7 +3291,7 @@ test("PLUG-568 (§36.2а п.1, п.7) warmEnabled/warmRoles: table defaults, non-
   assert.equal(formatWarmRolesLine(off, ru).trim(), "греем: никого (keepAlive выключен)");
 });
 
-test("PLUG-568 (§36.12 test 51 «Каждый переключатель отдельно») each switch alone: on → one warm ping at due, off → 0 send and cache-expired on cold", async () => {
+test("PLUG-568 (§36.12 test 51 «Каждый переключатель отдельно») each switch alone: on → one warm ping at due, off → 0 send; Class A cache-expired on cold, Class B sleeps at due", async () => {
   const cases: Array<{ key: keyof typeof WARM_OFF; role: string; noRow?: boolean }> = [
     { key: "warmOrchestrator", role: "orchestrator" },
     { key: "warmArchitect", role: "architect" },
@@ -3239,13 +3325,21 @@ test("PLUG-568 (§36.12 test 51 «Каждый переключатель отд
       } else {
         assert.equal(ctx.sends.length, 0, `${label}: 0 send in [due, cold)`);
         assert.equal(pings.length, 0, label);
-        assert.equal(ctx.store.keepAliveGet(id)?.mode, "warm", label);
-        ctx.advance(turnEnd + 60 * MIN - ctx.now());
-        await ctx.service.keepAlivePass();
-        assert.equal(ctx.sends.length, 0, label);
-        assert.deepEqual(keepAliveEvents(ctx, "keepalive.skip").map((e) => e.reason), ["cache-expired"], label);
-        if (isClassA(c.role)) assert.equal(ctx.store.keepAliveGet(id)?.mode, "warm", `${label}: Class A row stays`);
-        else assert.equal(ctx.store.keepAliveGet(id), null, `${label}: Class B row deleted`);
+        if (isClassA(c.role)) {
+          assert.equal(ctx.store.keepAliveGet(id)?.mode, "warm", label);
+          ctx.advance(turnEnd + 60 * MIN - ctx.now());
+          await ctx.service.keepAlivePass();
+          assert.equal(ctx.sends.length, 0, label);
+          assert.deepEqual(keepAliveEvents(ctx, "keepalive.skip").map((e) => e.reason), ["cache-expired"], label);
+          assert.equal(ctx.store.keepAliveGet(id)?.mode, "warm", `${label}: Class A row stays`);
+        } else {
+          // PLUG-564 rule 13: Class B of a switched-off role sleeps at due without compaction.
+          assert.equal(ctx.store.keepAliveGet(id)?.mode, "asleep", `${label}: Class B sleeps at due`);
+          assert.ok(keepAliveEvents(ctx, "keepalive.sleep").every((e) => e.compactRequested === false), label);
+          ctx.advance(turnEnd + 60 * MIN - ctx.now());
+          await ctx.service.keepAlivePass();
+          assert.equal(ctx.sends.length, 0, label);
+        }
       }
       assert.equal(ctx.compacts.length, 0, label);
     }
@@ -3272,7 +3366,7 @@ test("PLUG-568 (§36.12 test 50 «Класс А») defaults: orchestrator, archi
   assert.deepEqual(ctx.sends.map((x) => x.threadId).sort(), ["arch", "orch", "pack"]);
 });
 
-test("PLUG-568 (§36.12 test 50 Class B) new owner turn after cache-expired re-registers via ensureState without wake; L2 then cold expires and deletes", async () => {
+test("PLUG-568 (§36.12 test 50 Class B) new owner turn after cache-expired re-registers via ensureState without wake; L2 then sleeps without compaction (PLUG-564)", async () => {
   // (а) cache-expired → row deleted → next owner turn registers a fresh warm row, no keepalive.wake.
   const ctx = createCtx();
   ctx.store.setThreadRole("b", "executor", "owner");
@@ -3305,10 +3399,12 @@ test("PLUG-568 (§36.12 test 50 Class B) new owner turn after cache-expired re-r
   await l2.service.keepAlivePass();
   assert.equal(l2.compacts.length, 1, "no repeat L2 on the same turnEnd");
   assert.equal(l2.sends.length, 0, "no ping after L2 with default switches");
+  // PLUG-564 rule 13: the switched-off Class B then sleeps without compaction.
+  assert.equal(l2.store.keepAliveGet("b2")?.mode, "asleep");
   l2.advance(end + 60 * MIN - l2.now());
   await l2.service.keepAlivePass();
-  assert.ok(keepAliveEvents(l2, "keepalive.skip").some((e) => e.reason === "cache-expired"));
-  assert.equal(l2.store.keepAliveGet("b2"), null);
+  assert.equal(l2.compacts.length, 1);
+  assert.equal(l2.store.keepAliveGet("b2")?.mode, "asleep");
 });
 
 test("PLUG-568 (spec review remark 2) warmOrchestrator off with open work: one cache-expired on cold, row stays, 12 h of 0 send / 0 compact / 0 new events", async () => {
@@ -3346,6 +3442,9 @@ test("PLUG-568 (§36.12 test 51 «Л3») L3 limit-reset message only while warmO
     thread_id: "coord", role: "orchestrator", mode: "asleep", asleep_at: asleepAt,
     sleep_reason: "limit", sleep_window: "five-hour", sleep_resets_at: asleepAt + 10 * MIN,
     turn_end_at: asleepAt - MIN, profile_key: "pa", journal_seq: "0",
+    // PLUG-564 Р4: the cache is still warm (turn end 12 min ago) and the
+    // context is below 150k — L3 is not blocked by «Остыл большим».
+    context_tokens: 1_500,
   }, asleepAt);
   ctx.advance(11 * MIN);
   ctx.service.setUsageCache({
@@ -3421,8 +3520,9 @@ test("PLUG-568 (§36.12 test 51 «warmNoRole и автоматизация») an
   const auto = await run(samples.automations.data);
   assert.equal(auto.store.keepAliveGet("chat")?.last_human_turn_at, T0, "automation turn is not human");
   assert.equal(auto.sends.length, 3, "0 send on the due after the automation turn");
-  assert.deepEqual(auto.compacts, ["chat"]);
-  assert.equal(keepAliveEvents(auto, "keepalive.compact")[0]!.reason, "no-open-work");
+  // PLUG-564 rule 13: Class B sleeps without compaction.
+  assert.deepEqual(auto.compacts, []);
+  assert.equal(keepAliveEvents(auto, "keepalive.compact").length, 0);
   const sleep = keepAliveEvents(auto, "keepalive.sleep");
   assert.equal(sleep.length, 1);
   assert.equal(sleep[0]!.reason, "no-open-work");
@@ -3482,7 +3582,8 @@ test("PLUG-568 (§36.12 test 51 «Сжатие не зависит от пере
     assert.equal(sl.store.keepAliveGet("x")?.last_human_turn_at ?? null, null);
     sl.advance(e2 + 55 * MIN - sl.now());
     await sl.service.keepAlivePass();
-    assert.deepEqual(keepAliveEvents(sl, "keepalive.compact").map((e) => e.reason), ["no-open-work"], `${role}: sleep`);
+    // PLUG-564: Class B sleeps without compaction (tests 44, 50).
+    assert.deepEqual(keepAliveEvents(sl, "keepalive.compact").map((e) => e.reason), role === "none" ? [] : ["no-open-work"], `${role}: sleep`);
     assert.equal(sl.store.keepAliveGet("x")?.mode, "asleep");
 
     // L1 stage 1 (85% ≤ usage < 95%).
@@ -3496,7 +3597,9 @@ test("PLUG-568 (§36.12 test 51 «Сжатие не зависит от пере
       pa: { status: "ok", fetchedAt: l1.now(), windows: [{ label: "five-hour", key: "five-hour", usedPercent: 90, resetsAtMs: null }] },
     });
     await l1.service.keepAlivePass();
-    assert.deepEqual(keepAliveEvents(l1, "keepalive.compact").map((e) => e.reason), ["limit"], `${role}: L1 stage 1`);
+    // PLUG-564 rule 12а: L1 stage 1 for Class B is sleep `limit` without compaction.
+    assert.deepEqual(keepAliveEvents(l1, "keepalive.compact").map((e) => e.reason), role === "none" ? [] : ["limit"], `${role}: L1 stage 1`);
+    assert.equal(l1.store.keepAliveGet("x")?.sleep_reason, "limit");
     for (const c of [l2, sl, l1]) assert.equal(c.sends.length, 0, `${role}: no send with all switches off`);
   }
 });
@@ -3504,3 +3607,1375 @@ test("PLUG-568 (§36.12 test 51 «Сжатие не зависит от пере
 function samples568() {
   return JSON.parse(readFileSync(new URL("./fixtures/bb-turn-request-origins.json", import.meta.url), "utf8"));
 }
+
+// ───────────────────── PLUG-564 (§36.12 tests 52–74) ─────────────────────
+
+const W1M = 1_000_000;
+
+/** Profile with the role defaults of §36.2 (no compactAtTokens, no compactRoles). */
+function prof564(extra: Record<string, unknown> = {}, key = "pa") {
+  return { [key]: { ttlMinutes: 60, marginMinutes: 5, minContextTokens: 1000, maxWarmHours: 12, compactOnSleep: true, ...extra } };
+}
+
+/** Warm thread whose last turn ended at `turnEnd`; Class A rows are made by the pass. */
+function seed564(ctx: ReturnType<typeof createCtx>, id: string, role: string | null, turnEnd: number, tokens: number, partial: Partial<KeepAliveThreadDto> = {}) {
+  // `none` from the owner is an explicit role removal (§36.1 п.2 1а) — use the hook source.
+  if (role) ctx.store.setThreadRole(id, role, role === "none" ? "hook" : "owner");
+  ctx.addThread(id, partial);
+  ctx.contexts.set(id, tokens);
+  ctx.addEvents(id, [ev(1, "turn/completed", turnEnd, { status: "completed" }, `turn-${id}-0`)]);
+}
+
+/** An active session: an open task (orchestrator) and a recent owner request (any role — an architect's open work is its coordinators'). */
+function openWork564(ctx: ReturnType<typeof createCtx>, id: string, key = `W-${id}`) {
+  ctx.store.insertTask({ taskKey: key, projectId: "project-a", coordinatorThreadId: id, route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, T0);
+  ctx.addEvents(id, [request(0, T0 - 2 * MIN, "owner message", `req-${id}-human0`)]);
+}
+
+function compactEvents(ctx: ReturnType<typeof createCtx>, outcome = "requested") {
+  return keepAliveEvents(ctx, "keepalive.compact").filter((e) => e.outcome === outcome);
+}
+
+function skipReasons(ctx: ReturnType<typeof createCtx>, threadId?: string) {
+  return keepAliveEvents(ctx, "keepalive.skip").filter((e) => !threadId || e.threadId === threadId).map((e) => e.reason as string);
+}
+
+function usage564(fiveHour: number | null, weekly: number | null = null, extra: { fiveResets?: string | null; weeklyResets?: string | null } = {}): Record<string, KeepAliveProviderUsage> {
+  const windows: any[] = [];
+  if (fiveHour != null) windows.push({ label: "five-hour", kind: "five-hour", usedPercent: fiveHour, resetsAt: extra.fiveResets ?? null });
+  if (weekly != null) windows.push({ label: "weekly", kind: "weekly", usedPercent: weekly, resetsAt: extra.weeklyResets ?? null });
+  return { pa: { status: "ok", windows } as any };
+}
+
+/** Owner's turn of `id` with an optional HANDOFF write inside the turn. */
+async function turn564(ctx: ReturnType<typeof createCtx>, id: string, seq: number, opts: { text?: string; handoffWrite?: boolean; data?: Record<string, unknown>; at?: number; idle?: boolean } = {}): Promise<number> {
+  const at = opts.at ?? ctx.now();
+  const rid = `req-${id}-${seq}`;
+  const tid = `turn-${id}-${seq}`;
+  ctx.addEvents(id, [
+    ev(seq, "client/turn/requested", at, { ...(opts.data ?? {}), requestId: rid, input: [{ type: "text", text: opts.text ?? "owner message", mentions: [] }] }),
+    ev(seq + 1, "turn/input/accepted", at + 1, { clientRequestId: rid }, tid),
+    ...(opts.handoffWrite ? [ev(seq + 2, "item/completed", at + 2, { item: { type: "commandExecution", status: "completed", exitCode: 0, command: "cat > /data/thr/HANDOFF.md <<'EOF'\n# HANDOFF\nEOF" } }, tid)] : []),
+    ev(seq + 3, "turn/completed", at + 3, { status: "completed" }, tid),
+  ]);
+  if (ctx.now() < at + 3) ctx.advance(at + 3 - ctx.now());
+  if (opts.idle !== false) await ctx.service.onThreadIdle({ id });
+  return at + 3;
+}
+
+/** The plugin's own HANDOFF request turn (last send), optionally writing HANDOFF. */
+async function askTurn564(ctx: ReturnType<typeof createCtx>, id: string, seq: number, handoffWrite: boolean): Promise<number> {
+  const text = ctx.sends.filter((x) => x.threadId === id).at(-1)!.text;
+  return turn564(ctx, id, seq, { text, handoffWrite, data: { originPluginId: "orchestrator" } });
+}
+
+test("PLUG-564 (§36.12 test 52) thresholds by role and window; model switch; W unknown; numeric ceiling; compactRoles parsing", async () => {
+  const P = parseCacheProfiles(JSON.stringify(prof564())).profiles.pa!;
+  const table: Array<[number, [number, number], [number, number], [number, number]]> = [
+    [1_000_000, [200_000, 350_000], [400_000, 600_000], [400_000, 600_000]],
+    [475_000, [200_000, 332_500], [237_500, 332_500], [237_500, 332_500]],
+    [272_000, [136_000, 190_400], [136_000, 190_400], [136_000, 190_400]],
+    [262_144, [131_072, 183_500], [131_072, 183_500], [131_072, 183_500]],
+  ];
+  for (const [W, orch, arch, rest] of table) {
+    for (const [role, exp, limit] of [["orchestrator", orch, 150_000], ["architect", arch, 150_000], ["executor", rest, undefined], ["none", rest, undefined]] as const) {
+      const th = sizeThresholds(P, role, W)!;
+      assert.deepEqual([th.pauseAt, th.alwaysAt], exp, `${role} @ ${W}`);
+      assert.equal(th.limitAt, limit, `${role} limitAt @ ${W}`);
+    }
+  }
+  // architect without its own key takes `*`; an explicit architect key is its own.
+  const star = parseCacheProfiles(JSON.stringify(prof564({ compactRoles: { "*": { pauseTokens: 300_000, alwaysTokens: 500_000 } } }))).profiles.pa!;
+  assert.deepEqual([sizeThresholds(star, "architect", W1M)!.pauseAt, sizeThresholds(star, "architect", W1M)!.alwaysAt], [300_000, 500_000]);
+  const own = parseCacheProfiles(JSON.stringify(prof564({ compactRoles: { "*": { pauseTokens: 300_000, alwaysTokens: 500_000 }, architect: { pauseTokens: 250_000, alwaysTokens: 450_000 } } }))).profiles.pa!;
+  assert.deepEqual([sizeThresholds(own, "architect", W1M)!.pauseAt, sizeThresholds(own, "architect", W1M)!.alwaysAt], [250_000, 450_000]);
+  // 700000 without compactRoles keeps the table; a smaller number lowers only alwaysAt (with explicit compactRoles too).
+  const p700 = parseCacheProfiles(JSON.stringify(prof564({ compactAtTokens: 700_000 }))).profiles.pa!;
+  assert.deepEqual([sizeThresholds(p700, "orchestrator", W1M)!.pauseAt, sizeThresholds(p700, "orchestrator", W1M)!.alwaysAt], [200_000, 350_000]);
+  assert.deepEqual([sizeThresholds(p700, "architect", W1M)!.pauseAt, sizeThresholds(p700, "architect", W1M)!.alwaysAt], [400_000, 600_000]);
+  const p300 = parseCacheProfiles(JSON.stringify(prof564({ compactAtTokens: 300_000 }))).profiles.pa!;
+  assert.deepEqual([sizeThresholds(p300, "orchestrator", W1M)!.pauseAt, sizeThresholds(p300, "orchestrator", W1M)!.alwaysAt], [200_000, 300_000]);
+  const p300r = parseCacheProfiles(JSON.stringify(prof564({ compactAtTokens: 300_000, compactRoles: { orchestrator: { pauseTokens: 250_000, alwaysTokens: 400_000 } } }))).profiles.pa!;
+  assert.deepEqual([sizeThresholds(p300r, "orchestrator", W1M)!.pauseAt, sizeThresholds(p300r, "orchestrator", W1M)!.alwaysAt], [250_000, 300_000]);
+  // Retired percent fields are ignored with a warning; the profile works.
+  const pct = parseCacheProfiles(JSON.stringify(prof564({ compactRoles: { orchestrator: { pausePercent: 40, alwaysPercent: 60 } } })));
+  assert.ok(pct.profiles.pa, "profile with retired fields still works");
+  assert.ok(pct.errors.includes("cacheProfiles.pa.compactRoles.orchestrator.pausePercent: ignored"));
+  assert.ok(pct.errors.includes("cacheProfiles.pa.compactRoles.orchestrator.alwaysPercent: ignored"));
+  // Invalid compactRoles skip the profile with `cacheProfiles.<key>: …`.
+  for (const bad of [
+    { orchestrator: { pauseTokens: 500_000, alwaysTokens: 400_000 } },
+    { orchestrator: { pauseTokens: 1000, alwaysTokens: 400_000 } },
+    { "*": { pauseTokens: 200_000.5, alwaysTokens: 400_000 } },
+  ]) {
+    const r = parseCacheProfiles(JSON.stringify(prof564({ compactRoles: bad })));
+    assert.equal(r.profiles.pa, undefined, JSON.stringify(bad));
+    assert.ok(r.errors.some((e) => e.startsWith("cacheProfiles.pa: ")), JSON.stringify(r.errors));
+  }
+
+  // Model switch: the next check takes the new W (1 000 000 → 262 144).
+  const ctx = createCtx({ profiles: prof564() });
+  seed564(ctx, "orch", "orchestrator", T0, 180_000);
+  openWork564(ctx, "orch");
+  ctx.advance(11 * MIN);
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 0, "180k < pauseAt 200k at W = 1M");
+  assert.equal(ctx.store.keepAliveGet("orch")?.context_window, W1M);
+  ctx.windows.set("orch", 262_144);
+  ctx.advance(MIN);
+  await ctx.service.keepAlivePass();
+  assert.deepEqual(ctx.compacts, ["orch"], "180k ≥ pauseAt 131 072 after the model switch");
+  assert.equal(ctx.store.keepAliveGet("orch")?.context_window, 262_144);
+  assert.equal(compactEvents(ctx)[0]!.trigger, "pause");
+  assert.equal(compactEvents(ctx)[0]!.thresholdTokens, 131_072);
+
+  // W unknown (null, 0, absent) → zero Р1–Р3 at any size, one window-unknown per turn end.
+  for (const w of [null, 0, undefined] as const) {
+    const c = createCtx({ profiles: prof564(), usage: usage564(90) });
+    seed564(c, "o", "orchestrator", T0, 990_000);
+    openWork564(c, "o");
+    if (w === undefined) c.windows.set("o", null); else c.windows.set("o", w as number | null);
+    await c.service.keepAliveUsageRefresh();
+    for (const step of [MIN, 10 * MIN, 44 * MIN, MIN]) {
+      c.advance(step);
+      await c.service.keepAlivePass();
+    }
+    await turn564(c, "o", 10, { at: c.now() });
+    assert.equal(c.compacts.length, 0, `W=${String(w)}: no size compaction`);
+    const wu = skipReasons(c, "o").filter((r) => r === "window-unknown");
+    assert.ok(wu.length >= 1, `W=${String(w)}: window-unknown recorded`);
+    const perTurnEnd = new Set(keepAliveEvents(c, "keepalive.skip").filter((e) => e.reason === "window-unknown").map((e) => e.turnEnd));
+    assert.equal(wu.length, perTurnEnd.size, "one window-unknown per turn end");
+  }
+});
+
+test("PLUG-564 (§36.12 test 53) Р1 silence and the request before due", async () => {
+  const pm = (ttl: number, margin: number) => pauseMsOf(parseCacheProfiles(JSON.stringify(prof564({ ttlMinutes: ttl, marginMinutes: margin }))).profiles.pa!);
+  assert.equal(pm(60, 5), 10 * MIN);
+  assert.equal(pm(45, 5), 10 * MIN);
+  assert.equal(pm(24, 4), 8 * MIN);
+
+  // orchestrator, fresh HANDOFF, pauseAt + 1, idle, empty queue.
+  const ctx = createCtx({ profiles: prof564() });
+  seed564(ctx, "orch", "orchestrator", T0, 200_001);
+  openWork564(ctx, "orch");
+  ctx.advance(10 * MIN - 1000);
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 0, "pauseMs − 1 s: nothing");
+  ctx.advance(1000);
+  await ctx.service.keepAlivePass();
+  assert.deepEqual(ctx.compacts, ["orch"]);
+  const c0 = compactEvents(ctx)[0]!;
+  assert.equal(c0.reason, "size");
+  assert.equal(c0.trigger, "pause");
+  assert.equal(ctx.store.keepAliveGet("orch")?.mode, "warm");
+  assert.equal(ctx.sends.length, 0);
+  // Close the compaction (no new countable turn) and keep passing until cold: no repeats.
+  ctx.compacts.length = 0;
+  for (let i = 0; i < 6; i++) {
+    ctx.advance(8 * MIN);
+    await ctx.service.keepAlivePass();
+  }
+  assert.equal(ctx.compacts.length, 0, "no repeat until a new turn end");
+  assert.equal(ctx.sends.length, 0, "no ping on the compacted turn end");
+
+  // No compaction when «Простой» is not met.
+  const blockers: Array<[string, (c: ReturnType<typeof createCtx>, id: string) => void]> = [
+    ["queue", (c, id) => { c.threads.get(id)!.queuedMessageCount = 1; }],
+    ["ping in flight", (c, id) => { c.store.keepAliveUpsert({ thread_id: id, ping_in_flight: 1, last_ping_at: c.now() }, c.now()); }],
+    ["background agents", (c, id) => { c.threads.get(id)!.activeBackgroundAgentCount = 1; }],
+    ["active helper", (c, id) => { c.store.insertHelperChecked({ callerThreadId: id, coordinatorThreadId: id, preset: "p" }, { perCaller: 5 }); }],
+    ["owner question", (c, id) => { c.interactions.set(id, [{ id: "q1", status: "pending" }]); }],
+  ];
+  for (const [name, block] of blockers) {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "orch", "orchestrator", T0, 200_001);
+    openWork564(c, "orch");
+    c.advance(MIN);
+    await c.service.keepAlivePass();
+    block(c, "orch");
+    c.advance(10 * MIN);
+    await c.service.keepAlivePass();
+    assert.equal(c.compacts.length, 0, `${name}: no Р1 compaction`);
+  }
+
+  // architect, stale HANDOFF, pauseAt + 1: nothing in [pause, due − 5 min); one request at due − 5 min; compaction at the end of its turn.
+  const a = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(a, "arch", "architect", T0, 400_001);
+  openWork564(a, "arch");
+  for (const at of [10, 20, 49]) {
+    a.advance(T0 + at * MIN - a.now());
+    await a.service.keepAlivePass();
+  }
+  assert.equal(a.compacts.length, 0);
+  assert.equal(a.sends.length, 0);
+  a.advance(T0 + 50 * MIN - a.now());
+  await a.service.keepAlivePass();
+  assert.equal(a.sends.length, 1, "one HANDOFF request at due − 5 min");
+  assert.equal(a.sends[0]!.text, t("keepalive.handoffBeforeCompact"));
+  assert.equal(a.sends[0]!.originPluginId, "orchestrator", "own request carries originPluginId explicitly");
+  assert.equal(a.compacts.length, 0);
+  await a.service.keepAlivePass();
+  assert.equal(a.sends.length, 1, "no second request while it is open");
+  // Fixture of the request turn has the HANDOFF write (item 8).
+  await askTurn564(a, "arch", 10, true);
+  assert.deepEqual(a.compacts, ["arch"], "compaction at the end of the request turn");
+  assert.equal(compactEvents(a).at(-1)!.trigger, "pause");
+  assert.ok(keepAliveEvents(a, "keepalive.handoff").some((e) => e.outcome === "updated"));
+
+  // Profile 24/4: the request comes at max(turnEnd + pauseMs, due − 5 min) = 15 min;
+  // profile 12/4: due − 5 min (3 min) is earlier than turnEnd + pauseMs (4 min) → at 4 min.
+  for (const [ttl, margin, askAt] of [[24, 4, 15 * MIN], [12, 4, 4 * MIN]] as const) {
+    const b = createCtx({ profiles: prof564({ ttlMinutes: ttl, marginMinutes: margin }), freshHandoff: false });
+    seed564(b, "arch", "architect", T0, 400_001);
+    openWork564(b, "arch");
+    b.advance(askAt - 1000);
+    await b.service.keepAlivePass();
+    assert.equal(b.sends.length, 0, `${ttl}/${margin}: nothing before ${askAt / MIN} min`);
+    b.advance(1000);
+    await b.service.keepAlivePass();
+    assert.equal(b.sends.length, 1, `${ttl}/${margin}: request at ${askAt / MIN} min`);
+  }
+});
+
+test("PLUG-564 (§36.12 test 54) not more often than once an hour", async () => {
+  const r3After = async (confirmedAgoMin: number) => {
+    const c = createCtx({ profiles: prof564(), usage: usage564(90) });
+    seed564(c, "orch", "orchestrator", T0, 250_000);
+    openWork564(c, "orch");
+    await c.service.keepAlivePass(); // row created, limits not read yet
+    c.store.keepAliveUpsert({ thread_id: "orch", compact_confirmed_at: c.now() - confirmedAgoMin * MIN, compact_after_tokens: 50_000 }, c.now());
+    await c.service.keepAliveUsageRefresh();
+    c.advance(MIN);
+    await c.service.keepAlivePass();
+    return c;
+  };
+  const blocked = await r3After(19);
+  assert.equal(blocked.compacts.length, 0, "Р3 20 min after a compaction: 0");
+  assert.ok(skipReasons(blocked, "orch").includes("size-hourly"));
+  const free = await r3After(60);
+  assert.deepEqual(free.compacts, ["orch"], "61 minutes later: 1");
+  assert.equal(compactEvents(free)[0]!.trigger, "limit-near");
+
+  // Р2: 50k after the last compaction, 20 min later 360k at turn end → compacts.
+  for (const [after, expected] of [[50_000, 1], [200_000, 0], [null, 0]] as const) {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "orch", "orchestrator", T0, 1_500);
+    openWork564(c, "orch");
+    c.advance(MIN);
+    await c.service.keepAlivePass();
+    c.store.keepAliveUpsert({ thread_id: "orch", compact_confirmed_at: c.now(), compact_after_tokens: after }, c.now());
+    c.advance(20 * MIN);
+    c.contexts.set("orch", 360_000);
+    await turn564(c, "orch", 10);
+    assert.equal(c.compacts.length, expected, `after=${String(after)}`);
+    if (expected === 0) assert.ok(skipReasons(c, "orch").includes("size-hourly"));
+    else assert.equal(compactEvents(c)[0]!.trigger, "turn-end");
+  }
+
+  // Р1 in the pause 30 minutes after a confirmed compaction → 0.
+  const p = createCtx({ profiles: prof564() });
+  seed564(p, "orch", "orchestrator", T0, 1_500);
+  openWork564(p, "orch");
+  p.advance(MIN);
+  await p.service.keepAlivePass();
+  p.store.keepAliveUpsert({ thread_id: "orch", compact_confirmed_at: T0 - 20 * MIN, compact_after_tokens: 1_500 }, p.now());
+  p.contexts.set("orch", 250_000);
+  p.advance(10 * MIN);
+  await p.service.keepAlivePass();
+  assert.equal(p.compacts.length, 0, "Р1 in the pause within the hour: 0");
+  assert.ok(skipReasons(p, "orch").includes("size-hourly"));
+});
+
+test("PLUG-564 (§36.12 test 55) Р1 at due: compaction instead of the ping", async () => {
+  for (const [ttl, margin] of [[60, 5], [45, 5]] as const) {
+    const ctx = createCtx({ profiles: prof564({ ttlMinutes: ttl, marginMinutes: margin }) });
+    seed564(ctx, "orch", "orchestrator", T0, 1_500);
+    openWork564(ctx, "orch");
+    ctx.advance(MIN);
+    await ctx.service.keepAlivePass();
+    ctx.contexts.set("orch", 200_001);
+    ctx.advance(T0 + (ttl - margin) * MIN - ctx.now());
+    await ctx.service.keepAlivePass();
+    assert.deepEqual(ctx.compacts, ["orch"], `${ttl}/${margin}: one compaction at due`);
+    assert.equal(compactEvents(ctx)[0]!.trigger, "due");
+    assert.equal(ctx.sends.length, 0);
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(MIN);
+      await ctx.service.keepAlivePass();
+    }
+    assert.equal(ctx.compacts.length, 1, "no repeat until cold");
+    assert.equal(ctx.sends.length, 0, "no ping until cold");
+  }
+
+  // architect, stale HANDOFF, no request within 30 min → request at due; with a write → compaction at its turn end, no ping.
+  const a = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(a, "arch", "architect", T0, 1_500);
+  openWork564(a, "arch");
+  a.advance(MIN);
+  await a.service.keepAlivePass();
+  a.contexts.set("arch", 400_001);
+  a.advance(T0 + 55 * MIN - a.now());
+  await a.service.keepAlivePass();
+  assert.equal(a.sends.length, 1);
+  assert.equal(a.sends[0]!.text, t("keepalive.handoffBeforeCompact"));
+  assert.equal(a.compacts.length, 0);
+  await askTurn564(a, "arch", 10, true);
+  assert.deepEqual(a.compacts, ["arch"]);
+  assert.equal(compactEvents(a)[0]!.trigger, "due");
+  a.advance(MIN);
+  await a.service.keepAlivePass();
+  assert.equal(a.sends.length, 1, "no ping after the compaction");
+
+  // Class A without a session → rule 13 (sleep with compaction), not rule 14.
+  const s = createCtx({ profiles: prof564() });
+  seed564(s, "orch", "orchestrator", T0, 1_500);
+  s.advance(MIN);
+  await s.service.keepAlivePass();
+  s.contexts.set("orch", 200_001);
+  s.advance(54 * MIN);
+  await s.service.keepAlivePass();
+  assert.deepEqual(s.compacts, ["orch"]);
+  assert.equal(compactEvents(s)[0]!.reason, "no-open-work");
+  assert.equal(s.store.keepAliveGet("orch")?.mode, "asleep");
+
+  // Below pauseAt → normal ping; hourly lock → normal ping.
+  for (const [name, tokens, lock] of [["below", 199_999, false], ["hourly", 200_001, true]] as const) {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "orch", "orchestrator", T0, 1_500);
+    openWork564(c, "orch");
+    c.advance(MIN);
+    await c.service.keepAlivePass();
+    if (lock) c.store.keepAliveUpsert({ thread_id: "orch", compact_confirmed_at: T0 + 30 * MIN }, c.now()); // 25 min before due
+    c.contexts.set("orch", tokens);
+    c.advance(54 * MIN);
+    await c.service.keepAlivePass();
+    assert.equal(c.compacts.length, 0, `${name}: no compaction`);
+    assert.equal(c.sends.length, 1, `${name}: normal warm ping`);
+    assert.ok(c.sends[0]!.text.startsWith("[orchestrator:keepalive]"));
+  }
+});
+
+function release564(ctx: ReturnType<typeof createCtx>, coord: string, status: string, updatedAgoMin: number) {
+  const rel = ctx.store.insertRelease({ taskKey: `REL-${coord}-${status}`, projectId: "project-a", coordinatorThreadId: coord, repoPath: "/repo", branch: "b", targetAction: "push", targetBranch: "main", now: ctx.now() });
+  (ctx.store as any).db.prepare("UPDATE releases SET status = ?, updated_at = ? WHERE id = ?").run(status, ctx.now() - updatedAgoMin * MIN, rel.id);
+  return rel;
+}
+
+/** Journal of the plugin's own compaction (last `/compact` request) closing positively. */
+async function confirmCompact564(ctx: ReturnType<typeof createCtx>, id: string, seq: number): Promise<void> {
+  const at = ctx.now() + 1;
+  const rid = `req-c-${id}-${seq}`;
+  ctx.addEvents(id, [
+    compactRequest(seq, at, rid),
+    ev(seq + 1, "turn/input/accepted", at + 1, { clientRequestId: rid }, `turn-c-${id}-${seq}`),
+    ev(seq + 2, "thread/compacted", at + 2, {}, `turn-c-${id}-${seq}`),
+    ev(seq + 3, "turn/completed", at + 3, { status: "completed" }, `turn-c-${id}-${seq}`),
+  ]);
+  ctx.advance(10);
+  await ctx.service.onThreadIdle({ id });
+}
+
+test("PLUG-564 (§36.12 test 56) Р2 at the turn end", async () => {
+  const ctx = createCtx({ profiles: prof564(), usage: usage564(96) });
+  seed564(ctx, "orch", "orchestrator", T0, 1_500);
+  openWork564(ctx, "orch");
+  await ctx.service.keepAlivePass();
+  await ctx.service.keepAliveUsageRefresh();
+  release564(ctx, "orch", "auditing", 1);
+  ctx.advance(MIN);
+  ctx.contexts.set("orch", 350_001);
+  await turn564(ctx, "orch", 10);
+  assert.deepEqual(ctx.compacts, ["orch"], "Р2 despite a running release and a 96% window");
+  assert.equal(compactEvents(ctx)[0]!.trigger, "turn-end");
+  assert.equal(compactEvents(ctx)[0]!.thresholdTokens, 350_000);
+  assert.ok(ctx.logs.some((l) => l.startsWith("orchestrator: keepalive size: compact orch trigger=turn-end used=350001 window=1000000 threshold=350000")));
+  await ctx.service.onThreadIdle({ id: "orch" });
+  assert.equal(ctx.compacts.length, 1, "repeated thread.idle on the same turn end does not compact");
+  ctx.contexts.set("orch", 60_000);
+  await confirmCompact564(ctx, "orch", 20);
+  const row = ctx.store.keepAliveGet("orch")!;
+  assert.equal(row.compact_after_tokens, 60_000);
+  assert.equal(row.compact_confirmed_at, ctx.now());
+  assert.equal(compactEvents(ctx, "confirmed").length, 1);
+
+  const below = createCtx({ profiles: prof564() });
+  seed564(below, "orch", "orchestrator", T0, 1_500);
+  await below.service.keepAlivePass();
+  below.advance(MIN);
+  below.contexts.set("orch", 349_999);
+  await turn564(below, "orch", 10);
+  assert.equal(below.compacts.length, 0, "alwaysAt − 1: no compaction");
+
+  // Stale HANDOFF: one request; compaction at the end of its turn; if not possible then, on the next turn end without a new request.
+  const s = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(s, "orch", "orchestrator", T0, 1_500);
+  await s.service.keepAlivePass();
+  s.advance(MIN);
+  s.contexts.set("orch", 350_001);
+  await turn564(s, "orch", 10);
+  assert.equal(s.sends.length, 1, "one request");
+  assert.equal(s.compacts.length, 0);
+  // The request turn ends, but a queued message already started a turn.
+  s.threads.get("orch")!.status = "running";
+  await askTurn564(s, "orch", 20, false);
+  assert.equal(s.compacts.length, 0, "no compaction at the request turn end (busy)");
+  assert.ok(skipReasons(s, "orch").includes("queue-drained"));
+  s.threads.get("orch")!.status = "idle";
+  s.advance(5 * MIN);
+  await turn564(s, "orch", 30);
+  assert.deepEqual(s.compacts, ["orch"], "next turn end compacts without a new request");
+  assert.equal(s.sends.length, 1, "no second request");
+  // After 30 minutes with HANDOFF still stale — a new request.
+  const s2 = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(s2, "orch", "orchestrator", T0, 1_500);
+  await s2.service.keepAlivePass();
+  s2.advance(MIN);
+  s2.contexts.set("orch", 350_001);
+  await turn564(s2, "orch", 10);
+  assert.equal(s2.sends.length, 1);
+  s2.advance(10 * MIN);
+  s2.threads.get("orch")!.status = "running";
+  await turn564(s2, "orch", 20, { idle: false }); // a busy owner turn — no thread.idle
+  s2.threads.get("orch")!.status = "idle";
+  s2.advance(21 * MIN);
+  await turn564(s2, "orch", 30);
+  assert.equal(s2.sends.length, 2, "a new request after 30 minutes");
+});
+
+test("PLUG-564 (§36.12 test 57) Р2 and the BB queue", async () => {
+  const ctx = createCtx({ profiles: prof564() });
+  seed564(ctx, "orch", "orchestrator", T0, 1_500);
+  await ctx.service.keepAlivePass();
+  ctx.advance(MIN);
+  ctx.contexts.set("orch", 400_000);
+  ctx.threads.get("orch")!.queuedMessageCount = 1;
+  ctx.threads.get("orch")!.status = "running"; // the queued message started a turn before the compaction
+  const end1 = await turn564(ctx, "orch", 10);
+  assert.equal(ctx.compacts.length, 0);
+  assert.ok(skipReasons(ctx, "orch").includes("queue-drained"));
+  assert.notEqual(ctx.store.keepAliveGet("orch")?.last_compact_turn_end, end1, "last_compact_turn_end not written");
+  assert.equal(ctx.sends.length, 0, "the plugin never re-sends the queued message");
+  ctx.threads.get("orch")!.queuedMessageCount = 0;
+  ctx.threads.get("orch")!.status = "idle";
+  ctx.advance(MIN);
+  await turn564(ctx, "orch", 20);
+  assert.deepEqual(ctx.compacts, ["orch"], "compaction on the next turn end");
+
+  // A queue alone does not hold Р2 (idle with a queued message is allowed).
+  const q = createCtx({ profiles: prof564() });
+  seed564(q, "orch", "orchestrator", T0, 1_500);
+  await q.service.keepAlivePass();
+  q.advance(MIN);
+  q.contexts.set("orch", 400_000);
+  q.threads.get("orch")!.queuedMessageCount = 2;
+  await turn564(q, "orch", 10);
+  assert.deepEqual(q.compacts, ["orch"]);
+
+  // 409 at one of three chats above «Перерос».
+  const c = createCtx({ profiles: prof564() });
+  for (const id of ["o1", "o2", "o3"]) {
+    seed564(c, id, "orchestrator", T0, 1_500);
+  }
+  await c.service.keepAlivePass();
+  c.advance(MIN);
+  c.compactErrors.set("o2", Object.assign(new Error("409 Conflict: thread is busy"), { status: 409 }));
+  for (const id of ["o1", "o2", "o3"]) {
+    c.contexts.set(id, 400_000);
+    await turn564(c, id, 10);
+  }
+  assert.deepEqual(c.compacts.sort(), ["o1", "o3"]);
+  assert.ok(skipReasons(c, "o2").includes("queue-drained"));
+  assert.equal(compactEvents(c, "failed").length, 0, "no keepalive.compact outcome: failed");
+  assert.equal(c.store.keepAliveGet("o2")?.compact_requested_at, null);
+  c.compactErrors.delete("o2");
+  c.advance(MIN);
+  await turn564(c, "o2", 20);
+  assert.ok(c.compacts.includes("o2"), "o2 compacts on its next turn end");
+  const src = readFileSync(join(import.meta.dirname, "../src/keepalive.ts"), "utf8");
+  assert.ok(!src.includes("message.dispatch") && !/\brecheck\b/.test(src), "no message.dispatch hold, no recheck");
+});
+
+test("PLUG-564 (§36.12 test 58) HANDOFF: freshness, requests, outcomes, write detection, reminders", async () => {
+  // Write detection on anonymised command shapes.
+  for (const cmd of [
+    "cat > /data/threads/x/HANDOFF.md <<'EOF'\n# Цель\nEOF",
+    "printf '%s\\n' 'шаг 3' >> \"$BB_THREAD_STORAGE/HANDOFF.md\"",
+    "echo done | tee -a /data/x/HANDOFF.md",
+    "sed -i 's/в работе/сделано/' /data/x/HANDOFF.md",
+    "cp /tmp/draft.md /data/x/HANDOFF.md",
+    "mv /tmp/new.md \"/data/x/HANDOFF.md\"",
+    "python3 - <<'EOF'\nopen('/data/x/HANDOFF.md', 'w').write('x')\nEOF",
+    "node -e \"require('fs').writeFileSync('/data/x/HANDOFF.md', 'x')\"",
+    "python3 -c \"import pathlib; pathlib.Path('/data/x/HANDOFF.md').write_text('x')\"",
+  ]) assert.equal(commandWritesFile(cmd, "HANDOFF.md"), true, cmd);
+  for (const cmd of [
+    "cat /data/x/HANDOFF.md",
+    "head -50 \"$BB_THREAD_STORAGE/HANDOFF.md\" 2>&1",
+    "cat /data/x/HANDOFF.md >/dev/null",
+    "cp /data/x/HANDOFF.md /tmp/backup.md",
+    "mv /data/x/HANDOFF.md /tmp/old.md",
+    "grep -n цель /data/x/HANDOFF.md 2>/dev/null",
+    "python3 -c \"print(open('/data/x/HANDOFF.md').read())\"",
+  ]) assert.equal(commandWritesFile(cmd, "HANDOFF.md"), false, cmd);
+
+  // Both roles: stale → one request; fresh → compaction right away (Р2).
+  for (const role of ["orchestrator", "architect"] as const) {
+    const tokens = role === "orchestrator" ? 360_000 : 610_000;
+    const stale = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(stale, "c", role, T0, 1_500);
+    await stale.service.keepAlivePass();
+    stale.advance(MIN);
+    stale.contexts.set("c", tokens);
+    await turn564(stale, "c", 10);
+    assert.equal(stale.sends.length, 1, `${role}: stale → one request`);
+    assert.equal(stale.compacts.length, 0);
+    assert.equal(keepAliveEvents(stale, "keepalive.handoff")[0]!.action, "asked");
+    // Own request does not move last_human_turn_at.
+    const human = stale.store.keepAliveGet("c")!.last_human_turn_at;
+    await askTurn564(stale, "c", 20, true);
+    assert.equal(stale.store.keepAliveGet("c")!.last_human_turn_at, human, `${role}: own request is not a human turn`);
+    assert.deepEqual(stale.compacts, ["c"], `${role}: updated → compaction`);
+    const fresh = createCtx({ profiles: prof564() });
+    seed564(fresh, "c", role, T0, 1_500);
+    await fresh.service.keepAlivePass();
+    fresh.advance(MIN);
+    fresh.contexts.set("c", tokens);
+    await turn564(fresh, "c", 10);
+    assert.equal(fresh.sends.length, 0, `${role}: fresh → no request`);
+    assert.deepEqual(fresh.compacts, ["c"], `${role}: fresh → compaction`);
+  }
+
+  // ≥ 90% of W: the request is skipped (outcome skipped), compaction right away.
+  const full = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(full, "a", "architect", T0, 1_500);
+  await full.service.keepAlivePass();
+  full.advance(MIN);
+  full.contexts.set("a", 900_000);
+  await turn564(full, "a", 10);
+  assert.equal(full.sends.length, 0);
+  assert.deepEqual(full.compacts, ["a"]);
+  assert.ok(keepAliveEvents(full, "keepalive.handoff").some((e) => e.outcome === "skipped"));
+
+  // A request not finished within 5 minutes gives no compaction; no second one within 30 minutes.
+  const slow = createCtx({ profiles: prof564(), usage: usage564(90), freshHandoff: false });
+  seed564(slow, "a", "architect", T0, 500_000);
+  openWork564(slow, "a");
+  await slow.service.keepAliveUsageRefresh();
+  await slow.service.keepAlivePass();
+  assert.equal(slow.sends.length, 1, "Р3: one request");
+  for (const step of [6 * MIN, 10 * MIN, 10 * MIN]) {
+    slow.advance(step);
+    await slow.service.keepAliveUsageRefresh();
+    await slow.service.keepAlivePass();
+  }
+  assert.equal(slow.compacts.length, 0, "the request turn never ended → no compaction");
+  assert.equal(slow.sends.length, 1, "no second request within 30 minutes");
+  slow.advance(5 * MIN);
+  await slow.service.keepAliveUsageRefresh();
+  await slow.service.keepAlivePass();
+  assert.equal(slow.sends.length, 2, "after 30 minutes the request expired — a new one");
+
+  // The first look does not read writes before the last real request.
+  const scan = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(scan, "o", "orchestrator", T0, 1_500);
+  scan.addEvents("o", [ev(2, "item/completed", T0 - 5 * MIN, { item: { type: "commandExecution", status: "completed", exitCode: 0, command: "echo x > HANDOFF.md" } }, "turn-old")]);
+  await scan.service.keepAlivePass();
+  scan.advance(MIN);
+  await turn564(scan, "o", 10);
+  assert.equal(scan.store.keepAliveGet("o")!.handoff_written_at, null, "write before the last real request is not read");
+  scan.advance(MIN);
+  await turn564(scan, "o", 20, { handoffWrite: true });
+  assert.ok((scan.store.keepAliveGet("o")!.handoff_written_at ?? 0) > 0, "write inside the next turn is stamped");
+
+  // Reminders (§36.4а HANDOFF п.3) — decoration, stamp, skip after a fresher write, Class B never.
+  const r = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(r, "o", "orchestrator", T0, 1_500);
+  seed564(r, "x", "executor", T0, 1_500);
+  await r.service.keepAlivePass();
+  r.advance(MIN);
+  await turn564(r, "o", 10);
+  await turn564(r, "x", 10);
+  const d1 = r.service.decorateHandoffReminder("o", "[orchestrator] result");
+  assert.equal(d1.text, `[orchestrator] result\n${t("keepalive.handoffReminder")}`);
+  d1.accepted(r.now());
+  assert.equal(r.store.keepAliveGet("o")!.handoff_stage_at, r.now());
+  r.advance(MIN);
+  const d2 = r.service.decorateHandoffReminder("o", "[orchestrator] second");
+  assert.equal(d2.text, `[orchestrator] second\n${t("keepalive.handoffReminder")}`, "no write since the previous message → reminder");
+  d2.accepted(r.now());
+  r.advance(MIN);
+  await turn564(r, "o", 20, { handoffWrite: true });
+  const d3 = r.service.decorateHandoffReminder("o", "[orchestrator] third");
+  assert.equal(d3.text, "[orchestrator] third", "fresher write → no reminder");
+  assert.equal(r.service.decorateHandoffReminder("x", "[orchestrator] x").text, "[orchestrator] x", "Class B: no reminder");
+  assert.equal(r.sends.length, 0, "no separate turn for a reminder");
+  assert.equal(keepAliveEvents(r, "keepalive.handoff").filter((e) => e.action === "reminded").length, 2);
+});
+
+/** A failed turn with the overflow error (journal BB 0.52 shape, §36.0 row 8). */
+function overflowTurn564(seq: number, at: number, rid: string, text: string, tid: string, opts: { data?: Record<string, unknown>; error?: string } = {}): JE[] {
+  const err = opts.error ?? "Prompt is too long";
+  return [
+    ev(seq, "client/turn/requested", at, { ...(opts.data ?? {}), requestId: rid, input: [{ type: "text", text, mentions: [] }] }),
+    ev(seq + 1, "turn/started", at + 1, {}, tid),
+    ev(seq + 2, "turn/input/accepted", at + 2, { clientRequestId: rid }, tid),
+    ev(seq + 3, "item/completed", at + 3, { item: { type: "agentMessage", text: err } }, tid),
+    ev(seq + 4, "provider/error", at + 4, { message: "Provider error", detail: err }, tid),
+    ev(seq + 5, "turn/completed", at + 5, { status: "failed" }, tid),
+  ];
+}
+
+test("PLUG-564 (§36.12 test 59) switching off and a cold cache", async () => {
+  const modes: Array<[string, (c: ReturnType<typeof createCtx>) => void]> = [
+    ["enabled false", (c) => c.setKeepAliveRaw(JSON.stringify({ enabled: false }))],
+    ["profile removed", (c) => c.setCacheProfilesRaw(JSON.stringify({}))],
+    ["compactAtTokens null", (c) => c.setCacheProfilesRaw(JSON.stringify(prof564({ compactAtTokens: null })))],
+    ["role removed", (c) => c.store.setRoleManual("orch", "none", "ui", "owner")],
+  ];
+  for (const [name, off] of modes) {
+    const c = createCtx({ profiles: prof564(), usage: usage564(90) });
+    seed564(c, "orch", "orchestrator", T0, 1_500);
+    openWork564(c, "orch");
+    await c.service.keepAlivePass();
+    await c.service.keepAliveUsageRefresh();
+    off(c);
+    c.contexts.set("orch", 400_000);
+    for (const step of [MIN, 10 * MIN, 44 * MIN]) {
+      c.advance(step);
+      await c.service.keepAlivePass();
+    }
+    await turn564(c, "orch", 10);
+    c.advance(10 * MIN);
+    await c.service.keepAlivePass();
+    assert.equal(c.compacts.length, 0, `${name}: zero size compactions`);
+  }
+  // cache-expired: Class B row removed, Class A row kept; no Р1–Р3 on a cold thread.
+  const c = createCtx({ profiles: prof564() });
+  seed564(c, "orch", "orchestrator", T0, 1_500);
+  seed564(c, "exec", "executor", T0, 1_500);
+  await c.service.keepAlivePass();
+  await turn564(c, "exec", 10, { at: T0 + 1 });
+  c.store.keepAliveUpsert({ thread_id: "orch", turn_end_at: T0 + 4 }, c.now());
+  c.contexts.set("orch", 990_000);
+  c.contexts.set("exec", 990_000);
+  c.advance(T0 + 61 * MIN - c.now());
+  await c.service.keepAlivePass();
+  assert.equal(c.compacts.length, 0, "no compaction of a cold thread");
+  assert.ok(c.store.keepAliveGet("orch"), "Class A row kept");
+  assert.equal(c.store.keepAliveGet("exec") ?? undefined, undefined, "Class B row removed");
+  await c.service.onThreadGone({ id: "orch" });
+  assert.equal(c.store.keepAliveGet("orch") ?? undefined, undefined, "archiving clears the state");
+});
+
+test("PLUG-564 (§36.12 test 60) «Prompt is too long»: compact, resend the original texts once, give up", async () => {
+  const ctx = createCtx({ profiles: prof564() });
+  seed564(ctx, "orch", "orchestrator", T0, 1_500);
+  await ctx.service.keepAlivePass();
+  ctx.advance(MIN);
+  const at = ctx.now();
+  ctx.addEvents("orch", overflowTurn564(10, at, "r-a", "собери отчёт по PLUG-12", "f1"));
+  ctx.threads.get("orch")!.status = "error";
+  ctx.advance(10);
+  await ctx.service.onTurnFailed({ threadId: "orch", turnId: "f1", requestId: "r-a" });
+  assert.deepEqual(ctx.compacts, ["orch"]);
+  assert.equal(compactEvents(ctx)[0]!.reason, "overflow");
+  const det = keepAliveEvents(ctx, "keepalive.overflow");
+  assert.equal(det[0]!.phase, "detected");
+  assert.equal(det[0]!.count, 1);
+  assert.equal(ctx.retries.length, 0, "threads.retry never called");
+  assert.ok(ctx.logs.includes("orchestrator: keepalive overflow: detected orch count=1"));
+  ctx.threads.get("orch")!.status = "idle";
+  await confirmCompact564(ctx, "orch", 30);
+  assert.equal(ctx.sends.length, 1, "exactly one resend");
+  const resend = ctx.sends[0]!;
+  assert.ok(resend.text.startsWith("[orchestrator:resend]"));
+  assert.equal(resend.originPluginId, "orchestrator");
+  assert.ok(resend.text.includes("собери отчёт по PLUG-12"), "the original text, not «Please continue.»");
+  assert.ok(!resend.text.includes("Please continue"));
+  assert.equal(ctx.store.keepAliveGet("orch")!.overflow_state, "resent");
+  assert.equal(keepAliveEvents(ctx, "keepalive.overflow").at(-1)!.phase, "resent");
+
+  // The resend fails the same way → gave-up, one push with --thread, no more compact/send.
+  ctx.addEvents("orch", overflowTurn564(40, ctx.now() + 1, "r-resend", resend.text, "f2", { data: { originPluginId: "orchestrator" } }));
+  ctx.advance(10);
+  await ctx.service.onTurnFailed({ threadId: "orch", turnId: "f2" });
+  assert.equal(ctx.store.keepAliveGet("orch")!.overflow_state, "gave-up");
+  assert.equal(ctx.pushes.length, 1);
+  assert.equal(ctx.pushes[0]!.threadId, "orch");
+  assert.ok(ctx.pushes[0]!.title.startsWith("[orchestrator:alert]"));
+  ctx.addEvents("orch", overflowTurn564(50, ctx.now() + 1, "r-b", "ещё", "f3"));
+  ctx.advance(10);
+  await ctx.service.onTurnFailed({ threadId: "orch", turnId: "f3" });
+  assert.equal(ctx.compacts.length, 1, "gave-up: no more compactions");
+  assert.equal(ctx.sends.length, 1, "gave-up: no more sends");
+  // The first successful turn resets the episode.
+  ctx.advance(MIN);
+  await turn564(ctx, "orch", 60);
+  assert.equal(ctx.store.keepAliveGet("orch")!.overflow_state, null);
+  assert.equal(ctx.store.keepAliveGet("orch")!.overflow_request_ids, null);
+
+  // Seven failed turns: two originals, repeats of one requestId, own pings → one message, two texts in order.
+  const s = createCtx({ profiles: prof564() });
+  seed564(s, "orch", "orchestrator", T0, 1_500);
+  await s.service.keepAlivePass();
+  s.advance(MIN);
+  let seq = 10;
+  let t0 = s.now();
+  const own = { originPluginId: "orchestrator" };
+  const series: Array<[string, string, Record<string, unknown>?]> = [
+    ["r-1", "первое исходное"],
+    ["r-1", "первое исходное"],
+    ["r-p1", "[orchestrator:keepalive] Проверка кэша. Изменения с прошлой проверки:", own],
+    ["r-2", "второе исходное"],
+    ["r-1", "первое исходное"],
+    ["r-p2", "[orchestrator:keepalive] Проверка кэша.", own],
+    ["r-3", "второе исходное"],
+  ];
+  for (const [rid, text, data] of series) {
+    s.addEvents("orch", overflowTurn564(seq, t0, rid, text, `fs-${seq}`, { data }));
+    seq += 6; t0 += 10;
+  }
+  s.advance(200);
+  s.threads.get("orch")!.status = "error";
+  await s.service.onTurnFailed({ threadId: "orch", turnId: `fs-${seq - 6}` });
+  s.threads.get("orch")!.status = "idle";
+  await confirmCompact564(s, "orch", seq + 10);
+  assert.equal(s.sends.length, 1);
+  const body = s.sends[0]!.text;
+  assert.ok(body.indexOf("— 1 —\nпервое исходное") > 0 && body.indexOf("— 2 —\nвторое исходное") > body.indexOf("— 1 —"), body);
+  assert.ok(!body.includes("— 3 —"), "no duplicates");
+  assert.ok(!body.includes("Проверка кэша"), "own pings are not repeated");
+
+  // A request with the keepalive prefix but WITHOUT originPluginId is not own (С8 п.2).
+  const foreign = createCtx({ profiles: prof564() });
+  seed564(foreign, "orch", "orchestrator", T0, 1_500);
+  await foreign.service.keepAlivePass();
+  foreign.advance(MIN);
+  foreign.addEvents("orch", overflowTurn564(10, foreign.now(), "r-x", "[orchestrator:keepalive] typed by a script", "fx"));
+  await foreign.service.onTurnFailed({ threadId: "orch", turnId: "fx" });
+  await confirmCompact564(foreign, "orch", 30);
+  assert.ok(foreign.sends[0]?.text.includes("typed by a script"), "prefix without originPluginId is repeated");
+
+  // Negative closure of the С8 compaction → gave-up and a notification.
+  const neg = createCtx({ profiles: prof564() });
+  seed564(neg, "orch", "orchestrator", T0, 1_500);
+  await neg.service.keepAlivePass();
+  neg.advance(MIN);
+  neg.addEvents("orch", overflowTurn564(10, neg.now(), "r-a", "x", "f1"));
+  await neg.service.onTurnFailed({ threadId: "orch", turnId: "f1" });
+  const cat = neg.now() + 1;
+  neg.addEvents("orch", [
+    compactRequest(30, cat, "rc"),
+    ev(31, "turn/input/accepted", cat + 1, { clientRequestId: "rc" }, "tc"),
+    ev(32, "turn/completed", cat + 2, { status: "failed" }, "tc"),
+  ]);
+  neg.advance(10);
+  await neg.service.onThreadFailed({ id: "orch" });
+  assert.equal(neg.store.keepAliveGet("orch")!.overflow_state, "gave-up");
+  assert.equal(neg.pushes.length, 1);
+  assert.equal(neg.sends.length, 0);
+
+  // Another error text → nothing; compactAtTokens null or no profile → nothing; W unknown → С8 works.
+  for (const [name, profiles, err, window, expected] of [
+    ["other error", prof564(), "rate limit exceeded", W1M, 0],
+    ["null", prof564({ compactAtTokens: null }), undefined, W1M, 0],
+    ["no profile", { other: prof564().pa }, undefined, W1M, 0],
+    ["W unknown", prof564(), undefined, null, 1],
+  ] as const) {
+    const c = createCtx({ profiles, window });
+    seed564(c, "orch", "orchestrator", T0, 1_500);
+    await c.service.keepAlivePass();
+    c.advance(MIN);
+    c.addEvents("orch", overflowTurn564(10, c.now(), "r", "x", "f", { error: err }));
+    await c.service.onTurnFailed({ threadId: "orch", turnId: "f" });
+    assert.equal(c.compacts.length, expected, name);
+    assert.equal(c.retries.length, 0);
+  }
+
+  // Any cache and no row: cold cache (2 h later), Class A and Class B without a row → row created, С8 works;
+  // hidden or delegated thread without a row → nothing.
+  for (const [name, role, partial, delegated, expected] of [
+    ["Class A no row, cold", "orchestrator", {}, false, 1],
+    ["Class B no row, cold", "executor", {}, false, 1],
+    ["no role row", null, {}, false, 1],
+    ["hidden", "executor", { visibility: "hidden" }, false, 0],
+    ["delegated", "executor", {}, true, 0],
+  ] as const) {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "t", role, T0, 1_500, partial as Partial<KeepAliveThreadDto>);
+    if (delegated) c.store.setThreadRole("t", "executor", "delegate");
+    c.advance(2 * 60 * MIN);
+    c.addEvents("t", overflowTurn564(10, c.now(), "r", "x", "f"));
+    assert.equal(c.store.keepAliveGet("t") ?? undefined, undefined);
+    await c.service.onTurnFailed({ threadId: "t", turnId: "f" });
+    assert.equal(c.compacts.length, expected, name);
+    assert.equal(Boolean(c.store.keepAliveGet("t")), expected === 1, `${name}: row`);
+  }
+});
+
+test("PLUG-564 (§36.12 test 61) Class B recovery: detected → gave-up, one owner notification, no messages in the chat", async () => {
+  const ctx = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(ctx, "x", "executor", T0, 1_500);
+  await turn564(ctx, "x", 2, { at: T0 + 1 });
+  ctx.advance(MIN);
+  ctx.addEvents("x", overflowTurn564(10, ctx.now(), "r", "сделай Y", "f"));
+  await ctx.service.onTurnFailed({ threadId: "x", turnId: "f" });
+  assert.deepEqual(ctx.compacts, ["x"]);
+  assert.ok(!keepAliveEvents(ctx, "keepalive.handoff").length, "Class B: no HANDOFF request");
+  await confirmCompact564(ctx, "x", 30);
+  assert.deepEqual(keepAliveEvents(ctx, "keepalive.overflow").map((e) => e.phase), ["detected", "gave-up"]);
+  assert.equal(ctx.pushes.length, 1);
+  assert.equal(ctx.pushes[0]!.body, t("keepalive.overflowNotifyClassB"));
+  assert.equal(ctx.sends.length, 0, "no plugin message in a Class B chat");
+  assert.equal(ctx.service.decorateHandoffReminder("x", "msg").text, "msg", "Class B: no reminder");
+});
+
+test("PLUG-564 (§36.12 test 62) compaction only in an allowed state", async () => {
+  // 99% of W while the chat is active: no compaction through any input.
+  const ctx = createCtx({ profiles: prof564(), usage: usage564(90) });
+  seed564(ctx, "orch", "orchestrator", T0, 1_500);
+  openWork564(ctx, "orch");
+  await ctx.service.keepAlivePass();
+  await ctx.service.keepAliveUsageRefresh();
+  ctx.contexts.set("orch", 990_000);
+  ctx.threads.get("orch")!.status = "running";
+  for (const step of [MIN, 10 * MIN, 44 * MIN]) {
+    ctx.advance(step);
+    await ctx.service.keepAlivePass();
+  }
+  await turn564(ctx, "orch", 10);
+  ctx.addEvents("orch", overflowTurn564(20, ctx.now() + 1, "r", "x", "f"));
+  ctx.advance(10);
+  await ctx.service.onTurnFailed({ threadId: "orch", turnId: "f" });
+  assert.equal(ctx.compacts.length, 0, "an active chat is never compacted");
+  // The cold cache: no Р1–Р3 (С8 is test 60).
+  const cold = createCtx({ profiles: prof564() });
+  seed564(cold, "orch", "orchestrator", T0, 990_000);
+  openWork564(cold, "orch");
+  cold.advance(61 * MIN);
+  await cold.service.keepAlivePass();
+  assert.equal(cold.compacts.length, 0);
+});
+
+type Win564 = { kind?: string; label?: string; used: number; resetsAtMs?: number | null };
+function cache564(ctx: ReturnType<typeof createCtx>, wins: Win564[]) {
+  ctx.service.setUsageCache({
+    pa: {
+      status: "ok",
+      fetchedAt: ctx.now(),
+      windows: wins.map((w) => ({
+        label: w.label ?? w.kind ?? "x",
+        key: w.label ?? w.kind ?? "x",
+        usedPercent: w.used,
+        resetsAtMs: w.resetsAtMs ?? null,
+        ...(w.kind ? { kind: w.kind } : {}),
+      })),
+    } as any,
+  });
+}
+
+test("PLUG-564 (§36.12 test 63) switching on by profile; no provider names in the code", async () => {
+  for (const [name, profiles] of [
+    ["null + compactOnSleep false", prof564({ compactAtTokens: null, compactOnSleep: false })],
+    ["no profile", { other: prof564().pa }],
+  ] as const) {
+    const c = createCtx({ profiles });
+    seed564(c, "orch", "orchestrator", T0, 990_000);
+    seed564(c, "x", "executor", T0, 990_000);
+    await c.service.keepAlivePass();
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    for (const step of [MIN, 10 * MIN, 44 * MIN, 2 * MIN]) {
+      c.advance(step);
+      cache564(c, [{ kind: "five-hour", used: 90 }]);
+      await c.service.keepAlivePass();
+    }
+    await turn564(c, "orch", 10);
+    await turn564(c, "x", 10);
+    c.addEvents("orch", overflowTurn564(20, c.now() + 1, "r", "x", "f"));
+    c.advance(10);
+    await c.service.onTurnFailed({ threadId: "orch", turnId: "f" });
+    assert.equal(c.compacts.length, 0, `${name}: zero compactions incl. С8 and Р3`);
+  }
+  const src = readFileSync(join(import.meta.dirname, "../src/keepalive.ts"), "utf8");
+  for (const word of ["claude", "gemini", "anthropic", "agy/", "/home/", "settings.json", ".claude"]) {
+    assert.ok(!src.toLowerCase().includes(word), `no «${word}» in keepalive.ts`);
+  }
+});
+
+test("PLUG-564 (§36.12 test 64) Р3: switching on by kind, limit refresh frequency, other roles", async () => {
+  const run = async (wins: Win564[], role = "orchestrator", tokens = 200_000) => {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "c", role, T0, tokens);
+    openWork564(c, "c");
+    cache564(c, wins);
+    await c.service.keepAlivePass();
+    return c;
+  };
+  assert.equal((await run([{ kind: "five-hour", used: 79 }])).compacts.length, 0, "79%: 0");
+  for (const used of [80, 97]) {
+    const c = await run([{ kind: "five-hour", used }]);
+    assert.deepEqual(c.compacts, ["c"], `${used}%: compaction on the first pass`);
+    assert.equal(compactEvents(c)[0]!.trigger, "limit-near");
+    assert.ok(!skipReasons(c).includes("limit"), `${used}%: not keepalive.skip limit`);
+  }
+  assert.equal((await run([{ kind: "weekly", used: 96 }])).compacts.length, 0, "weekly 96%: 0");
+  assert.equal((await run([{ kind: "weekly", used: 97 }])).compacts.length, 1, "weekly 97%: 1");
+  assert.equal((await run([{ label: "five-hour", used: 90 }])).compacts.length, 0, "label without kind: 0");
+  assert.equal((await run([{ kind: "five-hour", label: "5h-window", used: 90 }])).compacts.length, 1, "kind with another label: 1");
+  assert.equal((await run([{ kind: "five-hour", used: 100 }])).compacts.length, 0, "100%: 0 attempts");
+
+  // Limit refresh: 69% / 94% — once per 5 minutes; ≥ 70% five-hour or ≥ 95% weekly — once a minute; back below — 5 minutes.
+  const f = createCtx({ profiles: prof564(), usage: usage564(69, 94) });
+  seed564(f, "c", "orchestrator", T0, 1_500);
+  await f.service.keepAlivePass();
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 1);
+  f.advance(MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 1, "slow: not after one minute");
+  f.setUsage(usage564(70, 94));
+  f.advance(4 * MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 2, "slow: after five minutes");
+  f.advance(MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 3, "fast: once a minute from 70%");
+  f.setUsage(usage564(10, 95));
+  f.advance(MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 4, "fast: weekly 95% keeps one minute");
+  f.setUsage(usage564(10, 50));
+  f.advance(MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 5);
+  f.advance(MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 5, "below again: not after one minute");
+  f.advance(4 * MIN);
+  await f.service.keepAliveUsageRefresh();
+  assert.equal(f.usageCalls.length, 6);
+
+  // executor and a chat without a role: no limit-near idle or at turn end; at due (window below limitCompactPercent) — one «due» compaction.
+  for (const role of ["executor", null] as const) {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "b", role, T0, 1_500);
+    await turn564(c, "b", 2, { at: T0 + 1 });
+    c.contexts.set("b", 450_000);
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    c.advance(MIN);
+    await c.service.keepAlivePass();
+    const end2 = await turn564(c, "b", 10);
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    c.advance(10 * MIN);
+    await c.service.keepAlivePass();
+    assert.equal(c.compacts.length, 0, `${String(role)}: no limit-near`);
+    cache564(c, [{ kind: "five-hour", used: 50 }]);
+    c.advance(end2 + 55 * MIN - c.now()); // due of the last turn end
+    cache564(c, [{ kind: "five-hour", used: 50 }]);
+    await c.service.keepAlivePass();
+    assert.deepEqual(c.compacts, ["b"], `${String(role)}: one compaction at due`);
+    assert.equal(compactEvents(c)[0]!.trigger, "due");
+  }
+});
+
+test("PLUG-564 (§36.12 test 65) Р3: two open compactions at most, largest first; turn end has no slot limit; failures stay local", async () => {
+  const ctx = createCtx({ profiles: prof564() });
+  for (const [id, role, tokens] of [["o200", "orchestrator", 200_000], ["o300", "orchestrator", 300_000], ["a180", "architect", 180_000], ["a500", "architect", 500_000]] as const) {
+    seed564(ctx, id, role, T0, tokens);
+    openWork564(ctx, id);
+  }
+  await ctx.service.keepAlivePass(); // rows
+  ctx.contextCalls.length = 0;
+  ctx.compacts.length = 0;
+  cache564(ctx, [{ kind: "five-hour", used: 90 }]);
+  ctx.advance(MIN);
+  await ctx.service.keepAlivePass();
+  assert.deepEqual(ctx.compacts, ["a500", "o300"], "two open compactions, largest first");
+  assert.deepEqual(ctx.contextCalls.slice(0, 4), ["o200", "o300", "a180", "a500"], "read order by context_checked_at and role is unchanged");
+  ctx.advance(MIN);
+  cache564(ctx, [{ kind: "five-hour", used: 90 }]);
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.compacts.length, 2, "the rest wait while two are open");
+  // a500 closes negatively, o300 positively.
+  const cat = ctx.now() + 1;
+  ctx.addEvents("a500", [compactRequest(30, cat, "rc-a"), ev(31, "turn/input/accepted", cat + 1, { clientRequestId: "rc-a" }, "tc-a"), ev(32, "turn/completed", cat + 2, { status: "failed" }, "tc-a")]);
+  ctx.advance(10);
+  await ctx.service.onThreadIdle({ id: "a500" });
+  await confirmCompact564(ctx, "o300", 30);
+  ctx.advance(MIN);
+  cache564(ctx, [{ kind: "five-hour", used: 90 }]);
+  await ctx.service.keepAlivePass();
+  assert.deepEqual(ctx.compacts.slice(2).sort(), ["a180", "o200"], "the others compact after the failure of one chat");
+
+  // A busy orchestrator compacts at its turn end even with two open compactions.
+  const b = createCtx({ profiles: prof564() });
+  for (const [id, tokens] of [["x1", 500_000], ["x2", 400_000], ["busy", 1_500]] as const) {
+    seed564(b, id, "orchestrator", T0, tokens);
+    openWork564(b, id);
+  }
+  await b.service.keepAlivePass();
+  cache564(b, [{ kind: "five-hour", used: 90 }]);
+  b.advance(MIN);
+  await b.service.keepAlivePass();
+  assert.deepEqual(b.compacts.sort(), ["x1", "x2"]);
+  b.contexts.set("busy", 200_000);
+  cache564(b, [{ kind: "five-hour", used: 90 }]);
+  await turn564(b, "busy", 10);
+  assert.ok(b.compacts.includes("busy"), "turn end: no two-slot limit");
+  assert.equal(compactEvents(b).at(-1)!.trigger, "limit-near");
+});
+
+test("PLUG-564 (§36.12 test 66) Р3: a window resetting before the chat cools", async () => {
+  const run = async (wins: Win564[]) => {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "a", "architect", T0, 500_000);
+    openWork564(c, "a");
+    c.advance(MIN);
+    cache564(c, wins);
+    await c.service.keepAlivePass();
+    return c.compacts.length;
+  };
+  const now = T0 + MIN;
+  assert.equal(await run([{ kind: "five-hour", used: 90, resetsAtMs: now + 30 * MIN }]), 0, "resets in 30 min, cold in 59 min: 0");
+  assert.equal(await run([{ kind: "five-hour", used: 90, resetsAtMs: now + 120 * MIN }]), 1, "resets in 2 h: 1");
+  assert.equal(await run([{ kind: "five-hour", used: 90, resetsAtMs: now + 30 * MIN }, { kind: "weekly", used: 98, resetsAtMs: now + 3 * 24 * 60 * MIN }]), 1, "one of two resets later: 1");
+  assert.equal(await run([{ kind: "five-hour", used: 90, resetsAtMs: now + 30 * MIN }, { kind: "weekly", used: 98, resetsAtMs: now + 40 * MIN }]), 0, "both before cold: 0");
+  assert.equal(await run([{ kind: "five-hour", used: 90, resetsAtMs: null }]), 1, "resetsAt null counts as later");
+});
+
+test("PLUG-564 (§36.12 test 67) Р3 and HANDOFF", async () => {
+  const ctx = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(ctx, "a", "architect", T0, 500_000);
+  openWork564(ctx, "a");
+  cache564(ctx, [{ kind: "five-hour", used: 96 }]);
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.sends.length, 1, "one request");
+  assert.equal(ctx.compacts.length, 0);
+  ctx.advance(MIN);
+  cache564(ctx, [{ kind: "five-hour", used: 96 }]);
+  await ctx.service.keepAlivePass();
+  assert.equal(ctx.sends.length, 1, "no second request while open");
+  cache564(ctx, [{ kind: "five-hour", used: 96 }]);
+  await askTurn564(ctx, "a", 10, true);
+  assert.deepEqual(ctx.compacts, ["a"], "with the write — compaction");
+  assert.equal(compactEvents(ctx)[0]!.trigger, "limit-near");
+  // ≥ 90% of W → request skipped, compaction right away.
+  const full = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(full, "a", "architect", T0, 900_000);
+  openWork564(full, "a");
+  cache564(full, [{ kind: "five-hour", used: 96 }]);
+  await full.service.keepAlivePass();
+  assert.equal(full.sends.length, 0);
+  assert.deepEqual(full.compacts, ["a"]);
+  assert.ok(keepAliveEvents(full, "keepalive.handoff").some((e) => e.outcome === "skipped"));
+});
+
+test("PLUG-564 (§36.12 test 68) a running release", async () => {
+  for (const [name, status, ago, expected] of [
+    ["auditing 5 min", "auditing", 5, 0],
+    ["auditing 40 min", "auditing", 40, 1],
+    ["published", "published", 1, 1],
+    ["failed", "failed", 1, 1],
+    ["rejected", "rejected", 1, 1],
+  ] as const) {
+    // Р3
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "o", "orchestrator", T0, 250_000);
+    openWork564(c, "o");
+    release564(c, "o", status, ago);
+    cache564(c, [{ kind: "five-hour", used: 90 }]);
+    await c.service.keepAlivePass();
+    assert.equal(c.compacts.length, expected, `Р3 ${name}`);
+    // Р1
+    const p = createCtx({ profiles: prof564() });
+    seed564(p, "o", "orchestrator", T0, 250_000);
+    openWork564(p, "o");
+    release564(p, "o", status, ago);
+    p.advance(10 * MIN);
+    await p.service.keepAlivePass();
+    assert.equal(p.compacts.length, expected, `Р1 ${name}`);
+  }
+  // Р2 does not wait for a release.
+  const r = createCtx({ profiles: prof564() });
+  seed564(r, "o", "orchestrator", T0, 1_500);
+  await r.service.keepAlivePass();
+  release564(r, "o", "auditing", 5);
+  r.advance(MIN);
+  r.contexts.set("o", 360_000);
+  await turn564(r, "o", 10);
+  assert.deepEqual(r.compacts, ["o"]);
+});
+
+test("PLUG-564 (§36.12 test 69) Р4: a cooled large thread gets no L3", async () => {
+  const setup = (tokens: number | null) => {
+    const ctx = createCtx({ profiles: prof564() });
+    const asleepAt = T0;
+    ctx.store.setThreadRole("coord", "orchestrator", "owner");
+    ctx.addThread("coord");
+    ctx.contexts.set("coord", tokens ?? 300_000);
+    openWork564(ctx, "coord");
+    ctx.store.keepAliveUpsert({
+      thread_id: "coord", role: "orchestrator", mode: "asleep", asleep_at: asleepAt,
+      sleep_reason: "limit", sleep_window: "five-hour", sleep_resets_at: asleepAt + 10 * MIN,
+      turn_end_at: asleepAt - 70 * MIN, profile_key: "pa", journal_seq: "0", context_tokens: tokens,
+    }, asleepAt);
+    ctx.advance(11 * MIN);
+    ctx.service.setUsageCache({ pa: { status: "ok", fetchedAt: ctx.now(), windows: [{ label: "five-hour", key: "five-hour", usedPercent: 20, resetsAtMs: asleepAt + 10 * MIN }] } } as any);
+    return ctx;
+  };
+  const big = setup(300_000);
+  await big.service.keepAlivePass();
+  await big.service.keepAlivePass();
+  assert.equal(big.sends.length, 0);
+  assert.equal(big.compacts.length, 0);
+  assert.deepEqual(skipReasons(big, "coord"), ["cold-large"], "one cold-large per asleep_at");
+  assert.equal(big.store.keepAliveGet("coord")!.mode, "asleep");
+  const st = getKeepAliveStatus(big.store, JSON.stringify({ enabled: true }), JSON.stringify(prof564()), [], t, undefined, big.now());
+  const row = st.threads.find((x) => x.threadId === "coord")!;
+  assert.equal(row.size.cold, true);
+  assert.ok(row.statusText.includes("300000"), row.statusText);
+  const small = setup(90_000);
+  await small.service.keepAlivePass();
+  assert.equal(small.sends.length, 1, "90k: L3 as before");
+  const unknown = setup(null);
+  unknown.contexts.set("coord", 300_000);
+  unknown.contextCalls.length = 0;
+  await unknown.service.keepAlivePass();
+  assert.equal(unknown.contextCalls.length, 1, "NULL size: one threads.context read");
+  assert.equal(unknown.sends.length, 0);
+  assert.deepEqual(skipReasons(unknown, "coord"), ["cold-large"]);
+});
+
+test("PLUG-564 (§36.12 test 70) the ping and a compaction never meet", async () => {
+  // Someone's /compact after the turn end → no ping, compact-seen.
+  const c = createCtx({ profiles: prof564() });
+  seed564(c, "o", "orchestrator", T0, 1_500);
+  openWork564(c, "o");
+  await c.service.keepAlivePass();
+  c.addEvents("o", [compactRequest(5, T0 + 54 * MIN, "owner-compact")]);
+  c.advance(55 * MIN);
+  await c.service.keepAlivePass();
+  assert.equal(c.sends.length, 0);
+  assert.ok(skipReasons(c, "o").includes("compact-seen"));
+  // Compacted on this turn end → no pings until the next countable turn, then a normal ping at the new due.
+  const d = createCtx({ profiles: prof564() });
+  seed564(d, "o", "orchestrator", T0, 1_500);
+  openWork564(d, "o");
+  await d.service.keepAlivePass();
+  d.advance(MIN);
+  d.contexts.set("o", 360_000);
+  const end = await turn564(d, "o", 10);
+  assert.deepEqual(d.compacts, ["o"]);
+  d.contexts.set("o", 50_000);
+  await confirmCompact564(d, "o", 20);
+  d.advance(end + 55 * MIN - d.now());
+  await d.service.keepAlivePass();
+  d.advance(MIN);
+  await d.service.keepAlivePass();
+  assert.equal(d.sends.length, 0, "no ping on the compacted turn end");
+  const end2 = await turn564(d, "o", 30);
+  d.advance(end2 + 55 * MIN - d.now());
+  await d.service.keepAlivePass();
+  assert.equal(d.sends.length, 1, "normal ping at the new due");
+  // L3 after a sleep with compaction is sent (no /compact check for L3).
+  const l = createCtx({ profiles: prof564() });
+  l.store.setThreadRole("coord", "orchestrator", "owner");
+  l.addThread("coord");
+  openWork564(l, "coord");
+  l.addEvents("coord", [compactRequest(3, T0 - 30 * MIN, "own-sleep-compact")]);
+  l.store.keepAliveUpsert({
+    thread_id: "coord", role: "orchestrator", mode: "asleep", asleep_at: T0,
+    sleep_reason: "limit", sleep_window: "five-hour", sleep_resets_at: T0 + 10 * MIN,
+    turn_end_at: T0 - 31 * MIN, profile_key: "pa", journal_seq: "3", context_tokens: 50_000,
+  }, T0);
+  l.advance(11 * MIN);
+  l.service.setUsageCache({ pa: { status: "ok", fetchedAt: l.now(), windows: [{ label: "five-hour", key: "five-hour", usedPercent: 20, resetsAtMs: T0 + 10 * MIN }] } } as any);
+  await l.service.keepAlivePass();
+  assert.equal(l.sends.length, 1, "L3 is sent");
+});
+
+test("PLUG-564 (§36.12 test 71) a switched-off profile", async () => {
+  const c = createCtx({ profiles: prof564({ compactAtTokens: null }), usage: usage564(90) });
+  seed564(c, "o", "orchestrator", T0, 990_000);
+  openWork564(c, "o");
+  await c.service.keepAlivePass();
+  await c.service.keepAliveUsageRefresh();
+  for (const step of [MIN, 10 * MIN, 44 * MIN]) {
+    c.advance(step);
+    await c.service.keepAlivePass();
+  }
+  await turn564(c, "o", 10);
+  assert.equal(compactEvents(c).filter((e) => e.reason === "size").length, 0, "zero Р1–Р3");
+  assert.ok(c.logs.some((l) => l.startsWith("orchestrator: keepalive limit-near: on provider=pa window=five-hour used=90")), "limit-near line may switch on");
+});
+
+test("PLUG-564 (§36.12 test 72) chats without a role and Class B are not compacted by silence (Р1)", async () => {
+  for (const role of ["none", null, "executor", "auditor", "researcher"] as const) {
+    const c = createCtx({ profiles: prof564() });
+    seed564(c, "b", role, T0, 1_500);
+    const end = await turn564(c, "b", 2, { at: T0 + 1 });
+    c.contexts.set("b", 450_000);
+    for (const at of [10, 30, 54]) {
+      c.advance(end + at * MIN - c.now());
+      await c.service.keepAlivePass();
+    }
+    assert.equal(c.compacts.length, 0, `${String(role)}: no compaction by silence`);
+    assert.equal(c.sends.length, 0);
+    c.advance(end + 55 * MIN - c.now());
+    await c.service.keepAlivePass();
+    assert.deepEqual(c.compacts, ["b"], `${String(role)}: one compaction at due`);
+    assert.equal(compactEvents(c)[0]!.reason, "size");
+    assert.equal(compactEvents(c)[0]!.trigger, "due");
+    assert.equal(c.sends.length, 0);
+  }
+});
+
+test("PLUG-564 (§36.12 test 73) architect: the HANDOFF request was not fulfilled", async () => {
+  // Profile 30/5: due (25 min) of the request turn end falls within the 30 minutes of the request.
+  const c = createCtx({ profiles: prof564({ ttlMinutes: 30 }), freshHandoff: false });
+  seed564(c, "a", "architect", T0, 450_000);
+  openWork564(c, "a");
+  await c.service.keepAlivePass();
+  // Р1 request at due − 5 min (20 min), its turn ends without a HANDOFF write.
+  c.advance(T0 + 20 * MIN - c.now());
+  await c.service.keepAlivePass();
+  assert.equal(c.sends.length, 1, "the request went out");
+  const askEnd = await askTurn564(c, "a", 10, false);
+  assert.equal(c.compacts.length, 0, "not-updated → no Р1 compaction");
+  assert.ok(skipReasons(c, "a").includes("handoff-not-updated"));
+  assert.ok(keepAliveEvents(c, "keepalive.handoff").some((e) => e.outcome === "not-updated"));
+  for (const at of [12, 21]) {
+    c.advance(askEnd + at * MIN - c.now());
+    await c.service.keepAlivePass();
+  }
+  assert.equal(c.compacts.length, 0);
+  assert.equal(c.sends.length, 1, "no second request within 30 minutes");
+  c.advance(askEnd + 25 * MIN - c.now());
+  await c.service.keepAlivePass();
+  assert.equal(c.compacts.length, 0);
+  assert.equal(c.sends.length, 2, "a normal warm ping at due");
+  assert.ok(c.sends[1]!.text.startsWith("[orchestrator:keepalive]") && c.sends[1]!.text !== t("keepalive.handoffBeforeCompact"));
+
+  // Р3 (five-hour 90%) after not-updated → 0 compactions, handoff-not-updated.
+  const r3 = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(r3, "a", "architect", T0, 450_000);
+  openWork564(r3, "a");
+  cache564(r3, [{ kind: "five-hour", used: 90 }]);
+  await r3.service.keepAlivePass();
+  assert.equal(r3.sends.length, 1);
+  cache564(r3, [{ kind: "five-hour", used: 90 }]);
+  await askTurn564(r3, "a", 10, false);
+  r3.advance(MIN);
+  cache564(r3, [{ kind: "five-hour", used: 90 }]);
+  await r3.service.keepAlivePass();
+  assert.equal(r3.compacts.length, 0, "Р3: no compaction");
+  assert.ok(skipReasons(r3, "a").includes("handoff-not-updated"));
+
+  // 650k (Р2, above «Перерос» 600k) → compaction; 900k (≥ 90% W) → compaction without a request.
+  const r2 = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(r2, "a", "architect", T0, 1_500);
+  await r2.service.keepAlivePass();
+  r2.advance(MIN);
+  r2.contexts.set("a", 650_000);
+  await turn564(r2, "a", 10);
+  assert.equal(r2.sends.length, 1, "Р2: request first");
+  await askTurn564(r2, "a", 20, false);
+  assert.deepEqual(r2.compacts, ["a"], "Р2 compacts after not-updated");
+  const f = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(f, "a", "architect", T0, 1_500);
+  await f.service.keepAlivePass();
+  f.advance(MIN);
+  f.contexts.set("a", 900_000);
+  await turn564(f, "a", 10);
+  assert.equal(f.sends.length, 0);
+  assert.deepEqual(f.compacts, ["a"]);
+  // С8 compacts without a request (skipped).
+  const s8 = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(s8, "a", "architect", T0, 1_500);
+  await s8.service.keepAlivePass();
+  s8.advance(MIN);
+  s8.addEvents("a", overflowTurn564(10, s8.now(), "r", "x", "f"));
+  await s8.service.onTurnFailed({ threadId: "a", turnId: "f" });
+  assert.deepEqual(s8.compacts, ["a"]);
+  assert.equal(s8.sends.length, 0);
+  assert.ok(keepAliveEvents(s8, "keepalive.handoff").some((e) => e.outcome === "skipped"));
+});
+
+test("PLUG-564 (§36.12 test 74) orchestrator without a write and architect with a write after the request", async () => {
+  // orchestrator 250k, Р1 request, turn ends without a write → compaction goes.
+  const o = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(o, "o", "orchestrator", T0, 250_000);
+  openWork564(o, "o");
+  await o.service.keepAlivePass();
+  o.advance(T0 + 50 * MIN - o.now());
+  await o.service.keepAlivePass();
+  assert.equal(o.sends.length, 1);
+  await askTurn564(o, "o", 10, false);
+  assert.deepEqual(o.compacts, ["o"], "orchestrator not-updated → compaction");
+  // architect wrote HANDOFF after the request, then a new request came → fulfilled, compaction on the next turn end without a new request.
+  const a = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(a, "a", "architect", T0, 500_000);
+  openWork564(a, "a");
+  cache564(a, [{ kind: "five-hour", used: 90 }]);
+  await a.service.keepAlivePass();
+  assert.equal(a.sends.length, 1, "Р3 request");
+  a.threads.get("a")!.status = "running"; // busy at the end of the request turn
+  cache564(a, [{ kind: "five-hour", used: 90 }]);
+  await askTurn564(a, "a", 10, true);
+  assert.equal(a.compacts.length, 0);
+  a.threads.get("a")!.status = "idle";
+  a.advance(2 * MIN);
+  cache564(a, [{ kind: "five-hour", used: 90 }]);
+  await turn564(a, "a", 20, { text: "новый запрос владельца" });
+  const row = a.store.keepAliveGet("a")!;
+  assert.ok((row.last_event_at ?? 0) > (row.handoff_written_at ?? 0), "HANDOFF is stale again by last_event_at");
+  assert.deepEqual(a.compacts, ["a"], "fulfilled request → compaction without a new request");
+  assert.equal(a.sends.length, 1);
+});
+
+test("PLUG-564 (§36.10) status: size block, last skip reason; log lines", async () => {
+  const c = createCtx({ profiles: prof564() });
+  seed564(c, "o", "orchestrator", T0, 250_000);
+  seed564(c, "x", "executor", T0, 1_500);
+  await c.service.keepAlivePass();
+  await turn564(c, "x", 2, { at: T0 + 1 });
+  c.threads.get("o")!.queuedMessageCount = 1;
+  c.advance(55 * MIN);
+  await c.service.keepAlivePass();
+  const st = getKeepAliveStatus(c.store, JSON.stringify({ enabled: true }), JSON.stringify(prof564()), [], t, undefined, c.now());
+  const o = st.threads.find((x) => x.threadId === "o")!;
+  assert.deepEqual([o.size.on, o.size.contextWindow, o.size.pauseAt, o.size.alwaysAt, o.size.limitAt], [true, W1M, 200_000, 350_000, 150_000]);
+  assert.equal(o.lastSkipReason, "thread-busy", "item 7: the last skip reason");
+  assert.ok(o.statusText.includes(t("keepalive.status.lastSkip", { reason: "thread-busy" })));
+  const x = st.threads.find((y) => y.threadId === "x")!;
+  assert.equal("limitAt" in x.size, false, "limitAt only for orchestrator/architect");
+  const off = getKeepAliveStatus(c.store, JSON.stringify({ enabled: true }), JSON.stringify(prof564({ compactAtTokens: null })), [], t, undefined, c.now());
+  assert.equal(off.threads.find((y) => y.threadId === "o")!.size.on, false);
+  assert.equal(
+    formatSizeReadyLine(JSON.stringify({ ...prof564(), ...prof564({ compactAtTokens: null }, "pb") })),
+    "orchestrator: keepalive size: ready profiles=pa off=pb",
+  );
+  assert.equal(formatSizeReadyLine(""), "orchestrator: keepalive size: ready profiles=- off=-");
+});
+
+test("PLUG-564 (§36.12 test 58, release line) the release line gets the reminder from the keepalive and stamps handoff_stage_at after delivery", async () => {
+  const c = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(c, "o", "orchestrator", T0, 1_500);
+  await c.service.keepAlivePass();
+  c.advance(MIN);
+  await turn564(c, "o", 10);
+  const rel = c.store.insertRelease({ taskKey: "REL-1", projectId: "project-a", coordinatorThreadId: "o", repoPath: "/repo", branch: "b", targetAction: "push", targetBranch: "main", now: c.now() });
+  c.store.setReleaseNotice(rel.id, "published", "REL-1 published (abc1234)");
+  const relSends: string[] = [];
+  const ok = await deliverReleaseNotice({
+    store: c.store,
+    threads: { send: async ({ input }: { input: Array<{ text: string }> }) => { relSends.push(input[0]!.text); return {}; } } as never,
+    bbCli: { run: async () => ({ code: 0, stdout: "", stderr: "" }) } as never,
+    handoffReminder: (threadId, text) => c.service.decorateHandoffReminder(threadId, text),
+  }, c.store.getRelease(rel.id)!);
+  assert.equal(ok, true);
+  assert.equal(relSends.length, 1, "no separate turn");
+  assert.equal(relSends[0], `[orchestrator] REL-1 published (abc1234)\n${t("keepalive.handoffReminder")}`);
+  assert.equal(c.store.keepAliveGet("o")!.handoff_stage_at, c.now());
+});

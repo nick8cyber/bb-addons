@@ -8,13 +8,26 @@ export interface KeepAliveConfig {
   limitSkipPercent: number;
   sleepThreshold: number;
 }
+/** §36.2 / §36.4а (PLUG-564): token thresholds of one role group. */
+export interface CompactRoleTokens {
+  pauseTokens: number;
+  alwaysTokens: number;
+}
+export type CompactRoleKey = "orchestrator" | "architect" | "*";
 export interface CacheProfile {
   ttlMinutes: number;
   marginMinutes: number;
   minContextTokens: number;
   maxWarmHours: number;
-  compactAtTokens: number | null;
+  /**
+   * §36.2 (PLUG-564): `null` switches size compaction (Р1–Р3, С8) off; a
+   * number is an extra ceiling of «Перерос»; absent (`undefined`) — size
+   * compaction on without a ceiling (the old 700000 default is gone).
+   */
+  compactAtTokens?: number | null;
   compactOnSleep: boolean;
+  /** §36.2 (PLUG-564): resolved per-group tokens (defaults filled in). */
+  compactRoles: Record<CompactRoleKey, CompactRoleTokens>;
 }
 export type CacheProfiles = Record<string, CacheProfile>;
 export interface KeepAliveThreadDto {
@@ -31,6 +44,8 @@ export interface KeepAliveThreadDto {
   queuedMessageCount?: number;
   lastReadAt?: number | null;
   latestAttentionAt?: number | null;
+  /** §36.4а «Простой» (PLUG-564): background agents still running. */
+  activeBackgroundAgentCount?: number;
 }
 export interface KeepAliveUsageWindow {
   label: string;
@@ -68,7 +83,16 @@ export interface KeepAliveThreadsArea {
     threadId: string;
     mode: string;
     input: Array<{ type: string; text: string; mentions: string[] }>;
+    /**
+     * §36.4а HANDOFF п.5 (PLUG-564): BB 0.52 does not stamp it on a plugin's
+     * `threads.send` (it only corrects a wrong claim), so keepalive passes it.
+     */
+    originPluginId?: string;
   }): Promise<unknown>;
+  /** §36.4а «Простой» (PLUG-564): pending interactions of the thread. */
+  interactions?: {
+    list(args: { threadId: string }): Promise<unknown[] | null | undefined>;
+  };
   events: {
     list(args: {
       threadId: string;
@@ -88,16 +112,55 @@ export interface KeepAliveDeps {
   cacheProfilesRaw?: () => string | undefined;
   /** §36.2а п.4 (PLUG-568): current plugin settings with the `warm*` switches; absent → defaults. */
   warmSettingsRaw?: () => Record<string, unknown> | undefined;
+  /** §36.4а HANDOFF п.1 (PLUG-564): the `handoffPath` setting for a project. */
+  handoffPath?: (projectId?: string | null) => string;
+  /**
+   * §36.4а С8 пп.5, 8 (PLUG-564): owner notification on the watchdog
+   * escalation path (`bb push-notifications send … --thread T`).
+   */
+  notifyOwner?: (threadId: string, title: string, body: string) => Promise<void>;
   t: T;
   now?: () => number;
   log?: { info?: (m: string) => void; warn?: (m: string) => void; error?: (m: string) => void };
 }
 
 const KEEPALIVE_PREFIX = "[orchestrator:keepalive]";
+const RESEND_PREFIX = "[orchestrator:resend]";
+/** §36.4а HANDOFF п.5 / С8 п.2: own requests carry this origin explicitly. */
+const OWN_PLUGIN_ID = "orchestrator";
 const COMPACT_TIMEOUT_MS = 15 * 60_000;
 const USAGE_STALE_MS = 15 * 60_000;
 const USAGE_REFRESH_MIN_MS = 5 * 60_000;
+/** §36.6 п.3 / §36.4а Р3 п.2 (PLUG-564): fast limit refresh, one minute (5 s timer jitter). */
+const USAGE_REFRESH_FAST_MS = 55_000;
 const JOURNAL_PAGE = 50;
+
+/** §36.4а (PLUG-564): module constants — no per-model numbers anywhere. */
+export const SIZE_PAUSE_PERCENT = 50;
+export const SIZE_ALWAYS_PERCENT = 70;
+export const LIMIT_NEAR_TOKENS = 150_000;
+export const COLD_LARGE_TOKENS = 150_000;
+export const LIMIT_NEAR_FIVE_HOUR_PERCENT = 80;
+export const LIMIT_NEAR_WEEKLY_PERCENT = 97;
+const LIMIT_FAST_FIVE_HOUR_PERCENT = 70;
+const LIMIT_FAST_WEEKLY_PERCENT = 95;
+const SIZE_HOURLY_MS = 60 * 60_000;
+const HANDOFF_ASK_TTL_MS = 30 * 60_000;
+const HANDOFF_ASK_WAIT_MS = 5 * 60_000;
+const HANDOFF_PRE_DUE_MS = 5 * 60_000;
+const FULL_WINDOW_PERCENT = 90;
+const RUNNING_RELEASE_MS = 30 * 60_000;
+const PAUSE_MAX_MS = 10 * 60_000;
+/** §36.4а С8 п.1: overflow error patterns (no provider names). */
+const OVERFLOW_PATTERNS: readonly RegExp[] = [/prompt is too long/i];
+
+export const COMPACT_ROLE_DEFAULTS: Readonly<Record<CompactRoleKey, CompactRoleTokens>> = {
+  orchestrator: { pauseTokens: 200_000, alwaysTokens: 350_000 },
+  architect: { pauseTokens: 400_000, alwaysTokens: 600_000 },
+  "*": { pauseTokens: 400_000, alwaysTokens: 600_000 },
+};
+
+const DEFAULT_HANDOFF_BASENAME = "HANDOFF.md";
 
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -235,7 +298,9 @@ export function parseCacheProfiles(raw: string | undefined): { profiles: CachePr
     if (typeof p.marginMinutes !== "number" || !Number.isInteger(p.marginMinutes) || p.marginMinutes < 1 || p.marginMinutes >= p.ttlMinutes) { bad(`marginMinutes must be integer 1..${p.ttlMinutes - 1}`); continue; }
     if (typeof p.minContextTokens !== "number" || !Number.isInteger(p.minContextTokens) || p.minContextTokens < 0) { bad("minContextTokens must be integer >= 0"); continue; }
     if (typeof p.maxWarmHours !== "number" || !Number.isFinite(p.maxWarmHours) || p.maxWarmHours < 1 || p.maxWarmHours > 168) { bad("maxWarmHours must be number 1..168"); continue; }
-    let compactAtTokens: number | null = 700000;
+    // §36.2 (PLUG-564): absent → size compaction on without a ceiling; the
+    // old 700000 default no longer applies. `null` → off; number → ceiling.
+    let compactAtTokens: number | null | undefined;
     if (p.compactAtTokens !== undefined) {
       if (p.compactAtTokens === null) compactAtTokens = null;
       else if (typeof p.compactAtTokens === "number" && Number.isInteger(p.compactAtTokens) && p.compactAtTokens > p.minContextTokens) compactAtTokens = p.compactAtTokens;
@@ -246,16 +311,207 @@ export function parseCacheProfiles(raw: string | undefined): { profiles: CachePr
       if (typeof p.compactOnSleep === "boolean") compactOnSleep = p.compactOnSleep;
       else { bad("compactOnSleep must be boolean"); continue; }
     }
+    const roles = parseCompactRoles(key, p.compactRoles, p.minContextTokens, errors);
+    if (!roles) continue;
     profiles[key] = {
       ttlMinutes: p.ttlMinutes,
       marginMinutes: p.marginMinutes,
       minContextTokens: p.minContextTokens,
       maxWarmHours: p.maxWarmHours,
-      compactAtTokens,
+      ...(compactAtTokens !== undefined ? { compactAtTokens } : {}),
       compactOnSleep,
+      compactRoles: roles,
     };
   }
   return { profiles, errors };
+}
+
+/**
+ * §36.2 `compactRoles` (PLUG-564): tokens only. A missing field of a key comes
+ * from that key's default; `architect` without its own key is `*`. Retired
+ * `pausePercent`/`alwaysPercent` are ignored with a warning; tokens out of
+ * range or `pauseTokens > alwaysTokens` skip the whole profile (null).
+ */
+function parseCompactRoles(
+  key: string,
+  raw: unknown,
+  minContextTokens: number,
+  errors: string[],
+): Record<CompactRoleKey, CompactRoleTokens> | null {
+  const out: Record<CompactRoleKey, CompactRoleTokens> = {
+    orchestrator: { ...COMPACT_ROLE_DEFAULTS.orchestrator },
+    architect: { ...COMPACT_ROLE_DEFAULTS.architect },
+    "*": { ...COMPACT_ROLE_DEFAULTS["*"] },
+  };
+  if (raw === undefined) return out;
+  const obj = asObj(raw);
+  if (!obj) { errors.push(`cacheProfiles.${key}: compactRoles must be an object`); return null; }
+  const explicit = new Set<CompactRoleKey>();
+  for (const [roleKey, val] of Object.entries(obj)) {
+    if (roleKey !== "orchestrator" && roleKey !== "architect" && roleKey !== "*") {
+      errors.push(`cacheProfiles.${key}.compactRoles.${roleKey}: ignored`);
+      continue;
+    }
+    const entry = asObj(val);
+    if (!entry) { errors.push(`cacheProfiles.${key}: compactRoles.${roleKey} must be an object`); return null; }
+    explicit.add(roleKey);
+    for (const [field, v] of Object.entries(entry)) {
+      if (field === "pauseTokens" || field === "alwaysTokens") {
+        if (typeof v !== "number" || !Number.isInteger(v) || v <= minContextTokens) {
+          errors.push(`cacheProfiles.${key}: compactRoles.${roleKey}.${field} must be integer > minContextTokens`);
+          return null;
+        }
+        out[roleKey][field] = v;
+      } else {
+        errors.push(`cacheProfiles.${key}.compactRoles.${roleKey}.${field}: ignored`);
+      }
+    }
+  }
+  if (!explicit.has("architect") && explicit.has("*")) out.architect = { ...out["*"] };
+  for (const roleKey of ["orchestrator", "architect", "*"] as const) {
+    if (out[roleKey].pauseTokens > out[roleKey].alwaysTokens) {
+      errors.push(`cacheProfiles.${key}: compactRoles.${roleKey}.pauseTokens must be <= alwaysTokens`);
+      return null;
+    }
+  }
+  return out;
+}
+
+/** §36.4а `sizeOn(P)`: `compactAtTokens: null` switches Р1–Р3 and С8 off. */
+export function sizeOn(profile: CacheProfile | null | undefined): boolean {
+  return profile != null && profile.compactAtTokens !== null;
+}
+
+export interface SizeThresholds {
+  /** Window W when known (positive number), else null — Р1–Р3 then never fire. */
+  window: number | null;
+  pauseAt: number | null;
+  alwaysAt: number | null;
+  /** Only orchestrator and architect; absent for every other role. */
+  limitAt?: number;
+}
+
+/** §36.4а thresholds for a role and window W; null when size compaction is off. */
+export function sizeThresholds(
+  profile: CacheProfile,
+  role: string,
+  window: number | null | undefined,
+): SizeThresholds | null {
+  if (!sizeOn(profile)) return null;
+  const W = typeof window === "number" && Number.isFinite(window) && window > 0 ? window : null;
+  const group: CompactRoleKey = role === "orchestrator" ? "orchestrator" : role === "architect" ? "architect" : "*";
+  const tokens = profile.compactRoles?.[group] ?? COMPACT_ROLE_DEFAULTS[group];
+  const ceiling = typeof profile.compactAtTokens === "number" ? profile.compactAtTokens : Infinity;
+  const out: SizeThresholds = {
+    window: W,
+    pauseAt: W == null ? null : Math.min(tokens.pauseTokens, Math.floor(SIZE_PAUSE_PERCENT * W / 100)),
+    alwaysAt: W == null ? null : Math.min(tokens.alwaysTokens, ceiling, Math.floor(SIZE_ALWAYS_PERCENT * W / 100)),
+  };
+  if (isClassARole(role)) out.limitAt = LIMIT_NEAR_TOKENS;
+  return out;
+}
+
+/** §36.4а `pauseMs = min(10 min, ⌊ttl / 3⌋)` — only from the profile. */
+export function pauseMsOf(profile: CacheProfile): number {
+  return Math.min(PAUSE_MAX_MS, Math.floor(profile.ttlMinutes * 60_000 / 3));
+}
+
+/** §36.10 п.3: `keepalive size: ready profiles=<sizeOn keys> off=<null keys>`. */
+export function formatSizeReadyLine(cacheProfilesRaw: string | undefined): string {
+  const { profiles } = parseCacheProfiles(cacheProfilesRaw);
+  const on = Object.keys(profiles).filter((k) => sizeOn(profiles[k]));
+  const off = Object.keys(profiles).filter((k) => !sizeOn(profiles[k]));
+  return `orchestrator: keepalive size: ready profiles=${on.length ? on.join(",") : "-"} off=${off.length ? off.join(",") : "-"}`;
+}
+
+function shellTokens(segment: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  let has = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") { quote = ch; has = true; continue; }
+    if (/\s/.test(ch)) {
+      if (has || cur) out.push(cur);
+      cur = ""; has = false;
+      continue;
+    }
+    cur += ch; has = true;
+  }
+  if (has || cur) out.push(cur);
+  return out;
+}
+
+function splitShellSegments(command: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") { quote = ch; cur += ch; continue; }
+    if (ch === "\n" || ch === ";" || ch === "|" || (ch === "&" && command[i + 1] === "&")) {
+      out.push(cur);
+      cur = "";
+      if (ch === "&" || (ch === "|" && command[i + 1] === "|")) i++;
+      continue;
+    }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim()).filter(Boolean);
+}
+
+function pathHasBasename(target: string, basename: string): boolean {
+  const clean = target.replace(/^["']|["']$/g, "");
+  return clean === basename || clean.endsWith(`/${basename}`);
+}
+
+/**
+ * §36.4а HANDOFF п.1: does a shell command write to a file named `basename`?
+ * Targets of `>`/`>>`, `tee`, `sed -i`, destinations of `cp`/`mv`, or a script
+ * with `open(…, 'w'|'a')`, `.write(`, `write_text`, `writeFile` mentioning the
+ * name. `2>&1`, `>/dev/null`, reads and cp/mv sources do not count.
+ */
+export function commandWritesFile(command: string, basename: string = DEFAULT_HANDOFF_BASENAME): boolean {
+  if (!command || !basename || !command.includes(basename)) return false;
+  const redirect = /(?:^|[^<>&\d])\d?>>?\s*(?!&)("[^"]*"|'[^']*'|[^\s;|&<>()]+)/g;
+  for (const m of command.matchAll(redirect)) {
+    if (pathHasBasename(m[1]!, basename)) return true;
+  }
+  for (const segment of splitShellSegments(command)) {
+    const tokens = shellTokens(segment);
+    let i = 0;
+    while (i < tokens.length && (/^\w+=/.test(tokens[i]!) || tokens[i] === "sudo" || tokens[i] === "command")) i++;
+    const cmd = (tokens[i] ?? "").split("/").pop() ?? "";
+    const args = tokens.slice(i + 1);
+    const operands = args.filter((a) => !a.startsWith("-"));
+    if (cmd === "tee") {
+      if (operands.some((a) => pathHasBasename(a, basename))) return true;
+    } else if (cmd === "sed") {
+      if (args.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(a)) &&
+        operands.slice(1).some((a) => pathHasBasename(a, basename))) return true;
+    } else if (cmd === "cp" || cmd === "mv" || cmd === "install") {
+      const tIdx = args.findIndex((a) => a === "-t" || a === "--target-directory");
+      if (tIdx >= 0) continue;
+      const dest = operands.at(-1);
+      if (operands.length >= 2 && dest && pathHasBasename(dest, basename)) return true;
+    }
+  }
+  if (/open\([^)]*,\s*['"][wa]\+?b?['"]/.test(command) || /\.write\(|write_text|writeFile/.test(command)) {
+    return true;
+  }
+  return false;
 }
 
 export function selectProfile(
@@ -517,6 +773,10 @@ export class KeepAliveService {
   private usageRefreshing = false;
   private lastUsageRefreshStarted = 0;
   private usageErrors: string[] = [];
+  /** §36.4а (PLUG-564, item 6): trigger of the open HANDOFF request, in memory. */
+  private pendingAsks = new Map<string, { trigger: "pause" | "due" | "turn-end" | "limit-near"; askedAt: number }>();
+  /** §36.10 п.3: last logged «Лимит близко» state per provider. */
+  private limitNearLogged = new Map<string, boolean>();
 
   constructor(deps: KeepAliveDeps) {
     this.deps = deps;
@@ -554,7 +814,10 @@ export class KeepAliveService {
   /** §36.6 п.3: fresh owner-limit snapshot, only for providers with a profile, max once per 5 minutes. */
   async keepAliveUsageRefresh(nowMs: number = this.now()): Promise<void> {
     if (!this.deps.usageLimits || this.usageRefreshing) return;
-    if (nowMs - this.lastUsageRefreshStarted < USAGE_REFRESH_MIN_MS) return;
+    // §36.6 п.3 / §36.4а Р3 п.2 (PLUG-564): once a minute while any cached
+    // provider has five-hour ≥ 70% or weekly ≥ 95% (by `kind`), else 5 min.
+    const interval = this.usageFast() ? USAGE_REFRESH_FAST_MS : USAGE_REFRESH_MIN_MS;
+    if (nowMs - this.lastUsageRefreshStarted < interval) return;
     const { config } = this.currentKeepAlive();
     if (!config.enabled) return;
     const { profiles } = this.currentProfiles();
@@ -626,9 +889,36 @@ export class KeepAliveService {
       }
       this.usageCache = normalized;
       this.usageErrors = errors;
+      this.logLimitNear(normalized);
     } finally {
       clearTimeout(timer);
       this.usageRefreshing = false;
+    }
+  }
+
+  private usageFast(): boolean {
+    return Object.values(this.usageCache ?? {}).some((entry) => entry.status === "ok" && entry.windows.some((w) =>
+      (w.kind === "five-hour" && w.usedPercent >= LIMIT_FAST_FIVE_HOUR_PERCENT) ||
+      (w.kind === "weekly" && w.usedPercent >= LIMIT_FAST_WEEKLY_PERCENT)));
+  }
+
+  /** §36.10 п.3: `keepalive limit-near: on|off …` on a provider state change. */
+  private logLimitNear(cache: UsageCacheState): void {
+    for (const [providerId, entry] of Object.entries(cache)) {
+      if (entry.status !== "ok") continue;
+      const hits = entry.windows.filter((w) =>
+        (w.kind === "five-hour" && w.usedPercent >= LIMIT_NEAR_FIVE_HOUR_PERCENT) ||
+        (w.kind === "weekly" && w.usedPercent >= LIMIT_NEAR_WEEKLY_PERCENT));
+      const on = hits.length > 0;
+      if ((this.limitNearLogged.get(providerId) ?? false) === on) continue;
+      this.limitNearLogged.set(providerId, on);
+      const w = on
+        ? hits.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a), hits[0]!)
+        : entry.windows.find((x) => x.kind === "five-hour") ?? entry.windows[0];
+      const resets = w?.resetsAtMs != null ? new Date(w.resetsAtMs).toISOString() : "-";
+      this.deps.log?.info?.(
+        `orchestrator: keepalive limit-near: ${on ? "on" : "off"} provider=${providerId} window=${w?.kind ?? "-"} used=${w?.usedPercent ?? "-"} resets=${resets}`,
+      );
     }
   }
 
@@ -833,6 +1123,7 @@ export class KeepAliveService {
     }
 
     const reason = this.store().metaGet(`keepalive_compact_reason:${threadId}`) ?? "no-open-work";
+    const trigger = this.store().metaGet(`keepalive_compact_trigger:${threadId}`) || null;
     if (close.kind === "open") {
       return this.patch(threadId, state.role, {
         episode_request_ids: JSON.stringify(ids),
@@ -850,11 +1141,38 @@ export class KeepAliveService {
     }, nowMs);
     this.event("keepalive.compact", threadId, patched.project_id, {
       reason,
+      ...(trigger ? { trigger } : {}),
       contextTokens: patched.context_tokens,
       outcome: close.kind === "confirmed" ? "confirmed" : "failed",
       ...(close.kind === "failed" ? { error: close.error } : {}),
     }, nowMs);
-    return patched;
+    if (trigger && close.kind === "confirmed") {
+      this.deps.log?.info?.(`orchestrator: keepalive size: confirmed ${threadId} trigger=${trigger}`);
+    }
+    await this.afterCompactClosed(threadId, close.kind === "confirmed", close.kind === "failed" ? close.error : null, nowMs);
+    return this.store().keepAliveGet(threadId) ?? patched;
+  }
+
+  /**
+   * §36.8 п.5а (PLUG-564): after any own compaction closes — the hourly
+   * stamp and the size right after it; an С8 episode continues or gives up.
+   */
+  private async afterCompactClosed(threadId: string, confirmed: boolean, error: string | null, nowMs: number): Promise<void> {
+    const state = this.store().keepAliveGet(threadId);
+    if (!state) return;
+    if (confirmed) {
+      let after: number | null = null;
+      try { after = (await this.deps.threads.context({ threadId }))?.usage?.usedTokens ?? null; } catch {}
+      this.patch(threadId, state.role, {
+        compact_confirmed_at: nowMs,
+        compact_after_tokens: after,
+        ...(after != null ? { context_tokens: after } : {}),
+      }, nowMs);
+    }
+    if (state.overflow_state === "compacting") {
+      if (confirmed) await this.overflowAfterCompact(threadId, nowMs);
+      else await this.overflowGiveUp(threadId, error ?? "compact-failed", nowMs);
+    }
   }
 
   private async markCompactCallFailed(threadId: string, state: KeepAliveStateRow, reason: string, error: string, nowMs: number): Promise<void> {
@@ -880,10 +1198,12 @@ export class KeepAliveService {
     extra: Record<string, unknown>,
     nowMs: number,
     markTurnEnd: boolean,
-  ): Promise<{ requested: boolean; preSeq: number }> {
+  ): Promise<{ requested: boolean; preSeq: number; busy?: boolean }> {
     const preSeq = await this.journalTipSeq(threadId);
+    const before = this.store().keepAliveGet(threadId) ?? state;
     this.store().metaSet(`keepalive_compact:${threadId}`, String(nowMs));
     this.store().metaSet(`keepalive_compact_reason:${threadId}`, reason);
+    this.store().metaSet(`keepalive_compact_trigger:${threadId}`, typeof extra.trigger === "string" ? extra.trigger : "");
     let st = this.patch(threadId, state.role, {
       compact_requested_at: nowMs,
       compact_pre_seq: String(preSeq),
@@ -903,9 +1223,36 @@ export class KeepAliveService {
       }, nowMs);
       return { requested: true, preSeq };
     } catch (e) {
+      if (await this.compactRefusedBusy(threadId, e)) {
+        // §36.8 п.5 (PLUG-564): a busy thread (409, or a queued message started
+        // a turn) is not an error — markers cleared, no failed event, the turn
+        // end stays open for the next turn end (Р2) or pass (Р1, Р3).
+        st = this.patch(threadId, state.role, {
+          compact_requested_at: null,
+          compact_pre_seq: null,
+          compact_request_id: null,
+          compact_turn_id: null,
+          episode_pre_seq: before.episode_pre_seq,
+          episode_request_ids: before.episode_request_ids,
+          ...(markTurnEnd ? { last_compact_turn_end: before.last_compact_turn_end } : {}),
+        }, nowMs);
+        this.emitSkip(st, "queue-drained", nowMs);
+        return { requested: false, preSeq, busy: true };
+      }
       await this.markCompactCallFailed(threadId, st, reason, describeError(e), nowMs);
       return { requested: false, preSeq };
     }
+  }
+
+  /** §36.8 п.5: 409 from `threads.compact`, or the thread is no longer idle/error. */
+  private async compactRefusedBusy(threadId: string, e: unknown): Promise<boolean> {
+    const o = asObj(e);
+    const status = o?.status ?? o?.statusCode ?? asObj(o?.response)?.status;
+    if (status === 409 || /\b409\b|conflict/i.test(describeError(e))) return true;
+    try {
+      const fresh = await this.deps.threads.get({ threadId });
+      return fresh.status !== "idle" && fresh.status !== "error";
+    } catch { return false; }
   }
 
   private isRealRequest(ev: KeepAliveJournalEvent, state: KeepAliveStateRow): boolean {
@@ -951,11 +1298,20 @@ export class KeepAliveService {
     });
   }
 
-  private emitSkip(state: KeepAliveStateRow, reason: string, nowMs: number, extra: Record<string, unknown> = {}): void {
+  /**
+   * One `keepalive.skip` per reason and turn end (§36.9 `last_skip_key`). The
+   * key keeps the last few `<reason>:<turnEnd>` entries so two reasons of one
+   * turn end do not re-emit each other; `keyOverride` serves «одно на
+   * asleep_at». The last entry is the last skip reason shown by `status`.
+   */
+  private emitSkip(state: KeepAliveStateRow, reason: string, nowMs: number, extra: Record<string, unknown> = {}, keyOverride?: string): void {
     const turnEnd = state.turn_end_at ?? 0;
-    const key = `${reason}:${turnEnd}`;
-    if (state.last_skip_key === key) return;
-    this.patch(state.thread_id, state.role, { last_skip_key: key }, nowMs);
+    const key = keyOverride ?? `${reason}:${turnEnd}`;
+    const current = this.store().keepAliveGet(state.thread_id)?.last_skip_key ?? state.last_skip_key ?? "";
+    const keys = current.split("|").filter(Boolean);
+    if (keys.includes(key)) return;
+    const next = [...keys.slice(-7), key].join("|");
+    this.patch(state.thread_id, state.role, { last_skip_key: next }, nowMs);
     this.event("keepalive.skip", state.thread_id, state.project_id, { reason, turnEnd, ...extra }, nowMs);
   }
 
@@ -994,6 +1350,24 @@ export class KeepAliveService {
     }
     const journalTurnEnd = await this.computeTurnEnd(threadId, current);
     if (journalTurnEnd !== decisionTurnEnd) return { outcome: "cancelled" };
+    if (trigger === "warm") {
+      // §36.4 rule 16а п.4 (PLUG-564): a /compact from anyone after the turn
+      // end — the chat gets compaction or a ping, never both.
+      if (current.last_compact_turn_end === decisionTurnEnd) return { outcome: "cancelled" };
+      let recent: KeepAliveJournalEvent[] = [];
+      try {
+        recent = await this.deps.threads.events.list({
+          threadId,
+          order: "desc",
+          types: ["client/turn/requested"],
+          limit: String(JOURNAL_PAGE),
+        });
+      } catch {}
+      if (recent.some((e) => e.createdAt > (decisionTurnEnd ?? 0) && (requestText(e) === "/compact" || hasCompactCommandMention(e)))) {
+        this.emitSkip(current, "compact-seen", nowMs);
+        return { outcome: "cancelled" };
+      }
+    }
 
     const summary = params.prebuiltSummary ?? buildKeepAliveSummary(store, threadId, role, {
       summaryEventId: current.summary_event_id,
@@ -1022,6 +1396,7 @@ export class KeepAliveService {
         threadId,
         mode: "queue-if-active",
         input: [{ type: "text", text, mentions: [] }],
+        originPluginId: OWN_PLUGIN_ID,
       });
       const newLastEventAt = Math.max(current.last_event_at ?? 0, summary.maxEventAt);
       this.patch(threadId, role, {
@@ -1182,6 +1557,589 @@ export class KeepAliveService {
     }, at);
   }
 
+  // ───────────────────────── §36.4а (PLUG-564) ─────────────────────────
+
+  private handoffBasename(projectId: string | null | undefined): string {
+    const raw = this.deps.handoffPath?.(projectId) ?? DEFAULT_HANDOFF_BASENAME;
+    return raw.split("/").pop()?.trim() || DEFAULT_HANDOFF_BASENAME;
+  }
+
+  /** §36.4а HANDOFF п.2: fresh — written after the last event. */
+  private handoffFresh(state: KeepAliveStateRow): boolean {
+    return state.handoff_written_at != null && state.handoff_written_at > (state.last_event_at ?? 0);
+  }
+
+  /**
+   * §36.4а HANDOFF пп.4–5: the HANDOFF request state. Not ended and < 5 min —
+   * `waiting`; not ended 5–30 min — `stalled` (no compaction by it, no second
+   * request); 30 min and more — `expired`; ended within 30 min —
+   * `updated`/`not-updated`. A failed send counts as ended without a write.
+   */
+  private askState(state: KeepAliveStateRow, nowMs: number): "none" | "waiting" | "stalled" | "expired" | "updated" | "not-updated" {
+    const askedAt = state.handoff_asked_at;
+    if (askedAt == null) return "none";
+    const age = nowMs - askedAt;
+    if (age >= HANDOFF_ASK_TTL_MS) return "expired";
+    const failed = this.store().metaGet(`keepalive_handoff_ask_failed:${state.thread_id}`) === String(askedAt);
+    const ended = failed || (state.turn_end_at != null && state.turn_end_at >= askedAt);
+    if (!ended) return age < HANDOFF_ASK_WAIT_MS ? "waiting" : "stalled";
+    return state.handoff_written_at != null && state.handoff_written_at > askedAt ? "updated" : "not-updated";
+  }
+
+  /** §36.4а HANDOFF п.5: the request turn has not ended yet. */
+  private askOpen(state: KeepAliveStateRow, nowMs: number): boolean {
+    const s = this.askState(state, nowMs);
+    return s === "waiting" || s === "stalled";
+  }
+
+  /**
+   * §36.4а HANDOFF п.4 before a size compaction. `go` — compact now (`why`
+   * says on what grounds); `ask` — one request now; `skip` — architect whose
+   * request was not fulfilled (Р1/Р3 only); `wait` — a request is open.
+   */
+  private handoffGate(
+    role: string,
+    state: KeepAliveStateRow,
+    usedTokens: number,
+    window: number | null,
+    nowMs: number,
+    rule: "r1" | "r2" | "r3",
+  ): { kind: "go"; why: "role" | "fresh" | "updated" | "full" | "not-updated" } | { kind: "ask" } | { kind: "skip" } | { kind: "wait" } {
+    if (!isClassARole(role)) return { kind: "go", why: "role" };
+    if (this.handoffFresh(state)) return { kind: "go", why: "fresh" };
+    const s = this.askState(state, nowMs);
+    if (s === "updated") return { kind: "go", why: "updated" };
+    if (window != null && usedTokens * 100 >= FULL_WINDOW_PERCENT * window) {
+      this.event("keepalive.handoff", state.thread_id, state.project_id, { role, action: "asked", outcome: "skipped" }, nowMs);
+      return { kind: "go", why: "full" };
+    }
+    if (s === "waiting" || s === "stalled") return { kind: "wait" };
+    if (s === "not-updated") {
+      return role === "orchestrator" || rule === "r2" ? { kind: "go", why: "not-updated" } : { kind: "skip" };
+    }
+    return { kind: "ask" };
+  }
+
+  /**
+   * §36.4а HANDOFF п.1: stamp `handoff_written_at` from successful
+   * `commandExecution` items writing the HANDOFF file. The first look starts
+   * at the last real request, then pages on by `handoff_scan_seq`.
+   */
+  private async scanHandoff(threadId: string, state: KeepAliveStateRow, nowMs: number): Promise<KeepAliveStateRow> {
+    let afterSeq = Number(state.handoff_scan_seq ?? NaN);
+    if (!Number.isFinite(afterSeq)) {
+      afterSeq = 0;
+      try {
+        const reqs = await this.deps.threads.events.list({
+          threadId,
+          order: "desc",
+          types: ["client/turn/requested"],
+          limit: String(JOURNAL_PAGE),
+        });
+        const lastReal = reqs.find((ev) => this.isRealRequest(ev, state));
+        afterSeq = lastReal ? Number(lastReal.seq) || 0 : Math.max(0, ...reqs.map((e) => Number(e.seq) || 0));
+      } catch { return state; }
+    }
+    let items: KeepAliveJournalEvent[] = [];
+    try { items = await this.readJournalAfter(threadId, afterSeq, ["item/completed"]); } catch { return state; }
+    const basename = this.handoffBasename(state.project_id);
+    let writtenAt = state.handoff_written_at;
+    for (const e of items) {
+      const item = asObj(asObj(e.data)?.item);
+      if (item?.type !== "commandExecution") continue;
+      if (item.status !== undefined && item.status !== "completed") continue;
+      if (typeof item.exitCode === "number" && item.exitCode !== 0) continue;
+      if (typeof item.command === "string" && commandWritesFile(item.command, basename)) {
+        writtenAt = Math.max(writtenAt ?? 0, e.createdAt);
+      }
+    }
+    const scanSeq = Math.max(afterSeq, maxSeq(items));
+    return this.patch(threadId, state.role, {
+      handoff_scan_seq: String(scanSeq),
+      ...(writtenAt !== state.handoff_written_at ? { handoff_written_at: writtenAt } : {}),
+    }, nowMs);
+  }
+
+  /** §36.4а «Не чаще раза в час» for Р1 and Р3. */
+  private hourlyBlocked(state: KeepAliveStateRow, nowMs: number): boolean {
+    return state.compact_confirmed_at != null && nowMs - state.compact_confirmed_at < SIZE_HOURLY_MS;
+  }
+
+  /** §36.4а «Не чаще раза в час» for Р2: only if the last compaction gave little or its size is unknown. */
+  private hourlyBlockedR2(state: KeepAliveStateRow, alwaysAt: number, nowMs: number): boolean {
+    if (!this.hourlyBlocked(state, nowMs)) return false;
+    return state.compact_after_tokens == null || state.compact_after_tokens >= Math.ceil(alwaysAt / 2);
+  }
+
+  /**
+   * §36.4а «Простой» (Р1, Р3): idle without queue, no ping in flight, no open
+   * own compaction or HANDOFF request, no background agents, no active plugin
+   * helpers, no pending owner question and (Р1/Р3) no running release.
+   */
+  private async isSimple(threadId: string, state: KeepAliveStateRow, dto: KeepAliveThreadDto, nowMs: number): Promise<boolean> {
+    if (dto.status !== "idle" || (dto.queuedMessageCount ?? 0) > 0) return false;
+    if (state.ping_in_flight !== 0 || state.compact_requested_at != null) return false;
+    if (this.askOpen(state, nowMs)) return false;
+    if ((dto.activeBackgroundAgentCount ?? 0) > 0) return false;
+    const store = this.store();
+    if ((store.activeHelpersByCaller?.(threadId) ?? []).length > 0) return false;
+    if (store.keepAliveRunningRelease?.(threadId, nowMs - RUNNING_RELEASE_MS)) return false;
+    if (this.deps.threads.interactions) {
+      try {
+        const pending = await this.deps.threads.interactions.list({ threadId });
+        if (Array.isArray(pending) && pending.length > 0) return false;
+      } catch {}
+    }
+    return true;
+  }
+
+  /** §36.4а Р3 п.1: enabling windows — fresh limits, `kind` only, no speed. */
+  private limitNearWindows(providerId: string | null | undefined, model: string | null | undefined, nowMs: number): UsageWindowCache[] {
+    if (!providerId) return [];
+    const entry = this.usageCache?.[providerId];
+    if (!entry || entry.status !== "ok" || nowMs - entry.fetchedAt > USAGE_STALE_MS) return [];
+    return applicableWindows(entry, model).filter((w) =>
+      (w.kind === "five-hour" && w.usedPercent >= LIMIT_NEAR_FIVE_HOUR_PERCENT) ||
+      (w.kind === "weekly" && w.usedPercent >= LIMIT_NEAR_WEEKLY_PERCENT));
+  }
+
+  /** §36.4а Р3 п.3: not when any enabling window is full, nor when all reset before the chat cools. */
+  private limitNearApplies(windows: UsageWindowCache[], cold: number): boolean {
+    if (!windows.length) return false;
+    if (windows.some((w) => w.usedPercent >= 100)) return false;
+    return windows.some((w) => w.resetsAtMs == null || w.resetsAtMs >= cold);
+  }
+
+  /** «Сжатие по размеру»: one own compaction with `reason: "size"` and a trigger. */
+  private async compactSize(
+    threadId: string,
+    state: KeepAliveStateRow,
+    trigger: "pause" | "due" | "turn-end" | "limit-near",
+    usedTokens: number,
+    window: number | null,
+    threshold: number | null,
+    nowMs: number,
+  ): Promise<{ requested: boolean; busy?: boolean }> {
+    const res = await this.requestCompaction(threadId, state, "size", usedTokens, {
+      trigger,
+      ...(window != null ? { contextWindow: window } : {}),
+      ...(threshold != null ? { thresholdTokens: threshold } : {}),
+    }, nowMs, true);
+    if (res.requested) {
+      this.deps.log?.info?.(
+        `orchestrator: keepalive size: compact ${threadId} trigger=${trigger} used=${usedTokens} window=${window ?? "-"} threshold=${threshold ?? "-"}`,
+      );
+    }
+    return res;
+  }
+
+  /** Event-driven compaction (Р2, Р3 at turn end, after a request turn): the
+   * thread must be idle or error by a fresh read; a queue is allowed. */
+  private async compactAtTurnEnd(
+    threadId: string,
+    state: KeepAliveStateRow,
+    trigger: "pause" | "due" | "turn-end" | "limit-near",
+    usedTokens: number,
+    window: number | null,
+    threshold: number | null,
+    nowMs: number,
+  ): Promise<boolean> {
+    let fresh: KeepAliveThreadDto;
+    try { fresh = await this.deps.threads.get({ threadId }); } catch { return false; }
+    if (fresh.status !== "idle" && fresh.status !== "error") {
+      this.emitSkip(state, "queue-drained", nowMs);
+      return false;
+    }
+    return (await this.compactSize(threadId, state, trigger, usedTokens, window, threshold, nowMs)).requested;
+  }
+
+  /** §36.4а HANDOFF п.4: one request before a size compaction. */
+  private async sendHandoffAsk(
+    threadId: string,
+    state: KeepAliveStateRow,
+    trigger: "pause" | "due" | "turn-end" | "limit-near",
+    nowMs: number,
+  ): Promise<boolean> {
+    let fresh: KeepAliveThreadDto;
+    try { fresh = await this.deps.threads.get({ threadId }); } catch { return false; }
+    if (!isVisibleRootDto(fresh, {
+      allowOwnRootOrchestrator: state.role === "orchestrator",
+      allowHandoffSuccessor: this.store().handoffInherited(threadId),
+    })) return false;
+    if (fresh.status !== "idle" || (fresh.queuedMessageCount ?? 0) > 0) return false;
+    this.patch(threadId, state.role, { handoff_asked_at: nowMs }, nowMs);
+    this.pendingAsks.set(threadId, { trigger, askedAt: nowMs });
+    this.store().metaDelete(`keepalive_handoff_ask_failed:${threadId}`);
+    this.event("keepalive.handoff", threadId, state.project_id, { role: state.role, action: "asked", trigger }, nowMs);
+    try {
+      await this.deps.threads.send({
+        threadId,
+        mode: "queue-if-active",
+        input: [{ type: "text", text: this.deps.t("keepalive.handoffBeforeCompact"), mentions: [] }],
+        originPluginId: OWN_PLUGIN_ID,
+      });
+      return true;
+    } catch (e) {
+      this.store().metaSet(`keepalive_handoff_ask_failed:${threadId}`, String(nowMs));
+      this.deps.log?.warn?.(`keepalive: HANDOFF request ${threadId}: ${describeError(e)}`);
+      return false;
+    }
+  }
+
+  /** Profile of a thread for event handlers: recorded key if still active, else re-selected. */
+  private async profileFor(
+    threadId: string,
+    state: KeepAliveStateRow | null,
+    dto: KeepAliveThreadDto,
+  ): Promise<{ key: string; profile: CacheProfile; model: string | null } | null> {
+    const { profiles } = this.currentProfiles();
+    const providerId = dto.providerId ?? null;
+    if (!providerId) return null;
+    let model: string | null = null;
+    try { model = (await this.deps.threads.defaultExecutionOptions({ threadId }))?.model ?? null; } catch {}
+    const key = state?.profile_key;
+    if (!model && key && profiles[key] && (key === providerId || key.startsWith(`${providerId}/`))) {
+      return { key, profile: profiles[key]!, model: key.includes("/") ? key.slice(key.indexOf("/") + 1) : null };
+    }
+    const match = selectProfile(profiles, providerId, model);
+    return match ? { ...match, model } : null;
+  }
+
+  /**
+   * §36.5 п.3 / §36.4а (PLUG-564): the end-of-turn steps — HANDOFF stamp, the
+   * end of a HANDOFF request turn, then Р2 and the Р3 turn-end step. Only a
+   * warm thread with a warm cache; the BB queue is not held.
+   */
+  private async endOfTurn(threadId: string, role: string, nowMs: number): Promise<void> {
+    if (!this.currentKeepAlive().config.enabled) return;
+    let state = this.store().keepAliveGet(threadId);
+    if (!state || state.mode !== "warm") return;
+    const classA = isClassARole(role);
+    if (classA) state = await this.scanHandoff(threadId, state, nowMs);
+
+    // HANDOFF request turn ended → outcome (once per request).
+    let resolved: "updated" | "not-updated" | null = null;
+    if (classA && state.handoff_asked_at != null) {
+      const s = this.askState(state, nowMs);
+      const marker = `keepalive_handoff_resolved:${threadId}`;
+      if ((s === "updated" || s === "not-updated") && this.store().metaGet(marker) !== String(state.handoff_asked_at)) {
+        this.store().metaSet(marker, String(state.handoff_asked_at));
+        resolved = s;
+        this.event("keepalive.handoff", threadId, state.project_id, {
+          role,
+          action: "asked",
+          outcome: s,
+          ...(state.handoff_written_at != null ? { writtenAt: state.handoff_written_at } : {}),
+        }, nowMs);
+      }
+    }
+    const pending = this.pendingAsks.get(threadId);
+    if (pending && (pending.askedAt !== state.handoff_asked_at || resolved || this.askState(state, nowMs) === "expired")) {
+      this.pendingAsks.delete(threadId);
+    }
+
+    let dto: KeepAliveThreadDto;
+    try { dto = await this.deps.threads.get({ threadId }); } catch { return; }
+    if (!isVisibleRootDto(dto, {
+      allowOwnRootOrchestrator: role === "orchestrator",
+      allowHandoffSuccessor: this.store().handoffInherited(threadId),
+    })) return;
+    const prof = await this.profileFor(threadId, state, dto);
+    if (!prof || !sizeOn(prof.profile)) return;
+    const turnEnd = state.turn_end_at;
+    if (turnEnd == null) return;
+    const cold = turnEnd + prof.profile.ttlMinutes * 60_000;
+    if (nowMs >= cold) return;
+    if (state.compact_requested_at != null || state.last_compact_turn_end === turnEnd) return;
+
+    let ctx: KeepAliveThreadContextResult | null = null;
+    try { ctx = await this.deps.threads.context({ threadId }); } catch {}
+    if (!ctx?.usage) return;
+    const used = ctx.usage.usedTokens;
+    const size = sizeThresholds(prof.profile, role, ctx.usage.modelContextWindow);
+    state = this.patch(threadId, role, { context_tokens: used, context_window: size?.window ?? null }, nowMs);
+    if (!size || size.window == null) {
+      if (size) this.emitSkip(state, "window-unknown", nowMs);
+      return;
+    }
+    const W = size.window;
+
+    // Compaction at the end of the HANDOFF request turn (trigger from memory).
+    if (resolved && pending && pending.askedAt === state.handoff_asked_at) {
+      const trigger = pending.trigger;
+      const threshold = trigger === "turn-end" ? size.alwaysAt : trigger === "limit-near" ? (size.limitAt ?? null) : size.pauseAt;
+      if (threshold != null && used >= threshold) {
+        const architectSkips = resolved === "not-updated" && role === "architect" && trigger !== "turn-end" && used * 100 < FULL_WINDOW_PERCENT * W;
+        const hourly = trigger === "turn-end" ? this.hourlyBlockedR2(state, threshold, nowMs) : this.hourlyBlocked(state, nowMs);
+        if (architectSkips) {
+          this.emitSkip(state, "handoff-not-updated", nowMs);
+        } else if (hourly) {
+          this.emitSkip(state, "size-hourly", nowMs);
+        } else if (trigger === "turn-end" || await this.isSimple(threadId, state, dto, nowMs)) {
+          if (await this.compactAtTurnEnd(threadId, state, trigger, used, W, threshold, nowMs)) return;
+          state = this.store().keepAliveGet(threadId) ?? state;
+        }
+      }
+    }
+    if (this.askOpen(state, nowMs)) return;
+
+    // Р2 «Перерос».
+    if (size.alwaysAt != null && used >= size.alwaysAt) {
+      if (this.hourlyBlockedR2(state, size.alwaysAt, nowMs)) {
+        this.emitSkip(state, "size-hourly", nowMs);
+        return;
+      }
+      const gate = this.handoffGate(role, state, used, W, nowMs, "r2");
+      if (gate.kind === "ask") { await this.sendHandoffAsk(threadId, state, "turn-end", nowMs); return; }
+      if (gate.kind === "go") await this.compactAtTurnEnd(threadId, state, "turn-end", used, W, size.alwaysAt, nowMs);
+      return;
+    }
+
+    // Р3 turn-end step (orchestrator, architect): no two-slot limit here.
+    if (classA && size.limitAt != null && used >= size.limitAt) {
+      const enabling = this.limitNearWindows(dto.providerId, prof.model, nowMs);
+      if (!this.limitNearApplies(enabling, cold)) return;
+      if (this.store().keepAliveRunningRelease?.(threadId, nowMs - RUNNING_RELEASE_MS)) return;
+      if (this.hourlyBlocked(state, nowMs)) { this.emitSkip(state, "size-hourly", nowMs); return; }
+      const gate = this.handoffGate(role, state, used, W, nowMs, "r3");
+      if (gate.kind === "skip") { this.emitSkip(state, "handoff-not-updated", nowMs); return; }
+      if (gate.kind === "ask") { await this.sendHandoffAsk(threadId, state, "limit-near", nowMs); return; }
+      if (gate.kind === "go") await this.compactAtTurnEnd(threadId, state, "limit-near", used, W, size.limitAt, nowMs);
+    }
+  }
+
+  /** §36.4а С8 п.6: the first completed countable turn after the episode clears it. */
+  private async maybeResetOverflow(threadId: string, state: KeepAliveStateRow, nowMs: number): Promise<KeepAliveStateRow> {
+    if (state.overflow_state !== "resent" && state.overflow_state !== "gave-up") return state;
+    const marker = state.overflow_resent_at ?? 0;
+    let latest: KeepAliveJournalEvent | undefined;
+    try {
+      latest = (await this.deps.threads.events.list({ threadId, order: "desc", types: ["turn/completed"], limit: "1" }))[0];
+    } catch { return state; }
+    if (!latest || turnStatus(latest) !== "completed") return state;
+    if (latest.createdAt <= marker || state.turn_end_at !== latest.createdAt) return state;
+    return this.patch(threadId, state.role, { overflow_state: null, overflow_request_ids: null, overflow_resent_at: null }, nowMs);
+  }
+
+  private async isOverflowTurn(threadId: string, turnId: string | null | undefined): Promise<boolean> {
+    if (!turnId) return false;
+    let events: KeepAliveJournalEvent[] = [];
+    try {
+      events = await this.deps.threads.events.list({
+        threadId,
+        order: "desc",
+        types: ["provider/error", "item/completed"],
+        limit: String(JOURNAL_PAGE),
+      });
+    } catch { return false; }
+    const matches = (v: unknown) => typeof v === "string" && OVERFLOW_PATTERNS.some((re) => re.test(v));
+    return events.some((e) => {
+      if (scopeTurnId(e) !== turnId) return false;
+      const d = asObj(e.data);
+      if (e.type === "provider/error") return matches(d?.detail) || matches(d?.message);
+      const item = asObj(d?.item);
+      return item?.type === "agentMessage" && matches(item.text);
+    });
+  }
+
+  private isOwnPluginRequest(ev: KeepAliveJournalEvent): boolean {
+    const text = requestText(ev);
+    return asObj(ev.data)?.originPluginId === OWN_PLUGIN_ID &&
+      (text.startsWith(KEEPALIVE_PREFIX) || text.startsWith(RESEND_PREFIX));
+  }
+
+  /** §36.4а С8 п.2: original requests after the last completed turn, no own messages, no dupes. */
+  private async collectOverflowRequests(threadId: string): Promise<{ fromSeq: number; requests: KeepAliveJournalEvent[] }> {
+    let fromSeq = 0;
+    try {
+      const ends = await this.deps.threads.events.list({ threadId, order: "desc", types: ["turn/completed"], limit: String(JOURNAL_PAGE) });
+      const ok = ends.find((e) => turnStatus(e) === "completed");
+      if (ok) fromSeq = Number(ok.seq) || 0;
+      else if (ends.length >= JOURNAL_PAGE) fromSeq = Number(ends.at(-1)?.seq ?? 0) || 0;
+    } catch {}
+    let reqs: KeepAliveJournalEvent[] = [];
+    try { reqs = await this.readJournalAfter(threadId, fromSeq, ["client/turn/requested"]); } catch {}
+    const seenIds = new Set<string>();
+    const seenTexts = new Set<string>();
+    const out: KeepAliveJournalEvent[] = [];
+    for (const ev of reqs) {
+      if (isCompactRequest(ev) || this.isOwnPluginRequest(ev)) continue;
+      const rid = requestIdOf(ev);
+      const text = this.overflowText(ev);
+      if ((rid && seenIds.has(rid)) || seenTexts.has(text)) continue;
+      if (rid) seenIds.add(rid);
+      seenTexts.add(text);
+      out.push(ev);
+    }
+    return { fromSeq, requests: out };
+  }
+
+  private overflowText(ev: KeepAliveJournalEvent): string {
+    const input = asObj(ev.data)?.input;
+    const parts = Array.isArray(input) ? input : [];
+    return parts.map((p) => {
+      const o = asObj(p);
+      if (o?.type === "text" || (o && o.type === undefined && typeof o.text === "string")) return String(o.text ?? "");
+      return this.deps.t("keepalive.overflowAttachment");
+    }).join("\n").trim();
+  }
+
+  private async notifyOwner(threadId: string, body: string): Promise<void> {
+    if (!this.deps.notifyOwner) {
+      this.deps.log?.warn?.(`orchestrator: keepalive overflow: no owner notification for ${threadId}: ${body}`);
+      return;
+    }
+    try { await this.deps.notifyOwner(threadId, this.deps.t("keepalive.overflowAlertTitle"), body); } catch (e) {
+      this.deps.log?.warn?.(`orchestrator: keepalive overflow notify ${threadId}: ${describeError(e)}`);
+    }
+  }
+
+  private overflowCount(state: KeepAliveStateRow): number {
+    return parseEpisodeIds(state.overflow_request_ids).length;
+  }
+
+  /** §36.4а С8 п.5: no more tries; owner notified. */
+  private async overflowGiveUp(threadId: string, error: string, nowMs: number, notify = true): Promise<void> {
+    const state = this.store().keepAliveGet(threadId);
+    if (!state) return;
+    const st = this.patch(threadId, state.role, { overflow_state: "gave-up", overflow_resent_at: nowMs }, nowMs);
+    const count = this.overflowCount(st);
+    this.event("keepalive.overflow", threadId, st.project_id, {
+      phase: "gave-up",
+      count,
+      requestIds: parseEpisodeIds(st.overflow_request_ids),
+      error,
+    }, nowMs);
+    this.deps.log?.info?.(`orchestrator: keepalive overflow: gave-up ${threadId} count=${count}`);
+    if (notify) await this.notifyOwner(threadId, this.deps.t("keepalive.overflowNotifyGaveUp"));
+  }
+
+  /** §36.4а С8 пп.4, 8: after the confirmed compaction — resend (orchestrator,
+   * architect) or owner notification (Class B). */
+  private async overflowAfterCompact(threadId: string, nowMs: number): Promise<void> {
+    const state = this.store().keepAliveGet(threadId);
+    if (!state) return;
+    const role = resolveLocalRootRole(this.store(), threadId) ?? state.role;
+    const ids = parseEpisodeIds(state.overflow_request_ids);
+    if (!isClassARole(role)) {
+      const st = this.patch(threadId, state.role, { overflow_state: "gave-up", overflow_resent_at: nowMs }, nowMs);
+      await this.notifyOwner(threadId, this.deps.t("keepalive.overflowNotifyClassB"));
+      this.event("keepalive.overflow", threadId, st.project_id, { phase: "gave-up", count: ids.length, requestIds: ids }, nowMs);
+      this.deps.log?.info?.(`orchestrator: keepalive overflow: gave-up ${threadId} count=${ids.length}`);
+      return;
+    }
+    const fromSeq = Number(this.store().metaGet(`keepalive_overflow_from:${threadId}`) ?? 0) || 0;
+    let reqs: KeepAliveJournalEvent[] = [];
+    try { reqs = await this.readJournalAfter(threadId, fromSeq, ["client/turn/requested"]); } catch {}
+    const byId = new Map<string, KeepAliveJournalEvent>();
+    for (const ev of reqs) { const rid = requestIdOf(ev); if (rid && !byId.has(rid)) byId.set(rid, ev); }
+    const texts = ids.map((id) => byId.get(id)).filter((e): e is KeepAliveJournalEvent => !!e).map((e) => this.overflowText(e));
+    const blocks = texts.map((tx, i) => `— ${i + 1} —\n${tx}`).join("\n\n");
+    const text = this.deps.t("keepalive.overflowResend", { count: texts.length, blocks });
+    // State first: the resend goes out exactly once per episode.
+    const st = this.patch(threadId, state.role, { overflow_state: "resent", overflow_resent_at: nowMs }, nowMs);
+    try {
+      await this.deps.threads.send({ threadId, mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }], originPluginId: OWN_PLUGIN_ID });
+    } catch (e) {
+      await this.overflowGiveUp(threadId, `send: ${describeError(e)}`, nowMs);
+      return;
+    }
+    this.event("keepalive.overflow", threadId, st.project_id, { phase: "resent", count: texts.length, requestIds: ids }, nowMs);
+    this.deps.log?.info?.(`orchestrator: keepalive overflow: resent ${threadId} count=${texts.length}`);
+  }
+
+  /**
+   * §36.4а С8 (PLUG-564): `turn.failed` with «Prompt is too long» — compact at
+   * any cache state, then resend the original texts once (or notify for
+   * Class B). A missing state row is created; hidden or delegated threads,
+   * no profile or `compactAtTokens: null` → nothing.
+   */
+  async onTurnFailed(e: { threadId: string; turnId?: string | null; requestId?: string | null }): Promise<void> {
+    const threadId = e?.threadId;
+    if (!threadId) return;
+    const { config } = this.currentKeepAlive();
+    if (!config.enabled) return;
+    const store = this.store();
+    const role = resolveLocalRootRole(store, threadId);
+    if (!role) return;
+    let state = store.keepAliveGet(threadId);
+    if (state?.overflow_state === "gave-up") return;
+    if (!(await this.isOverflowTurn(threadId, e.turnId))) return;
+    const nowMs = this.now();
+    if (state?.overflow_state === "compacting") {
+      const { requests } = await this.collectOverflowRequests(threadId);
+      const ids = [...new Set([...parseEpisodeIds(state.overflow_request_ids), ...requests.map((r) => requestIdOf(r)).filter((x): x is string => !!x)])];
+      this.patch(threadId, state.role, { overflow_request_ids: JSON.stringify(ids) }, nowMs);
+      return;
+    }
+    let dto: KeepAliveThreadDto;
+    try { dto = await this.deps.threads.get({ threadId }); } catch { return; }
+    if (!isVisibleRootDto(dto, {
+      allowOwnRootOrchestrator: role === "orchestrator",
+      allowHandoffSuccessor: store.handoffInherited(threadId),
+    })) return;
+    const prof = await this.profileFor(threadId, state, dto);
+    if (!prof || !sizeOn(prof.profile)) return;
+    if (!state) state = await this.ensureState(threadId, role, dto, nowMs);
+    if (state.profile_key !== prof.key) state = this.patch(threadId, role, { profile_key: prof.key }, nowMs);
+    if (state.overflow_state === "resent") {
+      await this.overflowGiveUp(threadId, "resend-failed", nowMs);
+      return;
+    }
+    const { fromSeq, requests } = await this.collectOverflowRequests(threadId);
+    const ids = requests.map((r) => requestIdOf(r)).filter((x): x is string => !!x);
+    store.metaSet(`keepalive_overflow_from:${threadId}`, String(fromSeq));
+    state = this.patch(threadId, role, {
+      overflow_state: "compacting",
+      overflow_request_ids: JSON.stringify(ids),
+      overflow_resent_at: null,
+    }, nowMs);
+    this.event("keepalive.overflow", threadId, state.project_id, { phase: "detected", count: ids.length, requestIds: ids }, nowMs);
+    this.deps.log?.info?.(`orchestrator: keepalive overflow: detected ${threadId} count=${ids.length}`);
+    if (isClassARole(role) && !this.handoffFresh(state)) {
+      this.event("keepalive.handoff", threadId, state.project_id, { role, action: "asked", outcome: "skipped" }, nowMs);
+    }
+    let fresh: KeepAliveThreadDto;
+    try { fresh = await this.deps.threads.get({ threadId }); } catch { fresh = dto; }
+    if (fresh.status !== "idle" && fresh.status !== "error") {
+      this.patch(threadId, role, { overflow_state: null }, nowMs);
+      this.emitSkip(state, "queue-drained", nowMs);
+      return;
+    }
+    const res = await this.requestCompaction(threadId, state, "overflow", state.context_tokens, {}, nowMs, false);
+    if (res.requested) return;
+    if (res.busy) this.patch(threadId, role, { overflow_state: null }, nowMs);
+    else await this.overflowGiveUp(threadId, "compact-call-failed", nowMs);
+  }
+
+  /**
+   * §36.4а HANDOFF п.3: delegation results, release lines and
+   * `orchestrator_tell` to an orchestrator/architect get the last line
+   * `keepalive.handoffReminder` when no HANDOFF write followed the previous
+   * such message (the first one — when HANDOFF is stale). `accepted()` after
+   * a successful send stamps `handoff_stage_at`. No extra turn is started.
+   */
+  decorateHandoffReminder(threadId: string, text: string): { text: string; accepted: (at?: number) => void } {
+    const noop = { text, accepted: () => {} };
+    if (!this.currentKeepAlive().config.enabled) return noop;
+    const role = resolveLocalRootRole(this.store(), threadId);
+    if (!role || !isClassARole(role)) return noop;
+    const state = this.store().keepAliveGet(threadId);
+    if (!state) return noop;
+    const need = state.handoff_stage_at == null
+      ? !this.handoffFresh(state)
+      : !(state.handoff_written_at != null && state.handoff_written_at > state.handoff_stage_at);
+    return {
+      text: need ? `${text}\n${this.deps.t("keepalive.handoffReminder")}` : text,
+      accepted: (at = this.now()) => {
+        const cur = this.store().keepAliveGet(threadId);
+        if (!cur) return;
+        this.patch(threadId, cur.role, { handoff_stage_at: at }, at);
+        if (need) this.event("keepalive.handoff", threadId, cur.project_id, { role, action: "reminded" }, at);
+      },
+    };
+  }
+
   /** §36.4/§36.6: one serialized keepalive pass. */
   async keepAlivePass(nowMs: number = this.now()): Promise<void> {
     const store = this.store();
@@ -1230,6 +2188,7 @@ export class KeepAliveService {
       return rolePriority(roleA) - rolePriority(roleB);
     });
     let contextBudget = 20;
+    const r3Candidates: Array<{ threadId: string; role: string; used: number; window: number | null; ask: boolean; turnEnd: number }> = [];
 
     for (const [threadId, role] of candidates) {
       const classA = isClassARole(role);
@@ -1284,6 +2243,8 @@ export class KeepAliveService {
         // a snapshot read for the profile (case «б») is reused by L3 (case «в»).
         let sleepOptsModel: string | null | undefined;
         let sleepSnapshotModel: string | null | undefined;
+        let sleepContextRead = false;
+        let sleepContextTokens: number | null = null;
         if (providerId && Object.keys(profiles).some(ownsKey)) {
           if (ownsKey(state.profile_key) && profiles[state.profile_key]) {
             sleepKey = state.profile_key;
@@ -1298,8 +2259,11 @@ export class KeepAliveService {
             if (!sleepModel && Object.keys(profiles).some((k) => k.startsWith(`${providerId}/`))) {
               if (contextBudget <= 0) continue;
               contextBudget--;
-              ({ model: sleepModel } = await this.readSnapshotModel(threadId, role, nowMs));
+              let snap: KeepAliveThreadContextResult | null;
+              ({ model: sleepModel, context: snap } = await this.readSnapshotModel(threadId, role, nowMs));
               sleepSnapshotModel = sleepModel;
+              sleepContextRead = true;
+              sleepContextTokens = snap?.usage?.usedTokens ?? null;
             }
             sleepKey = selectProfile(profiles, providerId, sleepModel)?.key ?? null;
           }
@@ -1358,7 +2322,10 @@ export class KeepAliveService {
                   // wake, the thread stays asleep/limit until the next pass.
                   if (contextBudget <= 0) continue;
                   contextBudget--;
-                  ({ model: threadModel } = await this.readSnapshotModel(threadId, role, nowMs));
+                  let snap: KeepAliveThreadContextResult | null;
+                  ({ model: threadModel, context: snap } = await this.readSnapshotModel(threadId, role, nowMs));
+                  sleepContextRead = true;
+                  sleepContextTokens = snap?.usage?.usedTokens ?? null;
                 }
               }
             }
@@ -1375,6 +2342,28 @@ export class KeepAliveService {
             const open = keepAliveOpenWork(store, threadId, role, this.deps.trackerTaskClosed, state.project_id);
             // §36.4 rule 6б (PLUG-568): L3 also needs the role's warm switch.
             if (open && this.warmEnabled(role)) {
+              // §36.4а Р4 (PLUG-564): a cooled thread from 150k gets no L3.
+              const sleepProfile = profiles[sleepKey];
+              const cooled = sleepProfile != null && state.turn_end_at != null &&
+                nowMs >= state.turn_end_at + sleepProfile.ttlMinutes * 60_000;
+              if (cooled) {
+                let tokens = state.context_tokens;
+                if (tokens == null) {
+                  if (sleepContextRead) tokens = sleepContextTokens;
+                  else {
+                    if (contextBudget <= 0) continue;
+                    contextBudget--;
+                    const { context: snap } = await this.readSnapshotModel(threadId, role, nowMs);
+                    tokens = snap?.usage?.usedTokens ?? null;
+                    if (tokens != null) state = this.patch(threadId, role, { context_tokens: tokens }, nowMs);
+                  }
+                }
+                if (tokens == null) continue;
+                if (tokens >= COLD_LARGE_TOKENS) {
+                  this.emitSkip(state, "cold-large", nowMs, {}, `cold-large:${state.asleep_at ?? 0}`);
+                  continue;
+                }
+              }
               const sent = await this.sendKeepAliveMessage({
                 threadId,
                 role,
@@ -1421,7 +2410,7 @@ export class KeepAliveService {
         const maxTtl = ttlCandidates.length ? Math.max(...ttlCandidates) : 0;
         if (maxTtl && nowMs >= turnEnd + maxTtl) {
           this.emitSkip(state, "cache-expired", nowMs);
-          if (!classA) store.keepAliveDelete(threadId);
+          if (!classA && state.overflow_state == null && state.compact_requested_at == null) store.keepAliveDelete(threadId);
           continue;
         }
         const needsModel = Object.keys(profiles).some((k) => k.startsWith(`${dto.providerId}/`));
@@ -1448,7 +2437,7 @@ export class KeepAliveService {
       const cold = turnEnd + profile.ttlMinutes * 60_000;
       if (nowMs >= cold) {
         this.emitSkip(state, "cache-expired", nowMs);
-        if (!classA) store.keepAliveDelete(threadId);
+        if (!classA && state.overflow_state == null && state.compact_requested_at == null) store.keepAliveDelete(threadId);
         continue;
       }
       if (dto.status !== "idle" || (dto.queuedMessageCount ?? 0) > 0) {
@@ -1465,10 +2454,34 @@ export class KeepAliveService {
       state = this.patch(threadId, role, { context_checked_at: nowMs }, nowMs);
       if (!ctx?.usage) { this.emitSkip(state, "context-unknown", nowMs); continue; }
       const usedTokens = ctx.usage.usedTokens;
-      state = this.patch(threadId, role, { context_tokens: usedTokens }, nowMs);
+      const sizeT = sizeThresholds(profile, role, ctx.usage.modelContextWindow);
+      state = this.patch(threadId, role, { context_tokens: usedTokens, context_window: sizeT?.window ?? null }, nowMs);
       if (usedTokens < profile.minContextTokens) { this.emitSkip(state, "context-small", nowMs); continue; }
+      // §36.4а: W unknown → Р1–Р3 do not fire, one window-unknown per turn end.
+      if (sizeT && sizeT.window == null) this.emitSkip(state, "window-unknown", nowMs);
+      const size = sizeT && sizeT.window != null ? sizeT : null;
+      const W = size?.window ?? null;
+      const hourly = this.hourlyBlocked(state, nowMs);
 
       const usageMax = findUsageMax(this.usageCache, dto.providerId, model, nowMs);
+
+      // §36.4 rule 10а (PLUG-564, §36.4а Р3): «Лимит близко» — orchestrator and
+      // architect only; candidates are compacted after the walk, largest first.
+      if (classA && size && size.limitAt != null && usedTokens >= size.limitAt && state.last_compact_turn_end !== turnEnd) {
+        const enabling = this.limitNearWindows(dto.providerId, model, nowMs);
+        if (this.limitNearApplies(enabling, cold)) {
+          if (hourly) this.emitSkip(state, "size-hourly", nowMs);
+          else if (await this.isSimple(threadId, state, dto, nowMs)) {
+            const gate = this.handoffGate(role, state, usedTokens, W, nowMs, "r3");
+            if (gate.kind === "skip") this.emitSkip(state, "handoff-not-updated", nowMs);
+            else if (gate.kind === "go" || gate.kind === "ask") {
+              r3Candidates.push({ threadId, role, used: usedTokens, window: W, ask: gate.kind === "ask", turnEnd });
+              continue;
+            }
+          }
+        }
+      }
+
       if (usageMax && usageMax.maxPercent >= config.limitSkipPercent) {
         this.emitSkip(state, "limit", nowMs, { usedPercent: usageMax.maxPercent, window: usageMax.window });
         if (nowMs >= due) {
@@ -1481,11 +2494,36 @@ export class KeepAliveService {
         continue;
       }
 
+      // §36.4 rule 11а (PLUG-564, §36.4а Р1 пп.1–2): silence and the request
+      // before due — orchestrator and architect only; Class B is not
+      // compacted by silence.
+      if (
+        classA && size && size.pauseAt != null && usedTokens >= size.pauseAt &&
+        state.last_compact_turn_end !== turnEnd &&
+        nowMs < due && nowMs >= turnEnd + pauseMsOf(profile)
+      ) {
+        if (hourly) this.emitSkip(state, "size-hourly", nowMs);
+        else if (await this.isSimple(threadId, state, dto, nowMs)) {
+          const gate = this.handoffGate(role, state, usedTokens, W, nowMs, "r1");
+          const preDue = nowMs >= Math.max(turnEnd + pauseMsOf(profile), due - HANDOFF_PRE_DUE_MS);
+          if (gate.kind === "go" && (gate.why === "fresh" || gate.why === "updated" || preDue)) {
+            await this.compactSize(threadId, state, "pause", usedTokens, W, size.pauseAt, nowMs);
+            continue;
+          }
+          if (preDue && gate.kind === "ask") {
+            await this.sendHandoffAsk(threadId, state, "pause", nowMs);
+            continue;
+          }
+          if (preDue && gate.kind === "skip") this.emitSkip(state, "handoff-not-updated", nowMs);
+        }
+      }
+
       // §36.4 rule 12 (PLUG-504, PLUG-509): silence window strictly [due, cold);
-      // neither L1 stage 1 nor L2 nor sleep runs before due.
+      // neither L1 stage 1 nor sleep nor a ping runs before due.
       if (nowMs < due) continue;
 
-      // §36.4 rule 12a (PLUG-509): L1 stage 1 preemptive compaction strictly inside [due, cold).
+      // §36.4 rule 12a (PLUG-509): L1 stage 1 preemptive compaction strictly
+      // inside [due, cold). PLUG-564: Class B only sleeps, no compaction.
       if (
         usageMax &&
         config.limitCompactPercent !== null &&
@@ -1493,7 +2531,7 @@ export class KeepAliveService {
       ) {
         let compactRequested = false;
         let sleepSeq: number | undefined;
-        if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
+        if (classA && profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
           const res = await this.requestCompaction(threadId, state, "limit", usedTokens, {
             usedPercent: usageMax.maxPercent,
             window: usageMax.window,
@@ -1531,36 +2569,66 @@ export class KeepAliveService {
       );
       const maxWarm = nowMs - effectiveLastEvent >= profile.maxWarmHours * 3_600_000;
 
-      // §36.4 rule 13 (PLUG-504, PLUG-509, PLUG-529): sleep check runs BEFORE L2 inside [due, cold).
-      if (!activeSession || maxWarm) {
-        const reason = maxWarm ? ("max-warm" as const) : ("no-open-work" as const);
-        let compactRequested = false;
-        let sleepSeq: number | undefined;
-        if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
-          const res = await this.requestCompaction(threadId, state, reason, usedTokens, {}, nowMs, true);
-          compactRequested = res.requested;
-          sleepSeq = res.preSeq;
+      // §36.4 rule 14 (PLUG-564, §36.4а Р1 п.3, former L2): compaction instead
+      // of the ping at due. "done" — compaction, request or open request (no
+      // ping on this pass); "ping" — fall through to rules 15–16.
+      const rule14 = async (): Promise<"done" | "ping"> => {
+        if (!size || size.pauseAt == null || usedTokens < size.pauseAt || state.last_compact_turn_end === turnEnd) return "ping";
+        if (hourly) { this.emitSkip(state, "size-hourly", nowMs); return "ping"; }
+        if (this.askOpen(state, nowMs)) return "done";
+        if (!(await this.isSimple(threadId, state, dto, nowMs))) return "ping";
+        const gate = this.handoffGate(role, state, usedTokens, W, nowMs, "r1");
+        if (gate.kind === "go") {
+          const res = await this.compactSize(threadId, state, "due", usedTokens, W, size.pauseAt, nowMs);
+          return res.busy ? "ping" : "done";
         }
-        await this.transitionSleep(state, reason, compactRequested, nowMs, { journalSeq: sleepSeq });
-        continue;
+        if (gate.kind === "ask") { await this.sendHandoffAsk(threadId, state, "due", nowMs); return "done"; }
+        if (gate.kind === "wait") return "done";
+        this.emitSkip(state, "handoff-not-updated", nowMs);
+        return "ping";
+      };
+
+      if (!classA) {
+        // §36.4 rules 14 then 13 for Class B (PLUG-564): compaction instead of
+        // the ping without the session condition; then the ping by the switch
+        // with an active session, otherwise sleep WITHOUT compaction.
+        if (await rule14() === "done") continue;
+        if (!(this.warmEnabled(role) && activeSession && !maxWarm)) {
+          const reason = maxWarm ? ("max-warm" as const) : ("no-open-work" as const);
+          await this.transitionSleep(state, reason, false, nowMs);
+          continue;
+        }
+      } else {
+        // §36.4 rule 13 (PLUG-504, PLUG-509, PLUG-529): sleep check runs BEFORE rule 14 inside [due, cold).
+        if (!activeSession || maxWarm) {
+          const reason = maxWarm ? ("max-warm" as const) : ("no-open-work" as const);
+          let compactRequested = false;
+          let sleepSeq: number | undefined;
+          if (profile.compactOnSleep !== false && state.last_compact_turn_end !== turnEnd) {
+            const res = await this.requestCompaction(threadId, state, reason, usedTokens, {}, nowMs, true);
+            compactRequested = res.requested;
+            sleepSeq = res.preSeq;
+          }
+          await this.transitionSleep(state, reason, compactRequested, nowMs, { journalSeq: sleepSeq });
+          continue;
+        }
+        if (await rule14() === "done") continue;
       }
 
-      // §36.4 rule 14 (PLUG-504, PLUG-509, PLUG-529): L2 size compaction strictly inside [due, cold) for warm visible root threads with activeSession.
-      if (profile.compactAtTokens != null && usedTokens >= profile.compactAtTokens && state.last_compact_turn_end !== turnEnd) {
-        await this.requestCompaction(threadId, state, "size", usedTokens, {}, nowMs, true);
-        continue;
-      }
-
-      // §36.4 rule 15 (PLUG-568): warm ping only for roles whose switch is on;
-      // a switched-off role stays warm until the next turn or cache-expired.
+      // §36.4 rule 15 (PLUG-568, PLUG-564): warm ping only for roles whose
+      // switch is on; never after an own compaction of this turn end, never
+      // while a HANDOFF request is open.
       if (!this.warmEnabled(role)) continue;
-      if (state.last_ping_turn_end === turnEnd) continue;
+      const latest = store.keepAliveGet(threadId) ?? state;
+      if (latest.last_compact_turn_end === turnEnd) continue;
+      if (this.askOpen(latest, nowMs)) continue;
+      if (latest.last_ping_turn_end === turnEnd) continue;
       await this.sendKeepAliveMessage({
         threadId,
         role,
         profileKey: match.key,
         trigger: "warm",
-        state,
+        state: latest,
         threadDto: dto,
         contextTokens: usedTokens,
         usedPercent: usageMax?.maxPercent ?? null,
@@ -1568,6 +2636,24 @@ export class KeepAliveService {
         decisionTurnEnd: turnEnd,
         prebuiltSummary: summary ?? undefined,
       });
+    }
+
+    // §36.4 rule 10а after the walk: Р3 candidates by size, while fewer than
+    // two own compactions are open across all threads. The rest wait.
+    if (r3Candidates.length) {
+      r3Candidates.sort((a, b) => b.used - a.used);
+      let open = store.keepAliveList().filter((s) => s.compact_requested_at != null).length;
+      for (const c of r3Candidates) {
+        if (open >= 2) break;
+        const st = store.keepAliveGet(c.threadId);
+        if (!st || st.compact_requested_at != null || st.last_compact_turn_end === c.turnEnd || st.turn_end_at !== c.turnEnd) continue;
+        if (c.ask) {
+          await this.sendHandoffAsk(c.threadId, st, "limit-near", nowMs);
+          continue;
+        }
+        const res = await this.compactSize(c.threadId, st, "limit-near", c.used, c.window, LIMIT_NEAR_TOKENS, nowMs);
+        if (res.requested) open++;
+      }
     }
   }
 
@@ -1606,6 +2692,8 @@ export class KeepAliveService {
         if (matchedProfileKey != null && state.profile_key !== matchedProfileKey) {
           this.patch(thread.id, localRole, { profile_key: matchedProfileKey }, nowMs);
         }
+        // §36.4а Р2 (PLUG-564): also on the first registration of the row.
+        await this.endOfTurn(thread.id, localRole, nowMs);
         return;
       }
     } else if (!state) {
@@ -1618,6 +2706,7 @@ export class KeepAliveService {
         allowHandoffSuccessor: store.handoffInherited(thread.id),
       })) return;
       await this.ensureState(thread.id, localRole, dto, nowMs);
+      await this.endOfTurn(thread.id, localRole, nowMs);
       return;
     }
 
@@ -1654,8 +2743,10 @@ export class KeepAliveService {
           sleep_resets_at: null,
           ping_in_flight: 0,
         });
-        this.patch(thread.id, localRole, patch, nowMs);
+        const woke = this.patch(thread.id, localRole, patch, nowMs);
         this.event("keepalive.wake", thread.id, state.project_id, { reason: "turn", turnSeq: firstReal.seq }, nowMs);
+        await this.maybeResetOverflow(thread.id, woke, nowMs);
+        await this.endOfTurn(thread.id, localRole, nowMs);
       } else if (closeEpisode || state.role !== localRole) {
         this.patch(thread.id, localRole, { ...(closeEpisode ? { episode_pre_seq: null } : {}) }, nowMs);
       }
@@ -1670,7 +2761,10 @@ export class KeepAliveService {
     }
     Object.assign(patch, { ping_in_flight: 0, was_read: 0, ping_changed: 0 });
     store.metaSet(`keepalive_ping_trigger:${thread.id}`, "");
-    this.patch(thread.id, localRole, patch, nowMs);
+    const next = this.patch(thread.id, localRole, patch, nowMs);
+    // §36.4а (PLUG-564): С8 reset, then HANDOFF stamp → request end → Р2/Р3.
+    await this.maybeResetOverflow(thread.id, next, nowMs);
+    if (this.currentKeepAlive().config.enabled) await this.endOfTurn(thread.id, localRole, nowMs);
   }
 
   /** §36.5 п.3 (PLUG-504): remove keepalive state on thread.archived / thread.deleted. */
@@ -1686,6 +2780,17 @@ export class KeepAliveService {
     const state = this.store().keepAliveGet(thread.id);
     if (!state) return;
     const nowMs = this.now();
+    if (state.compact_requested_at != null && state.overflow_state === "compacting" && state.compact_pre_seq != null) {
+      // §36.4а С8: the thread.failed of the overflowed turn itself may arrive
+      // after С8 requested its compaction — only a failure after the request
+      // closes it.
+      let failedAfter = false;
+      try {
+        const ends = await this.readJournalAfter(thread.id, Number(state.compact_pre_seq) || 0, ["turn/completed"]);
+        failedAfter = ends.some((e) => turnStatus(e) !== "completed");
+      } catch {}
+      if (!failedAfter) return;
+    }
     if (state.compact_requested_at != null) {
       let ids = parseEpisodeIds(state.episode_request_ids);
       if (state.compact_pre_seq != null) {
@@ -1711,6 +2816,7 @@ export class KeepAliveService {
         outcome: "failed",
         error: "thread-failed",
       }, nowMs);
+      if (state.overflow_state === "compacting") await this.overflowGiveUp(thread.id, "thread-failed", nowMs);
     } else if (state.ping_in_flight === 1) {
       this.patch(thread.id, state.role, { ping_in_flight: 0 }, nowMs);
     }
@@ -1724,6 +2830,20 @@ function formatHHMM(ms: number | null | undefined): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+export interface KeepAliveStatusSize {
+  on: boolean;
+  contextWindow: number | null;
+  pauseAt: number | null;
+  alwaysAt: number | null;
+  limitAt?: number;
+  afterTokens: number | null;
+  compactConfirmedAt: number | null;
+  handoffWrittenAt: number | null;
+  handoffStale: boolean | null;
+  overflowState: string | null;
+  cold: boolean;
+}
+
 /** §36.10: status block, local state only. */
 export function getKeepAliveStatus(
   store: DelegationStore,
@@ -1732,6 +2852,7 @@ export function getKeepAliveStatus(
   usageErrors: string[] = [],
   t: T = createT("ru"),
   warmSettings?: Record<string, unknown>,
+  nowMs: number = Date.now(),
 ): {
   enabled: boolean;
   limitCompactPercent: number | null;
@@ -1749,6 +2870,10 @@ export function getKeepAliveStatus(
     asleepAt: number | null;
     lastPingAt: number | null;
     contextTokens: number | null;
+    /** §36.10 п.2 (PLUG-564): last `keepalive.skip` reason of the thread. */
+    lastSkipReason: string | null;
+    /** §36.10 п.2 (PLUG-564): size compaction block; `limitAt` only for orchestrator/architect. */
+    size: KeepAliveStatusSize;
     statusText: string;
   }>;
 } {
@@ -1766,6 +2891,34 @@ export function getKeepAliveStatus(
         : t("keepalive.status.asleep", { time: formatHHMM(s.asleep_at) });
     } else if (profile && s.context_tokens != null && s.context_tokens < profile.minContextTokens) statusText = t("keepalive.status.smallContext");
     else statusText = t("keepalive.status.warmUntil", { time: formatHHMM(warmUntil) });
+    const on = sizeOn(profile);
+    const thr = profile && on ? sizeThresholds(profile, s.role, s.context_window) : null;
+    const cold = warmUntil != null && nowMs >= warmUntil;
+    const size: KeepAliveStatusSize = {
+      on,
+      contextWindow: s.context_window,
+      pauseAt: thr?.pauseAt ?? null,
+      alwaysAt: thr?.alwaysAt ?? null,
+      ...(isClassARole(s.role) ? { limitAt: LIMIT_NEAR_TOKENS } : {}),
+      afterTokens: s.compact_after_tokens,
+      compactConfirmedAt: s.compact_confirmed_at,
+      handoffWrittenAt: s.handoff_written_at,
+      handoffStale: isClassARole(s.role)
+        ? !(s.handoff_written_at != null && s.handoff_written_at > (s.last_event_at ?? 0))
+        : null,
+      overflowState: s.overflow_state,
+      cold,
+    };
+    if (profile) {
+      if (cold && s.context_tokens != null) statusText += `, ${t("keepalive.status.cold", { used: s.context_tokens })}`;
+      else if (!on) statusText += `, ${t("keepalive.status.sizeOff")}`;
+      else if (s.context_tokens != null && thr?.window != null) {
+        statusText += `, ${t("keepalive.status.size", { used: s.context_tokens, window: thr.window, pause: thr.pauseAt ?? "-", always: thr.alwaysAt ?? "-" })}`;
+      }
+    }
+    const lastKey = (s.last_skip_key ?? "").split("|").filter(Boolean).at(-1) ?? null;
+    const lastSkipReason = lastKey ? lastKey.slice(0, lastKey.lastIndexOf(":") > 0 ? lastKey.lastIndexOf(":") : lastKey.length) : null;
+    if (lastSkipReason) statusText += `, ${t("keepalive.status.lastSkip", { reason: lastSkipReason })}`;
     return {
       threadId: s.thread_id,
       role: s.role,
@@ -1776,6 +2929,8 @@ export function getKeepAliveStatus(
       asleepAt: s.asleep_at,
       lastPingAt: s.last_ping_at,
       contextTokens: s.context_tokens,
+      lastSkipReason,
+      size,
       statusText,
     };
   });

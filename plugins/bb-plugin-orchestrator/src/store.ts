@@ -801,6 +801,18 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
    );
    CREATE UNIQUE INDEX setting_confirmations_pending_idx
      ON setting_confirmations(kind, setting) WHERE state = 'pending';`,
+  // §36.9 (PLUG-564): size compaction, HANDOFF freshness and overflow
+  // recovery bookkeeping for keepalive_state.
+  `ALTER TABLE keepalive_state ADD COLUMN context_window INTEGER DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN compact_after_tokens INTEGER DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN compact_confirmed_at INTEGER DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN handoff_written_at INTEGER DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN handoff_scan_seq TEXT DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN handoff_asked_at INTEGER DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN handoff_stage_at INTEGER DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN overflow_state TEXT DEFAULT NULL CHECK (overflow_state IS NULL OR overflow_state IN ('compacting', 'resent', 'gave-up'));
+   ALTER TABLE keepalive_state ADD COLUMN overflow_request_ids TEXT DEFAULT NULL;
+   ALTER TABLE keepalive_state ADD COLUMN overflow_resent_at INTEGER DEFAULT NULL;`,
 ];
 
 /**
@@ -1406,6 +1418,17 @@ export interface KeepAliveStateRow {
   summary_transition_id: number;
   journal_seq: string | null;
   last_skip_key: string | null;
+  /** §36.9 (PLUG-564) */
+  context_window: number | null;
+  compact_after_tokens: number | null;
+  compact_confirmed_at: number | null;
+  handoff_written_at: number | null;
+  handoff_scan_seq: string | null;
+  handoff_asked_at: number | null;
+  handoff_stage_at: number | null;
+  overflow_state: "compacting" | "resent" | "gave-up" | null;
+  overflow_request_ids: string | null;
+  overflow_resent_at: number | null;
   updated_at: number;
 }
 
@@ -9383,6 +9406,16 @@ export class DelegationStore {
         summary_transition_id: row.summary_transition_id ?? 0,
         journal_seq: row.journal_seq ?? null,
         last_skip_key: row.last_skip_key ?? null,
+        context_window: row.context_window ?? null,
+        compact_after_tokens: row.compact_after_tokens ?? null,
+        compact_confirmed_at: row.compact_confirmed_at ?? null,
+        handoff_written_at: row.handoff_written_at ?? null,
+        handoff_scan_seq: row.handoff_scan_seq ?? null,
+        handoff_asked_at: row.handoff_asked_at ?? null,
+        handoff_stage_at: row.handoff_stage_at ?? null,
+        overflow_state: row.overflow_state ?? null,
+        overflow_request_ids: row.overflow_request_ids ?? null,
+        overflow_resent_at: row.overflow_resent_at ?? null,
         updated_at: now,
       };
       this.db
@@ -9395,7 +9428,8 @@ export class DelegationStore {
             asleep_at, compact_requested_at, compact_pre_seq, compact_request_id,
             compact_turn_id, episode_pre_seq, episode_request_ids,
             last_compact_turn_end, context_tokens, context_checked_at,
-            summary_event_id, summary_transition_id, journal_seq, last_skip_key, updated_at
+            summary_event_id, summary_transition_id, journal_seq, last_skip_key,
+            context_window, compact_after_tokens, compact_confirmed_at, handoff_written_at, handoff_scan_seq, handoff_asked_at, handoff_stage_at, overflow_state, overflow_request_ids, overflow_resent_at, updated_at
           ) VALUES (
             :thread_id, :role, :project_id, :project_checked_at, :profile_key, :mode,
             :sleep_reason, :sleep_window, :sleep_resets_at, :turn_end_at, :last_event_at,
@@ -9404,7 +9438,8 @@ export class DelegationStore {
             :asleep_at, :compact_requested_at, :compact_pre_seq, :compact_request_id,
             :compact_turn_id, :episode_pre_seq, :episode_request_ids,
             :last_compact_turn_end, :context_tokens, :context_checked_at,
-            :summary_event_id, :summary_transition_id, :journal_seq, :last_skip_key, :updated_at
+            :summary_event_id, :summary_transition_id, :journal_seq, :last_skip_key,
+            :context_window, :compact_after_tokens, :compact_confirmed_at, :handoff_written_at, :handoff_scan_seq, :handoff_asked_at, :handoff_stage_at, :overflow_state, :overflow_request_ids, :overflow_resent_at, :updated_at
           )`,
         )
         .run(full);
@@ -9425,6 +9460,19 @@ export class DelegationStore {
     this.db
       .prepare(`UPDATE keepalive_state SET ${setClauses.join(", ")} WHERE thread_id = :thread_id`)
       .run(params);
+  }
+
+  /** §36.4а (PLUG-564): a coordinator release still running — non-final
+   * status updated no earlier than `sinceMs` (a stuck row stops blocking). */
+  keepAliveRunningRelease(coordinatorThreadId: string, sinceMs: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS x FROM releases
+          WHERE coordinator_thread_id = ? AND status IN ('auditing', 'publishing') AND updated_at >= ?
+          LIMIT 1`,
+      )
+      .get(coordinatorThreadId, sinceMs) as { x: number } | undefined;
+    return row != null;
   }
 
   maxEventId(): number {
