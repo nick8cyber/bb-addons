@@ -584,6 +584,7 @@ async function sendAttempt({
   temporary = null,
   maxMs = null,
   pollMs = 3000,
+  emptyAnswerMs = 90_000,
   onEvent = null,
   retryTurn = null,
   maskText = null,
@@ -807,7 +808,11 @@ async function sendAttempt({
         if (doneStreak >= 3) break;
       } else doneStreak = 0;
       if (!working && st.modelTurns <= before.modelTurns && Date.now() - tSend > 60_000) throw new AiStudioError('failed', `no model turn 60s after submit; run="${st.runTxt}"`);
-      if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && Date.now() - lastProgress > 90_000) throw new AiStudioError('failed', 'model turn finished with an empty answer');
+      if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && Date.now() - lastProgress > emptyAnswerMs) {
+        // The conversation is intact: keep the tab, sendPrompt asks for the text there.
+        preservePage = true;
+        throw new AiStudioError('failed', 'model turn finished with an empty answer', { emptyAnswerConvId: activeConvId });
+      }
       // while the Run button shows Stop the model is working: wait, do not cut on short silence
       if (working && Date.now() - lastProgress > stallLimit) throw new AiStudioError('stalled', `generation stalled: still working but nothing changed for ${Math.round((Date.now() - lastProgress) / 1000)}s`);
       if (Date.now() - tSend > maxLimit) throw new AiStudioError('timeout', `stream_timeout: exceeded ${Math.round(maxLimit / 1000)}s`);
@@ -962,6 +967,9 @@ async function rerunFailedTurn(page, turn, check) {
   return false;
 }
 
+const EMPTY_ANSWER_PROMPT = 'Твой предыдущий ответ пришёл пустым: в нём были только размышления. ' +
+  'Напиши ответ на предыдущее сообщение текстом, соблюдая все его требования к формату.';
+
 async function sendPrompt(options = {}) {
   const configured = Number(process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_RETRIES ?? 2);
   const firstAccountRetries = Number.isSafeInteger(configured) && configured >= 0 ? configured : 2;
@@ -974,16 +982,26 @@ async function sendPrompt(options = {}) {
   let retryTurn = null;
   let duplicated = false;
   let slowRetried = false;
+  let askedForText = null;
   let waitedMs = 0;
   for (let n = 0; ; n++) {
     check();
     try {
-      const result = await sendAttempt({ ...options, retryTurn });
+      const result = await sendAttempt({ ...options, ...askedForText, retryTurn });
+      if (askedForText) result.meta.askedForText = true;
       result.meta.retries = n;
       result.meta.waitedMs = waitedMs;
       if (duplicated) result.meta.duplicatedUserMessage = true;
       return result;
     } catch (error) {
+      if (error.emptyAnswerConvId && !askedForText) {
+        // The model thought and wrote nothing. Everything it has read is in this chat, so ask there once.
+        askedForText = { prompt: EMPTY_ANSWER_PROMPT, files: null, file: null, convId: error.emptyAnswerConvId, isNewChat: false };
+        retryTurn = null;
+        n--;
+        options.onEvent?.({ kind: 'empty-answer', msg: 'the answer was empty, asking for the text' });
+        continue;
+      }
       if (error.pageTimeout && !slowRetried) {
         // The page was not ready in time and nothing was sent: prepare it once more.
         slowRetried = true;
@@ -995,7 +1013,7 @@ async function sendPrompt(options = {}) {
       error.waitedMs = waitedMs;
       if (!error.retryTurn || n >= retries) throw error;
       duplicated ||= Boolean(error.aistudioMeta?.duplicatedUserMessage);
-      retryTurn = options.convId && options.isNewChat === false ? error.retryTurn : null;
+      retryTurn = askedForText || (options.convId && options.isNewChat === false) ? error.retryTurn : null;
       const configuredDelay = delays[Math.min(n, delays.length - 1)];
       const delay = (Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000) * (error.kind === 'throttled' ? 3 : 1);
       if (delay > remainingBudget) throw error;

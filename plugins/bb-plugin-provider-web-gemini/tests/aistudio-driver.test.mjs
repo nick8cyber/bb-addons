@@ -316,6 +316,19 @@ test("a page that did not answer in time is prepared once more", { timeout: 1200
   assert.equal(events.filter((kind) => kind === "slow-page").length, 1);
 });
 
+test("an empty answer is asked for once in the same chat", { timeout: 90000 }, async () => {
+  const events = [];
+  const res = await run({ prompt: "think only", emptyAnswerMs: 1500, onEvent: (e) => events.push(e.kind) });
+  assert.match(res.text, /# Verdict/);
+  assert.equal(res.meta.askedForText, true);
+  assert.equal(res.meta.resumed, true);
+  assert.equal(events.filter((kind) => kind === "empty-answer").length, 1);
+  const next = await run({ prompt: "follow up after empty", convId: res.convId, isNewChat: false });
+  assert.equal(next.text, "follow up after empty");
+  await assert.rejects(() => runWithCookie("thinkalways", { prompt: "anything", emptyAnswerMs: 1500 }),
+    (e) => e.code === "WEB_GEMINI_AISTUDIO_PAGE_ERROR" && /empty answer/.test(e.message));
+});
+
 test("a plan dialog after submit means the model is missing on this account", { timeout: 60000 }, async () => {
   await assert.rejects(() => runWithCookie("plan", { model: "carbon" }), (e) => {
     const failure = classifyFailure(e);

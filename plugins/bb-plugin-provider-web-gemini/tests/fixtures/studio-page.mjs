@@ -118,6 +118,10 @@ function send(rerun = false) {
   }
   const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
   if (text === 'wait for stop') return;
+  if (text === 'think only' || text.startsWith('think always') || (MODE === 'thinkalways')) {
+    setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking only</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 300);
+    return;
+  }
   if (MODE === 'error' || MODE === 'throttled' || errorOnce) {
     localStorage.setItem('tried', 'yes');
     const rerunButton = document.createElement('button');
