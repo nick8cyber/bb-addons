@@ -329,8 +329,8 @@ test("an empty answer is asked for once in the same chat", { timeout: 90000 }, a
     (e) => e.code === "WEB_GEMINI_AISTUDIO_PAGE_ERROR" && /empty answer/.test(e.message));
 });
 
-// "plan" names the plan (Ultra); "noplan" is the window an account without any plan gets.
-for (const [mode, model] of [["plan", "carbon"], ["noplan", "neon"]]) {
+// The three wordings seen on live accounts, and one not seen yet: the window's title is enough.
+for (const [mode, model] of [["plan", "carbon"], ["noplan", "neon"], ["paidplan", "neon"], ["newwording", "neon"]]) {
   test("a plan dialog after submit means the model is missing on this account: " + mode, { timeout: 60000 }, async () => {
     await assert.rejects(() => runWithCookie(mode, { model }), (e) => {
       const failure = classifyFailure(e);

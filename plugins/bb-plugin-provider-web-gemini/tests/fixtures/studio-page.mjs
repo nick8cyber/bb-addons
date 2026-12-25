@@ -151,11 +151,15 @@ $('tb').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || !e.ctrlKey) return;
   document.body.dataset.presses = String(Number(document.body.dataset.presses || 0) + 1);
   if (MODE === 'latepress' || MODE === 'lostpress') { const until = Date.now() + 11500; while (Date.now() < until); }
-  if (MODE === 'plan' || MODE === 'noplan') {
+  const planDialogs = {
+    plan: 'Unlock Gemini Carbon close Gemini Carbon needs a Google AI Ultra plan or a Gemini API key.',
+    noplan: 'Unlock Gemini Neon close Gemini Neon needs a Google AI plan or a Gemini API key.',
+    paidplan: 'Unlock Gemini Neon close Gemini Neon is available on a paid Google AI plan, or with a Gemini API key.',
+    newwording: 'Unlock Gemini Neon close Upgrade to keep going.',
+  };
+  if (planDialogs[MODE]) {
     const dialog = document.createElement('mat-dialog-container');
-    dialog.textContent = MODE === 'plan'
-      ? 'Unlock Gemini Carbon close Gemini Carbon needs a Google AI Ultra plan or a Gemini API key.'
-      : 'Unlock Gemini Neon close Gemini Neon needs a Google AI plan or a Gemini API key.';
+    dialog.textContent = planDialogs[MODE];
     document.body.append(dialog);
     return;
   }
