@@ -70,6 +70,8 @@ function createCtx(opts: {
   window?: number | null;
   /** PLUG-564: Class A HANDOFF is fresh on every new keepalive row (default true). */
   freshHandoff?: boolean;
+  /** PLUG-580: custom `handoffPath` setting for a project. */
+  handoffPath?: (projectId?: string | null) => string;
 } = {}) {
   let now = opts.now ?? T0;
   let warmSettings: Record<string, unknown> | undefined = opts.warm;
@@ -219,6 +221,7 @@ function createCtx(opts: {
     keepAliveRaw: () => keepAliveRaw,
     cacheProfilesRaw: () => cacheProfilesRaw,
     warmSettingsRaw: () => warmSettings,
+    ...(opts.handoffPath ? { handoffPath: opts.handoffPath } : {}),
     notifyOwner: async (threadId: string, title: string, body: string) => { pushes.push({ threadId, title, body }); },
     t,
     now: () => now,
@@ -5158,4 +5161,248 @@ test("PLUG-564 (§36.4а С8) turn.failed: the keepalive handler runs even if th
   order.length = 0;
   await runTurnFailedChain(async () => { order.push("watchdog"); }, async () => { order.push("keepalive"); });
   assert.deepEqual(order, ["watchdog", "keepalive"]);
+});
+
+const HANDOFF_FILE_CHANGE_FIXTURES = JSON.parse(
+  readFileSync(join(import.meta.dirname, "fixtures/bb-handoff-file-change.json"), "utf8"),
+) as Record<"agy" | "claude-code", Record<"update" | "add" | "failed", { type: string; data: { item: Record<string, unknown> } }>>;
+
+function cloneFileChangeFixture(
+  provider: "agy" | "claude-code",
+  variant: "update" | "add" | "failed",
+  path?: string,
+): { type: string; data: { item: Record<string, unknown> } } {
+  const copy = JSON.parse(JSON.stringify(HANDOFF_FILE_CHANGE_FIXTURES[provider][variant])) as {
+    type: string;
+    data: { item: { changes: Array<Record<string, unknown>> } & Record<string, unknown> };
+  };
+  if (path !== undefined) copy.data.item.changes[0]!.path = path;
+  return copy;
+}
+
+async function turnWithItems(
+  ctx: ReturnType<typeof createCtx>,
+  id: string,
+  seq: number,
+  items: Array<{ type: string; data: unknown; atOffset?: number }>,
+  opts: { text?: string; data?: Record<string, unknown>; at?: number } = {},
+): Promise<{ turnEnd: number; itemTimes: number[] }> {
+  const at = opts.at ?? ctx.now();
+  const rid = `req-${id}-${seq}`;
+  const tid = `turn-${id}-${seq}`;
+  const itemTimes: number[] = [];
+  const itemEvents: JE[] = items.map((it, idx) => {
+    const itemAt = at + (it.atOffset ?? (2 + idx));
+    itemTimes.push(itemAt);
+    return ev(seq + 2 + idx, it.type, itemAt, it.data, tid);
+  });
+  const endSeq = seq + 2 + items.length;
+  const endAt = Math.max(at + 3, ...(itemTimes.length ? itemTimes.map((x) => x + 1) : [0]));
+  ctx.addEvents(id, [
+    ev(seq, "client/turn/requested", at, { ...(opts.data ?? {}), requestId: rid, input: [{ type: "text", text: opts.text ?? "owner message", mentions: [] }] }),
+    ev(seq + 1, "turn/input/accepted", at + 1, { clientRequestId: rid }, tid),
+    ...itemEvents,
+    ev(endSeq, "turn/completed", endAt, { status: "completed" }, tid),
+  ]);
+  if (ctx.now() < endAt) ctx.advance(endAt - ctx.now());
+  await ctx.service.onThreadIdle({ id });
+  return { turnEnd: endAt, itemTimes };
+}
+
+test("PLUG-580 (§36.12 test 75) HANDOFF fileChange: update/add, failed, matching, backslash, updated outcome, single paged scan", async () => {
+  // (а) update and add for both provider fixtures, both roles (pauseAt + 1), and custom handoffPath.
+  for (const provider of ["agy", "claude-code"] as const) {
+    for (const variant of ["update", "add"] as const) {
+      for (const role of ["orchestrator", "architect"] as const) {
+        const tokens = role === "orchestrator" ? 200_001 : 400_001;
+        const c = createCtx({ profiles: prof564(), freshHandoff: false });
+        seed564(c, "t", role, T0, tokens);
+        openWork564(c, "t");
+        await c.service.keepAlivePass();
+        c.advance(MIN);
+        const fix = cloneFileChangeFixture(provider, variant);
+        const { turnEnd, itemTimes } = await turnWithItems(c, "t", 10, [fix]);
+        const row = c.store.keepAliveGet("t")!;
+        assert.equal(row.handoff_written_at, itemTimes[0], `${provider}/${variant}/${role}: handoff_written_at stamped`);
+        assert.ok((row.handoff_written_at ?? 0) > (row.last_event_at ?? 0), `${provider}/${variant}/${role}: HANDOFF is fresh`);
+        c.advance(turnEnd + 10 * MIN - c.now());
+        await c.service.keepAlivePass();
+        assert.deepEqual(c.compacts, ["t"], `${provider}/${variant}/${role}: Р1 compacts on turnEnd + pauseMs`);
+        assert.equal(compactEvents(c)[0]!.trigger, "pause");
+        assert.equal(c.sends.length, 0, `${provider}/${variant}/${role}: zero handoffBeforeCompact requests`);
+      }
+    }
+  }
+  // Custom handoffPath basename match (and default HANDOFF.md does NOT match).
+  {
+    const c = createCtx({
+      profiles: prof564(),
+      freshHandoff: false,
+      handoffPath: () => "notes/CUSTOM_HANDOFF.md",
+    });
+    seed564(c, "t", "orchestrator", T0, 200_001);
+    openWork564(c, "t");
+    await c.service.keepAlivePass();
+    c.advance(MIN);
+    await turnWithItems(c, "t", 10, [cloneFileChangeFixture("agy", "update", "<dir>/HANDOFF.md")]);
+    assert.equal(c.store.keepAliveGet("t")!.handoff_written_at, null, "custom handoffPath ignores HANDOFF.md");
+    c.advance(MIN);
+    const { itemTimes } = await turnWithItems(c, "t", 20, [cloneFileChangeFixture("agy", "update", "<dir>/CUSTOM_HANDOFF.md")]);
+    assert.equal(c.store.keepAliveGet("t")!.handoff_written_at, itemTimes[0], "custom handoffPath stamps CUSTOM_HANDOFF.md");
+  }
+
+  // (б) status: "failed" with error and no diff does not set or overwrite mark; Р1 asks once.
+  for (const provider of ["agy", "claude-code"] as const) {
+    const c = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(c, "o", "orchestrator", T0, 200_001);
+    openWork564(c, "o");
+    await c.service.keepAlivePass();
+    c.advance(MIN);
+    const { turnEnd: failedTurnEnd } = await turnWithItems(c, "o", 10, [cloneFileChangeFixture(provider, "failed")]);
+    assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, null, `${provider}: failed keeps NULL`);
+    c.advance(failedTurnEnd + 10 * MIN - c.now());
+    await c.service.keepAlivePass();
+    assert.equal(c.sends.length, 0, `${provider}: stale waits until due − 5 min`);
+    assert.equal(c.compacts.length, 0);
+    c.advance(failedTurnEnd + 50 * MIN - c.now());
+    await c.service.keepAlivePass();
+    assert.equal(c.sends.length, 1, `${provider}: stale after failed → one request at due − 5 min`);
+    assert.equal(c.compacts.length, 0);
+
+    // Existing valid mark is preserved when a later fileChange fails.
+    c.advance(MIN);
+    const okTurn = await turnWithItems(c, "o", 20, [cloneFileChangeFixture(provider, "update")]);
+    const prevMark = okTurn.itemTimes[0]!;
+    assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, prevMark);
+    c.advance(MIN);
+    await turnWithItems(c, "o", 30, [cloneFileChangeFixture(provider, "failed")]);
+    assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, prevMark, `${provider}: failed preserves prior mark`);
+  }
+
+  // (в) Only another file / suffix / prefix / wrong case → no mark; two files in either order → mark; Windows backslash path → mark.
+  {
+    const c = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(c, "o", "orchestrator", T0, 200_001);
+    openWork564(c, "o");
+    await c.service.keepAlivePass();
+    for (const [idx, badPath] of [
+      "<dir>/OTHER.md",
+      "<dir>/HANDOFF.md.bak",
+      "<dir>/MY_HANDOFF.md",
+      "<dir>/handoff.md",
+      "C:\\work\\project\\HANDOFF.md.bak",
+      "<dir>/HANDOFF.md/",
+    ].entries()) {
+      c.advance(MIN);
+      await turnWithItems(c, "o", 10 + idx * 10, [cloneFileChangeFixture("agy", "update", badPath)]);
+      assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, null, `no mark for ${badPath}`);
+    }
+
+    // Two files: [other, handoff] and [handoff, other].
+    for (const [idx, order] of [
+      [
+        { path: "<dir>/README.md", kind: "update", diff: "--- a/README.md\n+++ b/README.md" },
+        { path: "<dir>/HANDOFF.md", kind: "update", diff: "--- a/HANDOFF.md\n+++ b/HANDOFF.md" },
+      ],
+      [
+        { path: "<dir>/HANDOFF.md", kind: "update", diff: "--- a/HANDOFF.md\n+++ b/HANDOFF.md" },
+        { path: "<dir>/README.md", kind: "delete" },
+      ],
+    ].entries()) {
+      c.advance(MIN);
+      const { itemTimes } = await turnWithItems(c, "o", 100 + idx * 10, [{
+        type: "item/completed",
+        data: { item: { type: "fileChange", id: `fc-multi-${idx}`, changes: order, status: "completed", approvalStatus: null, presentation: {} } },
+      }]);
+      assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, itemTimes[0], `two-file order ${idx} marks HANDOFF`);
+    }
+
+    // Windows backslash path → mark set.
+    c.advance(MIN);
+    const winTurn = await turnWithItems(c, "o", 130, [cloneFileChangeFixture("claude-code", "update", "C:\\work\\project\\HANDOFF.md")]);
+    assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, winTurn.itemTimes[0], "backslash path marks HANDOFF");
+  }
+
+  // (г) kind outside {add, update} → no mark.
+  {
+    const c = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(c, "o", "orchestrator", T0, 200_001);
+    openWork564(c, "o");
+    await c.service.keepAlivePass();
+    for (const [idx, kind] of ["delete", "rename", "move", ""].entries()) {
+      c.advance(MIN);
+      await turnWithItems(c, "o", 10 + idx * 10, [{
+        type: "item/completed",
+        data: { item: { type: "fileChange", id: `fc-kind-${idx}`, changes: [{ path: "<dir>/HANDOFF.md", kind }], status: "completed", approvalStatus: null, presentation: {} } },
+      }]);
+      assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, null, `kind=${JSON.stringify(kind)} does not mark`);
+    }
+  }
+
+  // (д) Stale HANDOFF, request sent, request turn contains fileChange → outcome updated, architect Р1 compacts, zero handoff-not-updated skips.
+  for (const provider of ["agy", "claude-code"] as const) {
+    const a = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(a, "arch", "architect", T0, 400_001);
+    openWork564(a, "arch");
+    a.advance(50 * MIN);
+    await a.service.keepAlivePass();
+    assert.equal(a.sends.length, 1, `${provider}: architect gets one HANDOFF request at due − 5 min`);
+    const reqText = a.sends[0]!.text;
+    await turnWithItems(a, "arch", 10, [cloneFileChangeFixture(provider, "update")], {
+      text: reqText,
+      data: { originPluginId: "orchestrator" },
+    });
+    assert.ok(keepAliveEvents(a, "keepalive.handoff").some((e) => e.outcome === "updated"), `${provider}: outcome updated`);
+    assert.deepEqual(a.compacts, ["arch"], `${provider}: architect Р1 compacts at end of request turn`);
+    assert.equal(skipReasons(a, "arch").filter((x) => x === "handoff-not-updated").length, 0, `${provider}: zero handoff-not-updated skips`);
+  }
+
+  // (е) Single paged scan by handoff_scan_seq covers both commandExecution and fileChange across >1 page.
+  {
+    const c = createCtx({ profiles: prof564(), freshHandoff: false });
+    seed564(c, "o", "orchestrator", T0, 200_001);
+    openWork564(c, "o");
+    await c.service.keepAlivePass();
+
+    const listCalls: Array<{ afterSeq?: string; types?: string[] }> = [];
+    const origList = (c.service as unknown as { deps: { threads: { events: { list: (args: Record<string, unknown>) => Promise<JE[]> } } } }).deps.threads.events.list;
+    (c.service as unknown as { deps: { threads: { events: { list: (args: Record<string, unknown>) => Promise<JE[]> } } } }).deps.threads.events.list = async (args: Record<string, unknown>) => {
+      listCalls.push({ afterSeq: args.afterSeq as string | undefined, types: args.types as string[] | undefined });
+      return origList(args);
+    };
+
+    c.advance(MIN);
+    const fillerCount = 55;
+    const fillerItems = Array.from({ length: fillerCount }, (_, i) => ({
+      type: "item/completed",
+      data: { item: { type: "fileChange", id: `fc-fill-${i}`, changes: [{ path: `<dir>/f${i}.txt`, kind: "update" }], status: "completed", approvalStatus: null, presentation: {} } },
+    }));
+    // Command on page 1, fileChange on page 2 (newer createdAt).
+    const cmdItem = {
+      type: "item/completed",
+      data: { item: { type: "commandExecution", status: "completed", exitCode: 0, command: "echo x > /data/thr/HANDOFF.md" } },
+    };
+    const fcItem = cloneFileChangeFixture("agy", "update");
+    const firstTurn = await turnWithItems(c, "o", 10, [cmdItem, ...fillerItems, fcItem]);
+    const fcAt = firstTurn.itemTimes.at(-1)!;
+    const row1 = c.store.keepAliveGet("o")!;
+    assert.equal(row1.handoff_written_at, fcAt, "fileChange on second page wins as latest matching write");
+    assert.ok(!Object.keys(row1).some((k) => k !== "handoff_scan_seq" && /scan.*seq|file.*change/i.test(k)), "no second cursor column");
+    const scanSeq1 = row1.handoff_scan_seq;
+    assert.ok(Number(scanSeq1) >= 10 + 2 + fillerCount + 1);
+    const itemCalls1 = listCalls.filter((x) => x.types?.length === 1 && x.types[0] === "item/completed");
+    assert.ok(itemCalls1.length >= 2, "read spans at least two pages");
+
+    // Second scan starts from scanSeq1 (does not re-read already scanned items) and accepts a newer commandExecution.
+    listCalls.length = 0;
+    c.advance(MIN);
+    const secondTurn = await turnWithItems(c, "o", 200, [{
+      type: "item/completed",
+      data: { item: { type: "commandExecution", status: "completed", exitCode: 0, command: "echo y >> /data/thr/HANDOFF.md" } },
+    }]);
+    const itemCalls2 = listCalls.filter((x) => x.types?.length === 1 && x.types[0] === "item/completed");
+    assert.equal(itemCalls2.length, 1, "one page read for follow-up scan");
+    assert.equal(itemCalls2[0]!.afterSeq, scanSeq1, "follow-up scan resumes at handoff_scan_seq");
+    assert.equal(c.store.keepAliveGet("o")!.handoff_written_at, secondTurn.itemTimes[0], "newer commandExecution advances shared mark");
+  }
 });
