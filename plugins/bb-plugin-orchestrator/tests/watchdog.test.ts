@@ -9307,3 +9307,50 @@ test("PLUG-564 (§36.4а HANDOFF п.3): the delegation result line carries the k
   assert.ok(calls.includes("thr_coord"));
   assert.ok(accepted >= 1);
 });
+
+test("PLUG-564 (§36.4а HANDOFF п.3): only the result reports of the watchdog carry the HANDOFF reminder", async () => {
+  const REM = "Update HANDOFF.md before the turn ends";
+  const reminder: WatchdogDeps["handoffReminder"] = (_threadId, text) => ({ text: `${text}\n${REM}`, accepted: () => {} });
+  // The failure report is a delegation result → the reminder line.
+  const f = makeHarness({ handoffReminder: reminder });
+  f.insertActive({ threadId: "thr_e1", level: "strict", route: "strict", preset: "strict", provider: "acp-devin" });
+  f.threadDtos.set("thr_e1", dto("thr_e1", "error"));
+  f.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
+  await f.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
+  await f.wd.onThreadFailed(dto("thr_e1", "error"), "provider blew up");
+  const failed = f.sends.map((s) => JSON.stringify(s.input)).filter((x) => /завершился с ошибкой/.test(x));
+  assert.equal(failed.length, 1);
+  assert.ok(failed[0]!.includes(REM), "failure report: reminder");
+  // A reissue refusal is not a result → no reminder line.
+  const r = makeHarness({
+    handoffReminder: reminder,
+    policyText: JSON.stringify({
+      version: 1,
+      publicProjects: ["proj_bb", "proj_main"],
+      firstResponseSeconds: 30,
+      levels: { simple: { chain: ["simple", "simple-alt"], autoFallback: true } },
+      routes: {
+        simple: { preset: "simple", provider: "acp-opencode", quotaGroup: "zen" },
+        "simple-alt": { preset: "simple-alt", provider: "acp-devin" },
+      },
+    }),
+    cli: (args) => {
+      const key = args.join(" ");
+      if (key.startsWith("tasks preset show simple-alt")) {
+        return ok(JSON.stringify({ preset: { providerId: "acp-devin", modelId: "swe-2", reasoningLevel: "max", permissionMode: "full", environmentKind: "project-default" } }));
+      }
+      if (key.startsWith("tasks threads")) return ok(JSON.stringify({ taskThreads: [] }));
+      return undefined;
+    },
+  });
+  r.insertActive({ threadId: "thr_e1", route: "simple" });
+  r.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+  r.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
+  await r.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
+  r.setNow(T0 + 31_000);
+  await r.wd.checkTimers();
+  const refused = r.sends.map((s) => JSON.stringify(s.input)).filter((x) => /перевыпуск потерян/.test(x));
+  assert.equal(refused.length, 1);
+  assert.ok(!refused[0]!.includes(REM), "reissue refusal: no reminder");
+  assert.ok(!r.sends.some((s) => JSON.stringify(s.input).includes(REM)), "no watchdog report carries the reminder");
+});

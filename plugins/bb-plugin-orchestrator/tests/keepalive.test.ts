@@ -21,6 +21,7 @@ import {
   pauseMsOf,
   commandWritesFile,
   formatSizeReadyLine,
+  runTurnFailedChain,
   type KeepAliveJournalEvent,
   type KeepAliveProviderUsage,
   type KeepAliveThreadDto,
@@ -4831,31 +4832,98 @@ test("PLUG-564 (§36.12 test 72) chats without a role and Class B are not compac
   }
 });
 
+/** HANDOFF requests sent to `id` so far. */
+function asks564(ctx: ReturnType<typeof createCtx>, id: string) {
+  return ctx.sends.filter((x) => x.threadId === id && x.text === t("keepalive.handoffBeforeCompact")).length;
+}
+
+/** Passes every `stepMin` minutes for `totalMin`; every own message (ping) gets its turn ended. */
+async function quiet564(ctx: ReturnType<typeof createCtx>, id: string, totalMin: number, stepMin: number, seq: { n: number }, each?: () => void) {
+  const until = ctx.now() + totalMin * MIN;
+  while (ctx.now() < until) {
+    ctx.advance(stepMin * MIN);
+    each?.();
+    const before = ctx.sends.length;
+    await ctx.service.keepAlivePass();
+    if (ctx.sends.length > before && ctx.store.keepAliveGet(id)?.mode === "warm") {
+      seq.n += 10;
+      await askTurn564(ctx, id, seq.n, false);
+    }
+  }
+}
+
 test("PLUG-564 (§36.12 test 73) architect: the HANDOFF request was not fulfilled", async () => {
-  // Profile 30/5: due (25 min) of the request turn end falls within the 30 minutes of the request.
-  const c = createCtx({ profiles: prof564({ ttlMinutes: 30 }), freshHandoff: false });
+  // Profile 60/5: the request at due − 5 min (50 min), its turn ends without a HANDOFF write.
+  const c = createCtx({ profiles: prof564(), freshHandoff: false });
   seed564(c, "a", "architect", T0, 450_000);
   openWork564(c, "a");
   await c.service.keepAlivePass();
-  // Р1 request at due − 5 min (20 min), its turn ends without a HANDOFF write.
-  c.advance(T0 + 20 * MIN - c.now());
+  c.advance(T0 + 50 * MIN - c.now());
   await c.service.keepAlivePass();
   assert.equal(c.sends.length, 1, "the request went out");
   const askEnd = await askTurn564(c, "a", 10, false);
   assert.equal(c.compacts.length, 0, "not-updated → no Р1 compaction");
   assert.ok(skipReasons(c, "a").includes("handoff-not-updated"));
   assert.ok(keepAliveEvents(c, "keepalive.handoff").some((e) => e.outcome === "not-updated"));
-  for (const at of [12, 21]) {
+  // No real request since: the outcome holds past 30 minutes, Р1 at due − 5 min asks nothing.
+  for (const at of [12, 31, 50]) {
     c.advance(askEnd + at * MIN - c.now());
     await c.service.keepAlivePass();
   }
   assert.equal(c.compacts.length, 0);
-  assert.equal(c.sends.length, 1, "no second request within 30 minutes");
-  c.advance(askEnd + 25 * MIN - c.now());
+  assert.equal(c.sends.length, 1, "no second request without a real request");
+  c.advance(askEnd + 55 * MIN - c.now());
   await c.service.keepAlivePass();
   assert.equal(c.compacts.length, 0);
-  assert.equal(c.sends.length, 2, "a normal warm ping at due");
+  assert.equal(c.sends.length, 2, "a normal warm ping at the next due");
   assert.ok(c.sends[1]!.text.startsWith("[orchestrator:keepalive]") && c.sends[1]!.text !== t("keepalive.handoffBeforeCompact"));
+  // Three hours of silence (pings only): still one request, no compaction.
+  const seq = { n: 20 };
+  await askTurn564(c, "a", seq.n, false);
+  await quiet564(c, "a", 180, 5, seq);
+  assert.equal(asks564(c, "a"), 1, "3 hours of silence: one request");
+  assert.equal(c.compacts.length, 0);
+  assert.ok(c.sends.length >= 5, "the chat kept getting warm pings");
+  // A new real request → a new request is allowed again (Р1 at due − 5 min).
+  seq.n += 10;
+  const realEnd = await turn564(c, "a", seq.n, { text: "новый запрос владельца" });
+  c.advance(realEnd + 50 * MIN - c.now());
+  await c.service.keepAlivePass();
+  assert.equal(asks564(c, "a"), 2, "after a real request: a new request");
+
+  // No active session: at due the chat sleeps by rule 13, no second request.
+  const ns = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(ns, "a", "architect", T0, 450_000);
+  await ns.service.keepAlivePass();
+  ns.advance(T0 + 50 * MIN - ns.now());
+  await ns.service.keepAlivePass();
+  assert.equal(asks564(ns, "a"), 1);
+  const nsEnd = await askTurn564(ns, "a", 10, false);
+  ns.advance(nsEnd + 55 * MIN - ns.now());
+  await ns.service.keepAlivePass();
+  assert.equal(ns.store.keepAliveGet("a")!.mode, "asleep", "rule 13: sleep");
+  assert.equal(ns.store.keepAliveGet("a")!.sleep_reason, "no-open-work");
+  assert.equal(asks564(ns, "a"), 1);
+  for (let i = 0; i < 6; i++) {
+    ns.advance(30 * MIN);
+    await ns.service.keepAlivePass();
+  }
+  assert.equal(asks564(ns, "a"), 1, "asleep: no request");
+
+  // Р3: the five-hour window holds 90% for 2 hours, no HANDOFF write → one request.
+  const w = createCtx({ profiles: prof564(), freshHandoff: false, keepAlive: { enabled: true, limitCompactPercent: null } });
+  seed564(w, "a", "architect", T0, 450_000);
+  openWork564(w, "a");
+  cache564(w, [{ kind: "five-hour", used: 90 }]);
+  await w.service.keepAlivePass();
+  assert.equal(asks564(w, "a"), 1, "Р3 request");
+  cache564(w, [{ kind: "five-hour", used: 90 }]);
+  const wSeq = { n: 10 };
+  await askTurn564(w, "a", wSeq.n, false);
+  await quiet564(w, "a", 120, 5, wSeq, () => cache564(w, [{ kind: "five-hour", used: 90 }]));
+  assert.equal(asks564(w, "a"), 1, "2 hours at 90%: one request");
+  assert.equal(compactEvents(w).filter((e) => e.trigger === "limit-near").length, 0, "Р3 never compacts the architect");
+  assert.ok(skipReasons(w, "a").includes("handoff-not-updated"), "Р3 skipped by handoff-not-updated");
 
   // Р3 (five-hour 90%) after not-updated → 0 compactions, handoff-not-updated.
   const r3 = createCtx({ profiles: prof564(), freshHandoff: false });
@@ -4978,4 +5046,82 @@ test("PLUG-564 (§36.12 test 58, release line) the release line gets the reminde
   assert.equal(relSends.length, 1, "no separate turn");
   assert.equal(relSends[0], `[orchestrator] REL-1 published (abc1234)\n${t("keepalive.handoffReminder")}`);
   assert.equal(c.store.keepAliveGet("o")!.handoff_stage_at, c.now());
+});
+
+test("PLUG-564 (§36.4а HANDOFF п.4) a request that failed to send is not not-updated: the time is reset", async () => {
+  const c = createCtx({ profiles: prof564(), freshHandoff: false });
+  seed564(c, "a", "architect", T0, 450_000);
+  openWork564(c, "a");
+  await c.service.keepAlivePass();
+  c.advance(T0 + 50 * MIN - c.now());
+  c.setSendError(new Error("network"));
+  await c.service.keepAlivePass();
+  assert.equal(c.sends.length, 0);
+  assert.equal(c.store.keepAliveGet("a")!.handoff_asked_at, null, "request time reset");
+  assert.equal(keepAliveEvents(c, "keepalive.handoff").length, 0, "no asked event for an undelivered request");
+  assert.ok(!skipReasons(c, "a").includes("handoff-not-updated"));
+  c.setSendError(null);
+  c.advance(MIN);
+  await c.service.keepAlivePass();
+  assert.equal(asks564(c, "a"), 1, "the next pass asks again, no 30-minute wait");
+  const end = await askTurn564(c, "a", 10, true);
+  assert.ok(end > 0);
+  assert.deepEqual(c.compacts, ["a"], "updated → compaction");
+});
+
+test("PLUG-564 (§36.4а HANDOFF п.4) ≥ 90% of W: one skipped per turn end", async () => {
+  const profiles = prof564({ compactRoles: { architect: { pauseTokens: 400_000, alwaysTokens: 990_000 } } });
+  const c = createCtx({ profiles, freshHandoff: false });
+  seed564(c, "a", "architect", T0, 950_000);
+  openWork564(c, "a");
+  for (const at of [0, 10, 20, 30, 40]) {
+    c.advance(T0 + at * MIN - c.now());
+    await c.service.keepAlivePass();
+  }
+  assert.equal(c.compacts.length, 0, "Р1 before due − 5 min: no compaction yet");
+  assert.equal(keepAliveEvents(c, "keepalive.handoff").filter((e) => e.outcome === "skipped").length, 1, "one skipped on this turn end");
+  c.advance(T0 + 50 * MIN - c.now());
+  await c.service.keepAlivePass();
+  assert.deepEqual(c.compacts, ["a"], "compaction without a request");
+  assert.equal(c.sends.length, 0);
+  assert.equal(keepAliveEvents(c, "keepalive.handoff").filter((e) => e.outcome === "skipped").length, 1);
+});
+
+test("PLUG-564 (§36.4а С8 п.4) no text to resend → owner notified, no «0 messages» resend", async () => {
+  const ctx = createCtx({ profiles: prof564() });
+  seed564(ctx, "orch", "orchestrator", T0, 1_500);
+  await ctx.service.keepAlivePass();
+  ctx.advance(MIN);
+  ctx.addEvents("orch", overflowTurn564(10, ctx.now(), "r-a", "собери отчёт", "f1"));
+  ctx.threads.get("orch")!.status = "error";
+  ctx.advance(10);
+  await ctx.service.onTurnFailed({ threadId: "orch", turnId: "f1", requestId: "r-a" });
+  assert.deepEqual(ctx.compacts, ["orch"]);
+  // The original request is gone from the journal by the time of the resend.
+  ctx.journal.set("orch", ctx.journal.get("orch")!.filter((e) => !(e.type === "client/turn/requested" && (e.data as { requestId?: string })?.requestId === "r-a")));
+  ctx.threads.get("orch")!.status = "idle";
+  await confirmCompact564(ctx, "orch", 30);
+  assert.equal(ctx.sends.length, 0, "no resend of zero messages");
+  assert.equal(ctx.pushes.length, 1, "the owner is notified");
+  assert.equal(ctx.pushes[0]!.threadId, "orch");
+  assert.equal(ctx.pushes[0]!.body, t("keepalive.overflowNotifyClassB"));
+  assert.equal(ctx.store.keepAliveGet("orch")!.overflow_state, "gave-up");
+  const last = keepAliveEvents(ctx, "keepalive.overflow").at(-1)!;
+  assert.equal(last.phase, "gave-up");
+  assert.equal(last.error, "no-texts");
+});
+
+test("PLUG-564 (§36.4а С8) turn.failed: the keepalive handler runs even if the watchdog threw", async () => {
+  const order: string[] = [];
+  await assert.rejects(
+    runTurnFailedChain(
+      async () => { order.push("watchdog"); throw new Error("watchdog boom"); },
+      async () => { order.push("keepalive"); },
+    ),
+    /watchdog boom/,
+  );
+  assert.deepEqual(order, ["watchdog", "keepalive"]);
+  order.length = 0;
+  await runTurnFailedChain(async () => { order.push("watchdog"); }, async () => { order.push("keepalive"); });
+  assert.deepEqual(order, ["watchdog", "keepalive"]);
 });

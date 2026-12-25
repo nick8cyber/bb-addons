@@ -870,10 +870,13 @@ test("PLUG-523 (C1) thread facts backfill aggregates non-null projects and exclu
     store.setThreadRole(id, "orchestrator", id === "worker" ? "delegate" : "owner");
     worktrees.register({ coordinatorThreadId: id, projectId: "project-a", envId: id }, 10);
   }
-  store.keepAliveUpsert({ thread_id: "root", role: "orchestrator", project_id: null }, 10);
-  store.keepAliveUpsert({ thread_id: "ambiguous", role: "orchestrator", project_id: "project-b" }, 10);
+  // Raw rows of the schema at migration 79: `keepAliveUpsert` writes the
+  // later columns (PLUG-564 §36.9) that do not exist yet here.
+  const keepAliveRow = db.prepare("INSERT INTO keepalive_state (thread_id, role, project_id, updated_at) VALUES (?, ?, ?, ?)");
+  keepAliveRow.run("root", "orchestrator", null, 10);
+  keepAliveRow.run("ambiguous", "orchestrator", "project-b", 10);
   store.setThreadRole("architect", "architect", "hook");
-  store.keepAliveUpsert({ thread_id: "architect", role: "architect", project_id: "project-b" }, 10);
+  keepAliveRow.run("architect", "architect", "project-b", 10);
   db.prepare("INSERT INTO thread_facts (thread_id, created_at) VALUES (?, ?)").run("old", 9);
   db.exec(MIGRATIONS[80]!);
   assert.deepEqual(store.threadFacts("root"), { projectId: "project-a", parentThreadId: null });

@@ -170,6 +170,7 @@ import {
   isClassARole,
   isVisibleRootDto,
   resolveLocalRootRole,
+  runTurnFailedChain,
   type KeepAliveThreadDto,
 } from "./src/keepalive.js";
 import {
@@ -7125,7 +7126,11 @@ export async function createPlugin(
     handoffPath,
     // §36.4а С8 пп.5, 8 (PLUG-564): the watchdog escalation path.
     notifyOwner: async (threadId, title, body) => {
-      await runChecked(bbCli, ["push-notifications", "send", "--title", title, "--body", body, "--thread", threadId]);
+      await runChecked(
+        bbCli,
+        ["push-notifications", "send", "--title", title, "--body", body, "--thread", threadId],
+        { timeoutMs: 10_000 },
+      );
     },
     t,
     now,
@@ -7216,9 +7221,12 @@ export async function createPlugin(
         bb.events.on("turn.failed", (e) =>
           run(
             live(async () => {
-              await watchdog.onTurnFailed(e);
-              // §36.4а С8 (PLUG-564): after the watchdog, inside enqueue.
-              await enqueue(() => keepAliveService.onTurnFailed(e));
+              // §36.4а С8 (PLUG-564): after the watchdog, inside enqueue,
+              // even if the watchdog threw.
+              await runTurnFailedChain(
+                () => watchdog.onTurnFailed(e),
+                () => enqueue(() => keepAliveService.onTurnFailed(e)),
+              );
             }),
           ),
         );

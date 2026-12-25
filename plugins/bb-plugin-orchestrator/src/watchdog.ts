@@ -1263,8 +1263,13 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
   };
 
-  const report = async (row: DelegationRow, text: string) => {
-    await notifyCoordinator(row, text, { handoffReminder: true });
+  /**
+   * Watchdog report to the coordinator and the task. §36.4а HANDOFF п.3
+   * (PLUG-564): only a delegation result (`result: true` — the failure
+   * report and the retry exhaustion) may carry the HANDOFF reminder.
+   */
+  const report = async (row: DelegationRow, text: string, opts: { result?: boolean } = {}) => {
+    await notifyCoordinator(row, text, { handoffReminder: opts.result === true });
     await commentOnTask(row, text);
   };
 
@@ -3046,6 +3051,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         thread: updated.thread_id ?? "—",
         error: errorText.slice(0, 300),
       }),
+      { result: true },
     );
     if (isRemoteDelegationRow(updated)) {
       await cleanupRemoteRowBestEffort(updated);
@@ -7332,6 +7338,7 @@ ${specNextStep}` : "");
         id: row.id,
         last,
       }),
+      { result: true },
     );
   };
 

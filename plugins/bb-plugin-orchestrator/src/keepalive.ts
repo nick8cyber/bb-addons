@@ -1572,18 +1572,33 @@ export class KeepAliveService {
   /**
    * §36.4а HANDOFF пп.4–5: the HANDOFF request state. Not ended and < 5 min —
    * `waiting`; not ended 5–30 min — `stalled` (no compaction by it, no second
-   * request); 30 min and more — `expired`; ended within 30 min —
-   * `updated`/`not-updated`. A failed send counts as ended without a write.
+   * request); not ended 30 min and more — `expired` (the request never got a
+   * turn); ended — `updated`/`not-updated`. An ended request keeps its outcome
+   * with no time limit until a real request comes after it; only then the 30
+   * minutes count and it turns `expired` (a new request is allowed).
    */
   private askState(state: KeepAliveStateRow, nowMs: number): "none" | "waiting" | "stalled" | "expired" | "updated" | "not-updated" {
     const askedAt = state.handoff_asked_at;
     if (askedAt == null) return "none";
     const age = nowMs - askedAt;
-    if (age >= HANDOFF_ASK_TTL_MS) return "expired";
-    const failed = this.store().metaGet(`keepalive_handoff_ask_failed:${state.thread_id}`) === String(askedAt);
-    const ended = failed || (state.turn_end_at != null && state.turn_end_at >= askedAt);
-    if (!ended) return age < HANDOFF_ASK_WAIT_MS ? "waiting" : "stalled";
+    const ended = state.turn_end_at != null && state.turn_end_at > askedAt;
+    if (!ended) return age < HANDOFF_ASK_WAIT_MS ? "waiting" : age < HANDOFF_ASK_TTL_MS ? "stalled" : "expired";
+    if (age >= HANDOFF_ASK_TTL_MS && this.realRequestAfterAsk(state)) return "expired";
     return state.handoff_written_at != null && state.handoff_written_at > askedAt ? "updated" : "not-updated";
+  }
+
+  /** §36.4а HANDOFF п.4: a real request (`isRealRequest`) came after the last request. */
+  private realRequestAfterAsk(state: KeepAliveStateRow): boolean {
+    return state.handoff_asked_at != null &&
+      this.store().metaGet(`keepalive_handoff_real:${state.thread_id}`) === String(state.handoff_asked_at);
+  }
+
+  /** Marks that a real request came after the open HANDOFF request (read by `askState`). */
+  private noteRealRequest(state: KeepAliveStateRow, realAt: number | null | undefined): void {
+    const askedAt = state.handoff_asked_at;
+    if (askedAt == null || realAt == null || realAt <= askedAt) return;
+    const key = `keepalive_handoff_real:${state.thread_id}`;
+    if (this.store().metaGet(key) !== String(askedAt)) this.store().metaSet(key, String(askedAt));
   }
 
   /** §36.4а HANDOFF п.5: the request turn has not ended yet. */
@@ -1610,7 +1625,13 @@ export class KeepAliveService {
     const s = this.askState(state, nowMs);
     if (s === "updated") return { kind: "go", why: "updated" };
     if (window != null && usedTokens * 100 >= FULL_WINDOW_PERCENT * window) {
-      this.event("keepalive.handoff", state.thread_id, state.project_id, { role, action: "asked", outcome: "skipped" }, nowMs);
+      // One `skipped` per turn end: the gate may be asked on every pass.
+      const key = `keepalive_handoff_full:${state.thread_id}`;
+      const mark = String(state.turn_end_at ?? 0);
+      if (this.store().metaGet(key) !== mark) {
+        this.store().metaSet(key, mark);
+        this.event("keepalive.handoff", state.thread_id, state.project_id, { role, action: "asked", outcome: "skipped" }, nowMs);
+      }
       return { kind: "go", why: "full" };
     }
     if (s === "waiting" || s === "stalled") return { kind: "wait" };
@@ -1767,10 +1788,10 @@ export class KeepAliveService {
       allowHandoffSuccessor: this.store().handoffInherited(threadId),
     })) return false;
     if (fresh.status !== "idle" || (fresh.queuedMessageCount ?? 0) > 0) return false;
+    // Stamped before `send`: the request turn may end before `send` returns.
+    const previousAskedAt = state.handoff_asked_at;
     this.patch(threadId, state.role, { handoff_asked_at: nowMs }, nowMs);
     this.pendingAsks.set(threadId, { trigger, askedAt: nowMs });
-    this.store().metaDelete(`keepalive_handoff_ask_failed:${threadId}`);
-    this.event("keepalive.handoff", threadId, state.project_id, { role: state.role, action: "asked", trigger }, nowMs);
     try {
       await this.deps.threads.send({
         threadId,
@@ -1778,12 +1799,18 @@ export class KeepAliveService {
         input: [{ type: "text", text: this.deps.t("keepalive.handoffBeforeCompact"), mentions: [] }],
         originPluginId: OWN_PLUGIN_ID,
       });
-      return true;
     } catch (e) {
-      this.store().metaSet(`keepalive_handoff_ask_failed:${threadId}`, String(nowMs));
+      // A request that never reached the chat is not `not-updated`: restore
+      // the previous request time so nothing waits on it.
+      if (this.store().keepAliveGet(threadId)?.handoff_asked_at === nowMs) {
+        this.patch(threadId, state.role, { handoff_asked_at: previousAskedAt }, nowMs);
+      }
+      if (this.pendingAsks.get(threadId)?.askedAt === nowMs) this.pendingAsks.delete(threadId);
       this.deps.log?.warn?.(`keepalive: HANDOFF request ${threadId}: ${describeError(e)}`);
       return false;
     }
+    this.event("keepalive.handoff", threadId, state.project_id, { role: state.role, action: "asked", trigger }, nowMs);
+    return true;
   }
 
   /** Profile of a thread for event handlers: recorded key if still active, else re-selected. */
@@ -2034,6 +2061,15 @@ export class KeepAliveService {
     const byId = new Map<string, KeepAliveJournalEvent>();
     for (const ev of reqs) { const rid = requestIdOf(ev); if (rid && !byId.has(rid)) byId.set(rid, ev); }
     const texts = ids.map((id) => byId.get(id)).filter((e): e is KeepAliveJournalEvent => !!e).map((e) => this.overflowText(e));
+    if (texts.length === 0) {
+      // Nothing to resend (the original requests are not in the journal):
+      // no «0 messages» resend — the chat is compacted, the owner sends again.
+      const st = this.patch(threadId, state.role, { overflow_state: "gave-up", overflow_resent_at: nowMs }, nowMs);
+      this.event("keepalive.overflow", threadId, st.project_id, { phase: "gave-up", count: ids.length, requestIds: ids, error: "no-texts" }, nowMs);
+      this.deps.log?.info?.(`orchestrator: keepalive overflow: gave-up ${threadId} count=${ids.length}`);
+      await this.notifyOwner(threadId, this.deps.t("keepalive.overflowNotifyClassB"));
+      return;
+    }
     const blocks = texts.map((tx, i) => `— ${i + 1} —\n${tx}`).join("\n\n");
     const text = this.deps.t("keepalive.overflowResend", { count: texts.length, blocks });
     // State first: the resend goes out exactly once per episode.
@@ -2277,6 +2313,7 @@ export class KeepAliveService {
         if (reals.length > 0) {
           const firstReal = reals[0]!;
           const lastReal = reals[reals.length - 1]!;
+          this.noteRealRequest(state, lastReal.createdAt);
           const humanReals = reals.filter((ev) => this.isHumanTurnRequest(ev, state));
           const lastHuman = humanReals.length > 0 ? humanReals[humanReals.length - 1]! : null;
           const { turnEnd, closeEpisode } = await this.computeTurnEndWithEpisode(threadId, state);
@@ -2718,6 +2755,7 @@ export class KeepAliveService {
     const reals = await this.findRealRequests(thread.id, state, afterAt, state.mode !== "asleep");
     const firstReal = reals[0] ?? null;
     const lastReal = reals.length > 0 ? reals[reals.length - 1]! : null;
+    this.noteRealRequest(state, lastReal?.createdAt);
     const humanReals = reals.filter((ev) => this.isHumanTurnRequest(ev, state!));
     const lastHuman = humanReals.length > 0 ? humanReals[humanReals.length - 1]! : null;
     const patch: Partial<KeepAliveStateRow> = {
@@ -2956,4 +2994,17 @@ export function formatWarmRolesLine(status: { enabled: boolean; warmRoles: strin
   if (status.warmRoles.length === 0) return t("keepalive.status.warmNone");
   const roles = status.warmRoles.map((r) => (r === "none" ? t("keepalive.status.noRole") : r)).join(", ");
   return t("keepalive.status.warmRoles", { roles });
+}
+
+/**
+ * §36.4а С8 (PLUG-564): the `turn.failed` chain — the watchdog first, then the
+ * keepalive handler, which runs even if the watchdog threw (its error is
+ * rethrown afterwards for the log).
+ */
+export async function runTurnFailedChain(watchdog: () => Promise<unknown>, keepAlive: () => Promise<unknown>): Promise<void> {
+  let failed = false;
+  let error: unknown;
+  try { await watchdog(); } catch (e) { failed = true; error = e; }
+  await keepAlive();
+  if (failed) throw error;
 }
