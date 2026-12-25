@@ -12,6 +12,7 @@ import {
   type DelegateDeps,
   type DispatchStepsDeps,
 } from "../src/delegate.js";
+import { withDispatchInstructions } from "../src/zero-leak-gate.js";
 import { parsePolicy } from "../src/policy.js";
 import {
   DEFAULT_GIT_INSTRUCTIONS,
@@ -189,7 +190,8 @@ test("dispatchToRoute (the reissue path) sends the same git section", async () =
   // lands on reissued threads too.
   const { deps, store, spawnCalls } = makeDeps({ gitInstructions: "GIT-RULES" });
   const row = insertRow(store);
-  await dispatchToRoute(row, { instructions: "EXTRA" }, deps);
+  store.setAttach(row.id, withDispatchInstructions(row.attach, "EXTRA"));
+  await dispatchToRoute(store.get(row.id)!, {}, deps);
   assert.equal(dispatchedInstructions(spawnCalls), "GIT-RULES\n\nEXTRA");
 });
 
