@@ -464,10 +464,14 @@ function prepareMessage(prompt, files, mode, limit) {
   return { text, inlineFiles };
 }
 
-function studioRefusal(text) {
+function studioRefusal(text, { dialog = false } = {}) {
   const rules = [
-    // "Unlock Gemini Carbon": the account's plan does not include the model.
-    [/needs a Google AI [\w ]+ plan/i, 'MODEL_MISSING'],
+    // "Unlock Gemini Carbon": the account's plan does not include the model. Google words the window
+    // differently per account: "needs a Google AI Ultra plan", "needs a Google AI plan",
+    // "is available on a paid Google AI plan". Its title is the same in all of them; the title alone
+    // counts only in an open window, never in page text that may quote a conversation.
+    [/(?:needs|is available on) a (?:paid )?Google AI (?:[\w ]+ )?plan/i, 'MODEL_MISSING'],
+    ...(dialog ? [[/\bUnlock Gemini\b/i, 'MODEL_MISSING']] : []),
     [/unusual account activity|verify your account|suspended/i, 'ACCOUNT_BLOCKED'],
     [/permission denied/i, 'PERMISSION'],
     [/quota exceeded/i, 'SITE_LIMIT'],
@@ -743,7 +747,7 @@ async function sendAttempt({
         checkContextSize(s);
         if (s.turns > before.turns) break;
         const dialog = await openDialogText(page);
-        const refusal = studioRefusal(dialog);
+        const refusal = studioRefusal(dialog, { dialog: true });
         if (refusal) throw refusal;
         if (before.turns === 0 && i >= (meta.runClicked ? 20 : 8) && s.turns === 0) throw new AiStudioError('failed', 'chat was reset: no turns on the page after submit');
         // By now a late key press has been handled. The whole prompt still in the box means it was lost.
