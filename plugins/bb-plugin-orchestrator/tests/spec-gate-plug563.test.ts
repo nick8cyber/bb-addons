@@ -31,7 +31,7 @@ const hdr = (rev: string, upd: string, extra = "") =>
   `---\ntitle: Sample Feature\nstatus: approved\n${extra}updated: ${upd}\nrevision: ${rev}\n---\n\n# Sample Feature\n\n`;
 
 const S1 = "## 1. Intro\n\nLine 1a.\nLine 1b.\n\n";
-const S2 = "## 2. Ревизия 1.2 (r1.2 / DEMO-0)\n\nRule 2a.\nRule 2b.\n\n";
+const S2 = "## 2 Ревизия 1.2 (r1.2 / DEMO-0)\n\nRule 2a.\nRule 2b.\n\n";
 const S3 = "## 3. Ревизия 1.3 (r1.3 / DEMO-0)\n\nRule 3a.\nRule 3b.\n";
 const S4 = "\n## 4. Ревизия 1.4 (r1.4 / DEMO-1)\n\nTask rule 4a.\nTask rule 4b.\nTask rule 4c.\n";
 const S5 = "\n## 5. Ревизия 1.5 (r1.5 / DEMO-2)\n\nOther rule 5a.\n";
@@ -454,9 +454,22 @@ test("PLUG-563 §44.6 п.7 (в): чужой правит другой разде
       targetFiles: { [DOC_PATH]: v.target },
     });
     const rec = recordingCmd(baseCmd);
-    const { gateErr, docsErr } = await runBothEntryPoints({ fx, cmd: rec.cmd });
+    const gateLog: string[] = [];
+    const docsLog: string[] = [];
+    const { gateErr, docsErr } = await runBothEntryPoints({
+      fx,
+      cmd: rec.cmd,
+      gateLog,
+      docsLog,
+    });
     assert.equal(gateErr, null, `${v.label} gate should pass: ${gateErr?.message}`);
     assert.equal(docsErr, null, `${v.label} docs-gate should pass: ${docsErr?.message}`);
+    assert.deepEqual(gateLog, [
+      `orchestrator: spec-in-target gate DEMO-1 ${DOC_PATH}: accepted-diff-intact`,
+    ]);
+    assert.deepEqual(docsLog, [
+      `orchestrator: spec-in-target docs-gate DEMO-1 ${DOC_PATH}: accepted-diff-intact`,
+    ]);
     assert.equal(rec.calls.some((c) => c[0] === "git" && c[1] === "merge-file"), false);
   }
 });
@@ -508,9 +521,24 @@ test("PLUG-563 §44.6 п.7 (г): удалённая строка возвращ�
       specFiles: { [DOC_PATH]: specDup },
       targetFiles: { [DOC_PATH]: targetDup },
     });
-    const { gateErr, docsErr } = await runBothEntryPoints({ fx, cmd });
+    const rec = recordingCmd(cmd);
+    const gateLog: string[] = [];
+    const docsLog: string[] = [];
+    const { gateErr, docsErr } = await runBothEntryPoints({
+      fx,
+      cmd: rec.cmd,
+      gateLog,
+      docsLog,
+    });
     assert.equal(gateErr, null, gateErr?.message);
     assert.equal(docsErr, null, docsErr?.message);
+    assert.deepEqual(gateLog, [
+      `orchestrator: spec-in-target gate DEMO-1 ${DOC_PATH}: accepted-diff-intact`,
+    ]);
+    assert.deepEqual(docsLog, [
+      `orchestrator: spec-in-target docs-gate DEMO-1 ${DOC_PATH}: accepted-diff-intact`,
+    ]);
+    assert.equal(rec.calls.some((c) => c[0] === "git" && c[1] === "merge-file"), false);
   }
 });
 
@@ -526,9 +554,22 @@ test("PLUG-563 §44.6 п.7 (д): файл создан задачей — чуж
       targetFiles: { [DOC_PATH]: H5 + S1 + S2 + S3 + S4 + S5 },
     });
     const rec = recordingCmd(baseCmd);
-    const { gateErr, docsErr } = await runBothEntryPoints({ fx, cmd: rec.cmd });
+    const gateLog: string[] = [];
+    const docsLog: string[] = [];
+    const { gateErr, docsErr } = await runBothEntryPoints({
+      fx,
+      cmd: rec.cmd,
+      gateLog,
+      docsLog,
+    });
     assert.equal(gateErr, null, gateErr?.message);
     assert.equal(docsErr, null, docsErr?.message);
+    assert.deepEqual(gateLog, [
+      `orchestrator: spec-in-target gate DEMO-1 ${DOC_PATH}: accepted-diff-intact`,
+    ]);
+    assert.deepEqual(docsLog, [
+      `orchestrator: spec-in-target docs-gate DEMO-1 ${DOC_PATH}: accepted-diff-intact`,
+    ]);
     assert.equal(rec.calls.some((c) => c[0] === "git" && c[1] === "merge-file"), false);
   }
 
@@ -644,6 +685,39 @@ test("PLUG-563 §44.6 п.7 (ж): target-mismatch, удаление нашего 
       acceptedBaseSha: fx.r0Sha,
     });
     assert.deepEqual(directRes, { ok: true, mode: "target-deleted-foreign" });
+  }
+
+  // 5. §44.1 п.7.2 step order: target-mismatch and modify-delete-conflict come BEFORE r0 check in docs-gate
+  {
+    const fxMismatch = buildSpecInTargetRepo({
+      prefix: "plug563-zh5-mismatch-",
+      r0Files: { [DOC_PATH]: R0_TEXT },
+      specFiles: { [DOC_PATH]: SPEC_TEXT },
+      targetFiles: { [DOC_PATH]: H5 + S1 + S2 + S3 + S4 + S5 },
+      pubOverrideFiles: { [DOC_PATH]: H5 + S1 + S2 + S3 + S4 + S5 + "\nTask extra.\n" },
+    });
+    const { docsErr: docsMismatchErr } = await runBothEntryPoints({
+      fx: fxMismatch,
+      cmd,
+      preparedBaseSha: null,
+    });
+    assert.ok(docsMismatchErr);
+    assert.match(docsMismatchErr.message, /причина: target-mismatch/);
+
+    const fxDeleted = buildSpecInTargetRepo({
+      prefix: "plug563-zh5-del-",
+      r0Files: { [DOC_PATH]: R0_TEXT },
+      specFiles: { [DOC_PATH]: SPEC_TEXT },
+      targetFiles: { [DOC_PATH]: null },
+      pubOverrideFiles: { [DOC_PATH]: SPEC_TEXT + "\nTask kept file.\n" },
+    });
+    const { docsErr: docsDelErr } = await runBothEntryPoints({
+      fx: fxDeleted,
+      cmd,
+      preparedBaseSha: null,
+    });
+    assert.ok(docsDelErr);
+    assert.match(docsDelErr.message, /причина: modify-delete-conflict/);
   }
 });
 
@@ -1159,6 +1233,77 @@ test("PLUG-563 §44.1 п.7.3/7.5/7.7: сбой git при проверке r0, s
     });
     assert.equal(res.ok, false);
     if (!res.ok) assert.equal(res.reason, "git-error");
+  }
+});
+
+test("PLUG-563 §44.1 п.7.4: настройки git (diff.interHunkContext=3 и др.) не склеивают ханки и не скрывают accepted-deletion-restored", async () => {
+  const cmd = createCmd();
+  const s1Base = "## 1. Intro\n\nLine 1a.\nLine 1 keep.\nLine 1b.\n\n";
+  const s1Spec = "## 1. Intro\n\nLine 1 keep.\nLine 1b NEW.\n\n";
+  const s1TargetRestored = "## 1. Intro\n\nLine 1 keep.\nLine 1b NEW.\n\n";
+  const r0Content = hdr("1.3 (r1.3 / DEMO-0)", "2026-12-01") + s1Base + S2 + S3;
+  const specContent = H4 + s1Spec + S2 + S3 + S4;
+  // Foreign commit restores deleted "Line 1a." in another section
+  const targetContent = H5 + s1TargetRestored + S2 + S3 + S4 + S5 + "Line 1a.\n";
+
+  const configVariants: Array<{ label: string; configs: Array<[string, string]> }> = [
+    {
+      label: "diff.interHunkContext=3",
+      configs: [["diff.interHunkContext", "3"]],
+    },
+    {
+      label: "combined diff.* configs",
+      configs: [
+        ["diff.interHunkContext", "3"],
+        ["diff.context", "5"],
+        ["diff.algorithm", "histogram"],
+        ["diff.indentHeuristic", "false"],
+        ["color.diff", "always"],
+        ["diff.colorMoved", "zebra"],
+        ["diff.relative", "true"],
+      ],
+    },
+  ];
+
+  for (const variant of configVariants) {
+    const fx = buildSpecInTargetRepo({
+      prefix: "plug563-interhunk-",
+      r0Files: { [DOC_PATH]: r0Content },
+      specFiles: { [DOC_PATH]: specContent },
+      targetFiles: { [DOC_PATH]: targetContent },
+    });
+    for (const [k, v] of variant.configs) {
+      git(fx.repo, ["config", k, v]);
+    }
+
+    // Sanity check: without --inter-hunk-context=0, raw `git diff -U0` really fuses the two hunks into 1
+    // (confirming this fixture would silently pass without the fix).
+    const rawFusedDiff = git(fx.repo, [
+      "diff",
+      "-U0",
+      "--no-color",
+      fx.r0Sha,
+      fx.specSha,
+      "--",
+      `:(literal)${DOC_PATH}`,
+    ]);
+    const rawS1Hunks = [...rawFusedDiff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)]
+      .filter((m) => Number.parseInt(m[1], 10) >= 10 && Number.parseInt(m[1], 10) <= 16);
+    assert.equal(
+      rawS1Hunks.length,
+      1,
+      `${variant.label}: fixture must fuse S1 hunks under diff.interHunkContext=3 without --inter-hunk-context=0`,
+    );
+
+    const { gateErr, docsErr } = await runBothEntryPoints({ fx, cmd });
+    for (const [entry, err] of [
+      ["gate", gateErr],
+      ["docs-gate", docsErr],
+    ] as const) {
+      assert.ok(err, `${variant.label} (${entry}): expected accepted-deletion-restored`);
+      assert.match(err.message, /причина: accepted-deletion-restored/);
+      assert.ok(err.message.includes("Line 1a."), `${variant.label} (${entry}): expected sample line`);
+    }
   }
 });
 

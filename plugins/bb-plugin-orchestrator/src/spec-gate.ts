@@ -84,9 +84,9 @@ export function sectionExistsInMarkdown(content: string, section?: string): bool
   const cleanSection = section.replace(/^§\s*/, "").trim();
   if (!cleanSection) return false;
   const escapedClean = cleanSection.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const sectionSymbolRegex = new RegExp(`§\\s*${escapedClean}\\.?(?![\\d.])`, "m");
+  const sectionSymbolRegex = new RegExp(`§\\s*${escapedClean}(?![\\d.])`, "m");
   if (sectionSymbolRegex.test(content)) return true;
-  const headingRegex = new RegExp(`(^|\\n)#+\\s*(?:§\\s*)?${escapedClean}\\.?(?![\\d.])`, "m");
+  const headingRegex = new RegExp(`(^|\\n)#+\\s*(?:§\\s*)?${escapedClean}(?![\\d.])`, "m");
   return headingRegex.test(content);
 }
 
@@ -6225,6 +6225,7 @@ async function resolveAcceptedBase(params: {
       "--no-renames",
       "--no-ext-diff",
       "--no-textconv",
+      "--no-relative",
       fullSha,
       params.specSha,
       "--",
@@ -6463,12 +6464,17 @@ async function verifyAcceptedDiffIntegrity(params: {
       cmd,
       [
         "diff",
+        "--patch",
         "-U0",
+        "--inter-hunk-context=0",
         "--text",
         "--no-color",
+        "--no-color-moved",
+        "--no-color-moved-ws",
         "--no-ext-diff",
         "--no-textconv",
         "--no-renames",
+        "--no-relative",
         "--diff-algorithm=myers",
         "--indent-heuristic",
         r0FullSha,
@@ -6595,33 +6601,6 @@ async function verifyDocSpecInTarget(params: {
     remoteCache,
   } = params;
 
-  let acceptedBaseFullSha: string | null = null;
-  if (contractKind === "behavior_change") {
-    const ab = await resolveAcceptedBase({
-      cmd,
-      cwd,
-      acceptedBaseSha,
-      specSha: fullSpecSha,
-      paths: allContractPaths,
-      cache: remoteCache,
-    });
-    if (!ab.ok) {
-      if (ab.code === "git-error") {
-        return {
-          ok: false,
-          reason: "git-error",
-          detail: `сбой проверки пригодности базы принятого диапазона (${ab.raw ?? "нет"})`,
-        };
-      }
-      return {
-        ok: false,
-        reason: "accepted-base-unknown",
-        detail: `спека уже в целевой ветке, база принятого диапазона ${ab.raw ?? "нет"} непригодна (${ab.code}); действует строгое сравнение`,
-      };
-    }
-    acceptedBaseFullSha = ab.fullSha;
-  }
-
   if (!targetOid) {
     return {
       ok: false,
@@ -6699,8 +6678,32 @@ async function verifyDocSpecInTarget(params: {
     return { ok: true, mode: "section-intact" };
   }
 
-  // behavior_change: check accepted diff integrity r0 -> contract.specSha in target
-  const r0EntryRes = await readGitTreeEntry(cmd, cwd, acceptedBaseFullSha!, docPath);
+  // behavior_change: resolve r0 and check accepted diff integrity r0 -> contract.specSha in target
+  const ab = await resolveAcceptedBase({
+    cmd,
+    cwd,
+    acceptedBaseSha,
+    specSha: fullSpecSha,
+    paths: allContractPaths,
+    cache: remoteCache,
+  });
+  if (!ab.ok) {
+    if (ab.code === "git-error") {
+      return {
+        ok: false,
+        reason: "git-error",
+        detail: `сбой проверки пригодности базы принятого диапазона (${ab.raw ?? "нет"})`,
+      };
+    }
+    return {
+      ok: false,
+      reason: "accepted-base-unknown",
+      detail: `спека уже в целевой ветке, база принятого диапазона ${ab.raw ?? "нет"} непригодна (${ab.code}); действует строгое сравнение`,
+    };
+  }
+  const acceptedBaseFullSha = ab.fullSha;
+
+  const r0EntryRes = await readGitTreeEntry(cmd, cwd, acceptedBaseFullSha, docPath);
   if (!r0EntryRes.ok) return r0EntryRes;
   if (r0EntryRes.entry && !isRegularFileEntry(r0EntryRes.entry)) {
     return {
@@ -6726,7 +6729,7 @@ async function verifyDocSpecInTarget(params: {
     cmd,
     cwd,
     docPath,
-    r0FullSha: acceptedBaseFullSha!,
+    r0FullSha: acceptedBaseFullSha,
     specSha,
     r0Text,
     specText: specBlob.text,
@@ -7427,6 +7430,7 @@ export async function verifyReleaseDocumentAtPublishedSha(params: {
                   "--no-renames",
                   "--no-ext-diff",
                   "--no-textconv",
+                  "--no-relative",
                   ab.fullSha,
                   specSha,
                   "--",
