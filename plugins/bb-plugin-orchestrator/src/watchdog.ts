@@ -4304,29 +4304,39 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
       }
     }
+    // §47.7 п.1 + §46.1 п.3 (PLUG-558): the coordinator is gone only on
+    // its own read — a structural gone code or `deletedAt`. Any other read
+    // error, including a text-only «not found» (`plugin_not_found`,
+    // `environment_not_found`, «Thread not found» without a code), is a
+    // transient failure: no role change, claim released, the §7 pass retries.
     let coord: WatchdogThreadDto | null;
     try {
-      coord = await getThread(fresh.coordinator_thread_id);
+      coord = await deps.threads.get({ threadId: fresh.coordinator_thread_id });
+      if (!coord) throw new Error("Empty coordinator thread response");
     } catch (e) {
-      log.warn?.(
-        `orchestrator: coordinator ${fresh.coordinator_thread_id}: ${message(e)}`,
-      );
-      store.releaseResultClaim(fresh.id);
-      return;
+      if (isThreadGoneError(e)) {
+        coord = null;
+      } else {
+        log.warn?.(
+          `orchestrator: coordinator ${fresh.coordinator_thread_id}: ${message(e)}`,
+        );
+        store.releaseResultClaim(fresh.id);
+        return;
+      }
     }
     // §47.7 п.1 (PLUG-558): a deleted coordinator (no thread or
     // `deletedAt`) is detached and the claim released — the result stays
     // undelivered and reaches the successor after the transfer. An
     // archived coordinator keeps the pre-r34.69 behaviour (archive does
     // not remove a coordinator, §47.1 п.1).
-    if ((!coord || coord.deletedAt) && deps.markCoordinatorGone) {
+    if ((!coord || coord.deletedAt != null) && deps.markCoordinatorGone) {
       deps.markCoordinatorGone(fresh.coordinator_thread_id);
       if (store.isRoleDetached(fresh.coordinator_thread_id)) {
         store.releaseResultClaim(fresh.id);
         return;
       }
     }
-    if (!coord || coord.deletedAt || coord.archivedAt) {
+    if (!coord || coord.deletedAt != null || coord.archivedAt) {
       log.info?.(
         `orchestrator: delegation #${fresh.id} — coordinator gone, result dropped`,
       );

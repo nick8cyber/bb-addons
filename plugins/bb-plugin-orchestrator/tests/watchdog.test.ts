@@ -3825,11 +3825,11 @@ test("§16.5: send failure → reconcile resends until delivered", async () => {
   assert.equal(msgs.length, 1);
 });
 
-test("§16.5: a gone coordinator records the delivery and never rescans", async () => {
+test("§16.5: a confirmed deleted coordinator records delivery when rebinding is unavailable", async () => {
   const h = makeHarness();
   const row = h.insertActive({ threadId: "thr_e1" });
   h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
-  // thr_coord is NOT in threadDtos — it is gone
+  h.threadDtos.set("thr_coord", { ...dto("thr_coord", "idle"), deletedAt: T0 });
   h.eventLog.set("thr_e1", [
     ev(1, "turn/started", T0 - 1000),
     ev(2, "turn/completed", T0 - 100, { status: "completed" }),

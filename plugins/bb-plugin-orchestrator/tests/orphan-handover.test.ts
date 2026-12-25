@@ -636,6 +636,27 @@ test("PLUG-558 §47.9 п.9: the bb handoff pair", async (t) => {
     assert.equal(e.events().at(-1)!.candidates, 2);
   });
 
+  await t.test("two successors, one read answers 500 — deferred, nothing moves (review blocker 2)", async (t) => {
+    const e = env(t);
+    e.threads.set(C, dto(C, X, "Src"));
+    e.addOrch("thr_s1", X, "S1");
+    e.addOrch("thr_s2", Y, "S2");
+    pair(e, "thr_s1", "attachment");
+    pair(e, "thr_s2", "handoff-list");
+    e.getErrors.set("thr_s2", () => Object.assign(new Error("HTTP 500: Internal Server Error"), { status: 500 }));
+    e.detach(C);
+    const d = e.del(C, "HP-4", X);
+    await e.pass();
+    assert.equal(e.store.get(d.id)?.coordinator_thread_id, C, "no transfer to the readable successor");
+    assert.equal(e.events().at(-1)!.outcome, "deferred");
+    assert.equal(e.mark(C)?.outcome, "deferred");
+    assert.deepEqual(e.sends, []);
+    e.getErrors.delete("thr_s2");
+    await e.pass();
+    assert.equal(e.events().at(-1)!.outcome, "ambiguous");
+    assert.equal(e.store.get(d.id)?.coordinator_thread_id, C);
+  });
+
   await t.test("via unresolved — no pair, the home rule follows", async (t) => {
     const e = env(t);
     e.threads.set(C, dto(C, X, "Src"));
@@ -1009,6 +1030,46 @@ test("PLUG-558 §47.9 п.8: withdrawn coordinators — release line, deliverResu
     assert.equal(delivered.filter((id) => id === "thr_res_succ").length, 1);
   });
 
+  await t.test("deliverResult: a text-only «not found» is transient — role kept, claim released, markCoordinatorGone not called (review blocker 1)", async (t) => {
+    const texts: Array<[string, () => unknown]> = [
+      ["plugin_not_found", () => Object.assign(new Error("Plugin not found"), { code: "plugin_not_found", status: 404 })],
+      ["Thread not found without a code", () => new Error("Thread not found")],
+    ];
+    for (const [name, err] of texts) {
+      await t.test(name, async (t) => {
+        const e = env(t);
+        const C = "thr_res_live";
+        e.addOrch(C, X, "Live");
+        const d = e.del(C, "RS-9", X, "done");
+        e.store.setThreadInfo(d.id, "thr_exec_rs9");
+        e.store.addSetupError(d.id, "result-window", String(e.clock.now - HOUR));
+        const gone: string[] = [];
+        const delivered: string[] = [];
+        let failing = true;
+        const wd = createWatchdog(minimalWatchdogDeps(e.store, () => e.clock.now, {
+          markCoordinatorGone: (id: string) => { gone.push(id); return e.rebinder.markCoordinatorGone(id); },
+        }, {
+          get: async ({ threadId }: { threadId: string }) => {
+            if (threadId === C && failing) throw err();
+            return { id: threadId, status: "idle", projectId: X };
+          },
+          send: async ({ threadId }: { threadId: string }) => { delivered.push(threadId); return {}; },
+        }));
+        await wd.reconcile();
+        await e.rebinder.waitForBackground();
+        assert.deepEqual(gone, [], "markCoordinatorGone is not called");
+        assert.equal(e.store.threadRole(C)?.role, "orchestrator", "the role is not removed");
+        assert.equal(e.store.isRoleDetached(C), false);
+        assert.equal(e.store.get(d.id)?.result_notified_at ?? null, null, "the claim is released, not closed");
+        assert.deepEqual(delivered, []);
+        assert.equal(e.events().length, 0);
+        failing = false;
+        await wd.reconcile();
+        assert.deepEqual(delivered, [C], "the next pass delivers to the same coordinator");
+      });
+    }
+  });
+
   await t.test("markCoordinatorGone refuses executors and helpers (callerSend of a deleted executor)", async (t) => {
     const e = env(t);
     const parent = e.del("thr_some_coord", "EX-1", X);
@@ -1054,5 +1115,76 @@ test("PLUG-558 §47.9 п.8: withdrawn coordinators — release line, deliverResu
     const calls = e.getCalls.length;
     await e.rebinder.orphanAuditPass();
     assert.equal(e.getCalls.length, calls);
+  });
+});
+
+// ── §47.6 п.1: a deferred outcome writes the mark (review remark 3) ──────
+
+test("PLUG-558 §47.6 п.1: deferred after the in-transaction re-check or an exception writes orphan_since — the owner sees the orphan", async (t) => {
+  const C = "thr_deferred_mark";
+  const T = "thr_deferred_target";
+
+  await t.test("an exception on every pass — mark written, status after 10 minutes, nothing moved", async (t) => {
+    const e = env(t);
+    e.threads.set(C, dto(C, X, "Broken pass"));
+    e.addOrch(T, X, "Target");
+    e.detach(C);
+    const d = e.del(C, "DM-1", X);
+    const orig = e.store.rebindCoordinatorDetailed.bind(e.store);
+    e.store.rebindCoordinatorDetailed = (() => {
+      throw new Error("disk I/O error");
+    }) as typeof e.store.rebindCoordinatorDetailed;
+    await e.pass();
+    assert.equal(e.store.get(d.id)?.coordinator_thread_id, C);
+    assert.equal(e.events().at(-1)!.outcome, "deferred");
+    const m = e.mark(C)!;
+    assert.equal(m.outcome, "deferred");
+    assert.deepEqual(m.taskKeys, ["DM-1"]);
+    assert.equal(m.title, "Broken pass");
+    const since = m.since;
+    e.clock.now += 11 * MIN;
+    await e.pass();
+    assert.equal(e.mark(C)?.since, since, "since never moves");
+    assert.equal(e.status().length, 1, "the owner sees the orphan");
+    assert.match(e.status()[0]!.line, /DM-1/);
+    e.store.rebindCoordinatorDetailed = orig;
+    await e.pass();
+    assert.equal(e.store.get(d.id)?.coordinator_thread_id, T);
+    assert.equal(e.mark(C), undefined, "the mark is cleared on transfer");
+  });
+
+  await t.test("the target loses its role between choice and transaction — mark written", async (t) => {
+    const e = env(t);
+    e.threads.set(C, dto(C, X, "Raced"));
+    e.addOrch(T, X, "Target");
+    e.detach(C);
+    const d = e.del(C, "DM-2", X);
+    const orig = e.store.inTransaction.bind(e.store);
+    e.store.inTransaction = (<R>(fn: () => R): R => {
+      e.store.setThreadRole(T, "none", "owner");
+      return orig(fn);
+    }) as typeof e.store.inTransaction;
+    await e.pass();
+    e.store.inTransaction = orig;
+    assert.equal(e.store.get(d.id)?.coordinator_thread_id, C);
+    assert.equal(e.events().at(-1)!.outcome, "deferred");
+    assert.equal(e.mark(C)?.outcome, "deferred");
+    assert.deepEqual(e.mark(C)?.taskKeys, ["DM-2"]);
+  });
+
+  await t.test("the orphan gets its role back during the pass — no mark", async (t) => {
+    const e = env(t);
+    e.threads.set(C, dto(C, X, "Back"));
+    e.addOrch(T, X, "Target");
+    e.detach(C);
+    e.del(C, "DM-3", X);
+    const orig = e.store.inTransaction.bind(e.store);
+    e.store.inTransaction = (<R>(fn: () => R): R => {
+      e.store.setThreadRole(C, "orchestrator", "owner");
+      return orig(fn);
+    }) as typeof e.store.inTransaction;
+    await e.rebinder.rebindOrphan({ orphanThreadId: C, trigger: "reconcile", threadId: null });
+    e.store.inTransaction = orig;
+    assert.equal(e.mark(C), undefined);
   });
 });

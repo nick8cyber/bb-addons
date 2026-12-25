@@ -1308,13 +1308,17 @@ export function createCoordinatorRebinder(deps: {
       if (live === "transient") pairTransient = true;
       else if (live) successors.push(successor);
     }
-    if (successors.length === 1) {
-      return { kind: "target", id: successors[0]!, via: "handoff-pair", candidates: 1 };
-    }
+    // §47.4 п.2 (а): two live successors — ambiguous; a transient read of
+    // any successor — deferred (never «the other one is the only one»).
     if (successors.length > 1) {
       return { kind: "none", outcome: "ambiguous", candidates: successors.length };
     }
-    if (pairTransient) return { kind: "none", outcome: "deferred", candidates: 0 };
+    if (pairTransient) {
+      return { kind: "none", outcome: "deferred", candidates: successors.length };
+    }
+    if (successors.length === 1) {
+      return { kind: "target", id: successors[0]!, via: "handoff-pair", candidates: 1 };
+    }
     if (!home) {
       return {
         kind: "none",
@@ -1414,6 +1418,25 @@ export function createCoordinatorRebinder(deps: {
       skippedNoProject: 0,
     };
     let home: string | null = null;
+    // §47.6 п.1: what a `deferred` mark needs if the pass fails midway.
+    let markWaiting: OrphanWorkRow[] | null = null;
+    let markView: { title?: string | null; deleted?: boolean; archived: boolean | null } = {
+      archived: null,
+    };
+    let transferred = false;
+    const writeDeferredMark = (candidates: number): void => {
+      try {
+        if (transferred || !store.isRoleDetached(orphan)) return;
+        writeOrphanMark(orphan, {
+          outcome: "deferred",
+          candidates,
+          waiting: markWaiting ?? store.orphanWorkRows(orphan),
+          ...markView,
+        });
+      } catch (e) {
+        deps.log?.warn?.(`orchestrator: orphan mark: ${describeError(e)}`);
+      }
+    };
     try {
       if (!store.isRoleDetached(orphan)) {
         return { ...base, fromThreadIds: [], outcome: "nothing" };
@@ -1437,6 +1460,7 @@ export function createCoordinatorRebinder(deps: {
       const waiting = rows.filter((r) => !r.taskKey || !tails.has(r.taskKey));
       const movable = waiting.filter((r) => !r.taskKey || !unknown.has(r.taskKey));
       const counters = { skippedClosed: tails.size, trackerUnknown: unknown.size };
+      markWaiting = waiting;
       if (!waiting.length) {
         // §47.3 п.4: only tails (or nothing at all) — no event, no line.
         clearOrphanMarks(orphan);
@@ -1457,6 +1481,7 @@ export function createCoordinatorRebinder(deps: {
           : read.state === "gone"
             ? { title: read.dto?.title?.trim() || null, deleted: true, archived: false }
             : { archived: null };
+      markView = view;
       if (!movable.length) {
         // §47.3 п.3: only quiet keys with an unknown tracker status — they
         // wait for the next pass; the mark is written, no event, no push.
@@ -1558,12 +1583,14 @@ export function createCoordinatorRebinder(deps: {
         };
       });
       if (tx.deferred) {
+        writeDeferredMark(1);
         emitOrphanEvent(orphan, home, trigger, "deferred", {
           candidates: 1,
           ...counters,
         });
         return { ...base, outcome: "deferred", candidates: 1, projectId: home, ...counters };
       }
+      transferred = true;
       // §47.5 п.4: helper child threads, one summary line, event, marks.
       await reparentPendingHelpers(listPendingHelperRebinds({ toThreadId: target }));
       const totalMoved =
@@ -1616,6 +1643,7 @@ export function createCoordinatorRebinder(deps: {
       };
     } catch (e) {
       deps.log?.warn?.(`orchestrator: rebindOrphan: ${describeError(e)}`);
+      writeDeferredMark(0);
       emitOrphanEvent(orphan, home, trigger, "deferred", {
         candidates: 0,
         skippedClosed: 0,
