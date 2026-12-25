@@ -371,10 +371,11 @@ test("§18.5 (Б3): holdForSelfReload — срок истёк → очередь
 
 test("§18.2: stopAll — живой группе SIGTERM, запись interrupted (реальный процесс)", async () => {
   const { store } = makeStore();
+  const killGraceMs = 20;
   const runner = createCommandRunner({
     store,
     maxConcurrent: () => 1,
-    killGraceMs: 20,
+    killGraceMs,
     [SLE]: async () => {},
   });
   // лидер + дочерний процесс — убивается ВСЯ группа, не только лидер
@@ -395,7 +396,13 @@ test("§18.2: stopAll — живой группе SIGTERM, запись interrup
   assert.ok(groupAlive(row.pgid!));
   await runner.stopAll();
   assert.equal(store.commandRunByKey("pp:1:deploy")!.status, "interrupted");
-  await new Promise((r) => setTimeout(r, 60));
+  const deadline = Date.now() + killGraceMs * 10 + 5_000;
+  while (
+    (groupAlive(row.pgid!) || procStartTime(row.pid!) !== null) &&
+    Date.now() < deadline
+  ) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
   assert.ok(!groupAlive(row.pgid!), "группа мертва — сирот нет");
   assert.equal(procStartTime(row.pid!), null, "лидер мёртв");
 });

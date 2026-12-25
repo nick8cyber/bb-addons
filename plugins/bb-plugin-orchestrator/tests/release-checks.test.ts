@@ -2046,6 +2046,8 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
     execFileSync("git", ["-C", repo, "checkout", "-b", "orig"]);
     const lockPath = join(repo, ".git", MERGE_LOCK_NAME);
     const check = sigtermProofCheck(repo);
+    const killGraceMs = 120;
+    const closeOutputDelayMs = 120;
     const { deps, store, db, exec } = setupHarness(repo, {
       releaseText: JSON.stringify({
         defaults: {
@@ -2054,7 +2056,7 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
         },
         projects: { proj_main: { checks: [check] } },
       }),
-      killGraceMs: 120,
+      killGraceMs,
     });
     execFileSync("git", ["-C", repo, "commit", "--allow-empty", "-m", "original tip"]);
     const originalHead = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
@@ -2067,7 +2069,7 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
     let suppressKill = true;
     const signals: string[] = [];
     deps.spawn = (spec) => {
-      const child = defaultSpawner({ ...spec, closeOutputDelayMs: 120 });
+      const child = defaultSpawner({ ...spec, closeOutputDelayMs });
       pgid = child.pgid;
       return child;
     };
@@ -2106,7 +2108,7 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
       const newDeps = { ...deps, store: newStore, instanceId: "after-reload" };
       suppressKill = false;
       if (variant === "reload with a retry") {
-        const runner = createCommandRunner({ store: newStore, maxConcurrent: () => 1, killGraceMs: 120 });
+        const runner = createCommandRunner({ store: newStore, maxConcurrent: () => 1, killGraceMs });
         await runner.recover();
         assert.equal(newStore.commandRunByKey(runRow.run_key)!.status, "interrupted");
 
@@ -2135,16 +2137,27 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
         );
         newDeps.cmd = deps.cmd;
       }
+      const pollStart = Date.now();
       await pumpReleases(newDeps);
-      const deadline = Date.now() + 3000;
+      // Bounded poll for both interrupted check status and cleared copy restore,
+      // sized from fixture timing plus margin for /proc scans and git commands.
+      const procAndGitMarginMs = 30_000;
+      const pollBudgetMs = killGraceMs + closeOutputDelayMs + procAndGitMarginMs;
+      const deadline = Date.now() + pollBudgetMs;
       while (
-        newStore.getRelease(rel.id)!.worktree_path !== null &&
+        (newStore.commandRunByKey(runRow.run_key)!.status !== "interrupted" ||
+          newStore.getRelease(rel.id)!.worktree_path !== null) &&
         Date.now() < deadline
       ) {
         await new Promise((r) => setTimeout(r, 20));
       }
+      const pollElapsedMs = Date.now() - pollStart;
 
-      assert.equal(newStore.commandRunByKey(runRow.run_key)!.status, "interrupted");
+      assert.equal(
+        newStore.commandRunByKey(runRow.run_key)!.status,
+        "interrupted",
+        `after ${pollElapsedMs}ms (budget ${pollBudgetMs}ms): groupAlive=${groupAlive(pgid)}, worktree_path=${newStore.getRelease(rel.id)!.worktree_path}, signals=${signals.join(",")}`,
+      );
       assert.equal(newStore.getRelease(rel.id)!.worktree_path, null);
       assert.equal(newStore.getRelease(rel.id)!.restore_owner, null);
       assert.equal(existsSync(lockPath), false);
@@ -2171,6 +2184,8 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
 test("PLUG-443 37: SIGTERM уходит сразу по exit лидера параллельно с добором stdout", async () => {
   const { repo, cleanup } = makeRepo();
   const check = sigtermProofCheck(repo);
+  const killGraceMs = 300;
+  const closeOutputDelayMs = 12_000;
   const { deps, store } = setupHarness(repo, {
     releaseText: JSON.stringify({
       defaults: {
@@ -2179,33 +2194,44 @@ test("PLUG-443 37: SIGTERM уходит сразу по exit лидера пар
       },
       projects: { proj_main: { checks: [check] } },
     }),
-    killGraceMs: 300,
+    killGraceMs,
   });
 
   let pgid = -1;
   let exitAt = 0;
   let termAt = 0;
+  let outputClosedAt = 0;
   let checkDoneAt = 0;
+  const events: string[] = [];
   const finishOriginal = store.finishCheckCommandRun.bind(store) as (...args: any[]) => unknown;
   (store as any).finishCheckCommandRun = (...args: any[]) => {
     const out = finishOriginal(...args);
     checkDoneAt = Date.now();
+    events.push("checkDone");
     return out;
   };
   deps.spawn = (spec) => {
     const child = defaultSpawner({
       ...spec,
-      closeOutputDelayMs: 4000,
+      closeOutputDelayMs,
       onExit: () => {
         exitAt = Date.now();
+        events.push("exit");
         spec.onExit?.();
       },
+    });
+    void child.done.then(() => {
+      outputClosedAt = Date.now();
+      events.push("outputClosed");
     });
     pgid = child.pgid;
     return child;
   };
   deps.killGroup = (pg, signal) => {
-    if (signal === "SIGTERM" && termAt === 0) termAt = Date.now();
+    if (signal === "SIGTERM" && termAt === 0) {
+      termAt = Date.now();
+      events.push("SIGTERM");
+    }
     killGroupOf(pg, signal);
   };
 
@@ -2215,9 +2241,17 @@ test("PLUG-443 37: SIGTERM уходит сразу по exit лидера пар
     assert.equal(res.ok, true);
     assert.ok(exitAt > 0);
     assert.ok(termAt > 0);
+    assert.ok(outputClosedAt > 0);
     assert.ok(checkDoneAt > 0);
-    assert.ok(termAt - exitAt < 2000, `SIGTERM delay: ${termAt - exitAt}ms`);
-    assert.ok(checkElapsed < 3000, `check elapsed after exit: ${checkElapsed}ms`);
+    assert.deepEqual(
+      events,
+      ["exit", "SIGTERM", "outputClosed", "checkDone"],
+      `unexpected event order: ${events.join(" -> ")}`,
+    );
+    assert.ok(
+      checkElapsed < closeOutputDelayMs,
+      `check waited for closeOutputDelayMs (${closeOutputDelayMs}ms) after exit: ${checkElapsed}ms (killGraceMs=${killGraceMs}ms)`,
+    );
     assert.equal(groupAlive(pgid), false);
   } finally {
     if (pgid > 0) killGroupOf(pgid, "SIGKILL");

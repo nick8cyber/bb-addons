@@ -9136,24 +9136,30 @@ test("§15.2 ref transaction: commit timeout / exception after prepare: ok leave
     });
     const tip = git(env.path, ["rev-parse", "HEAD"]);
     let calls = 0;
+    const branchDeleteHooks: {
+      lineTimeoutMs?: number;
+      beforeCommit: (ctx: { branch: string; commonDir: string }) => "stall" | undefined;
+    } = {
+      beforeCommit: ({ branch, commonDir }) => {
+        if (branch !== env.branchName) return;
+        calls++;
+        // git holds the ref lock right now.
+        assert.equal(
+          existsSync(join(commonDir, "refs", "heads", `${branch}.lock`)),
+          true,
+        );
+        if (mode === "throw") throw new Error("boom after prepare");
+        // Keep the default lineTimeoutMs for healthy start/prepare phases;
+        // shorten it only when simulating a stalled commit response.
+        branchDeleteHooks.lineTimeoutMs = 300;
+        return "stall";
+      },
+    };
     const w = makeWorld({
       envs: [env],
       threads: { [env.id]: [idle({ t: clock.t }, env.id)] },
       clock,
-      branchDeleteHooks: {
-        lineTimeoutMs: 300,
-        beforeCommit: ({ branch, commonDir }) => {
-          if (branch !== env.branchName) return;
-          calls++;
-          // git holds the ref lock right now.
-          assert.equal(
-            existsSync(join(commonDir, "refs", "heads", `${branch}.lock`)),
-            true,
-          );
-          if (mode === "throw") throw new Error("boom after prepare");
-          return "stall";
-        },
-      },
+      branchDeleteHooks,
     });
     addPlainDelegation(w, {
       taskKey: `T-TX-${mode}`,
