@@ -466,8 +466,9 @@ function prepareMessage(prompt, files, mode, limit) {
 
 function studioRefusal(text) {
   const rules = [
-    // "Unlock Gemini Carbon": the account's plan does not include the model.
-    [/needs a Google AI [\w ]+ plan/i, 'MODEL_MISSING'],
+    // "Unlock Gemini Carbon": the account's plan does not include the model. An account with no
+    // plan at all gets the same window without a plan name: "needs a Google AI plan".
+    [/needs a Google AI (?:[\w ]+ )?plan/i, 'MODEL_MISSING'],
     [/unusual account activity|verify your account|suspended/i, 'ACCOUNT_BLOCKED'],
     [/permission denied/i, 'PERMISSION'],
     [/quota exceeded/i, 'SITE_LIMIT'],

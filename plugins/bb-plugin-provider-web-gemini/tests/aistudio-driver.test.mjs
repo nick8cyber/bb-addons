@@ -329,12 +329,15 @@ test("an empty answer is asked for once in the same chat", { timeout: 90000 }, a
     (e) => e.code === "WEB_GEMINI_AISTUDIO_PAGE_ERROR" && /empty answer/.test(e.message));
 });
 
-test("a plan dialog after submit means the model is missing on this account", { timeout: 60000 }, async () => {
-  await assert.rejects(() => runWithCookie("plan", { model: "carbon" }), (e) => {
-    const failure = classifyFailure(e);
-    return e.code === "WEB_GEMINI_AISTUDIO_MODEL_MISSING" && failure.category === "model-missing" && failure.rotatable;
+// "plan" names the plan (Ultra); "noplan" is the window an account without any plan gets.
+for (const [mode, model] of [["plan", "carbon"], ["noplan", "neon"]]) {
+  test("a plan dialog after submit means the model is missing on this account: " + mode, { timeout: 60000 }, async () => {
+    await assert.rejects(() => runWithCookie(mode, { model }), (e) => {
+      const failure = classifyFailure(e);
+      return e.code === "WEB_GEMINI_AISTUDIO_MODEL_MISSING" && failure.category === "model-missing" && failure.rotatable;
+    });
   });
-});
+}
 
 for (const [mode, timedOut, clicked] of [
   ["latepress", true, undefined],

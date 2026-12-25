@@ -151,9 +151,11 @@ $('tb').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || !e.ctrlKey) return;
   document.body.dataset.presses = String(Number(document.body.dataset.presses || 0) + 1);
   if (MODE === 'latepress' || MODE === 'lostpress') { const until = Date.now() + 11500; while (Date.now() < until); }
-  if (MODE === 'plan') {
+  if (MODE === 'plan' || MODE === 'noplan') {
     const dialog = document.createElement('mat-dialog-container');
-    dialog.textContent = 'Unlock Gemini Carbon close Gemini Carbon needs a Google AI Ultra plan or a Gemini API key.';
+    dialog.textContent = MODE === 'plan'
+      ? 'Unlock Gemini Carbon close Gemini Carbon needs a Google AI Ultra plan or a Gemini API key.'
+      : 'Unlock Gemini Neon close Gemini Neon needs a Google AI plan or a Gemini API key.';
     document.body.append(dialog);
     return;
   }
