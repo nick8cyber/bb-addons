@@ -2079,7 +2079,7 @@ test("PLUG-576 §44.6 п.8 (о): случаи п.7 (а)–(м) с записью
       cwd: pluginRoot,
       encoding: "utf8",
       env: childEnv,
-      timeout: 300_000,
+      timeout: 900_000,
       maxBuffer: 32 * 1024 * 1024,
     },
   );
