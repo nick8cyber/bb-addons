@@ -77,6 +77,8 @@ import {
   ineligibleCooldownMs,
   ineligibleStderrBlock,
   isAccountIneligible,
+  isLicenseRefusal,
+  isValidationRequired,
   listAccounts,
   loadLedger,
   markAccountCooldown,
@@ -514,6 +516,11 @@ function classifyError(
   | "overloaded"
   | "internal"
   | undefined {
+  // §2.3 п.11, §4 (ревизия 35, PLUG-613): license refusal beats quota
+  // keywords (e.g. "try again later"), except for tool-step errors.
+  if (!opts.toolError && isLicenseRefusal(message)) {
+    return "unauthorized";
+  }
   const text = message.toLowerCase();
   if (
     /\bquota\b|rate.?limit|resets? in|resource exhausted|\b429\b|try again later/u.test(
@@ -546,7 +553,9 @@ function classifyError(
     return "internal";
   }
   if (
-    isAccountIneligible(message) ||
+    (!opts.toolError
+      ? isAccountIneligible(message)
+      : /not eligible for Antigravity|verify your account/iu.test(message)) ||
     /unauthori|not authorized|sign in|logged in|login|\b401\b|\b403\b|token/u.test(
       text,
     )
@@ -1316,9 +1325,13 @@ function scheduleAccountRetry(
   message: string,
 ): boolean {
   const turnId = failedTurn?.turnId ?? `idle:${session.threadId}`;
-  // Keep quota classification first, including messages mentioning both causes.
-  const reason: AccountRetryReason =
-    classifyError(message) === "rate-limit" ? "quota" : "ineligible";
+  // Keep license refusal ahead of quota, and quota ahead of other eligibility
+  // causes for texts without a license marker (§2.3 п.11, ревизия 35).
+  const reason: AccountRetryReason = isLicenseRefusal(message)
+    ? "ineligible"
+    : classifyError(message) === "rate-limit"
+      ? "quota"
+      : "ineligible";
   if (reason === "ineligible" && failedTurn?.toolErrors.has(message)) {
     log(`turn ${turnId}: tool error, not account eligibility; no account retry`);
     return false;
@@ -1343,7 +1356,8 @@ function scheduleAccountRetry(
   // every other eligibility refusal (region or generic) cools for the 2h
   // location window. The daily eligibility cooldown is gone.
   const verificationRefusal =
-    reason === "ineligible" && hasVerificationRequest(message);
+    reason === "ineligible" &&
+    (hasVerificationRequest(message) || isValidationRequired(message));
   const location = reason === "ineligible" && !verificationRefusal;
   const eligibilityReason = location
     ? "location"

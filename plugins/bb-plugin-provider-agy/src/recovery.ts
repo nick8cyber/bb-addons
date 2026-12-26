@@ -12,7 +12,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isAccountIneligible, isAuthDead } from "./accounts.js";
+import { isAccountIneligible, isAuthDead, isLicenseRefusal } from "./accounts.js";
 
 // ---------------------------------------------------------------------------
 // Error classification (carried verbatim)
@@ -28,6 +28,11 @@ export function classifyError(
   | "overloaded"
   | "internal"
   | undefined {
+  // §2.3 п.11, §4 (ревизия 35, PLUG-613): license refusal beats quota
+  // keywords (e.g. "try again later"), except for tool-step errors.
+  if (!opts.toolError && isLicenseRefusal(message)) {
+    return "unauthorized";
+  }
   const text = message.toLowerCase();
   if (
     /\bquota\b|rate.?limit|resets? in|resource exhausted|\b429\b|try again later/u.test(
@@ -60,7 +65,9 @@ export function classifyError(
     return "internal";
   }
   if (
-    isAccountIneligible(message) ||
+    (!opts.toolError
+      ? isAccountIneligible(message)
+      : /not eligible for Antigravity|verify your account/iu.test(message)) ||
     isAuthDead(message) ||
     /unauthori|not authorized|sign in|logged in|login|\b401\b|\b403\b|token/u.test(
       text,
