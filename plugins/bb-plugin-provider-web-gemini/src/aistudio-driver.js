@@ -89,6 +89,16 @@ function resolveModelId(model, { allowExplicitModelId = false } = {}) {
   throw new AiStudioError('unsupported', `${model} has no known AI Studio model id`, { code: 'WEB_GEMINI_AISTUDIO_MODEL_UNKNOWN' });
 }
 
+// PLUG-600 review: --model may be an alias in any case ("NEON") or a full AI Studio
+// id ("gemini-4-neon"); map it back to the pool key used by accountOrder/busyWaitMs.
+function poolModelKey(model) {
+  const m = String(model || '').toLowerCase().trim();
+  if (Object.hasOwn(MODEL_IDS, m)) return m;
+  let id = null;
+  try { id = resolveModelId(model, { allowExplicitModelId: true }); } catch { return null; }
+  return Object.keys(MODEL_IDS).find((k) => MODEL_IDS[k] === id) ?? null;
+}
+
 function envFlag(name, dflt) {
   const v = process.env[name];
   if (v == null || v === '') return dflt;
@@ -1057,6 +1067,7 @@ module.exports = {
   sendPrompt,
   AiStudioError,
   resolveModelId,
+  poolModelKey,
   MODEL_IDS,
   isAiStudio: true,
   baseUrl,

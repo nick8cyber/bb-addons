@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -720,6 +721,35 @@ test("(d) strict list ['acc1', 'acc3']: restart onto acc3, wait on busy acc3, lo
     assert.match(res.error?.message ?? "", /model refused:.*accounts=none-left/);
     assert.deepEqual(p.requests().map((r) => r.accountId), ["acc1", "acc3"]);
   }
+});
+
+// ---------------------------------------------------------------------------
+// (д2) same-account restart after stall: bind:pick.skipped reports turn-excluded
+// accounts as "excluded", not "later" (review fix: excludeId was dropped)
+// ---------------------------------------------------------------------------
+test("(d2) stall same-account restart keeps why=excluded for excludedAccounts in bind:pick.skipped", async (t) => {
+  const accounts3 = [
+    ...DEFAULT_ACCOUNTS,
+    { id: "acc3", email: "user3@example.org", cdpPort: 33103, priority: 10, tier: "pro" },
+  ];
+  const ws = makeWorkspace(t, {
+    accounts: accounts3,
+    accountOrder: { neon: ["acc1", "acc3"] },
+  });
+  const p = launchProvider(ws, {
+    modelFn: `(opt, count) => {
+      if (opt.accountId === "acc1") return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+      if (count === 2) throw Object.assign(new Error("generation stalled"), { code: "WEB_GEMINI_STALLED" });
+      return { text: ${JSON.stringify(OK_ANSWER)} };
+    }`,
+  });
+  const res = await p.prompt(await p.newSession());
+  assert.equal(res.result?.stopReason, "end_turn", JSON.stringify(res));
+  assert.deepEqual(p.requests().map((r) => r.accountId), ["acc1", "acc3", "acc3"]);
+  const pick = ws.readLog("bind:pick").at(-1).data;
+  assert.equal(pick.by, "same-account");
+  assert.equal(pick.skipped.find((x) => x.account === "acc1")?.why, "excluded");
+  assert.equal(pick.skipped.find((x) => x.account === "acc2")?.why, "not-in-order");
 });
 
 // ---------------------------------------------------------------------------
@@ -1544,4 +1574,21 @@ test("(n) bind:pick, bind:refused, accountPicks, busyRefusal fields, limitMs aft
     assert.equal(Object.hasOwn(loaded.accounts.b, "uploadFailedUntilMs"), false);
     assert.equal(loaded.accounts.c.uploadFailedUntilMs, future);
   }
+});
+
+// ---------------------------------------------------------------------------
+// (о) aistudio-ask --model: alias any case and full AI Studio id resolve to the
+// pool key used by accountOrder/busyWaitMs (review fix: poolModelKey)
+// ---------------------------------------------------------------------------
+test("(o) poolModelKey: case-insensitive alias and full model id map to pool key", () => {
+  const require = createRequire(import.meta.url);
+  const driver = require(aistudioDriverPath);
+  assert.equal(driver.poolModelKey("neon"), "neon");
+  assert.equal(driver.poolModelKey("NEON"), "neon");
+  assert.equal(driver.poolModelKey(" Neon "), "neon");
+  assert.equal(driver.poolModelKey("gemini-4-neon"), "neon");
+  assert.equal(driver.poolModelKey("Gemini-4-Carbon"), "carbon");
+  assert.equal(driver.poolModelKey("gemini-3.5-flash-lite"), "flash-lite");
+  assert.equal(driver.poolModelKey("fast"), "fast");
+  assert.equal(driver.poolModelKey("gemini-9-unknown"), null);
 });

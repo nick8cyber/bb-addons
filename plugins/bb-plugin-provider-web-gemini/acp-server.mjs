@@ -2580,7 +2580,7 @@ async function bindBackend(
           const coolUntil = siteHealth(accEntry(state, prev), site)?.cooldownUntilMs ?? 0;
           if (same && !isLocked && coolUntil <= now && leasedUntil(state, same, owner, now) === 0 && reapingBusyUntil(STATE_DIR, same.cdp, now) <= now) {
             acquireInState(state, same, owner, now, site, reqModel);
-            const skipped = buildSkippedForPicked(same.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+            const skipped = buildSkippedForPicked(same.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, excludeId, hasFiles);
             return { backend: same, by: "same-account", order: null, skipped };
           }
         }
@@ -2643,7 +2643,7 @@ async function bindBackend(
         if (same && allowedByOrder && !sameLocked && (e?.cooldownUntilMs ?? 0) <= now &&
             leasedUntil(state, same, owner, now) === 0 && reapingBusyUntil(STATE_DIR, same.cdp, now) <= now) {
           acquireInState(state, same, owner, now, site, reqModel);
-          const skipped = buildSkippedForPicked(same.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, orderRule, null, hasFiles);
+          const skipped = buildSkippedForPicked(same.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, orderRule, excludeId, hasFiles);
           return { backend: same, by: "same-account", order: r.order, skipped };
         }
       }

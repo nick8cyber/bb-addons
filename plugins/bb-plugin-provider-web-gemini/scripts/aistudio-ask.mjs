@@ -44,7 +44,7 @@ if (fs.realpathSync(process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_
 
 driver.resolveModelId(a.model, { allowExplicitModelId: true });
 driver.baseUrl();
-const poolModel = Object.hasOwn(driver.MODEL_IDS, a.model) ? a.model : null;
+const poolModel = driver.poolModelKey(a.model);
 const { backends: allBackends, settings: poolSettings } = loadPool();
 const backends = allBackends.filter((b) => !a.account || b.id === a.account);
 if (!backends.length) { log(`ERROR no pool account${a.account ? ` "${a.account}"` : ""} in ${stateDirNote}`); process.exit(1); }
