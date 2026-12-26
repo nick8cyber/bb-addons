@@ -17,9 +17,18 @@ const crypto = require('node:crypto');
 // A loaded server answers a click late: on 2026-12-24 the menu was already open when 10 s ran out.
 const PAGE_ACTION_MS = 45_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// test seam (like _setDriverHooks in gemini-driver): tests replace Chrome launch with a prepared browser
-const hooks = { ensureChrome: (o) => gemini.ensureChrome(o) };
+// test seam (like _setDriverHooks in gemini-driver): tests replace Chrome launch and shorten fixed waits
+const DEFAULT_HOOKS = Object.freeze({
+  ensureChrome: (o) => gemini.ensureChrome(o),
+  pageActionMs: PAGE_ACTION_MS,
+  pressTimeoutMs: 10_000,
+  submitPollMs: 1_000,
+  uiSettleMs: null,
+});
+const hooks = { ...DEFAULT_HOOKS };
 function _setHooks(h) { Object.assign(hooks, h); }
+function _resetHooks() { Object.assign(hooks, DEFAULT_HOOKS); }
+const uiSleep = (ms) => sleep(hooks.uiSettleMs != null ? Math.min(ms, hooks.uiSettleMs) : ms);
 function baseUrl() {
   const raw = process.env.WEB_GEMINI_AISTUDIO_URL || 'https://aistudio.google.com';
   if (/^https:\/\/aistudio\.google\.com\/?$|^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]+\/?$/i.test(raw)) {
@@ -209,7 +218,7 @@ async function ensureTemporary(page, want, log) {
   const item = page.locator('button[role=menuitem]', { hasText: 'Temporary chat' }).first();
   await item.waitFor();
   await item.click();
-  await sleep(1500);
+  await uiSleep(1500);
   const ok = await isOn();
   log(`temporary chat: ${ok}`);
   return ok;
@@ -221,7 +230,7 @@ async function ensureModel(page, modelId, log) {
   if (txt.includes(modelId)) return txt;
   log(`model card shows "${txt.slice(0, 60)}", selecting ${modelId}`);
   await card.click();
-  await sleep(800);
+  await uiSleep(800);
   const rows = page.locator('button[id^="model-carousel-row-models/"]:visible');
   const row = page.locator(`button[id="model-carousel-row-models/${modelId}"]:visible`).first();
   if (!(await row.count())) {
@@ -231,7 +240,7 @@ async function ensureModel(page, modelId, log) {
     throw new AiStudioError('model', `${modelId} not in AI Studio model list`, { code: 'WEB_GEMINI_AISTUDIO_MODEL_MISSING' });
   }
   await row.click();
-  await sleep(1200);
+  await uiSleep(1200);
   const after = (await page.locator(SEL.modelCard).first().innerText()).replace(/\s+/g, ' ');
   if (!after.includes(modelId)) throw new AiStudioError('layout', `could not select ${modelId}; card: ${after.slice(0, 80)}`);
   return after;
@@ -256,7 +265,7 @@ async function ensureThinking(page, level, log) {
     throw new AiStudioError('thinking', `${level} level not offered; options: ${all.join(', ')}`, { code: 'WEB_GEMINI_AISTUDIO_LEVEL_MISSING' });
   }
   await opt.click();
-  await sleep(500);
+  await uiSleep(500);
   const afterText = (await sel.innerText()).trim();
   const after = afterText.split(/\n+/)[0].trim();
   log(`thinking: ${cur} -> ${after}`);
@@ -270,7 +279,7 @@ async function ensureGrounding(page, wanted, log) {
   if (cur === null) { log('grounding switch not offered for this model'); return null; }
   if (cur !== wanted) {
     await page.locator(`button[role=switch][aria-label="${label}"]`).first().click();
-    await sleep(600);
+    await uiSleep(600);
   }
   const after = await switchState(page, label);
   log(`grounding: ${cur} -> ${after}`);
@@ -307,7 +316,7 @@ async function copyLastAsMarkdown(page, id) {
     }, true);
   });
   await item.click();
-  await sleep(700);
+  await uiSleep(700);
   return page.evaluate(() => window.__aistudioCopiedText || '');
 }
 
@@ -375,12 +384,18 @@ async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, 
   const record = {
     schema: 'web-gemini-stall-evidence/1', site: 'aistudio', code: error.code,
     branch, at: at.toISOString(), attempt, account: meta.account, thinking,
-    stallMs: stallLimit, elapsedMs: submittedAt ? +at - submittedAt : null,
+    trigger: null,
+    stallMs: stallLimit,
+    firstTextMs: null,
+    elapsedMs: submittedAt ? +at - submittedAt : null,
     sinceProgressMs: lastProgress ? +at - lastProgress : null,
+    sinceContentProgressMs: null,
+    signFlips: null,
     highWindowMs: null, lastThoughtAt: null, snapshot: null, errors: [],
     page: {
       targetFound: null, hasStopButton: null, isGenerating: null, isBusyOrThinking: null,
       hasFinishedContent: null, hasActiveThinkingOrTool: null, statusText: null, targetTextLength: null,
+      targetOutline: null,
       lastDomChangeAt: lastProgress ? new Date(lastProgress).toISOString() : null,
       domIdleMs: lastProgress ? +at - lastProgress : null, visibleTextTail: null, dialogs: null,
     },
@@ -664,7 +679,7 @@ async function sendAttempt({
     }
     check();
     await page.bringToFront().catch(() => {});
-    page.setDefaultTimeout(PAGE_ACTION_MS);
+    page.setDefaultTimeout(hooks.pageActionMs);
     const activeConvId = convId || `aist-${accountId || port || 'default'}-${crypto.randomUUID()}`;
     const url = `${baseUrl()}/prompts/new_chat?model=${encodeURIComponent(modelId)}`;
     log(`goto ${url}`);
@@ -679,7 +694,7 @@ async function sendAttempt({
     // A previous attempt may have left a menu open in this tab.
     if (convId && !isNewChat) await page.keyboard.press('Escape').catch(() => {});
     meta.accountButtonPresent = await assertUsable(page, log);
-    await sleep(2500);
+    await uiSleep(2500);
     if (!convId || isNewChat) {
       meta.temporary = await ensureTemporary(page, useTemporary, log);
       if (meta.temporary !== useTemporary) throw new AiStudioError('layout', `temporary chat is ${meta.temporary}, wanted ${useTemporary}`);
@@ -723,7 +738,7 @@ async function sendAttempt({
         el.dispatchEvent(new Event('change', { bubbles: true }));
       }, text);
       meta.insertMs = Date.now() - insertStarted;
-      await sleep(250);
+      await uiSleep(250);
       const got = await tb.evaluate((el) => el.value.length);
       meta.insertedChars = got;
       log(`inserted ${got}/${text.length} chars`);
@@ -734,7 +749,7 @@ async function sendAttempt({
       // A busy page may answer the key press late: the timeout does not say whether the prompt was sent.
       // The loop below reads that from the page itself.
       let pressError = null;
-      try { await tb.press('Control+Enter', { timeout: 10_000 }); }
+      try { await tb.press('Control+Enter', { timeout: hooks.pressTimeoutMs }); }
       catch (error) {
         if (error.name !== 'TimeoutError') throw error;
         pressError = error;
@@ -756,7 +771,7 @@ async function sendAttempt({
           log('prompt was still in the box, Run clicked');
         }
         if (i > 40) throw new AiStudioError('failed', `prompt was not submitted; run=${s.runTxt} alerts=${s.alerts.join(' | ')}`);
-        await sleep(1000);
+        await sleep(hooks.submitPollMs);
       }
     }
     draft.pending = false;
@@ -840,7 +855,7 @@ async function sendAttempt({
       catch (e) {
         log(`copy-as-markdown failed: ${String(e.message).slice(0, 120)}`);
         await page.keyboard.press('Escape').catch(() => {});
-        if (n < 2) await sleep(700);
+        if (n < 2) await uiSleep(700);
       }
     }
     const domText = st.answerText;
@@ -869,6 +884,8 @@ async function sendAttempt({
     res.search = { status: 'unbound', queries: [], sources: [], unknownRows: [] };
     res.responseId = null;
     res.generationMs = elapsedGenerationMs;
+    res.firstTextMs = null;
+    res.maxQuietMs = null;
     return res;
   } catch (error) {
     let e = error;
@@ -1044,4 +1061,5 @@ module.exports = {
   isAiStudio: true,
   baseUrl,
   _setHooks,
+  _resetHooks,
 };
