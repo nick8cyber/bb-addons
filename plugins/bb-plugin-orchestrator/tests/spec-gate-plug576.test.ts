@@ -1843,8 +1843,8 @@ test("PLUG-576 §44.6 п.8 (н): окно в задании ревьюеру —
     assert.equal(win21.window.outcome, "shown 21");
     assert.equal(win21.window.items?.length, ACCEPTED_WINDOW_ITEMS_MAX);
     const block21 = formatAcceptedWindowPrompt(win21.window)!;
-    assert.match(block21, /ещё 1 пунктов/);
-    assert.match(block21, new RegExp(`git diff ${s21} ${r21} -- ${DOC_PATH}`));
+    assert.match(block21, /показано 20 из 21 пунктов/);
+    assert.match(block21, new RegExp(`редакции ${s21} → ${r21}, пути: ${DOC_PATH}`));
     assert.match(block21, /согласованы все 21 пунктов, в том числе скрытые/);
   }
 

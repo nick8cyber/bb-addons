@@ -6276,11 +6276,12 @@ export type AcceptedWindowItem =
   | AcceptedWindowChangedItem
   | AcceptedWindowDeletedRestoredItem;
 
-/** §44.1 п.8.8 (r34.71, PLUG-576): поле `acceptedWindow` вложения раздачи `spec_review`. */
+/** §44.1 п.8.8 (r34.71, PLUG-576; r34.74, PLUG-604): поле `acceptedWindow` вложения раздачи `spec_review`. */
 export interface AcceptedWindowAttachment {
   contractSpecSha: string;
   baseSha: string;
   outcome: "clean" | `shown ${number}`;
+  comparedSpecSha?: string;
   items?: AcceptedWindowItem[];
   hiddenCount?: number;
   truncated?: boolean;
@@ -7391,8 +7392,9 @@ function truncateWindowItemLines(item: AcceptedWindowItem): {
 }
 
 /**
- * §44.1 п.8.8 (r34.71, PLUG-576): расчёт окна принятых строк между принятой редакцией
- * `contractSpecSha` и базой ревью `baseSha` для блока «Изменённые принятые строки».
+ * §44.1 п.8.8 (r34.71, PLUG-576; r34.74, PLUG-604): расчёт окна принятых строк
+ * между сверяемой принятой редакцией `C` (содержащейся в базе ревью `baseSha`)
+ * и базой ревью `baseSha` для блока «Изменённые принятые строки».
  */
 export async function computeAcceptedWindow(params: {
   cmd: CmdRunner;
@@ -7475,16 +7477,154 @@ export async function computeAcceptedWindow(params: {
     };
   }
 
+  // §44.1 п.8.8 (2) (r34.74, PLUG-604): выбор сверяемой редакции C —
+  // только принятые редакции, являющиеся предком базы ревью R (или равные R).
+  let comparedSpecSha: string | null = null;
+  const specAncBase = await safeGitRun(
+    cmd,
+    ["merge-base", "--is-ancestor", fullSpecSha, fullBaseSha],
+    cwd,
+  );
+  if (!specAncBase || gitCheckFailed(specAncBase)) {
+    return {
+      ok: false,
+      reason: "git-error",
+      detail: `сбой git merge-base --is-ancestor ${fullSpecSha} ${fullBaseSha}`,
+    };
+  }
+  if (specAncBase.exitCode === 0) {
+    comparedSpecSha = fullSpecSha;
+  } else if (acceptedRangeRecords && acceptedRangeRecords.length > 0) {
+    const recordsDesc = [...acceptedRangeRecords].sort((a, b) => b.seq - a.seq);
+    for (const r of recordsDesc) {
+      const rawBase = r.baseSha.trim();
+      const rawSpec = r.specSha.trim();
+      if (!rawBase || !rawSpec || rawBase.startsWith("-") || rawSpec.startsWith("-")) {
+        continue;
+      }
+      let sFull = rawSpec.toLowerCase();
+      if (sFull === fullSpecSha) {
+        continue;
+      }
+      const sRev = await safeGitRun(
+        cmd,
+        ["rev-parse", "--verify", "--quiet", `${rawSpec}^{commit}`],
+        cwd,
+      );
+      if (!sRev || gitCheckFailed(sRev)) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `сбой git rev-parse для принятой редакции диапазона ${rawSpec}`,
+        };
+      }
+      sFull = sRev.stdout.trim().toLowerCase();
+      if (sRev.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(sFull)) {
+        continue;
+      }
+      if (sFull === fullSpecSha) {
+        continue;
+      }
+
+      if (sFull !== fullBaseSha) {
+        const sAncBase = await safeGitRun(
+          cmd,
+          ["merge-base", "--is-ancestor", sFull, fullBaseSha],
+          cwd,
+        );
+        if (!sAncBase || gitCheckFailed(sAncBase)) {
+          return {
+            ok: false,
+            reason: "git-error",
+            detail: `сбой git merge-base --is-ancestor ${sFull} ${fullBaseSha}`,
+          };
+        }
+        if (sAncBase.exitCode === 1) continue;
+      }
+
+      const sAncSpec = await safeGitRun(
+        cmd,
+        ["merge-base", "--is-ancestor", sFull, fullSpecSha],
+        cwd,
+      );
+      if (!sAncSpec || gitCheckFailed(sAncSpec)) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `сбой git merge-base --is-ancestor ${sFull} ${fullSpecSha}`,
+        };
+      }
+      if (sAncSpec.exitCode === 1) continue;
+
+      const bRev = await safeGitRun(
+        cmd,
+        ["rev-parse", "--verify", "--quiet", `${rawBase}^{commit}`],
+        cwd,
+      );
+      if (!bRev || gitCheckFailed(bRev)) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `сбой git rev-parse для базы принятого диапазона ${rawBase}`,
+        };
+      }
+      const bFull = bRev.stdout.trim().toLowerCase();
+      if (bRev.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(bFull) || bFull === sFull) {
+        continue;
+      }
+      const bAncS = await safeGitRun(
+        cmd,
+        ["merge-base", "--is-ancestor", bFull, sFull],
+        cwd,
+      );
+      if (!bAncS || gitCheckFailed(bAncS)) {
+        return {
+          ok: false,
+          reason: "git-error",
+          detail: `сбой проверки предка ${bFull} для ${sFull}`,
+        };
+      }
+      if (bAncS.exitCode === 1) continue;
+
+      if (comparedSpecSha === null) {
+        comparedSpecSha = sFull;
+      } else if (sFull !== comparedSpecSha) {
+        const cAncS = await safeGitRun(
+          cmd,
+          ["merge-base", "--is-ancestor", comparedSpecSha, sFull],
+          cwd,
+        );
+        if (!cAncS || gitCheckFailed(cAncS)) {
+          return {
+            ok: false,
+            reason: "git-error",
+            detail: `сбой git merge-base --is-ancestor ${comparedSpecSha} ${sFull}`,
+          };
+        }
+        if (cAncS.exitCode === 0) {
+          comparedSpecSha = sFull;
+        }
+      }
+    }
+  }
+
+  if (!comparedSpecSha || comparedSpecSha === fullBaseSha) {
+    return {
+      ok: true,
+      window: { contractSpecSha: fullSpecSha, baseSha: fullBaseSha, outcome: "clean" },
+    };
+  }
+
   const effectiveLastBase = resolveLastAcceptedBaseSha(
     acceptedRangeRecords,
-    fullSpecSha,
-    params.acceptedBaseSha,
+    comparedSpecSha,
+    comparedSpecSha === fullSpecSha ? params.acceptedBaseSha : null,
   );
   const sel = await selectAcceptedRanges({
     cmd,
     cwd,
-    baseShaB: fullSpecSha,
-    fullSpecSha,
+    baseShaB: comparedSpecSha,
+    fullSpecSha: comparedSpecSha,
     allContractPaths: uniquePaths,
     records: acceptedRangeRecords,
     fallbackBaseSha: effectiveLastBase,
@@ -7500,7 +7640,7 @@ export async function computeAcceptedWindow(params: {
   const allItems: AcceptedWindowItem[] = [];
 
   for (const docPath of uniquePaths) {
-    const specEntryRes = await readGitTreeEntry(cmd, cwd, fullSpecSha, docPath);
+    const specEntryRes = await readGitTreeEntry(cmd, cwd, comparedSpecSha, docPath);
     if (!specEntryRes.ok) {
       return { ok: false, reason: "git-error", detail: specEntryRes.detail };
     }
@@ -7523,7 +7663,7 @@ export async function computeAcceptedWindow(params: {
       cmd,
       cwd,
       docPath,
-      coordSha: fullSpecSha,
+      coordSha: comparedSpecSha,
       ranges: sel.ranges,
       prefetchedCoordEntry: specEntryRes.entry,
     });
@@ -7541,7 +7681,7 @@ export async function computeAcceptedWindow(params: {
     }
     const baseLines = baseText !== null ? splitLinesExact(baseText).lines : [];
 
-    // 1. Lost accepted lines in contractSpecSha -> R
+    // 1. Lost accepted lines in comparedSpecSha (C) -> R
     if (collected.acceptedLineNumbers.size > 0) {
       if (!baseEntryRes.entry) {
         const sorted = Array.from(collected.acceptedLineNumbers).sort((a, b) => a - b);
@@ -7557,14 +7697,14 @@ export async function computeAcceptedWindow(params: {
       } else if (specEntryRes.entry && baseEntryRes.entry.oid !== specEntryRes.entry.oid) {
         const diffRes = await safeGitRun(
           cmd,
-          [...PINNED_DIFF_U0_FLAGS, fullSpecSha, fullBaseSha, "--", `:(literal)${docPath}`],
+          [...PINNED_DIFF_U0_FLAGS, comparedSpecSha, fullBaseSha, "--", `:(literal)${docPath}`],
           cwd,
         );
         if (!diffRes || diffRes.timedOut || diffRes.exitCode !== 0) {
           return {
             ok: false,
             reason: "git-error",
-            detail: `сбой git diff -U0 между ${fullSpecSha} и ${fullBaseSha} для ${docPath}`,
+            detail: `сбой git diff -U0 между ${comparedSpecSha} и ${fullBaseSha} для ${docPath}`,
           };
         }
         const parsedHunks = parseUnifiedDiffU0Hunks(
@@ -7598,7 +7738,7 @@ export async function computeAcceptedWindow(params: {
       }
     }
 
-    // 2. Deleted pieces of participating ranges that appear more often in R than in contractSpecSha
+    // 2. Deleted pieces of participating ranges that appear more often in R than in comparedSpecSha (C)
     for (const dl of collected.deleted) {
       const countAtSpec = countOverlappingLineSubarrays(collected.coordLines, dl.lines);
       const countAtBase = countOverlappingLineSubarrays(baseLines, dl.lines);
@@ -7640,6 +7780,7 @@ export async function computeAcceptedWindow(params: {
       contractSpecSha: fullSpecSha,
       baseSha: fullBaseSha,
       outcome: `shown ${totalCount}`,
+      ...(comparedSpecSha !== fullSpecSha ? { comparedSpecSha } : {}),
       items: shownItems,
       ...(truncated ? { truncated: true, hiddenCount, diffPaths } : {}),
     },
@@ -7647,7 +7788,7 @@ export async function computeAcceptedWindow(params: {
 }
 
 /**
- * §44.1 п.8.8 (4) (r34.71, PLUG-576): форматирование обязательного блока
+ * §44.1 п.8.8 (4) (r34.71, PLUG-576; r34.74, PLUG-604): форматирование обязательного блока
  * «Изменённые принятые строки задачи» в `specReviewPrompt`.
  */
 export function formatAcceptedWindowPrompt(
@@ -7658,9 +7799,10 @@ export function formatAcceptedWindowPrompt(
   const totalCount = match ? Number.parseInt(match[1]!, 10) : (window.items?.length ?? 0);
   if (totalCount <= 0) return undefined;
 
+  const comparedSha = window.comparedSpecSha?.trim() || window.contractSpecSha;
   const items = window.items ?? [];
   const lines: string[] = [
-    `Изменённые принятые строки задачи (после принятой редакции ${window.contractSpecSha}, до базы ревью ${window.baseSha}):`,
+    `Изменённые принятые строки задачи (после принятой редакции ${comparedSha}, до базы ревью ${window.baseSha}):`,
   ];
 
   items.forEach((item, idx) => {
@@ -7685,22 +7827,27 @@ export function formatAcceptedWindowPrompt(
     }
   });
 
-  const hiddenCount = window.hiddenCount ?? Math.max(0, totalCount - items.length);
-  const isTruncated = Boolean(window.truncated || hiddenCount > 0);
+  const shownCount = items.length;
+  const hiddenCount = window.hiddenCount ?? Math.max(0, totalCount - shownCount);
+  const anyLinesTruncated = items.some((it) => Boolean(it.linesTruncated));
+  const isTruncated = Boolean(window.truncated || hiddenCount > 0 || anyLinesTruncated);
   const diffPaths =
     window.diffPaths && window.diffPaths.length > 0
       ? window.diffPaths
       : Array.from(new Set(items.map((it) => it.path)));
-  const diffCmd = `git diff ${window.contractSpecSha} ${window.baseSha} -- ${diffPaths.join(" ")}`;
 
   if (isTruncated) {
     const prefix =
       hiddenCount > 0
-        ? `ещё ${hiddenCount} пунктов / строки обрезаны`
-        : "строки обрезаны";
-    lines.push(`${prefix}; полностью: \`${diffCmd}\``);
+        ? anyLinesTruncated
+          ? `показано ${shownCount} из ${totalCount} пунктов, строки обрезаны`
+          : `показано ${shownCount} из ${totalCount} пунктов`
+        : `показаны все ${totalCount} пунктов, строки обрезаны`;
     lines.push(
-      `Обязательно: по каждому пункту напиши в отчёте, согласна ли с ним спека задачи; скрытые пункты ты обязан посмотреть командой \`${diffCmd}\` и ответить по ним так же; несогласие — блокер и вердикт CHANGES; вердикт OK означает «согласованы все ${totalCount} пунктов, в том числе скрытые».`,
+      `${prefix}; остальное запроси у координатора (редакции ${comparedSha} → ${window.baseSha}, пути: ${diffPaths.join(", ")})`,
+    );
+    lines.push(
+      `Обязательно: по каждому пункту напиши в отчёте, согласна ли с ним спека задачи; недостающее ищи в комментариях задачи, в записи «Скрытые пункты окна ${comparedSha} → ${window.baseSha}»; если записи с этими SHA нет — блокер «нужны скрытые пункты окна ${comparedSha} → ${window.baseSha}» и вердикт CHANGES; несогласие — блокер и вердикт CHANGES; вердикт OK означает «согласованы все ${totalCount} пунктов, в том числе скрытые».`,
     );
   } else {
     lines.push(
