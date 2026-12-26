@@ -2,8 +2,8 @@
 title: provider-web-gemini-tools — Инструменты чтения для веб-провайдера Gemini
 status: approved
 owner: coordinator
-date: 2026-12-07
-revision: 13 (r13 — §7 п.2: результаты одного раунда в обычном чате укладываются в предел исходящего сообщения; r12 — §6 п.1: явное зеркалирование форм токенов `npm_`, `pypi-AgEI`, `sk_live_` в `SECRET_RULES` с типом `api-key` строго между `ya29\.` и `PrivateKey`; PLUG-503)
+date: 2026-12-26
+revision: '14 (r14 — PLUG-597: главный принцип п. 4, §3 «Дедлайны хода» и §7 «Таймауты» ссылаются на порог видимой генерации `WEB_GEMINI_GENERATING_STALL_MS` из provider-argon §2.3; r13 — §7 п.2: результаты одного раунда в обычном чате укладываются в предел исходящего сообщения; r12 — §6 п.1: явное зеркалирование форм токенов `npm_`, `pypi-AgEI`, `sk_live_` в `SECRET_RULES` с типом `api-key` строго между `ya29\.` и `PrivateKey`; PLUG-503)'
 tags: [bb, plugins, provider-web-gemini, provider-argon, acp, gemini, tools]
 ---
 
