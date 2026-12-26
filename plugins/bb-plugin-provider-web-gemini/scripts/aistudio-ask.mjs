@@ -15,7 +15,7 @@ import path from "node:path";
 import { maskForWeb } from "../src/web-tools.mjs";
 import { createRequire } from "node:module";
 import { parseArgs } from "node:util";
-import { loadBackends, withStateLock, pickBackendFromState, acquireInState, releaseLease, resolveDefaultStateDir } from "../acp-server.mjs";
+import { loadPool, withStateLock, pickBackendFromState, acquireInState, releaseLease, resolveDefaultStateDir } from "../acp-server.mjs";
 
 const require = createRequire(import.meta.url);
 const driver = require("../src/aistudio-driver.js");
@@ -45,7 +45,8 @@ if (fs.realpathSync(process.env.WEB_GEMINI_STATE_DIR || process.env.ARGON_STATE_
 driver.resolveModelId(a.model, { allowExplicitModelId: true });
 driver.baseUrl();
 const poolModel = Object.hasOwn(driver.MODEL_IDS, a.model) ? a.model : null;
-const backends = loadBackends().filter((b) => !a.account || b.id === a.account);
+const { backends: allBackends, settings: poolSettings } = loadPool();
+const backends = allBackends.filter((b) => !a.account || b.id === a.account);
 if (!backends.length) { log(`ERROR no pool account${a.account ? ` "${a.account}"` : ""} in ${stateDirNote}`); process.exit(1); }
 const owner = `${process.pid}:aistudio-ask`;
 
@@ -54,11 +55,25 @@ let backend = null;
 const deadline = Date.now() + Number(a["wait-min"]) * 60_000;
 for (;;) {
   const r = withStateLock((state) => {
-    const p = pickBackendFromState(state, null, owner, Date.now(), poolModel, backends, shared, "aistudio");
-    if (p.backend) acquireInState(state, p.backend, owner, Date.now(), "aistudio");
+    const p = pickBackendFromState(
+      state,
+      null,
+      owner,
+      Date.now(),
+      poolModel,
+      backends,
+      shared,
+      "aistudio",
+      { poolSettings: a.account ? null : poolSettings },
+    );
+    if (p.backend) acquireInState(state, p.backend, owner, Date.now(), "aistudio", poolModel);
     return p;
   });
   if (r.backend) { backend = r.backend; break; }
+  if (r.poolUnreadable || r.noneAllowed) {
+    log(`ERROR account unavailable: accounts=${r.poolUnreadable ? "pool-unreadable" : "none-allowed"}`);
+    process.exit(1);
+  }
   if (Date.now() >= deadline) { log(`NO FREE ACCOUNT: ${JSON.stringify(r)}`); process.exit(3); }
   log(`waiting for a free account: ${JSON.stringify(r)}`);
   await new Promise((res) => setTimeout(res, 15_000));
