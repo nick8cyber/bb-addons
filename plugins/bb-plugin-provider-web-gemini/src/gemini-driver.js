@@ -1806,6 +1806,169 @@ function extractMessageContentAnswerText(root, statusSelector) {
   return finish(out);
 }
 
+function parsePositiveMs(val) {
+  if (val == null || val === '' || typeof val === 'boolean') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function modelEnvSuffix(model) {
+  if (!model || typeof model !== 'string') return null;
+  const m = model.trim().toLowerCase();
+  if (!m) return null;
+  if (m === 'carbon' || m.includes('carbon')) return 'CARBON';
+  if (m === 'neon' || m === 'argon' || m.includes('neon') || m.includes('argon')) return 'NEON';
+  if (m === 'hydrogen' || m.includes('hydrogen')) return 'HYDROGEN';
+  if (m === 'flash-lite' || m === 'fast' || m === 'flash' || m === 'lite' || m.includes('flash-lite') || m.includes('flash')) return 'FLASH_LITE';
+  if (m === 'pro' || m.includes('pro')) return 'PRO';
+  return m.toUpperCase().replace(/-/g, '_');
+}
+
+function resolveStallThresholds({
+  stallMs = null,
+  generatingStallMs = null,
+  generatingFlipCapMs = null,
+  model = null,
+  thinking = null,
+  env = process.env,
+} = {}) {
+  const isHighThinking = String(thinking || '').trim().toLowerCase() === 'high';
+  const explicitStallMs = parsePositiveMs(stallMs);
+  let STALL_MS;
+  if (explicitStallMs !== null) {
+    STALL_MS = explicitStallMs;
+  } else {
+    const envStall = parsePositiveMs(env.WEB_GEMINI_STALL_MS || env.ARGON_STALL_MS);
+    const baseStall = envStall !== null ? envStall : 120_000;
+    STALL_MS = isHighThinking ? Math.max(baseStall, 600_000) : baseStall;
+  }
+
+  const explicitGenStallMs = parsePositiveMs(generatingStallMs);
+  let GENERATING_STALL_MS;
+  if (explicitGenStallMs !== null) {
+    GENERATING_STALL_MS = explicitGenStallMs;
+  } else if (explicitStallMs !== null) {
+    GENERATING_STALL_MS = explicitStallMs;
+  } else {
+    const suffix = modelEnvSuffix(model);
+    const envModelGenStall = suffix ? parsePositiveMs(env[`WEB_GEMINI_GENERATING_STALL_MS_${suffix}`]) : null;
+    const envGenStall = parsePositiveMs(env.WEB_GEMINI_GENERATING_STALL_MS);
+    const rawGenStall = envModelGenStall ?? envGenStall ?? 300_000;
+    GENERATING_STALL_MS = Math.max(rawGenStall, STALL_MS);
+  }
+
+  const explicitFlipCapMs = parsePositiveMs(generatingFlipCapMs);
+  let GENERATING_FLIP_CAP_MS;
+  if (explicitFlipCapMs !== null) {
+    GENERATING_FLIP_CAP_MS = explicitFlipCapMs;
+  } else {
+    const envFlipCap = parsePositiveMs(env.WEB_GEMINI_GENERATING_FLIP_CAP_MS);
+    const rawFlipCap = envFlipCap ?? (2 * GENERATING_STALL_MS);
+    GENERATING_FLIP_CAP_MS = Math.max(rawFlipCap, GENERATING_STALL_MS + STALL_MS);
+  }
+
+  return { STALL_MS, GENERATING_STALL_MS, GENERATING_FLIP_CAP_MS };
+}
+
+function buildTargetOutline(doc, idx, promptPrefix) {
+  if (!doc) return null;
+  const findFn =
+    (typeof window !== 'undefined' && (window.__webGeminiFindTurnTarget || window.__argonFindTurnTarget)) ||
+    (typeof findTurnTarget !== 'undefined' ? findTurnTarget : null);
+  const target = typeof findFn === 'function' ? findFn(doc, idx, promptPrefix) : null;
+  const userQueries = doc.querySelectorAll ? Array.from(doc.querySelectorAll('user-query')) : [];
+  const lastQuery = userQueries.length ? userQueries[userQueries.length - 1] : null;
+  if (!lastQuery && !target) return null;
+
+  const roots = [];
+  if (lastQuery) {
+    if ('nextElementSibling' in lastQuery) {
+      for (let sib = lastQuery.nextElementSibling; sib; sib = sib.nextElementSibling) {
+        roots.push(sib);
+      }
+    } else {
+      const parent = lastQuery.parentElement || lastQuery.parentNode || lastQuery.parent || null;
+      const siblings = parent && parent.children ? Array.from(parent.children) : [];
+      const qIdx = siblings.indexOf(lastQuery);
+      if (qIdx !== -1) {
+        for (let i = qIdx + 1; i < siblings.length; i++) {
+          roots.push(siblings[i]);
+        }
+      }
+    }
+  }
+  if (target) roots.push(target);
+
+  const MAX_THOUGHTS = 20;
+  const MAX_OUTSIDE = 40;
+  const MAX_CHARS = 3000;
+  let thoughtsCount = 0;
+  let outsideCount = 0;
+  let truncated = false;
+  const visited = new Set();
+  const lines = [];
+
+  const formatEl = (el, depth) => {
+    const tag = String(el.tagName || '').toLowerCase();
+    const rawCls = el.getAttribute
+      ? (el.getAttribute('class') || '')
+      : (typeof el.className === 'string' ? el.className : '');
+    const classes = String(rawCls).trim().split(/\s+/).filter(Boolean);
+    return `${depth}:${tag}${classes.length ? '.' + classes.join('.') : ''}`;
+  };
+
+  const walk = (el, depth, inThoughts) => {
+    if (!el || (el.nodeType && el.nodeType !== 1)) return;
+    if (visited.has(el)) return;
+    const tag = String(el.tagName || '').toLowerCase();
+    if (inThoughts) {
+      if (thoughtsCount >= MAX_THOUGHTS) {
+        truncated = true;
+        return;
+      }
+      thoughtsCount += 1;
+    } else {
+      if (outsideCount >= MAX_OUTSIDE) {
+        truncated = true;
+        return;
+      }
+      outsideCount += 1;
+    }
+    visited.add(el);
+    lines.push(formatEl(el, depth));
+    if (tag === 'message-content') return;
+    const nextInThoughts = inThoughts || tag === 'model-thoughts';
+    const kids = el.children || [];
+    for (let i = 0; i < kids.length; i++) {
+      walk(kids[i], depth + 1, nextInThoughts);
+    }
+  };
+
+  for (const r of roots) {
+    walk(r, 0, false);
+  }
+
+  const kept = [];
+  let totalLen = 0;
+  let charTruncated = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const sep = kept.length > 0 ? 1 : 0;
+    const isLast = i === lines.length - 1 && !truncated;
+    const reserve = isLast ? 0 : (kept.length > 0 || line.length > 0 ? 2 : 1);
+    if (totalLen + sep + line.length + reserve > MAX_CHARS) {
+      charTruncated = true;
+      break;
+    }
+    kept.push(line);
+    totalLen += sep + line.length;
+  }
+  if (truncated || charTruncated) {
+    kept.push('…');
+  }
+  return kept.join('\n');
+}
+
 function checkTurnStatus(doc, idx, promptPrefix, opts) {
   const parentOf = (el) => (el ? el.parentElement || el.parentNode || el.parent || null : null);
   const isInsideThoughts = (el) => {
@@ -1830,6 +1993,8 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
       hasActionButtons: false,
       hasActiveThinkingOrTool: false,
       statusText: null,
+      childCount: 0,
+      contentChildCount: 0,
       targetTextLength: 0,
       currentText: null,
     };
@@ -2065,6 +2230,7 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
   }
 
   let childCount = 0;
+  let contentChildCount = 0;
   let targetTextLength = 0;
   let thoughtText = null;
   if (target) {
@@ -2073,7 +2239,18 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
       thoughtText = (thoughts[0].innerText || '').trim();
     }
     const allChildren = Array.from(target.querySelectorAll ? target.querySelectorAll('*') : []);
-    childCount = allChildren.filter((el) => !isInsideThoughts(el)).length;
+    const busyNodes = new Set(
+      target.querySelectorAll ? Array.from(target.querySelectorAll(busySelector)) : []
+    );
+    const isInsideBusy = (el) => {
+      for (let p = el; p && p !== target; p = parentOf(p)) {
+        if (busyNodes.has(p)) return true;
+      }
+      return false;
+    };
+    const nonThoughtChildren = allChildren.filter((el) => !isInsideThoughts(el));
+    childCount = nonThoughtChildren.length;
+    contentChildCount = nonThoughtChildren.filter((el) => !isInsideBusy(el)).length;
     targetTextLength = getTextExcludingThoughts(target).length;
   }
 
@@ -2138,6 +2315,7 @@ function checkTurnStatus(doc, idx, promptPrefix, opts) {
     statusText,
     thoughtText,
     childCount,
+    contentChildCount,
     targetTextLength,
     currentText,
     siteError,
@@ -2293,6 +2471,8 @@ async function sendPrompt({
   verifyConversation = false,
   fileCapture = null,
   stallMs = null,
+  generatingStallMs = null,
+  generatingFlipCapMs = null,
   maskText = null,
   attempt = 1,
   nonAnswerProbe = null,
@@ -2333,6 +2513,8 @@ async function sendPrompt({
       verifyConversation,
       fileCapture,
       stallMs,
+      generatingStallMs,
+      generatingFlipCapMs,
       maskText,
       attempt,
       nonAnswerProbe,
@@ -2352,10 +2534,17 @@ async function sendPrompt({
   let generationWaitStartTime = null;
   let streamStartTime = null;
   let lastProgressTime = null;
+  let lastContentProgressTime = null;
+  let signFlips = 0;
+  let firstTextMs = null;
+  let maxQuietMs = 0;
   let lastDomChangeAt = null;
   let lastThoughtTime = null;
   let highWindowStart = null;
   let STALL_MS_RECORD = null;
+  let GENERATING_STALL_MS_RECORD = null;
+  let GENERATING_FLIP_CAP_MS_RECORD = null;
+  let lastKnownIsGenerating = false;
   let isHighThinkingRecord = false;
   let stallEvidenceCaptured = null;
   let selectionEvidenceCaptured = null;
@@ -2363,7 +2552,7 @@ async function sendPrompt({
   let selectionState = null;
   let initialCount = 0;
 
-  const collectStallEvidence = async (branch, { code = null, dialogErr = null, selection = null, nonAnswer = null } = {}) => {
+  const collectStallEvidence = async (branch, { code = null, dialogErr = null, selection = null, nonAnswer = null, trigger = null, triggerStallMs = null } = {}) => {
     const isGenStallBranch = branch !== 'non-answer' && branch !== 'selection';
     if (isGenStallBranch && stallEvidenceCaptured) return stallEvidenceCaptured;
     if (branch === 'selection' && selectionEvidenceCaptured) return selectionEvidenceCaptured;
@@ -2458,11 +2647,14 @@ async function sendPrompt({
     }
 
     // 2. Fresh state reading (budget: 1500ms)
+    const isNonStallBranchForEval = branch === 'selection' || branch === 'non-answer';
     let rawState = null;
     if (page && typeof page.evaluate === 'function') {
       try {
-        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly, noticeSrc, isNonAnswer }) => {
+        const evalPromise = safeEval(page, ({ idx, promptPrefix, fnSrc, checkSrc, outlineSrc, fileScanSrc, mcTextSrc, statusSelector, detectOnly, noticeSrc, isNonAnswer, collectOutline }) => {
           let status = null;
+          let targetOutline = null;
+          let targetOutlineError = null;
           try {
             if (fnSrc && window.__webGeminiFindTurnTargetSrc !== fnSrc) {
               window.__webGeminiFindTurnTarget = (0, eval)('(' + fnSrc + ')');
@@ -2471,6 +2663,10 @@ async function sendPrompt({
             if (checkSrc && window.__webGeminiCheckTurnStatusSrc !== checkSrc) {
               window.__webGeminiCheckTurnStatus = (0, eval)('(' + checkSrc + ')');
               window.__webGeminiCheckTurnStatusSrc = checkSrc;
+            }
+            if (outlineSrc && window.__webGeminiBuildTargetOutlineSrc !== outlineSrc) {
+              window.__webGeminiBuildTargetOutline = (0, eval)('(' + outlineSrc + ')');
+              window.__webGeminiBuildTargetOutlineSrc = outlineSrc;
             }
             if (mcTextSrc && window.__webGeminiExtractMessageContentAnswerTextSrc !== mcTextSrc) {
               window.__webGeminiExtractMessageContentAnswerText = (0, eval)('(' + mcTextSrc + ')');
@@ -2486,6 +2682,17 @@ async function sendPrompt({
               status = checkFn(document, idx, promptPrefix, { detectOnly: Boolean(detectOnly), statusSelector });
             }
           } catch {}
+          if (collectOutline) {
+            try {
+              const outlineFn = window.__webGeminiBuildTargetOutline;
+              if (outlineFn) {
+                targetOutline = outlineFn(document, idx, promptPrefix);
+              }
+            } catch (err) {
+              targetOutline = null;
+              targetOutlineError = err?.message || String(err);
+            }
+          }
 
           const stopBtn = typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document.querySelector(
             'button[aria-label*="Stop" i]:not(bard-sidenav *), button[aria-label*="Остановить" i]:not(bard-sidenav *), button[aria-label*="Прекратить" i]:not(bard-sidenav *), button[data-test-id="stop-button"], button[data-test-id*="stop" i]'
@@ -2619,6 +2826,8 @@ async function sendPrompt({
             hasActiveThinkingOrTool: Boolean(status?.hasActiveThinkingOrTool),
             statusText: status?.statusText ?? null,
             targetTextLength: status?.targetTextLength ?? 0,
+            targetOutline,
+            targetOutlineError,
             bodyText,
             nonAnswerTail,
             rawDialogs,
@@ -2629,12 +2838,14 @@ async function sendPrompt({
           promptPrefix,
           fnSrc: findTurnTarget.toString(),
           checkSrc: checkTurnStatus.toString(),
+          outlineSrc: buildTargetOutline.toString(),
           fileScanSrc: findGeneratedFileCandidates.toString(),
           mcTextSrc: extractMessageContentAnswerText.toString(),
           statusSelector: MESSAGE_CONTENT_SERVICE_STATUS_SELECTOR,
           detectOnly: Boolean(requireFullDelivery),
           noticeSrc: isSiteNotice.toString(),
           isNonAnswer: branch === 'non-answer',
+          collectOutline: !isNonStallBranchForEval,
         });
         rawState = await Promise.race([
           evalPromise,
@@ -2745,10 +2956,35 @@ async function sendPrompt({
       dialogs = [{ role: 'dialog', ariaLabel: null, text: triggerText }, ...rest].slice(0, 5);
     }
 
+    if (rawState?.targetOutlineError && !errors.includes(rawState.targetOutlineError)) {
+      errors.push(rawState.targetOutlineError);
+    }
+
     const nowMs = Date.now();
     const isNonStallBranch = branch === 'selection' || branch === 'non-answer';
+    const isStallBranch = branch === 'target-found' || branch === 'target-lost';
     const effectiveDomChangeAt = lastDomChangeAt || streamStartTime || generationWaitStartTime || nowMs;
-    const effectiveStallMs = isNonStallBranch ? null : (STALL_MS_RECORD != null ? STALL_MS_RECORD : (stallMs != null ? Number(stallMs) : null));
+    const effectiveTrigger = isStallBranch ? (trigger ?? null) : null;
+    const effectiveFirstTextMs = (isNonStallBranch || branch === 'no-start' || streamStartTime === null)
+      ? null
+      : firstTextMs;
+    const effectiveSignFlips = (isStallBranch && !isHighThinkingRecord) ? signFlips : null;
+    const effectiveSinceContentProgressMs = (isStallBranch && !isHighThinkingRecord && lastContentProgressTime !== null)
+      ? Math.max(0, nowMs - lastContentProgressTime)
+      : null;
+    let effectiveStallMs = null;
+    if (!isNonStallBranch && branch !== 'no-start' && streamStartTime !== null) {
+      if (triggerStallMs != null) {
+        effectiveStallMs = triggerStallMs;
+      } else if (isHighThinkingRecord) {
+        effectiveStallMs = STALL_MS_RECORD;
+      } else {
+        const evIsGenerating = rawState != null
+          ? Boolean(rawState.hasStopButton || rawState.isBusyOrThinking)
+          : Boolean(lastKnownIsGenerating);
+        effectiveStallMs = evIsGenerating ? GENERATING_STALL_MS_RECORD : STALL_MS_RECORD;
+      }
+    }
     const effectiveElapsedMs = isNonStallBranch
       ? Math.max(0, nowMs - sendPromptEnteredAt)
       : (streamStartTime ? nowMs - streamStartTime : (generationWaitStartTime ? nowMs - generationWaitStartTime : null));
@@ -2767,9 +3003,13 @@ async function sendPrompt({
       attempt: Number(attempt) || 1,
       account: accountId || (backend && backend.id) || profile || null,
       thinking: thinking || null,
+      trigger: effectiveTrigger,
       stallMs: effectiveStallMs,
+      firstTextMs: effectiveFirstTextMs,
       elapsedMs: effectiveElapsedMs,
       sinceProgressMs: effectiveSinceProgressMs,
+      sinceContentProgressMs: effectiveSinceContentProgressMs,
+      signFlips: effectiveSignFlips,
       highWindowMs: effectiveHighWindowMs,
       lastThoughtAt: isNonStallBranch ? null : (lastThoughtTime ? new Date(lastThoughtTime).toISOString() : null),
       ...(branch === 'non-answer' && nonAnswer ? { nonAnswer } : {}),
@@ -2783,6 +3023,7 @@ async function sendPrompt({
         hasActiveThinkingOrTool: rawState == null ? null : Boolean(rawState.hasActiveThinkingOrTool),
         statusText: rawState == null ? null : maskedStatusText,
         targetTextLength: rawState == null ? null : (rawState.targetTextLength ?? 0),
+        targetOutline: (rawState == null || isNonStallBranch) ? null : (rawState.targetOutline ?? null),
         lastDomChangeAt: isNonStallBranch ? null : new Date(effectiveDomChangeAt).toISOString(),
         domIdleMs: isNonStallBranch ? null : (nowMs - effectiveDomChangeAt),
         visibleTextTail,
@@ -2957,7 +3198,7 @@ async function sendPrompt({
     let answerFinishedAt = 0;
     let nonAnswerEvidenceResult = null;
     let prePopulatedSearch = null;
-    const buildResultAndProbeNonAnswer = async (preSearch = null, overrideGenerationMs = null) => {
+    const buildResultAndProbeNonAnswer = async (preSearch = null, overrideGenerationMs = null, overrideTiming = null) => {
       prePopulatedSearch = preSearch || null;
       const elapsedGenerationMs =
         typeof overrideGenerationMs === 'number' && Number.isFinite(overrideGenerationMs) && overrideGenerationMs >= 0
@@ -2979,6 +3220,8 @@ async function sendPrompt({
       if (preSearch) resObj.search = preSearch;
       if (selectionState) resObj.selection = selectionState;
       resObj.generationMs = elapsedGenerationMs;
+      resObj.firstTextMs = overrideTiming ? (overrideTiming.firstTextMs ?? null) : firstTextMs;
+      resObj.maxQuietMs = overrideTiming ? (overrideTiming.maxQuietMs ?? null) : maxQuietMs;
 
       if (typeof nonAnswerProbe === 'function') {
         let nonAnswerKind = null;
@@ -3023,7 +3266,10 @@ async function sendPrompt({
       skippedDownloads = turnRes.skippedDownloads || [];
       if (turnRes.selection) selectionState = turnRes.selection;
       if (turnRes.responseId) capturedResponseId = turnRes.responseId;
-      await buildResultAndProbeNonAnswer(turnRes.search || null, turnRes.generationMs);
+      await buildResultAndProbeNonAnswer(turnRes.search || null, turnRes.generationMs, {
+        firstTextMs: turnRes.firstTextMs ?? null,
+        maxQuietMs: turnRes.maxQuietMs ?? null,
+      });
     } else {
     const atSavedConversation = () => new URL(page.url()).pathname === '/app/' + convId;
     const lostConversation = () => {
@@ -3269,25 +3515,21 @@ async function sendPrompt({
     const POLL_INTERVAL_MS = 200;
     const rawSessionCap = Number(process.env.WEB_GEMINI_SESSION_CAP_MS || process.env.ARGON_SESSION_CAP_MS);
     const SESSION_CAP_MS = Number.isFinite(rawSessionCap) && rawSessionCap > 0 ? rawSessionCap : 4 * 3600_000;
-    // PLUG-407: a valid explicit stallMs is used unclamped (tests); otherwise
-    // env (or 120s default) with a 10-minute floor for thinking: "high" —
-    // deep research/“Searching the web” phases legitimately show no text growth.
-    const explicitStallMs = stallMs != null ? Number(stallMs) : NaN;
-    let STALL_MS;
-    if (Number.isFinite(explicitStallMs) && explicitStallMs > 0) {
-      STALL_MS = explicitStallMs;
-    } else {
-      const envStall = Number(process.env.WEB_GEMINI_STALL_MS || process.env.ARGON_STALL_MS);
-      const baseStall = Number.isFinite(envStall) && envStall > 0 ? envStall : 120_000;
-      STALL_MS = String(thinking || '').toLowerCase() === 'high' ? Math.max(baseStall, 600_000) : baseStall;
-    }
+    // PLUG-407 / PLUG-597: resolve STALL_MS, GENERATING_STALL_MS, and GENERATING_FLIP_CAP_MS.
+    const { STALL_MS, GENERATING_STALL_MS, GENERATING_FLIP_CAP_MS } = resolveStallThresholds({
+      stallMs,
+      generatingStallMs,
+      generatingFlipCapMs,
+      model,
+      thinking,
+    });
     // PLUG-381: a model-response that vanished mid-turn (Gemini drops the
     // node during web-search) leaves raw status text that is NOT an
     // answer — but a missing node is not an early verdict either. While
     // the response element is gone the driver takes no early exit at
     // all: the remount is awaited inside the loop and the only refusals
-    // are the stall detector (STALL_MS → WEB_GEMINI_STALLED) and the
-    // SESSION_CAP_MS ceiling (WEB_GEMINI_STREAM_TIMEOUT). Early exit on
+    // are the stall detector (STALL_MS / GENERATING_STALL_MS → WEB_GEMINI_STALLED)
+    // and the SESSION_CAP_MS ceiling (WEB_GEMINI_STREAM_TIMEOUT). Early exit on
     // page chrome proved unsafe — a stale hidden error banner anywhere
     // in the document counted as a terminal state and killed healthy
     // turns that were still thinking with the node unmounted. Mutation
@@ -3300,10 +3542,18 @@ async function sendPrompt({
     const isHighThinking = thinkingKey === 'high';
     streamStartTime = Date.now();
     lastProgressTime = streamStartTime;
+    lastContentProgressTime = streamStartTime;
+    signFlips = 0;
+    firstTextMs = null;
+    maxQuietMs = 0;
     lastDomChangeAt = streamStartTime;
     STALL_MS_RECORD = STALL_MS;
+    GENERATING_STALL_MS_RECORD = GENERATING_STALL_MS;
+    GENERATING_FLIP_CAP_MS_RECORD = GENERATING_FLIP_CAP_MS;
     isHighThinkingRecord = isHighThinking;
     let lastDomSignature = null;
+    let lastContentSignature = null;
+    let prevIsGenerating = null;
     let lastStatusText = null;
     lastThoughtText = '';
     let accordionExpanded = false;
@@ -3407,6 +3657,7 @@ async function sendPrompt({
             statusText: null,
             thoughtText: null,
             childCount,
+            contentChildCount: childCount,
             targetTextLength: (target.innerText || '').length,
             currentText: { src, text: mc ? (mcText || '') : ((target.innerText || '')) },
           };
@@ -3482,6 +3733,9 @@ async function sendPrompt({
         }
         if (!accepted) throw await siteErrorFail(false);
         lastProgressTime = Date.now();
+        lastContentProgressTime = lastProgressTime;
+        signFlips = 0;
+        prevIsGenerating = null;
         lastDomChangeAt = lastProgressTime;
         highWindowStart = null;
         stableStartTime = null;
@@ -3558,13 +3812,28 @@ async function sendPrompt({
         }
       }
 
+      const now = Date.now();
       const stopProbeSucceeded = status !== null || !stopQueryFailed;
       if (stopProbeSucceeded) {
         lastConfirmedStopButton = Boolean(status?.hasStopButton || (stopButton && stopButtonActive));
       }
       const hasStopButton = Boolean(lastConfirmedStopButton);
-      const isBusyOrThinking = Boolean(status?.isBusyOrThinking);
+      const isBusyOrThinking = status !== null
+        ? Boolean(status.isBusyOrThinking)
+        : Boolean(lastSuccessfulStatus?.isBusyOrThinking);
       const isGenerating = hasStopButton || isBusyOrThinking;
+      lastKnownIsGenerating = isGenerating;
+
+      const wasGenerating = prevIsGenerating;
+      if (wasGenerating === true || (wasGenerating === null && isGenerating)) {
+        maxQuietMs = Math.max(maxQuietMs, Math.max(0, now - lastProgressTime));
+      }
+      const generatingFlipped = wasGenerating !== null && isGenerating !== wasGenerating;
+      prevIsGenerating = isGenerating;
+      if (generatingFlipped) {
+        signFlips += 1;
+        lastProgressTime = now;
+      }
 
       // PLUG-411 / PLUG-413 / PLUG-381 (r35.2): stall-window predicate for thinking: "high". While the
       // stop button is visible the turn may not be stalled (author-driven); the
@@ -3600,15 +3869,39 @@ async function sendPrompt({
           highWindowStart = null;
           return false;
         }
-        if (highWindowStart === null) highWindowStart = Date.now();
-        return Date.now() - highWindowStart >= STALL_MS;
+        if (highWindowStart === null) highWindowStart = now;
+        return now - highWindowStart >= STALL_MS;
+      };
+
+      const evaluateStall = (noSigns) => {
+        if (isHighThinking) {
+          return highStalled() ? { trigger: 'no-stop', thresholdMs: STALL_MS } : null;
+        }
+        if (isGenerating) {
+          if (now - lastProgressTime >= GENERATING_STALL_MS) {
+            return { trigger: 'silent', thresholdMs: GENERATING_STALL_MS };
+          }
+          if (now - lastContentProgressTime >= GENERATING_FLIP_CAP_MS) {
+            return { trigger: 'flip-cap', thresholdMs: GENERATING_FLIP_CAP_MS };
+          }
+          return null;
+        }
+        if (noSigns) {
+          if (now - lastProgressTime >= STALL_MS) {
+            return { trigger: 'no-signs', thresholdMs: STALL_MS };
+          }
+          if (now - lastContentProgressTime >= GENERATING_FLIP_CAP_MS) {
+            return { trigger: 'flip-cap', thresholdMs: GENERATING_FLIP_CAP_MS };
+          }
+        }
+        return null;
       };
 
       if (!status || !status.targetFound) {
         stableStartTime = null;
         if (prevTargetHadFinishedContent) {
-          lastProgressTime = Date.now();
-          if (highWindowStart === null) highWindowStart = Date.now();
+          lastProgressTime = now;
+          if (highWindowStart === null) highWindowStart = now;
           prevTargetHadFinishedContent = false;
         }
         // Цель потеряна и захваченного контента нет — ждать до потолка
@@ -3617,15 +3910,17 @@ async function sendPrompt({
         // успешно собранные файлы (PLUG-381 r35.3, §2.3 п.2). Несобранные
         // карточки контентом не считаются.
         const lostWithoutContent = stopProbeSucceeded && !isGenerating && !hasCapturedContent();
-        // PLUG-381: при живом ходе — прежнее вооружение stall (isGenerating/
-        // нет контента); thinking: "high" использует окно PLUG-411/PLUG-413.
-        const stalled = isHighThinking
-          ? highStalled()
-          : (isGenerating || lostWithoutContent) && Date.now() - lastProgressTime >= STALL_MS;
-        if (stalled) {
-          const evidence = await collectStallEvidence('target-lost', { code: 'WEB_GEMINI_STALLED' });
+        // PLUG-381 / PLUG-597: порог состояния для low/medium (GENERATING_STALL_MS / STALL_MS / GENERATING_FLIP_CAP_MS);
+        // thinking: "high" использует окно PLUG-411/PLUG-413.
+        const stallHit = evaluateStall(lostWithoutContent);
+        if (stallHit) {
+          const evidence = await collectStallEvidence('target-lost', {
+            code: 'WEB_GEMINI_STALLED',
+            trigger: stallHit.trigger,
+            triggerStallMs: stallHit.thresholdMs,
+          });
           await stopGeneration(page);
-          const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(STALL_MS / 1000)}s`);
+          const e = new Error(`generation stalled — response element lost, no progress for ${Math.round(stallHit.thresholdMs / 1000)}s`);
           e.code = 'WEB_GEMINI_STALLED';
           if (evidence) e.stallEvidence = evidence;
           throw e;
@@ -3647,13 +3942,18 @@ async function sendPrompt({
       }
 
       let hadProgress = false;
+      let hadContentProgress = false;
       const currentText = status.currentText;
+      if (firstTextMs === null && currentText !== null && currentText.src === 'mc' && currentText.text.trim().length > 0) {
+        firstTextMs = Math.max(0, now - streamStartTime);
+      }
       if (currentText !== null && currentText.text.length) {
         if (currentText.src !== lastSrc || !currentText.text.startsWith(lastText)) {
           lastText = '';
         }
         if (currentText.src !== lastSrc) {
           hadProgress = true;
+          hadContentProgress = true;
         }
         lastSrc = currentText.src;
         if (currentText.text.length > lastText.length) {
@@ -3666,6 +3966,7 @@ async function sendPrompt({
           lastText = currentText.text;
           stableStartTime = null;
           hadProgress = true;
+          hadContentProgress = true;
         }
       }
 
@@ -3677,8 +3978,10 @@ async function sendPrompt({
       // PLUG-407: активный индикатор мышления/инструмента продлевает дедлайн
       // стола строго пока видна stop-кнопка. Без stop-кнопки (awaitingContent)
       // или без цели индикатор стол не продлевает.
-      if (hasStopButton && effectiveStatus.hasActiveThinkingOrTool) {
+      const activeThinkingWithStop = Boolean(hasStopButton && effectiveStatus.hasActiveThinkingOrTool);
+      if (activeThinkingWithStop) {
         hadProgress = true;
+        hadContentProgress = true;
       }
 
       // targetTextLength ловит рост соседних model-thoughts на длинном
@@ -3688,22 +3991,41 @@ async function sendPrompt({
         lastDomSignature = domSig;
       } else if (domSig !== lastDomSignature) {
         lastDomSignature = domSig;
-        lastDomChangeAt = Date.now();
+        lastDomChangeAt = now;
         hadProgress = true;
       }
 
+      // PLUG-597: contentSig excludes hasStopButton, isBusyOrThinking, and busySelector subtrees
+      // from childCount; hasActiveThinkingOrTool counts only together with hasStopButton.
+      const contentChildCount = status.contentChildCount ?? status.childCount ?? 0;
+      const contentSig = `${Boolean(effectiveStatus.hasFinishedContent)}:${Boolean(effectiveStatus.hasActionButtons)}:${activeThinkingWithStop}:${effectiveStatus.statusText ?? ''}:${contentChildCount}:${status.targetTextLength ?? 0}:${currentText?.src ?? ''}`;
+      if (lastContentSignature === null) {
+        lastContentSignature = contentSig;
+      } else if (contentSig !== lastContentSignature) {
+        lastContentSignature = contentSig;
+        hadContentProgress = true;
+      }
+
       if (hadProgress) {
-        lastProgressTime = Date.now();
+        lastProgressTime = now;
+      }
+      if (hadContentProgress) {
+        lastContentProgressTime = now;
+        signFlips = 0;
       }
 
       // Стол — и в активной генерации, и в послегенерационном лимбе:
       // stop-кнопка ушла, но готового контента так и нет — не висеть до cap.
       const awaitingContent = !isGenerating && !effectiveStatus.hasFinishedContent;
-      const stalled = isHighThinking ? highStalled() : (isGenerating || awaitingContent) && Date.now() - lastProgressTime >= STALL_MS;
-      if (stalled) {
-        const evidence = await collectStallEvidence('target-found', { code: 'WEB_GEMINI_STALLED' });
+      const stallHit = evaluateStall(awaitingContent);
+      if (stallHit) {
+        const evidence = await collectStallEvidence('target-found', {
+          code: 'WEB_GEMINI_STALLED',
+          trigger: stallHit.trigger,
+          triggerStallMs: stallHit.thresholdMs,
+        });
         await stopGeneration(page);
-        const e = new Error(`generation stalled — no progress for ${Math.round(STALL_MS / 1000)}s`);
+        const e = new Error(`generation stalled — no progress for ${Math.round(stallHit.thresholdMs / 1000)}s`);
         e.code = 'WEB_GEMINI_STALLED';
         if (evidence) e.stallEvidence = evidence;
         throw e;
@@ -3860,6 +4182,9 @@ async function sendPrompt({
             const applyFinalMcText = (finalText) => {
               if (finalText === null || finalText === undefined) return false;
               if (finalText.trim().length === 0) return false;
+              if (firstTextMs === null && streamStartTime !== null) {
+                firstTextMs = Math.max(0, Date.now() - streamStartTime);
+              }
               const prevText = lastText;
               const prevSrc = lastSrc;
               if (lastSrc !== 'mc' || !finalText.startsWith(lastText)) {
@@ -3873,7 +4198,12 @@ async function sendPrompt({
                 }
                 lastText = finalText;
               }
-              return lastSrc !== prevSrc || lastText !== prevText;
+              const changed = lastSrc !== prevSrc || lastText !== prevText;
+              if (changed) {
+                lastContentProgressTime = Date.now();
+                signFlips = 0;
+              }
+              return changed;
             };
 
             // 2. Target is live: capture latest message-content text
@@ -4722,6 +5052,8 @@ async function sendPrompt({
       resObj.generationMs = submissionStartTime
         ? Math.max(0, (answerFinishedAt || Date.now()) - submissionStartTime)
         : 0;
+      resObj.firstTextMs = firstTextMs;
+      resObj.maxQuietMs = maxQuietMs;
     }
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.convId = returnedConvId;
@@ -7046,6 +7378,8 @@ module.exports = {
   stopGeneration,
   findTurnTarget,
   checkTurnStatus,
+  buildTargetOutline,
+  resolveStallThresholds,
   isTurnComplete,
   waitForHistoryStabilization,
   fileResponseHistory,

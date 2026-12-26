@@ -375,12 +375,18 @@ async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, 
   const record = {
     schema: 'web-gemini-stall-evidence/1', site: 'aistudio', code: error.code,
     branch, at: at.toISOString(), attempt, account: meta.account, thinking,
-    stallMs: stallLimit, elapsedMs: submittedAt ? +at - submittedAt : null,
+    trigger: null,
+    stallMs: stallLimit,
+    firstTextMs: null,
+    elapsedMs: submittedAt ? +at - submittedAt : null,
     sinceProgressMs: lastProgress ? +at - lastProgress : null,
+    sinceContentProgressMs: null,
+    signFlips: null,
     highWindowMs: null, lastThoughtAt: null, snapshot: null, errors: [],
     page: {
       targetFound: null, hasStopButton: null, isGenerating: null, isBusyOrThinking: null,
       hasFinishedContent: null, hasActiveThinkingOrTool: null, statusText: null, targetTextLength: null,
+      targetOutline: null,
       lastDomChangeAt: lastProgress ? new Date(lastProgress).toISOString() : null,
       domIdleMs: lastProgress ? +at - lastProgress : null, visibleTextTail: null, dialogs: null,
     },
@@ -869,6 +875,8 @@ async function sendAttempt({
     res.search = { status: 'unbound', queries: [], sources: [], unknownRows: [] };
     res.responseId = null;
     res.generationMs = elapsedGenerationMs;
+    res.firstTextMs = null;
+    res.maxQuietMs = null;
     return res;
   } catch (error) {
     let e = error;

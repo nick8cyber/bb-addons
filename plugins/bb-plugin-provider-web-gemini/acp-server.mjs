@@ -1369,12 +1369,16 @@ export function formatStallOutcomeReason(branch, rec, maskFn = webTools?.maskFor
     statusVal = `"${applyStep2Filter(statusFragment)}"`;
   }
   const filteredEvidence = applyStep2Filter(shortEvidence);
+  const rawTrigger = (branch === "target-found" || branch === "target-lost") && rec.trigger != null
+    ? String(rec.trigger).trim()
+    : "";
+  const triggerPart = rawTrigger ? ` trigger=${applyStep2Filter(rawTrigger)}` : "";
 
   const assemble = (curStatus, curDialog, incEvidence = true) => {
     let sPart = `status=${curStatus}`;
     let dPart = curDialog !== null ? `dialog="${curDialog}" ` : "";
     let evPart = incEvidence ? ` evidence=${filteredEvidence}` : "";
-    return `${prefix} stop=${stop} target=${target} generating=${generating} answer=${answer} ${sPart} ${dPart}domIdle=${domIdle} noProgress=${noProgress} dialogs=${dialogsCount} shot=${shot}${evPart}`;
+    return `${prefix} stop=${stop} target=${target} generating=${generating} answer=${answer} ${sPart} ${dPart}domIdle=${domIdle} noProgress=${noProgress}${triggerPart} dialogs=${dialogsCount} shot=${shot}${evPart}`;
   };
 
   let curStatusStr = statusVal;
@@ -2521,6 +2525,10 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           visibleTextTailChars: page.visibleTextTail ? page.visibleTextTail.length : 0,
           ...(Object.hasOwn(page, "visibleTextSkipped") ? { visibleTextSkipped: page.visibleTextSkipped } : {}),
           dialogs: (page.dialogs || []).map((d) => ({ role: d.role, ariaLabel: d.ariaLabel })),
+          trigger: rec.trigger ?? null,
+          firstTextMs: rec.firstTextMs ?? null,
+          signFlips: rec.signFlips ?? null,
+          sinceContentProgressMs: rec.sinceContentProgressMs ?? null,
           stallMs: rec.stallMs,
           sinceProgressMs: rec.sinceProgressMs,
           highWindowMs: rec.highWindowMs,
@@ -3202,13 +3210,26 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   ...(STUDIO ? { aistudioFiles: s.aistudioFiles ?? DEFAULT_STUDIO_FILES } : {}) }));
               }
               if (!task) emitGenerated(res);
-              slog("driver:done", { sessionId, convId: s.convId || null, streamedAny });
               const driverGenerationMs = Number.isFinite(res?.generationMs) && res.generationMs >= 0
                 ? res.generationMs
                 : res?.nonAnswerEvidence?.record?.nonAnswer?.generationMs;
               const generationMs = Number.isFinite(driverGenerationMs) && driverGenerationMs >= 0
                 ? driverGenerationMs
                 : Math.max(0, Date.now() - (submittedAt ?? sendStartedAt));
+              const firstTextMs = STUDIO
+                ? null
+                : (Number.isFinite(res?.firstTextMs) && res.firstTextMs >= 0 ? res.firstTextMs : null);
+              const maxQuietMs = STUDIO
+                ? null
+                : (Number.isFinite(res?.maxQuietMs) && res.maxQuietMs >= 0 ? res.maxQuietMs : null);
+              slog("driver:done", {
+                sessionId,
+                convId: s.convId || null,
+                streamedAny,
+                generationMs,
+                firstTextMs,
+                maxQuietMs,
+              });
               lastSendGenerationMs = generationMs;
               // inner-agent §6 r22/r24, §7.6.3 п. 1: не-ответ модели по фразе ловится
               // общей функцией до разбора вызовов инструментов, файлового конверта и checkedAnswer.

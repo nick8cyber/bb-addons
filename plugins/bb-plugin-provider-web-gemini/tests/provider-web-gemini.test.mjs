@@ -6474,6 +6474,7 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
   const ENV_KEYS = [
     "WEB_GEMINI_STALL_MS",
     "ARGON_STALL_MS",
+    "WEB_GEMINI_GENERATING_STALL_MS",
     "WEB_GEMINI_SESSION_CAP_MS",
     "ARGON_SESSION_CAP_MS",
   ];
@@ -7049,6 +7050,7 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
     // --- 8b. Invalid explicit stallMs falls back to env ---
     {
       process.env.WEB_GEMINI_STALL_MS = "700";
+      process.env.WEB_GEMINI_GENERATING_STALL_MS = "700";
       const h = harness();
       h.state.doc = frozenDoc();
       h.state.stopVisible = true;
@@ -7065,6 +7067,7 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
         `invalid stallMs must fall back to env 700ms, got ${delta}ms after first poll`
       );
       delete process.env.WEB_GEMINI_STALL_MS;
+      delete process.env.WEB_GEMINI_GENERATING_STALL_MS;
     }
 
     // --- 8c. thinking: "high" floor: STALL_MS = max(env, 600_000) ---
@@ -9269,6 +9272,7 @@ test("39. PLUG-381: scenario (e3) — file card visible under Stop, node+Stop lo
   const ENV_KEYS = [
     "WEB_GEMINI_STALL_MS",
     "ARGON_STALL_MS",
+    "WEB_GEMINI_GENERATING_STALL_MS",
     "WEB_GEMINI_SESSION_CAP_MS",
     "ARGON_SESSION_CAP_MS",
   ];
