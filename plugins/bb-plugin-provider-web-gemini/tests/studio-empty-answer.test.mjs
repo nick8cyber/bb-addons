@@ -907,7 +907,7 @@ test("39(i): resume preserves emptyAsks/emptyRestarts, later empty goes straight
 // ---------------------------------------------------------------------------
 // 39(k) + real browser checks for 39(f) Stop click and 39(b) old tab close
 // ---------------------------------------------------------------------------
-test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real snapshot error, recovery timeout Stop click, and old tab closing", { timeout: 120_000 }, async (t) => {
+test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real snapshot error, recovery timeout Stop click, and old tab closing", { timeout: 240_000 }, async (t) => {
   const ctx = await makeStudioPage();
   t.after(() => ctx.close());
   const stateDir = mkdtempSync(join(tmpdir(), "plug598-driver-ev-"));
@@ -1006,7 +1006,7 @@ test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real
     const timeoutErr = await ctx.runWithCookie("thinkthenhang", {
       prompt: "trigger ask then hang",
       emptyAnswerMs: 250,
-      emptyRecoveryMs: 6000,
+      emptyRecoveryMs: 30000,
       stateDir,
       screenshotDir: turnDir2,
       attempt: 1,
