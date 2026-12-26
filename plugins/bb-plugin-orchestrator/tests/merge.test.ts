@@ -20,6 +20,7 @@ import {
   type MergeOutcome,
 } from "../src/merge.js";
 import { OrchestratorError } from "../src/errors.js";
+import { registerLiveInstance, unregisterLiveInstance } from "../src/instance-state.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { createT } from "../src/i18n/index.js";
 
@@ -793,11 +794,18 @@ test("the lock file: a live owner refuses, a dead one is broken", async () => {
     "orchestrator-merge.lock",
   );
 
-  writeFileSync(lock, `${process.pid}\nlive\n`);
-  await assert.rejects(
-    runMerge(PARAMS, deps),
-    (e: unknown) => (e as OrchestratorError).code === "merge-in-progress",
-  );
+  // §48.2 п.2: при том же pid живым считается владелец с живым экземпляром в реестре.
+  const liveInst = `orch-${process.pid}-merge-test-live`;
+  registerLiveInstance(liveInst);
+  try {
+    writeFileSync(lock, `${process.pid}\n${new Date().toISOString()}\n\n\nmerge:${liveInst}:1\n`);
+    await assert.rejects(
+      runMerge(PARAMS, deps),
+      (e: unknown) => (e as OrchestratorError).code === "merge-in-progress",
+    );
+  } finally {
+    unregisterLiveInstance(liveInst);
+  }
 
   writeFileSync(lock, "1073741824\nstale\n");
   const res = await runMerge(PARAMS, deps);

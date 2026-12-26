@@ -29,6 +29,7 @@ import {
   runRelease,
   runPostPublish,
   pumpReleases,
+  selfReloadBlockers,
   canonicalizeFuturePath,
   checksLockEnv,
   isChecksQueueBusy,
@@ -1316,7 +1317,7 @@ test("PLUG-443 24: dequeue не удаляет release-копию, пока её
   }
 });
 
-test("PLUG-443 25: running source=check не блокирует самоперезагрузку orchestrator в postPublish", async () => {
+test("PLUG-443 25 (r34.72 / PLUG-595): running source=check блокирует самоперезагрузку orchestrator", async () => {
   const { repo, cleanup } = makeRepo();
   const dir = mkdtempSync(join(tmpdir(), "rel-checks-pp-"));
   try {
@@ -1416,7 +1417,12 @@ test("PLUG-443 25: running source=check не блокирует самопере
 
     assert.equal(res.done, true);
     assert.ok(res.selfReload, `нет selfReload: ${res.summary ?? "no summary"}`);
-    assert.match(res.summary ?? "", /перезагружается автоматизацией/);
+    // §48.3 п.2: pp.selfReloading убран из итога postPublish.
+    assert.doesNotMatch(res.summary ?? "", /перезагружается автоматизацией/);
+    // §48.3 п.1: running source=check блокирует самоперезагрузку (selfReloadBlockers непуст).
+    const blockers = selfReloadBlockers(deps);
+    assert.equal(blockers.blocked, true);
+    assert.ok(blockers.labels.includes("PLUG-C"), `expected PLUG-C in blockers: ${blockers.formatted}`);
     assert.equal(
       store.commandRunByKey(`${relCheck.id}:check:1`)!.status,
       "running",

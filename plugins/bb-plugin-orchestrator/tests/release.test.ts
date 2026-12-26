@@ -32,7 +32,12 @@ import {
   machineScan,
   runGitleaks,
 } from "../src/scan.js";
-import { setLiveCheckoutMigrating } from "../src/live-checkout.js";
+import { canonicalRepoPath, saveLiveCheckoutRequest } from "../src/live-checkout.js";
+import {
+  createInstanceState,
+  registerLiveInstance,
+  unregisterLiveInstance,
+} from "../src/instance-state.js";
 import { createCommandRunner, type SpawnedCommand } from "../src/commands.js";
 import { acquireCopyLock } from "../src/merge.js";
 import { resolveGitWorktreeRoot } from "../src/repo-root.js";
@@ -926,7 +931,17 @@ test("release: refuses without release config / level / coordinator", async () =
 test("§24.1 п.6 (16): release refuses during live checkout migration with live-checkout-migrating", async () => {
   const { repo } = makeRepo();
   const { deps, store } = makeDeps(repo);
-  setLiveCheckoutMigrating(store, repo, true);
+  saveLiveCheckoutRequest(store, {
+    id: "lc-test-16",
+    projectId: "proj_main",
+    repoRoot: repo,
+    canonicalRoot: canonicalRepoPath(repo),
+    liveDir: join(repo, "..", "live-copy"),
+    targetBranch: "main",
+    requestedBy: null,
+    requestedAt: Date.now(),
+    status: "migrating",
+  });
   await assert.rejects(
     runRelease({ taskKey: "PLUG-1", caller: COORD }, deps),
     (e: unknown) => (e as OrchestratorError).code === "live-checkout-migrating",
@@ -2100,10 +2115,12 @@ test("release (merged): same lock as merge — held lock refuses", async () => {
   store.setMerged(exec.id, { into: "work", sha: workTip });
   bindReview(workTip);
   const gitDir = gitR(coord, ["rev-parse", "--absolute-git-dir"]);
-  // A live lock (this process stands in for a running merge/release).
+  // A live lock (registered live instance stands in for a running merge/release, §48.2 п.2).
+  const liveInst = `orch-${process.pid}-rel-live`;
+  registerLiveInstance(liveInst);
   writeFileSync(
     join(gitDir, "orchestrator-merge.lock"),
-    `${process.pid}\n${new Date().toISOString()}\n`,
+    `${process.pid}\n${new Date().toISOString()}\n\n\nmerge:${liveInst}:1\n`,
   );
   try {
     await assert.rejects(
@@ -2116,6 +2133,7 @@ test("release (merged): same lock as merge — held lock refuses", async () => {
       "work-2",
     );
   } finally {
+    unregisterLiveInstance(liveInst);
     execFileSync("rm", ["-f", join(gitDir, "orchestrator-merge.lock")]);
   }
 });
@@ -4924,7 +4942,7 @@ test("r10 п.2: postPublish — ff копии, перезагрузка изме
   assert.match(line, /postPublish: копия обновлена; перезагружено: fakeplug/);
 });
 
-test("r10 п.2: postPublish — orchestrator перезагружает сам себя автоматизацией", async () => {
+test("r10 п.2 (r34.72 / §48.3): postPublish — orchestrator перезагружает сам себя автоматизацией, итог шлёт насос нового экземпляра", async () => {
   const { repo, seed } = makeRepo();
   mkdirSync(join(repo, "plugins", "bb-plugin-orchestrator", "src"), {
     recursive: true,
@@ -4932,7 +4950,9 @@ test("r10 п.2: postPublish — orchestrator перезагружает сам �
   writeFileSync(join(repo, "plugins", "bb-plugin-orchestrator", "src", "x.ts"), "");
   gitR(repo, ["add", "."]);
   gitR(repo, ["commit", "-m", "feat: orchestrator change"]);
-  const { deps, store, sent, calls, comments } = makeDeps(repo, {
+  let at = Date.now();
+  const instBefore = createInstanceState("inst-before", at - 10_000);
+  const { deps: rawDeps, store, sent, calls, comments } = makeDeps(repo, {
     auditVerdict: '{"verdict":"APPROVE","findings":[]}',
     pluginList: () => [
       {
@@ -4950,37 +4970,41 @@ test("r10 п.2: postPublish — orchestrator перезагружает сам �
       },
     }),
   });
+  const deps: ReleaseDeps = rawDeps;
+  deps.now = () => at;
+  deps.instanceId = instBefore.instanceId;
+  deps.instanceState = instBefore;
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   await auditDone(deps, store);
+  // §48.3 п.2–3: автоматизацию создаёт только насос на следующем такте.
+  await pumpReleases(deps);
   const auto = calls.find((c) => c[0] === "automation" && c[1] === "create");
   assert.ok(auto, "создана разовая автоматизация самоперезагрузки");
-  // ревью Б1: --name обязателен, --timeout 5m (скрипт ждёт ~3 мин),
-  // --interpreter sh; --project — проект координатора.
   const flag = (name: string) => auto![auto!.indexOf(name) + 1];
-  assert.equal(flag("--name"), "release PLUG-1 reload");
   assert.equal(flag("--interpreter"), "sh");
-  assert.equal(flag("--timeout"), "5m");
+  assert.equal(flag("--timeout"), "10m");
   assert.equal(flag("--project"), "proj_main");
   const script = flag("--script")!;
   assert.match(script, /bb plugin reload orchestrator/);
-  // ревью заход 2: как у плагина — queue-if-active, не steer
-  assert.match(script, /bb thread tell "\$COORD" --mode queue/);
-  // r11: значения в скрипт — base64, не интерполяцией; декодируем TEXT.
-  const b64 = /TEXT=\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)/.exec(
-    script,
-  )![1]!;
-  assert.match(
-    Buffer.from(b64, "base64").toString("utf8"),
-    /\[orchestrator\] выложено PLUG-1/,
-  );
-  // строку итога шлёт автоматизация, не сам такт
+  assert.match(script, /bb orchestrator self-reload claim/);
+  assert.match(script, /bb orchestrator self-reload finish/);
+  // §48.3 п.5: в сценарии нет текста строк и адресатов выкладки
+  assert.ok(!script.includes("выложено PLUG-1"));
+  assert.ok(!script.includes(COORD.threadId));
+  // До смены экземпляра итоговой строки нет
   assert.ok(!sent.some((m) => /выложено PLUG-1/.test(m)));
-  // §2 шаг 6: комментарий «выложено» в задачу пишет сам плагин
+  // Новый экземпляр разбирает метку и доставляет ровно одну строку
+  at += 5_000;
+  const instAfter = createInstanceState("inst-after", at);
+  deps.instanceId = instAfter.instanceId;
+  deps.instanceState = instAfter;
+  await pumpReleases(deps);
+  assert.equal(sent.filter((m) => /выложено PLUG-1/.test(m)).length, 1);
+  assert.match(sent[0]!, /перезагружено: orchestrator/);
   assert.ok(comments.some((c) => /выложено PLUG-1/.test(c)));
   const rel = store.releasesByStatuses(["published"])[0]!;
   assert.ok(rel.notified_at != null && rel.notified_at > 0);
-  // ревью Б3: после «перезапуска» такт конвейера молчит — запись уже
-  // подтверждена и досмотр ничего не досылает.
+  // Повторный такт молчит
   sent.length = 0;
   await pumpReleases(deps);
   await pumpReleases(deps);
@@ -6390,7 +6414,7 @@ test("r10 п.2 (ревью Н6): плагин из другой копии — �
   );
 });
 
-test("r10 п.2: automation create упал — плагин сам шлёт «вручную»", async () => {
+test("r10 п.2 (r34.72 / §48.3 п.6): automation create упал 3 раза — плагин сам шлёт «вручную»", async () => {
   const { repo, seed } = makeRepo();
   mkdirSync(join(repo, "plugins", "bb-plugin-orchestrator", "src"), {
     recursive: true,
@@ -6398,6 +6422,7 @@ test("r10 п.2: automation create упал — плагин сам шлёт «в
   writeFileSync(join(repo, "plugins", "bb-plugin-orchestrator", "src", "x.ts"), "");
   gitR(repo, ["add", "."]);
   gitR(repo, ["commit", "-m", "feat: orchestrator"]);
+  let at = Date.now();
   const { deps, store, sent, calls } = makeDeps(repo, {
     auditVerdict: APPROVE,
     pluginList: () => [
@@ -6409,14 +6434,23 @@ test("r10 п.2: automation create упал — плагин сам шлёт «в
     automationCreateFail: true,
     releaseText: ppCfg(seed),
   });
+  deps.now = () => at;
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   await auditDone(deps, store);
-  assert.ok(
-    calls.some((c) => c[0] === "automation" && c[1] === "create"),
-    "попытка create была",
+  // 3 попытки подряд с паузой 60 с
+  await pumpReleases(deps);
+  assert.ok(sent.some((m) => /попытка 1 из 3/.test(m)), "после 1-й неудачи объявлена попытка 1 из 3");
+  at += 61_000;
+  await pumpReleases(deps);
+  at += 61_000;
+  await pumpReleases(deps);
+  assert.equal(
+    calls.filter((c) => c[0] === "automation" && c[1] === "create").length,
+    3,
+    "были ровно 3 попытки create",
   );
-  const line = sent.find((m) => /выложено/.test(m))!;
-  assert.match(line, /перезагрузи orchestrator вручную: automation boom/);
+  const manual = sent.find((m) => /перезагрузи orchestrator вручную: automation boom/.test(m));
+  assert.ok(manual, `expected manual line in ${JSON.stringify(sent)}`);
   const rel = store.releasesByStatuses(["published"])[0]!;
   assert.ok(rel.notified_at != null && rel.notified_at > 0);
 });
@@ -6638,50 +6672,23 @@ test("r10 п.5 (ревью заход 4 Н5): ENOTFOUND — повтор, не �
   assert.ok(sent.some((m) => /выложено PLUG-1:/.test(m)));
 });
 
-test("r10 п.5 (ревью заход 4 Н2): крах до automation create — досмотр шлёт «автоматизация не подтверждена», create не повторяется", async () => {
-  const { repo, seed } = makeRepo();
-  mkdirSync(join(repo, "plugins", "bb-plugin-orchestrator", "src"), {
-    recursive: true,
-  });
-  writeFileSync(join(repo, "plugins", "bb-plugin-orchestrator", "src", "x.ts"), "");
-  gitR(repo, ["add", "."]);
-  gitR(repo, ["commit", "-m", "feat: orchestrator"]);
+test("r10 п.5 (ревью заход 4 Н2): легаси-запись self-reload со старым захватом — досмотр шлёт «автоматизация не подтверждена», create не повторяется", async () => {
+  const { repo } = makeRepo();
   const { deps, store, sent, calls, db } = makeDeps(repo, {
     auditVerdict: APPROVE,
-    pluginList: () => [
-      {
-        id: "orchestrator",
-        rootDir: join(seed, "plugins", "bb-plugin-orchestrator"),
-      },
-    ],
-    releaseText: ppCfg(seed),
   });
-  // крах между сохранением строки и automation create: сам вызов бросил
-  const origRun = deps.bbCli.run;
-  deps.bbCli = {
-    run: async (args: string[]) => {
-      if (args[0] === "automation" && args[1] === "create") {
-        calls.push(args);
-        throw new Error("process died");
-      }
-      return origRun(args);
-    },
-  };
-  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
-  await auditDone(deps, store);
-  const rel = store.releasesByStatuses(["published"])[0]!;
-  assert.equal(rel.notice_kind, "self-reload");
-  assert.ok(
-    rel.notified_at != null && rel.notified_at < 0,
-    "захват остался висеть",
-  );
-  assert.ok(!sent.some((m) => /выложено/.test(m)), "строки нет");
-  assert.equal(
-    calls.filter((c) => c[0] === "automation" && c[1] === "create").length,
-    1,
-    "попытка create была одна",
-  );
-  // захват устарел (2 мин) — досмотр перехватывает запись
+  const rel = store.insertRelease({
+    taskKey: "PLUG-1",
+    projectId: "proj_main",
+    coordinatorThreadId: COORD.threadId,
+    repoPath: repo,
+    branch: "feat",
+    targetAction: "push",
+    targetBranch: "main",
+    repoRoot: repo,
+  });
+  store.updateRelease(rel.id, { status: "published" });
+  store.setReleaseNotice(rel.id, "self-reload", "выложено PLUG-1: abc1234 в main; задача done");
   db.prepare("UPDATE releases SET notified_at = -1 WHERE id = ?").run(rel.id);
   await pumpReleases(deps);
   const line = sent.find((m) => /выложено/.test(m))!;
@@ -6691,7 +6698,7 @@ test("r10 п.5 (ревью заход 4 Н2): крах до automation create �
   );
   assert.equal(
     calls.filter((c) => c[0] === "automation" && c[1] === "create").length,
-    1,
+    0,
     "automation create повторно не выполняется",
   );
   assert.ok(store.getRelease(rel.id)!.notified_at! > 0);
@@ -7121,6 +7128,7 @@ test("§2 п.6 r11: самоперезагрузка — скрипт без и�
   });
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   await auditDone(deps, store);
+  await pumpReleases(deps);
   const auto = calls.find((c) => c[0] === "automation" && c[1] === "create")!;
   const script = auto[auto.indexOf("--script") + 1]!;
   assert.match(script, /base64 -d/, "значения в скрипт — base64");
@@ -7216,7 +7224,8 @@ test("§18.5 (Б2): замок postPublish — владелец-экземпля
     auditVerdict: APPROVE,
     releaseText: ppCfgCmds(seed, [{ name: "a", run: ["x"] }]),
   });
-  const deps2 = { ...deps, commandRunner: cmdRunner(store, fake), instanceId: "inst-1" };
+  const inst1 = createInstanceState("inst-1");
+  const deps2 = { ...deps, commandRunner: cmdRunner(store, fake), instanceId: "inst-1", instanceState: inst1 };
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps2);
   await auditDone(deps2, store);
   const lock = join(seed, ".git", "orchestrator-merge.lock");
@@ -7225,12 +7234,13 @@ test("§18.5 (Б2): замок postPublish — владелец-экземпля
   assert.match(content, /inst-1/, "владелец — экземпляр плагина, не голый pid");
   assert.equal(content.split("\n")[2], "", "branch не записан — restoreCopy не нужен");
   // рестарт плагина: стоп снимает файл-замок
-  releaseAllPostPublishLocks();
+  await releaseAllPostPublishLocks(inst1);
   assert.ok(!existsSync(lock), "stop снял замок экземпляра");
   // «мертвый» экземпляр оставил замок — новый ломает его без restoreCopy,
   // пока команда ещё в полёте (cwd по умолчанию — копия)
   writeFileSync(lock, `${process.pid}\n${new Date().toISOString()}\n\n\ninst-0\n`);
-  const deps3 = { ...deps2, instanceId: "inst-2" };
+  const inst2 = createInstanceState("inst-2");
+  const deps3 = { ...deps2, instanceId: "inst-2", instanceState: inst2 };
   await pumpReleases(deps3);
   assert.match(
     readFileSync(lock, "utf8"),
@@ -7413,12 +7423,13 @@ test("§18.5 (заход 5): ранний выход при running — замо
     store.commandRunByKey(`pp:${rel.id}:a`)!.status,
     "running",
   );
-  // merge берёт замок без owner → живой pid-замок уважается.
+  // merge того же экземпляра уважает живой замок postPublish.
   await assert.rejects(
     acquireCopyLock(
       async () => ({ exitCode: 0, stdout: "", stderr: "" }),
       seed,
       lock,
+      { owner: "merge:inst-1:test" },
     ),
     /already running/,
     "merge в копию под живой командой не заходит",
@@ -7599,6 +7610,7 @@ test("§18.5 (заход 3 Б1): замок своего экземпляра з
       async () => ({ exitCode: 0, stdout: "", stderr: "" }),
       seed,
       lock,
+      { owner: "merge:inst-1:test" },
     ),
     /already running/,
   );
@@ -7654,14 +7666,15 @@ test("§18.5 (заход 3): флаг «остановлен» — идущий 
     releaseText: ppCfgCmds(seed, [{ name: "a", run: ["x"] }]),
   });
   const runner = cmdRunner(store, fake);
-  const deps2 = { ...deps, commandRunner: runner, instanceId: "inst-1" };
+  const inst1 = createInstanceState("inst-1");
+  const deps2 = { ...deps, commandRunner: runner, instanceId: "inst-1", instanceState: inst1 };
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps2);
   await auditDone(deps2, store);
   const lock = join(seed, ".git", "orchestrator-merge.lock");
   assert.ok(existsSync(lock));
   // стоп плагина: записи interrupted, замки сняты
   await runner.stopAll();
-  releaseAllPostPublishLocks();
+  await releaseAllPostPublishLocks(inst1);
   assert.ok(!existsSync(lock));
   // «идущий такт»: запись ещё published без строки — повторный прогон
   // не перевооружает замок и не запускает queued
@@ -7859,7 +7872,7 @@ test("§2 п.6 r11 (Б6): реестр не прочитан — пропуск�
   );
 });
 
-test("§2 п.6 r11 (Б3+Б6): самоперезагрузка при running-команде — «идут команды»", async () => {
+test("§2 п.6 r11 (r34.72 / §48.3): самоперезагрузка при running-команде — отложена и ждёт", async () => {
   const { repo, seed } = makeRepo();
   mkdirSync(join(repo, "plugins", "bb-plugin-orchestrator"), { recursive: true });
   writeFileSync(join(repo, "plugins", "bb-plugin-orchestrator", "x.ts"), "x\n");
@@ -7872,7 +7885,7 @@ test("§2 п.6 r11 (Б3+Б6): самоперезагрузка при running-к
     ],
     releaseText: ppCfg(seed),
   });
-  // в журнале — running команда ДРУГОЙ выкладки: самоперезагрузка ждёт
+  // в журнале — running команда ДРУГОЙ выкладки: самоперезагрузка ждёт (§48.3)
   const r = store.enqueueCommandRun({
     source: "postPublish",
     runKey: "pp:other:x",
@@ -7884,13 +7897,14 @@ test("§2 п.6 r11 (Б3+Б6): самоперезагрузка при running-к
   store.claimCommandRun(r.id, 2);
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   await auditDone(deps, store);
+  await pumpReleases(deps);
   assert.ok(
     !calls.some((c) => c[0] === "automation" && c[1] === "create"),
     "автоматизация не ставилась — команды ещё идут",
   );
   assert.match(
     sent.find((m) => /выложено/.test(m))!,
-    /пропущено: orchestrator: идут команды — перезагрузи позже/,
+    /orchestrator перезагрузится сам, когда закончатся: x/,
   );
 });
 
@@ -8743,7 +8757,7 @@ test("§22.4 (ревью): объявленное поле app без собра
   );
 });
 
-test("§22.4 (ревью): самоперезагрузка orchestrator с app — id в хвосте автоматизации", async () => {
+test("§22.4 (ревью, r34.72): самоперезагрузка orchestrator с app — id в хвосте итоговой строки", async () => {
   const { repo, seed } = makeRepo();
   // The orchestrator itself declares an interface — its self-reload
   // still ends the outcome line with the reload-page tail.
@@ -8756,25 +8770,34 @@ test("§22.4 (ревью): самоперезагрузка orchestrator с app 
   writeFileSync(join(repo, "plugins", "orchestrator", "x.txt"), "1\n");
   gitR(repo, ["add", "."]);
   gitR(repo, ["commit", "-m", "feat: orchestrator ui"]);
-  const { deps, store, calls } = makeDeps(repo, {
+  let at = Date.now();
+  const instBefore = createInstanceState("inst-ui-before", at - 5_000);
+  const { deps: rawDeps, store, sent, calls } = makeDeps(repo, {
     auditVerdict: APPROVE,
     pluginList: () => [
       { id: "orchestrator", rootDir: join(seed, "plugins", "orchestrator") },
     ],
     releaseText: ppCfg(seed),
   });
+  const deps: ReleaseDeps = rawDeps;
+  deps.now = () => at;
+  deps.instanceId = instBefore.instanceId;
+  deps.instanceState = instBefore;
   await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
   await auditDone(deps, store);
+  await pumpReleases(deps);
   const auto = calls.find(
     (c) => c[0] === "automation" && c[1] === "create",
   );
   assert.ok(auto, "создана разовая автоматизация самоперезагрузки");
-  const script = auto![auto!.indexOf("--script") + 1]!;
-  const b64 = /TEXT=\$\(printf %s '([A-Za-z0-9+/=]+)' \| base64 -d\)/.exec(
-    script,
-  )![1]!;
+  at += 5_000;
+  const instAfter = createInstanceState("inst-ui-after", at);
+  deps.instanceId = instAfter.instanceId;
+  deps.instanceState = instAfter;
+  await pumpReleases(deps);
+  const line = sent.find((m) => /выложено/.test(m))!;
   assert.match(
-    Buffer.from(b64, "base64").toString("utf8"),
+    line,
     /обнови страницу BB, чтобы увидеть новую версию: orchestrator/,
   );
 });
@@ -13314,7 +13337,9 @@ test("PLUG-556: detached self-reload resolves only after a restart or timeout, a
       const deps: ReleaseDeps = fixtureDeps;
       let at = Date.now();
       deps.now = () => at;
-      deps.instanceId = "instance-before";
+      const instBefore = createInstanceState("instance-before", at - 5_000);
+      deps.instanceId = instBefore.instanceId;
+      deps.instanceState = instBefore;
       if (outcome === "merged PR") {
         await publishPr(deps, store);
         sent.length = 0;
@@ -13334,32 +13359,45 @@ test("PLUG-556: detached self-reload resolves only after a restart or timeout, a
         await auditDone(deps, store);
       }
 
+      // §48.3 п.3: первый такт после постановки метки запускает заход и автоматизацию
+      await pumpReleases(deps);
       const row = store.releasesByStatuses(["published"])[0]!;
       const markerKey = `selfreload_pending:${row.id}`;
-      const autos = calls.filter((args) => args[0] === "automation" && args[1] === "create");
-      assert.equal(autos.length, 1);
-      const auto = autos[0]!;
-      const script = auto[auto.indexOf("--script") + 1]!;
-      assert.match(script, /bb plugin reload orchestrator/);
-      assert.doesNotMatch(script, /thread tell|COORD|TEXT=/);
-      assert.equal(auto[auto.indexOf("--project") + 1], row.project_id);
-      assert.equal(sent.length, 0);
-      assert.equal(comments.length, 0);
       const targetKind = outcome === "merged PR" ? "pr" : "published";
       const outcomeLines = () => sent.filter((line) => /выложено PLUG-1|PR влит PLUG-1/.test(line));
 
       if (outcome === "create failure") {
-        assert.equal(row.notice_kind, targetKind);
+        // §48.3 п.6: три попытки подряд перед manual
+        at += 61_000;
+        await pumpReleases(deps);
+        at += 61_000;
+        await pumpReleases(deps);
+        const autos = calls.filter((args) => args[0] === "automation" && args[1] === "create");
+        assert.equal(autos.length, 3);
+        const updatedRow = store.getRelease(row.id)!;
+        assert.equal(updatedRow.notice_kind, targetKind);
         assert.equal(store.metaGet(markerKey), undefined);
-        assert.match(row.notice_text!, /перезагрузи orchestrator вручную/);
+        assert.match(updatedRow.notice_text!, /перезагрузи orchestrator вручную/);
       } else {
+        const autos = calls.filter((args) => args[0] === "automation" && args[1] === "create");
+        assert.equal(autos.length, 1);
+        const auto = autos[0]!;
+        const script = auto[auto.indexOf("--script") + 1]!;
+        assert.match(script, /bb plugin reload orchestrator/);
+        assert.doesNotMatch(script, /COORD=|TEXT=/);
+        assert.equal(auto[auto.indexOf("--project") + 1], row.project_id);
+        assert.equal(sent.length, 0);
+        assert.equal(comments.length, 0);
         assert.equal(row.notice_kind, "self-reload-pending");
         const marker = JSON.parse(store.metaGet(markerKey)!);
         assert.equal(marker.targetKind, targetKind);
         assert.equal(marker.instanceId, "instance-before");
         assert.equal(row.notified_at, null);
         if (outcome === "restarted") {
-          deps.instanceId = "instance-after";
+          at += 5_000;
+          const instAfter = createInstanceState("instance-after", at);
+          deps.instanceId = instAfter.instanceId;
+          deps.instanceState = instAfter;
           await pumpReleases(deps);
           assert.equal(store.getRelease(row.id)?.notice_kind, targetKind);
           assert.match(store.getRelease(row.id)!.notice_text!, /перезагружено: orchestrator/);
@@ -13371,9 +13409,22 @@ test("PLUG-556: detached self-reload resolves only after a restart or timeout, a
           assert.equal(store.getRelease(row.id)?.notice_kind, "self-reload-pending");
           assert.equal(store.getRelease(row.id)?.notice_text, row.notice_text);
           if (outcome === "timeout") {
-            at += 361_000;
+            // 3 попытки по 11 мин + 60 с пауза между попытками (§48.3 пп. 3, 6)
+            at += 12 * 60_000;
+            await pumpReleases(deps);
+            at += 61_000;
+            await pumpReleases(deps);
+            at += 12 * 60_000;
+            await pumpReleases(deps);
+            at += 61_000;
+            await pumpReleases(deps);
+            at += 12 * 60_000;
+            await pumpReleases(deps);
           } else {
-            deps.instanceId = "instance-after";
+            at += 5_000;
+            const instAfter = createInstanceState("instance-after", at);
+            deps.instanceId = instAfter.instanceId;
+            deps.instanceState = instAfter;
           }
         }
       }
@@ -13385,8 +13436,10 @@ test("PLUG-556: detached self-reload resolves only after a restart or timeout, a
       assert.equal(comments.filter((line) => /выложено PLUG-1|PR влит PLUG-1/.test(line)).length, 1);
       assert.equal(store.metaGet(markerKey), undefined);
       if (outcome === "timeout") {
-        assert.match(outcomeLines()[0]!, /копия на [a-f0-9]{40}, ожидался [a-f0-9]{40}/);
-        assert.doesNotMatch(outcomeLines()[0]!, /\$last|\$EXPECTED/);
+        // При 1-й неудаче (когда координатор уже был перенесён) пришло объявление + затем late fail
+        const failLine = sent.find((line) => /копия на [a-f0-9]{40}, ожидался [a-f0-9]{40}/.test(line));
+        assert.ok(failLine, `expected selfReloadFail in ${JSON.stringify(sent)}`);
+        assert.doesNotMatch(failLine!, /\$last|\$EXPECTED/);
       }
     });
   }

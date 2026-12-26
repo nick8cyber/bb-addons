@@ -199,7 +199,16 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   configured checkout after push and reloads the changed plugins —
   dirs with a changed manifest need `npm ci`, providers with running
   turns are postponed, and the orchestrator plugin reloads itself via
-  a one-shot script automation (it cannot reload itself). Before the
+  a one-shot script automation (it cannot reload itself). Self-reload
+  waits for active releases of any project, in-flight finishing steps
+  (`postPublish`, post-check, task cleanup), running journaled commands,
+  and held copy locks; while waiting, `bb orchestrator status` reports
+  the blockers, and exceeding `max(45, checksMinutes + 15)` min sends
+  one warning without interrupting other work (§48.3). During the
+  reload window itself, new `release` (including `merged-upstream`),
+  `merge`, and `bootstrap` calls refuse with `plugin-reloading` ("retry
+  in a minute"), and operations hitting a closed database on unload
+  refuse with `plugin-disposed` (§48.4). Before the
   fast-forward the copy is checked in order (§22.3), each failure
   with its own line: "the copy is on <branch|a detached commit> —
   the new version is not loaded; switch the copy to <target>" (not on

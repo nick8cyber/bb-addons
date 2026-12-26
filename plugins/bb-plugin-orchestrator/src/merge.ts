@@ -43,6 +43,8 @@ import {
   verifyRolePackPathsRange,
   type RolePackGateDeps,
 } from "./role-pack-gate.js";
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   readFileSync,
@@ -50,8 +52,20 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
-import { OrchestratorError, isThreadGoneError } from "./errors.js";
+import { readdir, readFile, readlink, realpath, stat as statP } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  OrchestratorError,
+  PLUGIN_DISPOSED_CODE,
+  PLUGIN_RELOADING_CODE,
+  isPluginDisposedError,
+  isThreadGoneError,
+} from "./errors.js";
+import {
+  isLiveInstance,
+  resolveInstanceState,
+  type OrchestratorInstanceState,
+} from "./instance-state.js";
 import type { RepoProjectResolution } from "./release.js";
 import { T_RU, type T } from "./i18n/index.js";
 import { runChecked, type BbCli } from "./bb-cli.js";
@@ -208,6 +222,10 @@ export interface MergeDeps {
   ) => boolean | Promise<boolean>;
   /** §5.6 п.4а (r34.1): productive merge marks the delegation's coordinator active. */
   markCoordinatorAction?: (threadId: string | undefined | null) => void;
+  /** §48.1–§48.2 (r34.72, PLUG-595): владелец замка и состояние экземпляра. */
+  instanceId?: string;
+  instanceState?: OrchestratorInstanceState;
+  now?: () => number;
   log?: { warn?(message: string): void };
   /** §18.1: the language catalog (defaults to T_RU). */
   t?: T;
@@ -618,7 +636,21 @@ export async function runMerge(
 
   const gitDir = (await gitText(["rev-parse", "--absolute-git-dir"])).trim();
   const lockPath = join(gitDir, MERGE_LOCK_NAME);
-  const releaseLock = await acquireCopyLock(git, repo, lockPath, { t });
+  const instState = resolveInstanceState(
+    deps.instanceState,
+    deps.store,
+    deps.instanceId,
+  );
+  const lockOwner = `${MERGE_COPY_LOCK_PREFIX}${instState.instanceId}:${randomBytes(12).toString("hex")}`;
+  const releaseLock = await acquireCopyLock(git, repo, lockPath, {
+    owner: lockOwner,
+    label: `merge ${row.task_key}`,
+    instanceState: instState,
+    store: deps.store,
+    gitDir,
+    now: deps.now,
+    t,
+  });
   try {
     // §14: the row is re-read under the lock — a concurrent merge may
     // have finished (merged), delegated a fix round, or the round result
@@ -711,7 +743,7 @@ export async function runMerge(
     // process dies mid-merge, a stale-lock breaker restores the copy to
     // this branch and HEAD before removing the lock.
     const originalHead = (await gitText(["rev-parse", "HEAD"])).trim();
-    recordLockState(lockPath, currentBranch, originalHead);
+    recordLockState(lockPath, currentBranch, originalHead, { owner: lockOwner });
 
     // §14 check 3: the merge target is `--into` or the current branch.
     // `--into` must name a LOCAL branch — `check-ref-format --branch`
@@ -842,8 +874,10 @@ export async function runMerge(
     let conflictFiles: string[] | null = null;
     let failure: OrchestratorError | null = null;
     let targetTip = "";
+    let mergeSucceeded = false;
     try {
       if (into !== currentBranch) {
+        assertLockOwned(lockPath, lockOwner, t);
         await gitText(["switch", into]);
       }
       targetTip = (await gitText(["rev-parse", "HEAD"])).trim();
@@ -856,6 +890,7 @@ export async function runMerge(
       )) ?? true)
         ? `merge ${row.task_key} r${row.round} (${sha7(resultSha)})`
         : `merge r${row.round} (${sha7(resultSha)})`;
+      assertLockOwned(lockPath, lockOwner, t);
       const mergeRes = await git(
         [
           "merge",
@@ -869,6 +904,7 @@ export async function runMerge(
       );
 
       if (mergeRes.exitCode === 0) {
+        mergeSucceeded = true;
         const mergedSha = (await gitText(["rev-parse", "HEAD"])).trim();
         store.setMerged(row.id, { into, sha: mergedSha });
         // §24.2 (r33.5): the task's staged feature is in the target
@@ -902,10 +938,31 @@ export async function runMerge(
         );
       }
     } catch (e) {
+      if (isPluginDisposedError(e)) {
+        // §48.4 п.2–4 / §48.6 п.12: база закрылась во время или после git merge.
+        // Если сам merge уже создал коммит на другой ветке (--into), возвращаем
+        // копию на исходную ветку (только пока замок наш), не трогая коммит
+        // слияния; если merge не завершён — снимаем незавершённый merge/switch.
+        if (lockOwnedBy(lockPath, lockOwner)) {
+          if (mergeSucceeded) {
+            if (into !== currentBranch) {
+              await git(["switch", currentBranch]).catch(() => {});
+            }
+          } else {
+            await restoreCopy(git, currentBranch, null, t).catch(() => {});
+          }
+        }
+        throw e;
+      }
       failure =
         e instanceof OrchestratorError
           ? e
           : new OrchestratorError("git-failed", message(e));
+    }
+
+    // §48.4 п.4: перед изменением копии в catch/восстановлении сверяем owner.
+    if (!lockOwnedBy(lockPath, lockOwner)) {
+      throw new OrchestratorError(PLUGIN_DISPOSED_CODE, t("rel.pluginDisposed"));
     }
 
     // §14: whatever failed, the copy returns to the original branch and
@@ -917,7 +974,12 @@ export async function runMerge(
       t,
     );
     if (restoreError) {
-      store.setMergeStatus(row.id, "failed");
+      try {
+        store.setMergeStatus(row.id, "failed");
+      } catch (e) {
+        if (isPluginDisposedError(e)) throw e;
+        throw e;
+      }
       throw new OrchestratorError(
         "copy-not-restored",
         t("mg.notRestored", { error: restoreError }),
@@ -1106,65 +1168,752 @@ export const COPY_BUSY_MARKERS = [
   "rebase-apply",
 ] as const;
 
-interface LockInfo {
-  pid: number;
-  branch: string | null;
-  head: string | null;
-  /** Токен экземпляра postPublish или конкретной выкладки координатора. */
-  owner: string | null;
-  restoreReserved: boolean;
+interface LockSyncInfo {
+  kind: "merge" | "rebase" | "commit";
+  branch: string;
+  sha: string;
 }
 
-/** `pid\ntime\nbranch\nhead\n[owner]\n[reserved]`. */
-function parseLock(content: string): LockInfo | null {
-  const [pidText, , branch, head, owner, reservation] = content.split("\n");
+export interface LockInfo {
+  pid: number;
+  createdAtRaw: string;
+  createdAtMs: number | null;
+  branch: string | null;
+  head: string | null;
+  /** Токен экземпляра postPublish, live-checkout, merge, bootstrap или release. */
+  owner: string | null;
+  restoreReserved: boolean;
+  sync: LockSyncInfo | null;
+}
+
+export type CopyLockKind =
+  | "release"
+  | "release-exec"
+  | "merge"
+  | "bootstrap"
+  | "instance"
+  | "unknown";
+
+export type StaleLockReason =
+  | "instance-gone"
+  | "no-owner"
+  | "pid-dead"
+  | "pid-reused";
+
+export const RELEASE_COPY_LOCK_PREFIX = "release:";
+export const RELEASE_EXEC_COPY_LOCK_PREFIX = "release-exec:";
+export const MERGE_COPY_LOCK_PREFIX = "merge:";
+export const BOOTSTRAP_COPY_LOCK_PREFIX = "bootstrap:";
+
+const LOCK_PREFIXES: ReadonlyArray<readonly [string, CopyLockKind]> = [
+  [RELEASE_COPY_LOCK_PREFIX, "release"],
+  [RELEASE_EXEC_COPY_LOCK_PREFIX, "release-exec"],
+  [MERGE_COPY_LOCK_PREFIX, "merge"],
+  [BOOTSTRAP_COPY_LOCK_PREFIX, "bootstrap"],
+];
+
+export function parseLockOwner(owner: string | null): {
+  lockKind: CopyLockKind;
+  instanceId: string | null;
+} {
+  if (!owner) return { lockKind: "unknown", instanceId: null };
+  for (const [prefix, kind] of LOCK_PREFIXES) {
+    if (owner.startsWith(prefix)) {
+      const rest = owner.slice(prefix.length);
+      const lastColon = rest.lastIndexOf(":");
+      const inst = lastColon > 0 ? rest.slice(0, lastColon) : rest;
+      return { lockKind: kind, instanceId: inst || null };
+    }
+  }
+  return { lockKind: "instance", instanceId: owner };
+}
+
+function parseSyncLine(line: string | undefined): LockSyncInfo | null {
+  if (!line || !line.startsWith("sync:")) return null;
+  const rest = line.slice("sync:".length);
+  const firstColon = rest.indexOf(":");
+  const lastColon = rest.lastIndexOf(":");
+  if (firstColon <= 0 || lastColon <= firstColon) return null;
+  const kind = rest.slice(0, firstColon);
+  const branch = rest.slice(firstColon + 1, lastColon);
+  const sha = rest.slice(lastColon + 1).trim();
+  if (
+    (kind !== "merge" && kind !== "rebase" && kind !== "commit") ||
+    !branch ||
+    !sha
+  ) {
+    return null;
+  }
+  return { kind, branch, sha };
+}
+
+function formatSyncLine(sync: LockSyncInfo | null): string {
+  return sync ? `sync:${sync.kind}:${sync.branch}:${sync.sha}` : "";
+}
+
+/** `pid\ntime\nbranch\nhead\n[owner]\n[reserved]\n[sync:<kind>:<branch>:<sha>]`. */
+export function parseLock(content: string): LockInfo | null {
+  const [pidText, timeText = "", branch, head, owner, reservation, syncLine] =
+    content.split("\n");
   const pid = Number(pidText);
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  const parsedTime = timeText ? Date.parse(timeText) : Number.NaN;
   return {
     pid,
+    createdAtRaw: timeText,
+    createdAtMs: Number.isFinite(parsedTime) ? parsedTime : null,
     branch: branch || null,
     head: head || null,
     owner: owner || null,
     restoreReserved: reservation === "reserved",
+    sync: parseSyncLine(syncLine),
   };
 }
 
+export function readLockInfo(lockPath: string): LockInfo | null {
+  try {
+    return parseLock(readFileSync(lockPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** §48.4 п.4: сверка владельца замка перед изменением копии. */
+export function lockOwnedBy(lockPath: string, owner: string): boolean {
+  return readLockInfo(lockPath)?.owner === owner;
+}
+
+export function assertLockOwned(
+  lockPath: string,
+  owner: string,
+  t: T = T_RU,
+): void {
+  if (!lockOwnedBy(lockPath, owner)) {
+    throw new OrchestratorError(PLUGIN_DISPOSED_CODE, t("rel.pluginDisposed"));
+  }
+}
+
+function writeLockAtomic(lockPath: string, content: string): void {
+  const pending = `${lockPath}.state-${randomBytes(6).toString("hex")}`;
+  writeFileSync(pending, content, { flag: "wx" });
+  try {
+    renameSync(pending, lockPath);
+  } finally {
+    rmSync(pending, { force: true });
+  }
+}
+
+function formatLockContent(fields: {
+  pid: number;
+  createdAtRaw: string;
+  branch: string | null;
+  head: string | null;
+  owner: string;
+  restoreReserved: boolean;
+  sync: LockSyncInfo | null;
+}): string {
+  const lines = [
+    String(fields.pid),
+    fields.createdAtRaw,
+    fields.branch ?? "",
+    fields.head ?? "",
+    fields.owner,
+    fields.restoreReserved ? "reserved" : "",
+  ];
+  if (fields.sync) lines.push(formatSyncLine(fields.sync));
+  return lines.join("\n") + "\n";
+}
+
 /**
- * §14: once the copy's original state is known it goes into our lock —
+ * §14 / §48.2 п.1: once the copy's original state is known it goes into our lock —
  * a stale-lock breaker restores the copy to it before removing the lock.
+ * Always verifies `owner` match and writes atomically.
  */
 export function recordLockState(
   lockPath: string,
   branch: string,
   head: string | null,
-  opts?: { owner: string; restoreReserved?: boolean },
+  opts: { owner: string; restoreReserved?: boolean },
 ): void {
-  const owner = opts?.owner;
-  const reservation = opts?.restoreReserved ? "reserved\n" : "";
-  const content = `${process.pid}\n${new Date().toISOString()}\n${branch}\n${head ?? ""}\n${owner ?? ""}\n${reservation}`;
-  if (owner) {
-    if (parseLock(readFileSync(lockPath, "utf8"))?.owner !== owner) {
-      throw new Error(`copy lock changed: ${lockPath}`);
-    }
-    const pending = `${lockPath}.state-${owner.slice(owner.lastIndexOf(":") + 1)}`;
-    writeFileSync(pending, content, { flag: "wx" });
-    try {
-      renameSync(pending, lockPath);
-    } finally {
-      rmSync(pending, { force: true });
-    }
-    return;
+  const owner = opts.owner;
+  const current = readLockInfo(lockPath);
+  if (current?.owner !== owner) {
+    throw new Error(`copy lock changed: ${lockPath}`);
   }
+  const content = formatLockContent({
+    pid: current.pid,
+    createdAtRaw: current.createdAtRaw || new Date().toISOString(),
+    branch,
+    head,
+    owner,
+    restoreReserved: Boolean(opts.restoreReserved),
+    sync: current.sync,
+  });
+  writeLockAtomic(lockPath, content);
+}
+
+/**
+ * §48.2 п.5: 7-я строка `sync:<merge|rebase|commit>:<ветка>:<SHA>` —
+ * пишется непосредственно перед командой, двигающей ветку, только если
+ * незаконченной операции в копии нет (`COPY_BUSY_MARKERS`).
+ */
+export function recordLockSync(
+  lockPath: string,
+  owner: string,
+  gitDir: string,
+  sync: LockSyncInfo,
+): void {
+  const current = readLockInfo(lockPath);
+  if (current?.owner !== owner) {
+    throw new OrchestratorError(
+      PLUGIN_DISPOSED_CODE,
+      `copy lock changed: ${lockPath}`,
+    );
+  }
+  const busy = COPY_BUSY_MARKERS.some((m) => existsSync(join(gitDir, m)));
+  if (busy) return;
+  const content = formatLockContent({
+    pid: current.pid,
+    createdAtRaw: current.createdAtRaw || new Date().toISOString(),
+    branch: current.branch,
+    head: current.head,
+    owner,
+    restoreReserved: current.restoreReserved,
+    sync,
+  });
+  writeLockAtomic(lockPath, content);
+}
+
+/** §48.2 п.5: снять 7-ю строку `sync:…` сразу после записи `pipeline_shas`
+ * или отмены/холостого исхода. */
+export function clearLockSync(lockPath: string, owner: string): void {
+  const current = readLockInfo(lockPath);
+  if (!current || current.owner !== owner || !current.sync) return;
+  const content = formatLockContent({
+    pid: current.pid,
+    createdAtRaw: current.createdAtRaw || new Date().toISOString(),
+    branch: current.branch,
+    head: current.head,
+    owner,
+    restoreReserved: current.restoreReserved,
+    sync: null,
+  });
+  writeLockAtomic(lockPath, content);
+}
+
+/**
+ * §48.2 п.5: отмена незаписанного коммита `release` по 7-й строке `sync:…`.
+ * Вызывается снятием протухшего замка, `restoreReleaseCopyLock` и `finally`
+ * прерванного конвейера. Возвращает текст ошибки или null при успехе.
+ */
+export async function rollbackSyncState(
+  git: Git,
+  gitDir: string,
+  sync: LockSyncInfo,
+  _t: T = T_RU,
+): Promise<string | null> {
+  const hasMerge = existsSync(join(gitDir, "MERGE_HEAD"));
+  const hasRebase =
+    existsSync(join(gitDir, "rebase-merge")) ||
+    existsSync(join(gitDir, "rebase-apply"));
+  if (hasMerge) {
+    const abort = await git(["merge", "--abort"]);
+    if (abort.exitCode !== 0) {
+      return (
+        `git merge --abort: ` +
+        `${(abort.stderr || abort.stdout).trim() || "no output"}`
+      );
+    }
+    return null;
+  }
+  if (hasRebase) {
+    const abort = await git(["rebase", "--abort"]);
+    if (abort.exitCode !== 0) {
+      return (
+        `git rebase --abort: ` +
+        `${(abort.stderr || abort.stdout).trim() || "no output"}`
+      );
+    }
+    return null;
+  }
+  const headRes = await git(["rev-parse", "HEAD"]);
+  if (headRes.exitCode !== 0) {
+    return (
+      `git rev-parse HEAD: ` +
+      `${(headRes.stderr || headRes.stdout).trim() || "no output"}`
+    );
+  }
+  if (headRes.stdout.trim() === sync.sha) return null;
+
+  const symRes = await git(["symbolic-ref", "HEAD"]);
+  const onBranch =
+    symRes.exitCode === 0
+      ? symRes.stdout.trim().replace(/^refs\/heads\//, "")
+      : "";
+  if (onBranch !== sync.branch) return null;
+
+  const prevRes = await git([
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/heads/${sync.branch}@{1}`,
+  ]);
+  if (prevRes.exitCode !== 0 || prevRes.stdout.trim() !== sync.sha) {
+    return null;
+  }
+  const resetFlag = sync.kind === "commit" ? "--soft" : "--keep";
+  const resetRes = await git(["reset", resetFlag, sync.sha]);
+  if (resetRes.exitCode !== 0) {
+    return (
+      `git reset ${resetFlag} ${sha7(sync.sha)}: ` +
+      `${(resetRes.stderr || resetRes.stdout).trim() || "no output"}`
+    );
+  }
+  return null;
+}
+
+// ── Время старта чужого процесса и проверка живого git (§48.2 пп. 2–3) ──
+
+let cachedBootTimeSec: number | null | undefined;
+let cachedClkTck: number | undefined;
+
+async function linuxBootTimeSec(): Promise<number | null> {
+  if (cachedBootTimeSec !== undefined) return cachedBootTimeSec;
   try {
-    writeFileSync(lockPath, content);
+    const stat = await readFile("/proc/stat", "utf8");
+    const m = /^btime\s+(\d+)/m.exec(stat);
+    cachedBootTimeSec = m ? Number(m[1]) : null;
   } catch {
-    /* the lock exists; recording state is best-effort */
+    cachedBootTimeSec = null;
+  }
+  return cachedBootTimeSec;
+}
+
+async function linuxClkTck(): Promise<number> {
+  if (cachedClkTck !== undefined) return cachedClkTck;
+  try {
+    const res = await execFileAsync("getconf", ["CLK_TCK"], 2_000);
+    const n = res.ok ? Number(res.stdout.trim()) : NaN;
+    cachedClkTck = Number.isFinite(n) && n > 0 ? n : 100;
+  } catch {
+    cachedClkTck = 100;
+  }
+  return cachedClkTck;
+}
+
+/** Время запуска процесса в unix ms (§48.2 п.2), либо null если не определено. */
+export async function procStartEpochMs(pid: number): Promise<number | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    const btime = await linuxBootTimeSec();
+    if (btime === null) return null;
+    try {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      const after = stat.slice(stat.lastIndexOf(")") + 1).trim().split(" ");
+      const ticks = Number(after[19]);
+      if (!Number.isFinite(ticks) || ticks < 0) return null;
+      const tck = await linuxClkTck();
+      return Math.round((btime + ticks / tck) * 1000);
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const res = await execFileAsync("ps", ["-o", "lstart=", "-p", String(pid)], 2_000);
+      if (!res.ok) return null;
+      const ms = Date.parse(res.stdout.trim());
+      return Number.isFinite(ms) ? ms : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+const PID_REUSE_TOLERANCE_MS = 2_000;
+const UNKNOWN_GIT_GRACE_MS = 15 * 60 * 1000;
+
+export async function checkLockOwnerLiveness(
+  info: LockInfo,
+  callerInstanceId: string | null,
+  getStartEpochMs: (pid: number) => number | null | Promise<number | null> = procStartEpochMs,
+): Promise<{ alive: true } | { alive: false; reason: StaleLockReason }> {
+  if (info.pid !== process.pid) {
+    if (!pidAlive(info.pid)) {
+      return { alive: false, reason: "pid-dead" };
+    }
+    if (info.createdAtMs !== null) {
+      const startMs = await getStartEpochMs(info.pid);
+      if (startMs !== null && startMs > info.createdAtMs + PID_REUSE_TOLERANCE_MS) {
+        return { alive: false, reason: "pid-reused" };
+      }
+    }
+    return { alive: true };
+  }
+  if (!info.owner) {
+    return { alive: false, reason: "no-owner" };
+  }
+  const { instanceId } = parseLockOwner(info.owner);
+  if (
+    instanceId &&
+    (isLiveInstance(instanceId) ||
+      (callerInstanceId !== null && instanceId === callerInstanceId))
+  ) {
+    return { alive: true };
+  }
+  return { alive: false, reason: "instance-gone" };
+}
+
+/** §48.2 п.3: заведомо читающие подкоманды git копию не держат. */
+export const READONLY_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "log",
+  "diff",
+  "show",
+  "status",
+  "blame",
+  "grep",
+  "cat-file",
+  "rev-parse",
+  "ls-files",
+]);
+
+const GIT_GLOBAL_OPTS_WITH_ARG = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--exec-path",
+  "--list-cmds",
+]);
+
+function parseGitCommand(argv: readonly string[]): {
+  isGit: boolean;
+  subcommand: string;
+  pathArgs: string[];
+} {
+  if (!argv.length) return { isGit: false, subcommand: "", pathArgs: [] };
+  const bin = basename(argv[0]!);
+  if (bin !== "git" && !bin.startsWith("git-")) {
+    return { isGit: false, subcommand: "", pathArgs: [] };
+  }
+  const pathArgs: string[] = [];
+  let subcommand = bin.startsWith("git-") ? bin.slice(4) : "";
+  let i = 1;
+  while (i < argv.length) {
+    const arg = argv[i]!;
+    if (!subcommand) {
+      if (arg === "--") {
+        i += 1;
+        break;
+      }
+      if (arg === "-C" || arg === "--git-dir" || arg === "--work-tree") {
+        if (i + 1 < argv.length) pathArgs.push(argv[i + 1]!);
+        i += 2;
+        continue;
+      }
+      if (
+        arg.startsWith("--git-dir=") ||
+        arg.startsWith("--work-tree=")
+      ) {
+        pathArgs.push(arg.slice(arg.indexOf("=") + 1));
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-C") && arg.length > 2) {
+        pathArgs.push(arg.slice(2));
+        i += 1;
+        continue;
+      }
+      if (GIT_GLOBAL_OPTS_WITH_ARG.has(arg)) {
+        i += 2;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        i += 1;
+        continue;
+      }
+      subcommand = arg;
+      i += 1;
+      continue;
+    }
+    if (!arg.startsWith("-")) {
+      pathArgs.push(arg);
+    } else if (
+      arg.startsWith("--git-dir=") ||
+      arg.startsWith("--work-tree=")
+    ) {
+      pathArgs.push(arg.slice(arg.indexOf("=") + 1));
+    }
+    i += 1;
+  }
+  return {
+    isGit: true,
+    subcommand: subcommand || "unknown",
+    pathArgs,
+  };
+}
+
+export type CopyHeldByGitResult =
+  | { held: false }
+  | { held: true; pid: number; subcommand: string }
+  | { held: "unknown" };
+
+function pathInsideOrEqual(candidate: string, targets: readonly string[]): boolean {
+  for (const t of targets) {
+    if (candidate === t || candidate.startsWith(t + "/")) return true;
+  }
+  return false;
+}
+
+async function normalizeCopyTargets(copyPath: string): Promise<{
+  ok: true;
+  exists: boolean;
+  targets: string[];
+} | { ok: false }> {
+  const abs = resolve(copyPath);
+  const targets = new Set<string>([abs]);
+  try {
+    const real = await realpath(abs);
+    targets.add(real);
+    return { ok: true, exists: true, targets: [...targets] };
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      try {
+        const parentReal = await realpath(dirname(abs));
+        targets.add(join(parentReal, basename(abs)));
+      } catch {
+        /* parent may not exist yet either */
+      }
+      return { ok: true, exists: false, targets: [...targets] };
+    }
+    return { ok: false };
   }
 }
 
-export const RELEASE_COPY_LOCK_PREFIX = "release:";
+function execFileAsync(
+  file: string,
+  args: string[],
+  timeoutMs = 5_000,
+): Promise<{ stdout: string; ok: boolean }> {
+  return new Promise((res) => {
+    execFile(file, args, { encoding: "utf8", timeout: timeoutMs }, (err, stdout) => {
+      if (err) res({ stdout: "", ok: false });
+      else res({ stdout: stdout ?? "", ok: true });
+    });
+  });
+}
 
-/** Restore under the durable release lock, even after a plugin reload. */
+/**
+ * §48.2 п.3: проверяет, держит ли живой пишущий процесс `git` указанную копию
+ * (рабочим каталогом внутри неё или путём копии среди аргументов).
+ */
+export async function copyHeldByGit(
+  copyPath: string,
+): Promise<CopyHeldByGitResult> {
+  if (!copyPath) return { held: false };
+  const norm = await normalizeCopyTargets(copyPath);
+  if (!norm.ok) return { held: "unknown" };
+
+  const matchArgPath = async (
+    raw: string,
+    cwd: string | null,
+  ): Promise<boolean> => {
+    if (!raw || raw.includes("://")) return false;
+    const candidate = isAbsolute(raw)
+      ? resolve(raw)
+      : cwd
+        ? resolve(cwd, raw)
+        : null;
+    if (!candidate) return false;
+    if (pathInsideOrEqual(candidate, norm.targets)) return true;
+    try {
+      const real = await realpath(candidate);
+      if (pathInsideOrEqual(real, norm.targets)) return true;
+    } catch {
+      /* candidate may not exist yet (e.g. git clone target) */
+      try {
+        const parentReal = await realpath(dirname(candidate));
+        if (pathInsideOrEqual(join(parentReal, basename(candidate)), norm.targets)) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  };
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+
+  if (process.platform === "linux") {
+    let entries: string[];
+    try {
+      entries = (await readdir("/proc")).filter((e) => /^\d+$/.test(e));
+    } catch {
+      return { held: "unknown" };
+    }
+    let incomplete = false;
+    for (let offset = 0; offset < entries.length; offset += 64) {
+      const batch = entries.slice(offset, offset + 64);
+      const results = await Promise.all(
+        batch.map(async (pidStr): Promise<CopyHeldByGitResult | null> => {
+          const pid = Number(pidStr);
+          if (pid === process.pid) return null;
+          // §15.3 / §48.2 п.3: проверяем только процессы своего UID (чужой пользователь /
+          // контейнерный git не может владеть нашей копией и даёт EACCES на /proc/<pid>/cwd).
+          if (uid >= 0) {
+            try {
+              const st = await statP(`/proc/${pidStr}`);
+              if (st.uid !== uid) return null;
+            } catch {
+              return null;
+            }
+          }
+          let cmdBuf: Buffer;
+          try {
+            cmdBuf = await readFile(`/proc/${pidStr}/cmdline`);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code !== "ENOENT" && code !== "ESRCH" && code !== "EACCES") {
+              incomplete = true;
+            }
+            return null;
+          }
+          if (cmdBuf.length === 0) return null;
+          const parts = cmdBuf.toString("utf8").split("\0");
+          if (parts.length && parts[parts.length - 1] === "") parts.pop();
+          const parsed = parseGitCommand(parts);
+          if (!parsed.isGit) return null;
+          if (READONLY_GIT_SUBCOMMANDS.has(parsed.subcommand)) return null;
+
+          // Skip zombie processes
+          try {
+            const stat = await readFile(`/proc/${pidStr}/stat`, "utf8");
+            const state = stat
+              .slice(stat.lastIndexOf(")") + 1)
+              .trim()
+              .split(" ")[0];
+            if (state === "Z" || state === "X") return null;
+          } catch {
+            return null;
+          }
+
+          let cwd: string | null = null;
+          try {
+            const rawCwd = await readlink(`/proc/${pidStr}/cwd`);
+            cwd = await realpath(rawCwd).catch(() => rawCwd);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code !== "ENOENT" && code !== "ESRCH" && code !== "EACCES") {
+              incomplete = true;
+            }
+          }
+          if (norm.exists && cwd && pathInsideOrEqual(cwd, norm.targets)) {
+            return { held: true, pid, subcommand: parsed.subcommand };
+          }
+          for (const arg of parsed.pathArgs) {
+            if (await matchArgPath(arg, cwd)) {
+              return { held: true, pid, subcommand: parsed.subcommand };
+            }
+          }
+          return null;
+        }),
+      );
+      for (const r of results) {
+        if (r && r.held === true) return r;
+      }
+    }
+    return incomplete ? { held: "unknown" } : { held: false };
+  }
+
+  if (process.platform === "darwin") {
+    const psArgs = uid >= 0 ? ["-u", String(uid), "-o", "pid=,args="] : ["-eo", "pid=,args="];
+    const ps = await execFileAsync("ps", psArgs);
+    if (!ps.ok) return { held: "unknown" };
+    let incomplete = false;
+    for (const line of ps.stdout.split("\n")) {
+      const m = /^\s*(\d+)\s+(.+)$/.exec(line);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      if (pid === process.pid) continue;
+      const argv = m[2]!.trim().split(/\s+/);
+      const parsed = parseGitCommand(argv);
+      if (!parsed.isGit || READONLY_GIT_SUBCOMMANDS.has(parsed.subcommand)) {
+        continue;
+      }
+      let cwd: string | null = null;
+      let lsof = await execFileAsync("/usr/sbin/lsof", [
+        "-a",
+        "-d",
+        "cwd",
+        "-Fn",
+        "-p",
+        String(pid),
+      ]);
+      if (!lsof.ok) {
+        lsof = await execFileAsync("lsof", [
+          "-a",
+          "-d",
+          "cwd",
+          "-Fn",
+          "-p",
+          String(pid),
+        ]);
+      }
+      if (lsof.ok) {
+        const nLine = lsof.stdout.split("\n").find((l) => l.startsWith("n/"));
+        if (nLine) cwd = await realpath(nLine.slice(1)).catch(() => nLine.slice(1));
+      } else {
+        incomplete = true;
+      }
+      if (norm.exists && cwd && pathInsideOrEqual(cwd, norm.targets)) {
+        return { held: true, pid, subcommand: parsed.subcommand };
+      }
+      for (const arg of parsed.pathArgs) {
+        if (await matchArgPath(arg, cwd)) {
+          return { held: true, pid, subcommand: parsed.subcommand };
+        }
+      }
+    }
+    return incomplete ? { held: "unknown" } : { held: false };
+  }
+
+  return { held: "unknown" };
+}
+
+function recordBrokenLockEvent(
+  store: DelegationStore | undefined,
+  payload: {
+    lock: CopyLockKind;
+    reason: StaleLockReason;
+    ageMs: number;
+    restored: boolean;
+  },
+  nowMs: number,
+): void {
+  if (!store) return;
+  try {
+    store.recordTaskEvent("copy_lock.broken", payload, nowMs);
+  } catch {
+    /* §48.2 п.8: сбой записи захвату не мешает */
+  }
+}
+
+export interface RestoreReleaseCopyLockOptions {
+  repo?: string;
+  gitDir?: string;
+  instanceState?: OrchestratorInstanceState;
+  instanceId?: string;
+  store?: DelegationStore;
+  now?: () => number;
+  copyHeldByGit?: (copyPath: string) => Promise<CopyHeldByGitResult>;
+  procStartEpochMs?: (pid: number) => number | null | Promise<number | null>;
+}
+
+/** Restore under the durable release lock, even after a plugin reload (§48.2 пп. 4–6). */
 export async function restoreReleaseCopyLock(
   git: Git,
   lockPath: string,
@@ -1172,155 +1921,330 @@ export async function restoreReleaseCopyLock(
   branch: string,
   head: string | null,
   t: T,
+  opts?: RestoreReleaseCopyLockOptions,
 ): Promise<string | null> {
-  let content: string;
+  const nowFn = opts?.now ?? Date.now;
+  const instState = opts?.instanceState;
+  const alreadyHeld = instState?.heldCopyLocks.get(lockPath)?.owner === owner;
+  if (!alreadyHeld) {
+    if (instState?.isReloadGateClosed(nowFn())) {
+      throw new OrchestratorError(
+        PLUGIN_RELOADING_CODE,
+        t("rel.pluginReloading"),
+      );
+    }
+    if (instState?.heldCopyLocks.has(lockPath)) {
+      return `copy lock is already held in this instance: ${lockPath}`;
+    }
+    instState?.heldCopyLocks.set(lockPath, {
+      owner,
+      label: "восстановление копии",
+    });
+  }
   try {
-    content = readFileSync(lockPath, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    // The previous attempt can have verified the copy and removed the
-    // lock just before BB exited. Recheck under a fresh exclusive lock.
-    content = `${process.pid}\n${new Date().toISOString()}\n${branch}\n${head ?? ""}\n${owner}\nreserved\n`;
-    writeFileSync(lockPath, content, { flag: "wx" });
+    let content: string;
+    let recreated = false;
+    try {
+      content = readFileSync(lockPath, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      // The previous attempt can have verified the copy and removed the
+      // lock just before BB exited. Recheck under a fresh exclusive lock.
+      content = formatLockContent({
+        pid: process.pid,
+        createdAtRaw: new Date(nowFn()).toISOString(),
+        branch,
+        head,
+        owner,
+        restoreReserved: true,
+        sync: null,
+      });
+      writeFileSync(lockPath, content, { flag: "wx" });
+      recreated = true;
+    }
+    const lock = parseLock(content);
+    if (!lock || lock.owner !== owner) {
+      return `copy lock is held by another owner: ${lockPath}`;
+    }
+    const callerInstanceId =
+      opts?.instanceId ?? instState?.instanceId ?? null;
+    const ownerParsed = parseLockOwner(lock.owner);
+    const liveness = recreated
+      ? ({ alive: true } as const)
+      : await checkLockOwnerLiveness(lock, callerInstanceId, opts?.procStartEpochMs);
+    // §48.2 п.4: экземпляр-владелец не жив (или это сам вызывающий экземпляр).
+    const isSameCaller =
+      !recreated &&
+      lock.pid === process.pid &&
+      callerInstanceId !== null &&
+      ownerParsed.instanceId === callerInstanceId;
+    if (liveness.alive && !recreated && !isSameCaller) {
+      return `copy lock is held by a live owner: ${lockPath}`;
+    }
+    // §48.2 п.3: живой пишущий git защищает копию.
+    if (!recreated && opts?.repo) {
+      const checkGit = opts.copyHeldByGit ?? copyHeldByGit;
+      const gitHeld = await checkGit(opts.repo);
+      if (gitHeld.held === true) {
+        return `copy is held by live git (pid ${gitHeld.pid}, ${gitHeld.subcommand})`;
+      }
+      if (gitHeld.held === "unknown") {
+        const ageMs =
+          lock.createdAtMs !== null ? nowFn() - lock.createdAtMs : 0;
+        if (lock.createdAtMs === null || ageMs < UNKNOWN_GIT_GRACE_MS) {
+          return `cannot verify live git processes for ${opts.repo}`;
+        }
+      }
+    }
+    // §48.2 п.5: для копии координатора первый шаг — отмена sync:…
+    if (lock.sync) {
+      const gitDir = opts?.gitDir ?? dirname(lockPath);
+      const syncErr = await rollbackSyncState(git, gitDir, lock.sync, t);
+      if (syncErr) return syncErr;
+    }
+    const error = await restoreCopy(git, branch, head, t);
+    if (error) return error;
+    if (readFileSync(lockPath, "utf8") !== content) {
+      return `copy lock changed: ${lockPath}`;
+    }
+    rmSync(lockPath);
+    if (!recreated && !liveness.alive) {
+      const nowMs = nowFn();
+      recordBrokenLockEvent(
+        opts?.store,
+        {
+          lock: ownerParsed.lockKind,
+          reason: liveness.reason,
+          ageMs:
+            lock.createdAtMs !== null
+              ? Math.max(0, nowMs - lock.createdAtMs)
+              : 0,
+          restored: true,
+        },
+        nowMs,
+      );
+    }
+    return null;
+  } finally {
+    if (!alreadyHeld) {
+      const cur = instState?.heldCopyLocks.get(lockPath);
+      if (cur?.owner === owner) instState?.heldCopyLocks.delete(lockPath);
+    }
   }
-  const lock = parseLock(content);
-  if (lock?.owner !== owner || (lock.pid !== process.pid && pidAlive(lock.pid))) {
-    return `copy lock is held by another owner: ${lockPath}`;
-  }
-  const error = await restoreCopy(git, branch, head, t);
-  if (error) return error;
-  if (readFileSync(lockPath, "utf8") !== content) {
-    return `copy lock changed: ${lockPath}`;
-  }
-  rmSync(lockPath);
-  return null;
+}
+
+export interface AcquireCopyLockOptions {
+  /** §48.2 п.1: владелец замка обязателен. */
+  owner: string;
+  /** Подпись для selfReloadBlockers (§48.3 п.1). */
+  label?: string;
+  instanceState?: OrchestratorInstanceState;
+  store?: DelegationStore;
+  gitDir?: string;
+  /** Каталог для проверки copyHeldByGit (для live-checkout — служебная копия). */
+  gitCheckDir?: string;
+  now?: () => number;
+  t?: T;
+  copyHeldByGit?: (copyPath: string) => Promise<CopyHeldByGitResult>;
+  procStartEpochMs?: (pid: number) => number | null | Promise<number | null>;
 }
 
 /**
- * §14 check 4: one merge per coordinator copy — a lock file in the
- * copy's own git dir (`--absolute-git-dir` is per-worktree), so the
- * guard holds across processes, not just in plugin memory. A lock whose
- * owner pid is dead is stale: the breaker first restores the copy to
- * the branch/HEAD the owner recorded, then steals the file with an
- * atomic rename — `renameSync` succeeds for exactly one process. The
- * stolen content is verified: a file that is not the vetted stale lock
- * belongs to a new owner and is put back.
+ * §14 check 4 + §48.2 (r34.72, PLUG-595): синхронный вход (ворота + heldCopyLocks),
+ * владелец — экземпляр плагина, проверка живого пишущего git, отмена sync:…,
+ * восстановление ветки без сверки HEAD, атомарное снятие протухшего замка и
+ * запись события `copy_lock.broken`.
  */
 export async function acquireCopyLock(
   git: Git,
   repo: string,
   lockPath: string,
-  opts?: { owner?: string; t?: T },
+  opts: AcquireCopyLockOptions,
 ): Promise<() => void> {
-  const t = opts?.t ?? T_RU;
-  const inProgress = () =>
+  const t = opts.t ?? T_RU;
+  const nowFn = opts.now ?? Date.now;
+  const owner = opts.owner;
+  const instState = opts.instanceState;
+  const label = opts.label ?? "восстановление копии";
+  const inProgress = (extra?: string) =>
     new OrchestratorError(
       "merge-in-progress",
-      `a merge is already running in ${repo} (lock ${lockPath})`,
+      extra
+        ? `a merge is already running in ${repo} (${extra}; lock ${lockPath})`
+        : `a merge is already running in ${repo} (lock ${lockPath})`,
     );
-  // PLUG-245 заход 2 (Б2) + заход 3 (Б1): живость замка. Обычный
-  // pid-замок жив, пока жив pid. Замок с owner-токеном (postPublish
-  // между тактами): владелец — экземпляр плагина, а не pid (§18.5).
-  // Замок ТОГО ЖЕ экземпляра занят — вторая выкладка этого же
-  // экземпляра в ту же копию ждёт, а не крадёт замок. Ломаем только
-  // замок ДРУГОГО экземпляра — при мёртвом pid или при нашем pid
-  // (прежний экземпляр в том же процессе BB после reload). Для взятия
-  // без owner (merge/release) любой живой pid уважаем — иначе merge в
-  // том же процессе украл бы замок работающего postPublish.
-  const isAlive = (info: LockInfo): boolean => {
-    if (info.owner !== null && opts?.owner != null) {
-      const instance = (owner: string) => owner.startsWith(RELEASE_COPY_LOCK_PREFIX)
-        ? owner.slice(RELEASE_COPY_LOCK_PREFIX.length, owner.lastIndexOf(":"))
-        : owner;
-      if (instance(info.owner) === instance(opts.owner)) return true;
-      return info.pid !== process.pid && pidAlive(info.pid);
-    }
-    return pidAlive(info.pid);
-  };
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    try {
-      writeFileSync(
-        lockPath,
-        opts?.owner != null
-          ? `${process.pid}\n${new Date().toISOString()}\n\n\n${opts.owner}\n`
-          : `${process.pid}\n${new Date().toISOString()}\n`,
-        { flag: "wx" },
-      );
-      return () => {
-        try {
-          if (opts?.owner && parseLock(readFileSync(lockPath, "utf8"))?.owner !== opts.owner) return;
-          rmSync(lockPath, { force: true });
-        } catch {
-          /* releasing the lock is best-effort */
-        }
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw new OrchestratorError(
-          "git-failed",
-          `cannot create merge lock ${lockPath}: ${message(e)}`,
-        );
-      }
-    }
-    let content: string;
-    try {
-      content = readFileSync(lockPath, "utf8");
-    } catch {
-      continue; // vanished between create and read — retry
-    }
-    const info = parseLock(content);
-    if (!info || isAlive(info)) {
-      throw inProgress();
-    }
-    // A coordinator release owns restoration until its journal confirms
-    // that every check group has stopped. Generic lock breakers must wait.
-    if (info.restoreReserved) {
-      throw inProgress();
-    }
-    // §14: a dead owner's lock breaks only after the copy is restored
-    // to the recorded state (a crash may have left it mid-merge or on
-    // the target branch). Nothing recorded → the owner died before
-    // touching the copy — nothing to restore. A recorded branch with an
-    // empty head means the tip was allowed to move (§16.6 release on the
-    // published branch): restore branch+clean only, or the stale lock
-    // would wedge the copy on a HEAD it can never return to (PLUG-191).
-    if (info.branch) {
-      const restoreError = await restoreCopy(git, info.branch, info.head, t);
-      if (restoreError) {
-        throw new OrchestratorError(
-          "copy-not-restored",
-          t("mg.staleLock", {
-            path: lockPath,
-            target: `${info.branch}${info.head ? `@${sha7(info.head)}` : ""}`,
-            error: restoreError,
-          }),
-          t("mg.manualFixHint", { repo }),
-        );
-      }
-    }
-    const stolen = `${lockPath}.stolen-${process.pid}-${attempt}`;
-    try {
-      renameSync(lockPath, stolen);
-    } catch {
-      continue; // another breaker won or the owner released — retry
-    }
-    let stolenContent: string | null = null;
-    try {
-      stolenContent = readFileSync(stolen, "utf8");
-    } catch {
-      /* unreadable — treated as not ours */
-    }
-    if (stolenContent !== content) {
-      try {
-        renameSync(stolen, lockPath);
-      } catch {
-        /* a third party already claimed the path — leave it */
-      }
-      throw inProgress();
-    }
-    rmSync(stolen, { force: true });
+
+  // §48.2 п.6: один синхронный шаг до чтения замка, запуска git и любых изменений.
+  if (instState?.isReloadGateClosed(nowFn())) {
+    throw new OrchestratorError(
+      PLUGIN_RELOADING_CODE,
+      t("rel.pluginReloading"),
+    );
   }
-  throw inProgress();
+  if (instState?.heldCopyLocks.has(lockPath)) {
+    throw inProgress();
+  }
+  instState?.heldCopyLocks.set(lockPath, { owner, label });
+
+  const callerInstanceId =
+    instState?.instanceId ?? parseLockOwner(owner).instanceId;
+  const checkGit = opts.copyHeldByGit ?? copyHeldByGit;
+  const gitCheckDir = opts.gitCheckDir ?? repo;
+  let acquired = false;
+
+  try {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        writeFileSync(
+          lockPath,
+          formatLockContent({
+            pid: process.pid,
+            createdAtRaw: new Date(nowFn()).toISOString(),
+            branch: null,
+            head: null,
+            owner,
+            restoreReserved: false,
+            sync: null,
+          }),
+          { flag: "wx" },
+        );
+        acquired = true;
+        return () => {
+          const cur = instState?.heldCopyLocks.get(lockPath);
+          if (cur?.owner === owner) {
+            instState?.heldCopyLocks.delete(lockPath);
+          }
+          try {
+            if (parseLock(readFileSync(lockPath, "utf8"))?.owner !== owner) {
+              return;
+            }
+            rmSync(lockPath, { force: true });
+          } catch {
+            /* releasing the lock is best-effort */
+          }
+        };
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
+          throw new OrchestratorError(
+            "git-failed",
+            `cannot create merge lock ${lockPath}: ${message(e)}`,
+          );
+        }
+      }
+      let content: string;
+      try {
+        content = readFileSync(lockPath, "utf8");
+      } catch {
+        continue; // vanished between create and read — retry
+      }
+      const info = parseLock(content);
+      if (!info) {
+        throw inProgress();
+      }
+      const liveness = await checkLockOwnerLiveness(
+        info,
+        callerInstanceId,
+        opts.procStartEpochMs,
+      );
+      if (liveness.alive) {
+        throw inProgress();
+      }
+      // A coordinator release owns restoration until its journal confirms
+      // that every check group has stopped. Generic lock breakers must wait.
+      if (info.restoreReserved) {
+        throw inProgress();
+      }
+      // §48.2 п.3: живой пишущий git защищает копию даже при протухшем владельце.
+      const gitHeld = await checkGit(gitCheckDir);
+      if (gitHeld.held === true) {
+        throw inProgress(`git pid ${gitHeld.pid} (${gitHeld.subcommand})`);
+      }
+      if (gitHeld.held === "unknown") {
+        const ageMs =
+          info.createdAtMs !== null ? nowFn() - info.createdAtMs : 0;
+        if (info.createdAtMs === null || ageMs < UNKNOWN_GIT_GRACE_MS) {
+          throw inProgress("live git check unavailable");
+        }
+      }
+      // §48.2 п.4: сначала отмена sync:…, затем restoreCopy без сверки HEAD.
+      let restored = false;
+      if (info.sync) {
+        const gitDir = opts.gitDir ?? dirname(lockPath);
+        const syncErr = await rollbackSyncState(git, gitDir, info.sync, t);
+        if (syncErr) {
+          throw new OrchestratorError(
+            "copy-not-restored",
+            t("mg.staleLock", {
+              path: lockPath,
+              target: `${info.sync.branch}@${sha7(info.sync.sha)}`,
+              error: syncErr,
+            }),
+            t("mg.manualFixHint", { repo }),
+          );
+        }
+        restored = true;
+      }
+      if (info.branch) {
+        const restoreError = await restoreCopy(git, info.branch, null, t);
+        if (restoreError) {
+          throw new OrchestratorError(
+            "copy-not-restored",
+            t("mg.staleLock", {
+              path: lockPath,
+              target: info.branch,
+              error: restoreError,
+            }),
+            t("mg.manualFixHint", { repo }),
+          );
+        }
+        restored = true;
+      }
+      const stolen = `${lockPath}.stolen-${process.pid}-${attempt}-${randomBytes(4).toString("hex")}`;
+      try {
+        renameSync(lockPath, stolen);
+      } catch {
+        continue; // another breaker won or the owner released — retry
+      }
+      let stolenContent: string | null = null;
+      try {
+        stolenContent = readFileSync(stolen, "utf8");
+      } catch {
+        /* unreadable — treated as not ours */
+      }
+      if (stolenContent !== content) {
+        try {
+          renameSync(stolen, lockPath);
+        } catch {
+          /* a third party already claimed the path — leave it */
+        }
+        throw inProgress();
+      }
+      rmSync(stolen, { force: true });
+      const nowMs = nowFn();
+      const { lockKind } = parseLockOwner(info.owner);
+      recordBrokenLockEvent(
+        opts.store,
+        {
+          lock: lockKind,
+          reason: liveness.reason,
+          ageMs:
+            info.createdAtMs !== null
+              ? Math.max(0, nowMs - info.createdAtMs)
+              : 0,
+          restored,
+        },
+        nowMs,
+      );
+    }
+    throw inProgress();
+  } finally {
+    if (!acquired) {
+      const cur = instState?.heldCopyLocks.get(lockPath);
+      if (cur?.owner === owner) {
+        instState?.heldCopyLocks.delete(lockPath);
+      }
+    }
+  }
 }
 
 /**

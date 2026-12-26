@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { isPluginDisposedError } from "./errors.js";
 import { maskSecrets } from "./scan.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type {
@@ -494,6 +495,8 @@ export interface CommandRunner {
    * процессе, пока не истечёт ttlMs (умолчание 5 мин — PLUG-245 Б3:
    * не сработавшая перезагрузка не держит очередь вечно). */
   holdForSelfReload(ttlMs?: number): void;
+  /** §48.3 п.5–6: снять удержание очереди при busy/defer/неудачной попытке. */
+  releaseSelfReloadHold?(): void;
   /** §18.5: флаг «остановлен» — после stopAll идущий такт не
    * запускает новых команд (pump пуст) и не берёт замков копии. */
   isStopped(): boolean;
@@ -533,6 +536,7 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
     try {
       deps.onFinish?.(row, status, exitCode, outputTail);
     } catch (e) {
+      if (isPluginDisposedError(e)) return;
       warn(
         `orchestrator command onFinish ${row.run_key}: ` +
           `${(e as Error).message}`,
@@ -604,24 +608,31 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
       }, spec.timeoutSec * 1000);
       timeoutTimer.unref?.();
     }
-    void spawned.done.then((res) => {
-      clearTimeout(timeoutTimer);
-      clearTimeout(termTimer);
-      live.delete(row.id);
-      launchedCheckIds.delete(row.id);
-      const status = timedOut
-        ? "timeout"
-        : res.code === 0
-          ? "ok"
-          : "failed";
-      const tail = maskCommandOutput(res.output);
-      // условный переход проиграл — итог уже записал stopAll/recover
-      // (interrupted): notifyOnFail по чужой записи не шлём.
-      if (!deps.store.finishCommandRun(row.id, status, res.code, tail, now())) {
-        return;
-      }
-      finished(row, status, res.code, tail);
-    });
+    void spawned.done
+      .then((res) => {
+        clearTimeout(timeoutTimer);
+        clearTimeout(termTimer);
+        live.delete(row.id);
+        launchedCheckIds.delete(row.id);
+        const status = timedOut
+          ? "timeout"
+          : res.code === 0
+            ? "ok"
+            : "failed";
+        const tail = maskCommandOutput(res.output);
+        // условный переход проиграл — итог уже записал stopAll/recover
+        // (interrupted): notifyOnFail по чужой записи не шлём.
+        if (!deps.store.finishCommandRun(row.id, status, res.code, tail, now())) {
+          return;
+        }
+        finished(row, status, res.code, tail);
+      })
+      .catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        warn(
+          `orchestrator command finish ${row.run_key}: ${(e as Error).message}`,
+        );
+      });
     return true;
   };
 
@@ -675,11 +686,16 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
       }),
     );
     if (!groupStopped) return;
-    if (deps.store.interruptCommandRun(row.id, now())) {
-      launchedCheckIds.delete(row.id);
-      finished(row, "interrupted", null, reason);
+    try {
+      if (deps.store.interruptCommandRun(row.id, now())) {
+        launchedCheckIds.delete(row.id);
+        finished(row, "interrupted", null, reason);
+      }
+      if (releaseId !== null) deps.store.clearReleaseWorktreePath(releaseId);
+    } catch (e) {
+      if (isPluginDisposedError(e)) return;
+      throw e;
     }
-    if (releaseId !== null) deps.store.clearReleaseWorktreePath(releaseId);
   };
 
   const recoveringOrdinary = new Map<number, Promise<void>>();
@@ -702,9 +718,10 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
         .filter((r) => r.source !== "check");
       for (const row of running) {
         if (!live.has(row.id)) {
-          void recoverOrdinary(row).catch((e) =>
-            warn(`orchestrator command recovery ${row.run_key}: ${(e as Error).message}`),
-          );
+          void recoverOrdinary(row).catch((e) => {
+            if (isPluginDisposedError(e)) return;
+            warn(`orchestrator command recovery ${row.run_key}: ${(e as Error).message}`);
+          });
         }
       }
       let slots = Math.max(0, deps.maxConcurrent()) - running.length;
@@ -738,17 +755,26 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
     async stopAll() {
       // Запрет запуска и причины остановки записываются до первого сигнала.
       stopped = true;
-      const rows = deps.store.runningCommandRuns();
-      for (const row of rows) {
-        const releaseId = checkReleaseId(row);
-        if (releaseId !== null) failCheckReleaseOnRestart(releaseId);
+      let rows: CommandRunRow[] = [];
+      try {
+        rows = deps.store.runningCommandRuns();
+        for (const row of rows) {
+          const releaseId = checkReleaseId(row);
+          if (releaseId !== null) failCheckReleaseOnRestart(releaseId);
+        }
+      } catch (e) {
+        if (!isPluginDisposedError(e)) throw e;
       }
 
       const liveAtStop = new Map(live);
       for (const [id, ent] of liveAtStop) {
         ent.cmd.killGroup("SIGTERM");
-        if (deps.store.interruptCommandRun(id, now())) {
-          finished(ent.row, "interrupted", null, t("cmd.interruptedStop"));
+        try {
+          if (deps.store.interruptCommandRun(id, now())) {
+            finished(ent.row, "interrupted", null, t("cmd.interruptedStop"));
+          }
+        } catch (e) {
+          if (!isPluginDisposedError(e)) throw e;
         }
       }
       const stopLive = async () => {
@@ -766,7 +792,9 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
             checkReleaseId(row),
             t("cmd.interruptedStop"),
             launchedCheckIds.has(row.id),
-          ),
+          ).catch((e) => {
+            if (!isPluginDisposedError(e)) throw e;
+          }),
         ),
       ]);
       live.clear();
@@ -783,6 +811,10 @@ export function createCommandRunner(deps: CommandRunnerDeps): CommandRunner {
 
     holdForSelfReload(ttlMs = SELF_RELOAD_HOLD_MS) {
       heldUntil = now() + ttlMs;
+    },
+
+    releaseSelfReloadHold() {
+      heldUntil = null;
     },
 
     isStopped() {

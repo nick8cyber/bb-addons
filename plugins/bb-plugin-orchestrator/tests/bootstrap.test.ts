@@ -33,6 +33,7 @@ type CmdResult = Awaited<ReturnType<CmdRunner["run"]>>;
 import { OrchestratorError } from "../src/errors.js";
 import { installHooks } from "../src/hooks.js";
 import { acquireCopyLock } from "../src/merge.js";
+import { registerLiveInstance, unregisterLiveInstance } from "../src/instance-state.js";
 import { parsePolicy } from "../src/policy.js";
 import { parseReleaseConfig, resolveProject } from "../src/release-config.js";
 import { T_RU } from "../src/i18n/index.js";
@@ -418,11 +419,16 @@ test("§37.14 Preconditions: role, config, copy, hooks, remote, lock, invalid-ar
   });
   await checkPrecond("bootstrap-in-progress", {}, {}, "bootstrap-in-progress", async (h) => {
     const common = git(h.repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    const holderInst = `orch-bs-holder-${Date.now()}`;
+    registerLiveInstance(holderInst);
     await acquireCopyLock(
       (a) => REAL_CMD.run("git", ["-C", h.repo, ...a]),
       h.repo,
       join(common, "orchestrator-bootstrap.lock"),
+      { owner: `bootstrap:${holderInst}:abc` },
     );
+    // Clean up after test exits
+    process.once("beforeExit", () => unregisterLiveInstance(holderInst));
   });
   await checkPrecond("from + empty-root", {}, { from: "a".repeat(40), emptyRoot: true }, "invalid-args");
 });

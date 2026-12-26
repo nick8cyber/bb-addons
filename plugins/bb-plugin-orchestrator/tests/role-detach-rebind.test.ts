@@ -18,7 +18,14 @@ import {
 } from "../src/store.js";
 import { KeepAliveService, resolveLocalRootRole, type KeepAliveThreadDto } from "../src/keepalive.js";
 import { createWatchdog } from "../src/watchdog.js";
-import { deliverReleaseNotice, pumpReleases, runRelease } from "../src/release.js";
+import {
+  SELF_RELOAD_RUN_KEY,
+  deliverReleaseNotice,
+  handleSelfReloadClaim,
+  pumpReleases,
+  runRelease,
+  type ReleaseDeps,
+} from "../src/release.js";
 import { dispatchToRoute } from "../src/delegate.js";
 import { parseReleaseConfig } from "../src/release-config.js";
 import { parsePolicy, type Policy } from "../src/policy.js";
@@ -2287,7 +2294,7 @@ test("PLUG-553 review regression (6): release selfReload (PR merged & push publi
           },
         };
 
-        await pumpReleases({
+        const releaseDeps: ReleaseDeps = {
           store,
           bbCli,
           cmd,
@@ -2326,7 +2333,11 @@ test("PLUG-553 review regression (6): release selfReload (PR merged & push publi
           hooksDir: () => makeTempDir("plug553-hooks-"),
           now: () => AT + 5000,
           t: T_RU,
-        });
+        };
+
+        // Такт 1 (§48.3): postPublish ставит метку selfreload_pending; такт 2 создаёт автоматизацию.
+        await pumpReleases(releaseDeps);
+        await pumpReleases(releaseDeps);
 
         assert.equal(roleChanged, true, "postPublish plugin list hook must have run");
         const after = store.getRelease(rel.id)!;
@@ -2338,51 +2349,39 @@ test("PLUG-553 review regression (6): release selfReload (PR merged & push publi
         if (kind === "pr-merged") {
           assert.equal(after.pr_state, "merged");
         }
+        assert.equal(autoCalls.length, 1, "both detached and rebound trigger §48.3 self-reload automation");
+        const args = autoCalls[0]!;
+        const script = args[args.indexOf("--script") + 1]!;
+        assert.match(script, /bb plugin reload orchestrator/);
+        assert.doesNotMatch(script, /COORD=|TEXT=/);
+        assert.equal(args[args.indexOf("--project") + 1], PROJECT);
+        assert.equal(after.notice_kind, "self-reload-pending");
+        const marker = JSON.parse(store.metaGet(`selfreload_pending:${rel.id}`)!);
+        assert.equal(marker.targetKind, kind === "pr-merged" ? "pr" : "published");
+        assert.ok(
+          after.notice_text != null && after.notice_text.length > 0,
+          "notice_text must stay untouched for post-reload delivery",
+        );
+        assert.equal(
+          after.notified_at,
+          null,
+          "notified_at must stay null until post-reload delivery",
+        );
+
+        const run = JSON.parse(store.metaGet(SELF_RELOAD_RUN_KEY)!) as { runId: string };
+        const claim = handleSelfReloadClaim(releaseDeps, run.runId);
+        assert.equal(claim.status, "claimed");
         if (mode === "detached") {
-          assert.equal(autoCalls.length, 1, "detached coordinator still triggers self-reload");
-          const args = autoCalls[0]!;
-          const script = args[args.indexOf("--script") + 1]!;
-          assert.match(script, /bb plugin reload orchestrator/);
-          assert.doesNotMatch(script, /bb thread tell|COORD=|TEXT=/);
-          assert.equal(args[args.indexOf("--project") + 1], PROJECT);
-          assert.equal(after.notice_kind, "self-reload-pending");
-          const marker = JSON.parse(store.metaGet(`selfreload_pending:${rel.id}`)!);
-          assert.equal(marker.targetKind, kind === "pr-merged" ? "pr" : "published");
-          assert.ok(
-            after.notice_text != null && after.notice_text.length > 0,
-            "notice_text must stay untouched for later delivery",
-          );
-          assert.equal(
-            after.notified_at,
-            null,
-            "notified_at must stay null when detached",
+          assert.deepEqual(
+            claim.coordinators,
+            [],
+            "claim must NOT include detached OLD coordinator",
           );
         } else {
-          assert.equal(
-            autoCalls.length,
-            1,
-            "rebound coordinator must receive createSelfReloadAutomation",
-          );
-          const args = autoCalls[0]!;
-          const script = args[args.indexOf("--script") + 1]!;
-          const b64New = Buffer.from(NEW, "utf8").toString("base64");
-          const b64Old = Buffer.from(OLD, "utf8").toString("base64");
-          assert.ok(
-            script.includes(b64New),
-            "self-reload script must target rebound NEW coordinator",
-          );
-          assert.ok(
-            !script.includes(b64Old),
-            "self-reload script must NOT target stale detached OLD coordinator",
-          );
-          assert.equal(
-            args[args.indexOf("--project") + 1],
-            PROJECT,
-            "automation must be created in rebound NEW coordinator's project",
-          );
-          assert.ok(
-            after.notified_at != null && after.notified_at > 0,
-            "notified_at must be confirmed after automation create",
+          assert.deepEqual(
+            claim.coordinators,
+            [NEW],
+            "claim must target rebound NEW coordinator, not stale OLD",
           );
         }
       });

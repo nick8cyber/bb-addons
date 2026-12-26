@@ -63,6 +63,8 @@ export const EVENT_KINDS = [
   "coordinator.failover",
   "coordinator.failover_blocked",
   "coordinator.rebind",
+  "copy_lock.broken",
+  "plugin.self_reload",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];

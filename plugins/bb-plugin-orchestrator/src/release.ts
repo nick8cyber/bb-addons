@@ -38,7 +38,18 @@ import {
 } from "node:os";
 import { fileURLToPath } from "node:url";
 import { TextDecoder } from "node:util";
-import { isThreadGoneError, OrchestratorError } from "./errors.js";
+import {
+  isPluginDisposedError,
+  isThreadGoneError,
+  OrchestratorError,
+  PLUGIN_DISPOSED_CODE,
+  PLUGIN_RELOADING_CODE,
+} from "./errors.js";
+import {
+  SELF_RELOAD_GATE_TTL_MS,
+  resolveInstanceState,
+  type OrchestratorInstanceState,
+} from "./instance-state.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
 import {
   runReleaseChecksWithPool,
@@ -66,9 +77,16 @@ import { resolveGitWorktreeRoot, type GitWorktreeRoot } from "./repo-root.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
   acquireCopyLock,
-  restoreReleaseCopyLock,
-  RELEASE_COPY_LOCK_PREFIX,
+  assertLockOwned,
+  clearLockSync,
+  lockOwnedBy,
+  readLockInfo,
   recordLockState,
+  recordLockSync,
+  restoreReleaseCopyLock,
+  rollbackSyncState,
+  RELEASE_COPY_LOCK_PREFIX,
+  RELEASE_EXEC_COPY_LOCK_PREFIX,
   COPY_BUSY_MARKERS,
   MERGE_LOCK_NAME,
   type MergeGit,
@@ -188,25 +206,34 @@ const ZERO_SHA = "0000000000000000000000000000000000000000";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * PLUG-485 (§4.3 п.2): active `AbortController`s for in-flight remote release
- * checks (queue wait and `worker-pool.runCheck`) so watchdog interruption or
- * plugin shutdown immediately cancels the queue waiter and calls `cancelCheck`.
+ * PLUG-485 (§4.3 п.2) + §48.1 п.5 (PLUG-595): active `AbortController`s for
+ * in-flight remote release checks live inside `OrchestratorInstanceState` so
+ * stopping an old instance never aborts remote checks of a new instance.
  */
-const activeRemoteCheckAborts = new Map<number, AbortController>();
-
-export function abortActiveReleaseChecks(releaseId?: number): void {
+export function abortActiveReleaseChecks(
+  state?: OrchestratorInstanceState | number,
+  releaseId?: number,
+): void {
+  if (!state || typeof state === "number") return;
+  const map = state.activeRemoteCheckAborts;
   if (releaseId !== undefined) {
-    const ac = activeRemoteCheckAborts.get(releaseId);
+    const ac = map.get(releaseId);
     if (ac) {
-      activeRemoteCheckAborts.delete(releaseId);
+      map.delete(releaseId);
       ac.abort();
     }
     return;
   }
-  for (const [, ac] of [...activeRemoteCheckAborts.entries()]) {
+  for (const [, ac] of [...map.entries()]) {
     ac.abort();
   }
-  activeRemoteCheckAborts.clear();
+  map.clear();
+}
+
+function instOf(
+  deps: Pick<ReleaseDeps, "instanceState" | "store" | "instanceId">,
+): OrchestratorInstanceState {
+  return resolveInstanceState(deps.instanceState, deps.store, deps.instanceId);
 }
 
 /**
@@ -426,6 +453,8 @@ export interface ReleaseDeps {
    * плагина, не pid: после перезагрузки плагина в том же процессе старый
    * замок чужой и ломается без restoreCopy. */
   instanceId?: string;
+  /** §48.1 п.5 (r34.72, PLUG-595): состояние экземпляра плагина. */
+  instanceState?: OrchestratorInstanceState;
   /** §6 (r8): this machine's bb hostId — a project source counts only
    * when its path's hostId is this host. */
   localHostId?: () => string | Promise<string>;
@@ -1599,7 +1628,11 @@ async function syncBranch(
   repo: string,
   branch: string,
   project: ResolvedProject,
-  ctx: { taskKey: string; expectedSha: string },
+  ctx: {
+    taskKey: string;
+    expectedSha: string;
+    lock?: { lockPath: string; owner: string; gitDir: string };
+  },
 ): Promise<{
   baseSha: string;
   remoteBaseSha: string | null;
@@ -1695,13 +1728,24 @@ async function syncBranch(
           preNoId.set(key, (preNoId.get(key) ?? 0) + 1);
         }
       }
+      if (ctx.lock) {
+        assertLockOwned(ctx.lock.lockPath, ctx.lock.owner, t);
+        recordLockSync(ctx.lock.lockPath, ctx.lock.owner, ctx.lock.gitDir, {
+          kind: "rebase",
+          branch,
+          sha: ctx.expectedSha,
+        });
+      }
       const res = await deps.cmd.run(
         "git",
         ["-C", repo, "rebase", target],
         { timeoutMs: 300_000 },
       );
       if (res.exitCode !== 0) {
-        await git(deps, repo, ["rebase", "--abort"], { allowFail: true });
+        if (!ctx.lock || lockOwnedBy(ctx.lock.lockPath, ctx.lock.owner)) {
+          await git(deps, repo, ["rebase", "--abort"], { allowFail: true });
+          if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+        }
         throw new OrchestratorError(
           "release-refused",
           t("rel.rebaseConflict", { target }),
@@ -1709,6 +1753,9 @@ async function syncBranch(
       }
       const preShaSet = new Set(preShas);
       const head = await git(deps, repo, ["rev-parse", "HEAD"]);
+      if (head === ctx.expectedSha && ctx.lock) {
+        clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+      }
       const postShas = (
         await git(deps, repo, ["rev-list", `${remoteBaseSha}..${head}`])
       )
@@ -1749,6 +1796,14 @@ async function syncBranch(
     } else {
       // §16.6: an explicit `-m` — the default merge message embeds the
       // source and target branch names, which the leak scan must not see.
+      if (ctx.lock) {
+        assertLockOwned(ctx.lock.lockPath, ctx.lock.owner, t);
+        recordLockSync(ctx.lock.lockPath, ctx.lock.owner, ctx.lock.gitDir, {
+          kind: "merge",
+          branch,
+          sha: ctx.expectedSha,
+        });
+      }
       const res = await deps.cmd.run(
         "git",
         [
@@ -1762,7 +1817,10 @@ async function syncBranch(
         { timeoutMs: 300_000 },
       );
       if (res.exitCode !== 0) {
-        await git(deps, repo, ["merge", "--abort"], { allowFail: true });
+        if (!ctx.lock || lockOwnedBy(ctx.lock.lockPath, ctx.lock.owner)) {
+          await git(deps, repo, ["merge", "--abort"], { allowFail: true });
+          if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+        }
         throw new OrchestratorError(
           "release-refused",
           t("rel.mergeConflict", { target }),
@@ -1774,6 +1832,9 @@ async function syncBranch(
       // or the unchanged `expectedSha`. Anything else is foreign work
       // landed mid-sync.
       const head = await git(deps, repo, ["rev-parse", "HEAD"]);
+      if (head === ctx.expectedSha && ctx.lock) {
+        clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+      }
       if (head !== ctx.expectedSha) {
         const parents = (
           await git(deps, repo, ["rev-list", "--parents", "-n", "1", head])
@@ -1901,11 +1962,8 @@ interface ReleaseCopyRestore {
   owner: string;
 }
 
-// These track live work and deduplicate async attempts. SQLite owns the
-// recovery state and keeps the copy reserved across plugin reloads.
-const activeReleaseCopies = new Set<string>();
-const restoringReleaseCopies = new Map<string, Promise<string | null>>();
-
+// §48.1 п.5: activeReleaseCopies and restoringReleaseCopies live in
+// OrchestratorInstanceState (no module-level maps shared across instances).
 function restorePendingReleaseCopy(
   deps: ReleaseDeps,
   row: ReleaseRow,
@@ -1914,23 +1972,49 @@ function restorePendingReleaseCopy(
   if (owner === null || branch === null || lockPath === null) {
     return Promise.resolve(null);
   }
-  const inFlight = restoringReleaseCopies.get(owner);
+  const inst = instOf(deps);
+  const inFlight = inst.restoringReleaseCopies.get(owner);
   if (inFlight) return inFlight;
   const restore = async () => {
-    const git: MergeGit = (args, opts) =>
+    const mgit: MergeGit = (args, opts) =>
       deps.cmd.run("git", ["-C", row.repo_path, ...args], {
         timeoutMs: opts?.timeoutMs ?? 120_000,
       });
-    const error = await restoreReleaseCopyLock(
-      git, lockPath, owner, branch, row.restore_head, deps.t ?? T_RU,
-    );
-    if (!error) deps.store.completeReleaseCopyRestore(row.id, owner);
-    return error;
+    try {
+      const error = await restoreReleaseCopyLock(
+        mgit,
+        lockPath,
+        owner,
+        branch,
+        row.restore_head,
+        deps.t ?? T_RU,
+        {
+          repo: row.repo_path,
+          instanceState: inst,
+          instanceId: inst.instanceId,
+          store: deps.store,
+          now: deps.now,
+        },
+      );
+      if (!error) deps.store.completeReleaseCopyRestore(row.id, owner);
+      return error;
+    } catch (e) {
+      if (e instanceof OrchestratorError && e.code === PLUGIN_RELOADING_CODE) {
+        // §48.3 п.8: ворота закрыты — насос ждёт следующего такта.
+        return null;
+      }
+      if (isPluginDisposedError(e)) return null;
+      throw e;
+    }
   };
   const attempt = restore()
     .catch(message)
-    .finally(() => restoringReleaseCopies.delete(owner));
-  restoringReleaseCopies.set(owner, attempt);
+    .finally(() => {
+      if (inst.restoringReleaseCopies.get(owner) === attempt) {
+        inst.restoringReleaseCopies.delete(owner);
+      }
+    });
+  inst.restoringReleaseCopies.set(owner, attempt);
   return attempt;
 }
 
@@ -1938,11 +2022,12 @@ async function clearReleaseWorktreeAfterChecks(
   deps: ReleaseDeps,
   releaseId: number,
 ): Promise<void> {
+  const inst = instOf(deps);
   const row = deps.store.getRelease(releaseId);
   if (!row || deps.store.releaseHasRunningChecks(releaseId)) return;
   if (row.restore_owner === null) {
     deps.store.clearReleaseWorktreePath(releaseId);
-  } else if (!activeReleaseCopies.has(row.restore_owner)) {
+  } else if (!inst.activeReleaseCopies.has(row.restore_owner)) {
     const error = await restorePendingReleaseCopy(deps, row);
     if (error) {
       deps.log?.warn?.(`orchestrator release: restore copy ${row.repo_path}: ${error}`);
@@ -2451,11 +2536,20 @@ async function runProjectChecks(
     const writeOutputLineNow = (line: string, nowMs: number): void => {
       lastOutputWrite = nowMs;
       lastWrittenOutputLine = line;
-      const ok = deps.store.updateReleaseOutputLine(
-        releaseId,
-        line,
-        trans.stageVersion,
-      );
+      let ok = true;
+      try {
+        ok = deps.store.updateReleaseOutputLine(
+          releaseId,
+          line,
+          trans.stageVersion,
+        );
+      } catch (e) {
+        if (isPluginDisposedError(e)) {
+          clearOutputFlushTimer();
+          return;
+        }
+        throw e;
+      }
       if (!ok) {
         clearOutputFlushTimer();
         (spawned ?? runningProc.cmd)?.killGroup("SIGTERM");
@@ -2811,6 +2905,7 @@ async function applyReleaseTrailer(
   trailerPrefix: string,
   reason: string,
   commitSubjectKey: "rel.docsTrailerCommit" | "rel.adrTrailerCommit",
+  syncCtx?: { lockPath: string; owner: string; gitDir: string; branch: string; beforeSha: string },
 ): Promise<void> {
   const t = deps.t ?? T_RU;
   const body = await git(deps, repo, ["log", "-1", "--format=%B"]);
@@ -2824,6 +2919,14 @@ async function applyReleaseTrailer(
     { allowFail: true },
   );
   const trailer = `${trailerPrefix} ${reason}`;
+  if (syncCtx) {
+    assertLockOwned(syncCtx.lockPath, syncCtx.owner, t);
+    recordLockSync(syncCtx.lockPath, syncCtx.owner, syncCtx.gitDir, {
+      kind: "commit",
+      branch: syncCtx.branch,
+      sha: syncCtx.beforeSha,
+    });
+  }
   if (published.trim()) {
     await git(deps, repo, [
       "commit",
@@ -3905,13 +4008,23 @@ export async function runRelease(
     canonicalWorktreePath,
     t,
   );
+  const inst = instOf(deps);
   const owner = coordinatorCopy
-    ? `${RELEASE_COPY_LOCK_PREFIX}${deps.instanceId ?? `postPublish:${process.pid}`}:${randomBytes(12).toString("hex")}`
-    : undefined;
-  const releaseLock = await acquireCopyLock(mgit, repo, lockPath, { owner, t });
-  if (owner) activeReleaseCopies.add(owner);
-  const releaseRef: { id?: number } = {};
+    ? `${RELEASE_COPY_LOCK_PREFIX}${inst.instanceId}:${randomBytes(12).toString("hex")}`
+    : `${RELEASE_EXEC_COPY_LOCK_PREFIX}${inst.instanceId}:${randomBytes(12).toString("hex")}`;
+  const releaseLock = await acquireCopyLock(mgit, repo, lockPath, {
+    owner,
+    label: `release ${taskKey}`,
+    instanceState: inst,
+    store: deps.store,
+    gitDir,
+    now: deps.now,
+    t,
+  });
+  if (coordinatorCopy) inst.activeReleaseCopies.add(owner);
+  const releaseRef: { id?: number; reserved?: boolean } = {};
   let copyRestore: ReleaseCopyRestore | undefined;
+  let disposedDuringRun = false;
   try {
     await assertReleaseStartClear(
       deps,
@@ -3920,7 +4033,7 @@ export async function runRelease(
       canonicalWorktreePath,
       t,
     );
-    if (owner) {
+    if (coordinatorCopy) {
       const busy = COPY_BUSY_MARKERS.filter((n) =>
         existsSync(join(gitDir, n)),
       );
@@ -3978,36 +4091,90 @@ export async function runRelease(
         settingsProjectId: settingsProject,
         delegationProjectId,
         copyRestore,
+        lockCtx: { lockPath, owner, gitDir },
       },
       input,
       deps,
       releaseRef,
     );
+  } catch (e) {
+    if (isPluginDisposedError(e)) disposedDuringRun = true;
+    throw e;
   } finally {
     try {
-      const row = releaseRef.id === undefined
-        ? undefined
-        : deps.store.getRelease(releaseRef.id);
-      if (!row?.restore_owner) {
+      // §48.4 п.3: finally не зависит от базы — решение принимает состояние в памяти.
+      if (!releaseRef.reserved) {
+        if (lockOwnedBy(lockPath, owner)) {
+          const lockInfo = readLockInfo(lockPath);
+          if (lockInfo?.sync) {
+            const syncErr = await rollbackSyncState(mgit, gitDir, lockInfo.sync, t).catch(message);
+            if (syncErr) {
+              deps.log?.warn?.(`orchestrator release: rollback sync ${repo}: ${syncErr}`);
+            }
+          }
+        }
         releaseLock();
-      } else if (deps.store.releaseHasRunningChecks(row.id)) {
-        deps.log?.warn?.(
-          `orchestrator release: copy restore deferred while checks finish in ${repo}`,
-        );
+      } else if (disposedDuringRun) {
+        // База закрыта, копия координатора зарезервирована (`reserved`):
+        // замок остаётся журналу выкладок — восстановит новый экземпляр.
+        const cur = inst.heldCopyLocks.get(lockPath);
+        if (cur?.owner === owner) inst.heldCopyLocks.delete(lockPath);
       } else {
-        const error = await restorePendingReleaseCopy(deps, row);
-        if (error && row.status === "failed") {
-          deps.log?.warn?.(`orchestrator release: restore copy ${repo}: ${error}`);
-        } else if (error) {
-          throw new OrchestratorError(
-            "copy-not-restored",
-            t("rel.copyNotRestored", { error }),
-            t("rel.copyNotRestoredHint", { repo }),
+        let row: ReleaseRow | undefined;
+        let hasRunningChecks = false;
+        let dbClosed = false;
+        try {
+          row = releaseRef.id === undefined
+            ? undefined
+            : deps.store.getRelease(releaseRef.id);
+          if (row?.restore_owner) {
+            hasRunningChecks = deps.store.releaseHasRunningChecks(row.id);
+          }
+        } catch (dbErr) {
+          if (isPluginDisposedError(dbErr)) dbClosed = true;
+          else throw dbErr;
+        }
+        if (dbClosed) {
+          const cur = inst.heldCopyLocks.get(lockPath);
+          if (cur?.owner === owner) inst.heldCopyLocks.delete(lockPath);
+        } else if (!row?.restore_owner) {
+          if (lockOwnedBy(lockPath, owner)) {
+            const lockInfo = readLockInfo(lockPath);
+            if (lockInfo?.sync) {
+              const syncErr = await rollbackSyncState(mgit, gitDir, lockInfo.sync, t).catch(message);
+              if (syncErr) {
+                deps.log?.warn?.(`orchestrator release: rollback sync ${repo}: ${syncErr}`);
+              }
+            }
+          }
+          releaseLock();
+        } else if (hasRunningChecks) {
+          // §48.2 п.6: замок `reserved`, оставленный до конца проверок, в heldCopyLocks не числится.
+          const cur = inst.heldCopyLocks.get(lockPath);
+          if (cur?.owner === owner) inst.heldCopyLocks.delete(lockPath);
+          deps.log?.warn?.(
+            `orchestrator release: copy restore deferred while checks finish in ${repo}`,
           );
+        } else {
+          try {
+            const error = await restorePendingReleaseCopy(deps, row);
+            if (error && row.status === "failed") {
+              deps.log?.warn?.(`orchestrator release: restore copy ${repo}: ${error}`);
+            } else if (error) {
+              throw new OrchestratorError(
+                "copy-not-restored",
+                t("rel.copyNotRestored", { error }),
+                t("rel.copyNotRestoredHint", { repo }),
+              );
+            }
+          } finally {
+            const cur = inst.heldCopyLocks.get(lockPath);
+            if (cur?.owner === owner) inst.heldCopyLocks.delete(lockPath);
+          }
         }
       }
     } finally {
-      if (owner) activeReleaseCopies.delete(owner);
+      if (coordinatorCopy) inst.activeReleaseCopies.delete(owner);
     }
   }
 }
@@ -4673,6 +4840,12 @@ async function runReleaseMergedUpstream(
 
   // Шаг 0 — захват цели: одна выкладка на (repo_root, target_branch).
   const targetLock = await resolveReleaseTargetLock(deps, repo, targetBranch, t);
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  // §48.3 п.8: вторая точка проверки ворот — одним синхронным шагом с insertRelease.
+  if (inst.isReloadGateClosed(nowMs)) {
+    throw new OrchestratorError(PLUGIN_RELOADING_CODE, t("rel.pluginReloading"));
+  }
   let release: ReleaseRow;
   try {
     release = deps.store.insertRelease(
@@ -4793,6 +4966,8 @@ async function runReleaseMergedUpstream(
       ["rev-parse", "--verify", "--quiet", `${mergedSha}^`],
       { timeoutMs: 30_000 },
     );
+    // §48.3 п.1а: отметка завершения ставится одним синхронным шагом с записью published.
+    let keepFinishMark = false;
     deps.store.updateRelease(release.id, {
       status: "published",
       headSha: executor.result_sha ?? null,
@@ -4802,20 +4977,27 @@ async function runReleaseMergedUpstream(
           ? parent.stdout.trim()
           : mergedSha,
     });
-    await runChecked(deps.bbCli, [
-      "tasks",
-      "update",
-      taskKey,
-      "--status",
-      "done",
-    ]).catch((e) =>
-      deps.log?.warn?.(`release task status: ${message(e)}`),
-    );
+    inst.finishingReleases.set(release.id, { taskKey, working: true });
+    try {
+      await runChecked(deps.bbCli, [
+        "tasks",
+        "update",
+        taskKey,
+        "--status",
+        "done",
+      ]).catch((e) =>
+        deps.log?.warn?.(`release task status: ${message(e)}`),
+      );
 
-    await finishMergedUpstream(
-      deps,
-      deps.store.getRelease(release.id) ?? release,
-    );
+      const paused = await finishMergedUpstream(
+        deps,
+        deps.store.getRelease(release.id) ?? release,
+        { alreadyEntered: true },
+      );
+      if (paused === "paused") keepFinishMark = true;
+    } finally {
+      if (!keepFinishMark) inst.finishingReleases.delete(release.id);
+    }
 
     return {
       ok: true,
@@ -4828,57 +5010,81 @@ async function runReleaseMergedUpstream(
       delegationProjectId,
     };
   } catch (e) {
-    markFailed(e);
+    if (!isPluginDisposedError(e)) markFailed(e);
     throw e;
   }
 }
 
-/** §2 п.0.2 (r11.9): итог merged-upstream выкладки — та же доставка,
+/** §2 п.0.2 (r11.9) + §48.3 п.1а: итог merged-upstream выкладки — та же доставка,
  * что у finishPublished, но ведущая строка «уже в <target>», задача уже
  * done и postPublish идёт принудительно (независимо от `on`). */
 async function finishMergedUpstream(
   deps: ReleaseDeps,
   row: ReleaseRow,
-): Promise<void> {
+  opts?: { alreadyEntered?: boolean },
+): Promise<"done" | "paused" | "skipped"> {
   const t = deps.t ?? T_RU;
-  const fresh = deps.store.getRelease(row.id) ?? row;
-  markPublishedFeatures(deps, fresh);
-  const headSha = fresh.published_sha ?? "";
-  let selfReload: { rootDir: string; expectedSha: string } | null = null;
-  let ppSummary: string | null = null;
-  const pp = await runPostPublishGuarded(deps, fresh, "release.published", {
-    force: true,
-  });
-  if (!pp.done) return;
-  await releasePostPublishLock(fresh.id);
-  ppSummary = pp.summary;
-  selfReload = pp.selfReload;
-  const checks = await postCheck(
-    deps,
-    fresh,
-    headSha,
-    fresh.target_branch,
-    null,
-  ).catch((e) => [t("rel.postCheckFail", { error: message(e) })]);
-  const parts: string[] = [
-    t("rel.publishedUpstream", {
-      taskKey: fresh.task_key,
-      sha7: headSha.slice(0, 7),
-      branch: fresh.target_branch,
-    }),
-  ];
-  if (fresh.kb_note) parts.push(t("rel.kbNote", { note: fresh.kb_note }));
-  if (fresh.no_kb_reason) {
-    parts.push(t("rel.kbNone", { reason: fresh.no_kb_reason }));
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  if (!opts?.alreadyEntered) {
+    const entry = inst.finishingReleases.get(row.id);
+    if (entry) {
+      if (entry.working) return "skipped";
+      entry.working = true;
+    } else {
+      if (inst.isReloadGateClosed(nowMs)) return "skipped";
+      inst.finishingReleases.set(row.id, { taskKey: row.task_key, working: true });
+    }
   }
-  for (const m of checks) parts.push(t("rel.postCheck", { msg: m }));
-  if (ppSummary) parts.push(ppSummary);
-  // §2 п.2 (r11.6): автоочистка копий задачи — при любом целевом
-  // действии (у push она и так шла; для upstream-выкладки независимо от
-  // записанного действия).
-  const cleanupLine = await runTaskCleanup(deps, fresh);
-  if (cleanupLine) parts.push(cleanupLine);
-  await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload);
+  let keepMark = false;
+  try {
+    const fresh = deps.store.getRelease(row.id) ?? row;
+    markPublishedFeatures(deps, fresh);
+    const headSha = fresh.published_sha ?? "";
+    let selfReload: { rootDir: string; expectedSha: string } | null = null;
+    let ppSummary: string | null = null;
+    const pp = await runPostPublishGuarded(deps, fresh, "release.published", {
+      force: true,
+    });
+    if (!pp.done) {
+      keepMark = true;
+      const cur = inst.finishingReleases.get(fresh.id);
+      if (cur) cur.working = false;
+      return "paused";
+    }
+    await releasePostPublishLock(inst, fresh.id);
+    ppSummary = pp.summary;
+    selfReload = pp.selfReload;
+    const checks = await postCheck(
+      deps,
+      fresh,
+      headSha,
+      fresh.target_branch,
+      null,
+    ).catch((e) => [t("rel.postCheckFail", { error: message(e) })]);
+    const parts: string[] = [
+      t("rel.publishedUpstream", {
+        taskKey: fresh.task_key,
+        sha7: headSha.slice(0, 7),
+        branch: fresh.target_branch,
+      }),
+    ];
+    if (fresh.kb_note) parts.push(t("rel.kbNote", { note: fresh.kb_note }));
+    if (fresh.no_kb_reason) {
+      parts.push(t("rel.kbNone", { reason: fresh.no_kb_reason }));
+    }
+    for (const m of checks) parts.push(t("rel.postCheck", { msg: m }));
+    if (ppSummary) parts.push(ppSummary);
+    // §2 п.2 (r11.6): автоочистка копий задачи — при любом целевом
+    // действии (у push она и так шла; для upstream-выкладки независимо от
+    // записанного действия).
+    const cleanupLine = await runTaskCleanup(deps, fresh);
+    if (cleanupLine) parts.push(cleanupLine);
+    await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload);
+    return "done";
+  } finally {
+    if (!keepMark) inst.finishingReleases.delete(row.id);
+  }
 }
 
 async function runReleaseSteps(
@@ -4894,10 +5100,11 @@ async function runReleaseSteps(
     settingsProjectId: string;
     delegationProjectId: string;
     copyRestore?: ReleaseCopyRestore;
+    lockCtx: { lockPath: string; owner: string; gitDir: string };
   },
   input: ReleaseInput,
   deps: ReleaseDeps,
-  releaseRef: { id?: number },
+  releaseRef: { id?: number; reserved?: boolean },
 ): Promise<ReleaseResult> {
   const t = deps.t ?? T_RU;
   const now = deps.now ?? (() => Date.now());
@@ -4960,6 +5167,12 @@ async function runReleaseSteps(
   // `pipeline_shas` record survives a mid-run refusal, so the next run's
   // gate does not call the pipeline's own commits foreign.
   const hostId = await deps.localHostId?.();
+  const worktreePath = await canonicalizeFuturePath(repo);
+  const inst = instOf(deps);
+  // §48.3 п.8: вторая точка проверки ворот — одним синхронным шагом с insertRelease.
+  if (inst.isReloadGateClosed(now())) {
+    throw new OrchestratorError(PLUGIN_RELOADING_CODE, t("rel.pluginReloading"));
+  }
   let release: ReleaseRow;
   try {
     release = deps.store.insertRelease({
@@ -4980,7 +5193,7 @@ async function runReleaseSteps(
       repoRootAliases: targetLock.repoRootAliases,
       enforceLegacyTargetCheck: targetLock.enforceLegacyTargetCheck,
       confirmedForeignLegacyIds: targetLock.confirmedForeignLegacyIds,
-      worktreePath: await canonicalizeFuturePath(repo),
+      worktreePath,
       copyRestore: ctx.copyRestore,
       now: now(),
       hostId,
@@ -5006,6 +5219,7 @@ async function runReleaseSteps(
         owner: restore.owner,
         restoreReserved: true,
       });
+      releaseRef.reserved = true;
     }
     const onBranch = await git(
       deps,
@@ -5014,6 +5228,7 @@ async function runReleaseSteps(
       { allowFail: true },
     );
     if (onBranch !== branch) {
+      assertLockOwned(ctx.lockCtx.lockPath, ctx.lockCtx.owner, t);
       await git(deps, repo, ["switch", branch]);
     }
 
@@ -5076,9 +5291,10 @@ async function runReleaseSteps(
         executor.merge_status === "merged"
           ? { ...project, sync: "merge" }
           : project,
-        { taskKey, expectedSha: preSyncSha },
+        { taskKey, expectedSha: preSyncSha, lock: ctx.lockCtx },
       );
     deps.store.addReleasePipelineShas(release.id, pipelineShas);
+    clearLockSync(ctx.lockCtx.lockPath, ctx.lockCtx.owner);
 
     // §2 / §31.9: verify accepted spec documents on exact postSyncSha
     const effectiveWorkGraphMode =
@@ -5126,7 +5342,7 @@ async function runReleaseSteps(
 
     // Step 3 — проверки проекта (PLUG-485: пул внешних воркеров с очередью 60с и фоллбэком на PLUG-483).
     const checksAbort = new AbortController();
-    activeRemoteCheckAborts.set(release.id, checksAbort);
+    inst.activeRemoteCheckAborts.set(release.id, checksAbort);
     if (deps.commandRunner?.isStopped?.()) checksAbort.abort();
     try {
       await runReleaseChecksWithPool({
@@ -5160,7 +5376,9 @@ async function runReleaseSteps(
         log: deps.log,
       });
     } finally {
-      activeRemoteCheckAborts.delete(release.id);
+      if (inst.activeRemoteCheckAborts.get(release.id) === checksAbort) {
+        inst.activeRemoteCheckAborts.delete(release.id);
+      }
     }
 
     const trailerTrans = deps.store.transitionReleaseStage(
@@ -5240,6 +5458,7 @@ async function runReleaseSteps(
         trailerPrefix,
         reason,
         commitSubjectKey,
+        { ...ctx.lockCtx, branch, beforeSha },
       );
       const afterSha = await git(deps, repo, ["rev-parse", "HEAD"]);
       if (afterSha !== beforeSha) {
@@ -5264,7 +5483,10 @@ async function runReleaseSteps(
           );
         }
         deps.store.addReleasePipelineShas(release.id, [afterSha]);
+        clearLockSync(ctx.lockCtx.lockPath, ctx.lockCtx.owner);
         verifiedTip = afterSha;
+      } else {
+        clearLockSync(ctx.lockCtx.lockPath, ctx.lockCtx.owner);
       }
     };
 
@@ -5583,6 +5805,9 @@ async function runReleaseSteps(
       delegationProjectId: ctx.delegationProjectId,
     };
   } catch (e) {
+    // §48.4 п.2: получив plugin-disposed, catch к базе не идёт; остальные
+    // ошибки на закрытой базе превращаются в plugin-disposed на первом обращении.
+    if (isPluginDisposedError(e)) throw e;
     // ADR-0049 п.0.3 вторая линия: a concurrent first dispatch won the
     // partial unique index at the step-5 audit insert — map the raw
     // sqlite error to the step-1 refusal instead of leaking it.
@@ -6286,8 +6511,13 @@ async function terminateCheckRunAfterReleaseFailure(
     ),
   );
   if (!stopped) return;
-  deps.store.interruptCommandRun(cr.id, deps.now?.() ?? Date.now());
-  await clearReleaseWorktreeAfterChecks(deps, releaseId);
+  try {
+    deps.store.interruptCommandRun(cr.id, deps.now?.() ?? Date.now());
+    await clearReleaseWorktreeAfterChecks(deps, releaseId);
+  } catch (e) {
+    if (isPluginDisposedError(e)) return;
+    throw e;
+  }
 }
 
 function scheduleCheckRunCleanup(
@@ -6302,10 +6532,12 @@ function scheduleCheckRunCleanup(
   }
   if (byStore.has(cr.id)) return;
   const run = terminateCheckRunAfterReleaseFailure(deps, releaseId, cr).catch(
-    (err) =>
+    (err) => {
+      if (isPluginDisposedError(err)) return;
       deps.log?.warn?.(
         `orchestrator: check cleanup ${cr.run_key}: ${message(err)}`,
-      ),
+      );
+    },
   );
   byStore.set(cr.id, run);
   void run.finally(() => {
@@ -6321,7 +6553,20 @@ function scheduleCheckRunCleanup(
  */
 export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   const t = deps.t ?? T_RU;
+  const inst = instOf(deps);
   const s: PumpSummary = { scanning: 0, published: 0, rejected: 0, failed: 0 };
+  // §48.3 п.1а: каждый такт удаляет отметки с working = false, у которых завершать больше нечего.
+  for (const [id, entry] of [...inst.finishingReleases.entries()]) {
+    if (entry.working) continue;
+    const r = deps.store.getRelease(id);
+    const stillFinishing =
+      r != null &&
+      (r.pr_state === "merging" ||
+        (r.status === "published" &&
+          r.notice_text == null &&
+          r.notified_at == null));
+    if (!stillFinishing) inst.finishingReleases.delete(id);
+  }
   for (const row of deps.store.pendingReleaseCopyRestores()) {
     // Checks recovered at startup first record the refusal. Before then,
     // the previous pipeline can still be between commands in this copy.
@@ -6344,11 +6589,12 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
       ? deps.store.terminalReleasesNeedingAuditCleanup()
       : allTerminals();
   for (const terminal of auditTargets) {
-    await cancelOrphanAuditChain(deps, terminal).catch((e) =>
+    await cancelOrphanAuditChain(deps, terminal).catch((e) => {
+      if (isPluginDisposedError(e)) throw e;
       deps.log?.warn?.(
         `orchestrator release: orphan audit sweep ${terminal.task_key}: ${message(e)}`,
-      ),
-    );
+      );
+    });
   }
   const checks =
     typeof deps.store.runningChecksForTerminalReleases === "function"
@@ -6361,11 +6607,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   for (const { releaseId, run } of checks) {
     scheduleCheckRunCleanup(deps, releaseId, run);
   }
-  // §2 r10 п.5: rows with a saved but undelivered outcome line — the
-  // досмотр resends ONLY the stored text (no post-check, no postPublish,
-  // no automation create — a send failure must not rerun the work every
-  // 5 s, ревью PLUG-244 заход 2 Б1). A published row WITHOUT a saved
-  // line crashed before it was assembled — the work reruns here.
+  // §2 r10 п.5 + §48.3 п.3: разбор самоперезагрузок — строго до досмотра pendingReleaseNotices.
   await resolvePendingSelfReloads(deps);
   for (const row of deps.store.pendingReleaseNotices()) {
     try {
@@ -6396,6 +6638,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         }
       }
     } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
       deps.log?.warn?.(
         t("pp.reviewSweepError", { task: row.task_key, error: message(e) }),
       );
@@ -6463,7 +6706,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
 
             if (watchdogRes.ok) {
               s.failed++;
-              abortActiveReleaseChecks(row.id);
+              abortActiveReleaseChecks(inst, row.id);
               const runningChecks = deps.store.runningChecksForRelease(row.id);
               for (const cr of runningChecks) {
                 scheduleCheckRunCleanup(deps, row.id, cr);
@@ -6833,6 +7076,7 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
       // publishing (fresh or a retry after a crash mid-publish).
       await publishRelease(deps, deps.store.getRelease(row.id) ?? row, s);
     } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
       const cur = deps.store.getRelease(row.id) ?? row;
       // Уже конечная запись (успела опубликоваться или её отклонил
       // сторож) — строка принадлежит тому, кто перевёл статус.
@@ -6857,9 +7101,19 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
     }
   }
   await prWatch(deps);
-  // §2 п.6 (r11): влитый PR — postPublish `on: merged` до строки «влит»;
-  // журнальные команды в полёте — такт уходит, досмотр следующим.
+  // §2 п.6 (r11) + §48.3 п.1а: влитый PR — postPublish `on: merged` до строки «влит»;
+  // журнальные команды в полёте — такт уходит, отметка finishingReleases остаётся с working=false.
   for (const row of deps.store.releasesByPrState("merging")) {
+    const nowMs = (deps.now ?? Date.now)();
+    const existingMark = inst.finishingReleases.get(row.id);
+    if (existingMark) {
+      if (existingMark.working) continue;
+      existingMark.working = true;
+    } else {
+      if (inst.isReloadGateClosed(nowMs)) continue;
+      inst.finishingReleases.set(row.id, { taskKey: row.task_key, working: true });
+    }
+    let keepFinishMark = false;
     try {
       const fresh = deps.store.getRelease(row.id) ?? row;
       const ppMarker = POSTPUBLISH_META(fresh.id);
@@ -6882,10 +7136,15 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         continue;
       }
       const pp = await runPostPublishGuarded(deps, fresh, "pr.merged");
-      if (!pp.done) continue;
+      if (!pp.done) {
+        keepFinishMark = true;
+        const curMark = inst.finishingReleases.get(fresh.id);
+        if (curMark) curMark.working = false;
+        continue;
+      }
       // Замок копии не переживает итог postPublish — в том числе при
       // раннем done внутри runPostPublish (идемпотентно).
-      await releasePostPublishLock(fresh.id);
+      await releasePostPublishLock(inst, fresh.id);
       const sha7 = (fresh.pr_merge_sha ?? "").slice(0, 7);
       const parts = [
         t("rel.prMerged", {
@@ -6902,65 +7161,29 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         if (cleanupLine) parts.push(cleanupLine);
       }
       const line = parts.join("\n");
-      // Метка «итог собран» — до перехода в merged: досмотр доставит
-      // строку и сотрёт notice_text confirm'ом; без метки следующий
-      // такт пересобрал бы итог и слал дубль.
-      const finishMeta = JSON.stringify({ ...ppMeta, finish: line });
+      // §48.3 п.1а: снимаем отметку завершения синхронно перед транзакцией сохранения итога.
+      inst.finishingReleases.delete(fresh.id);
       if (pp.selfReload) {
-        deps.store.setReleaseNoticeWithMeta(
-          fresh.id,
-          "self-reload",
-          line,
-          ppMarker,
-          finishMeta,
-        );
-        deps.store.transitionPrState(fresh.id, ["merging"], "merged");
-        const current = deps.store.getRelease(fresh.id) ?? fresh;
-        if (deps.store.isRoleDetached(current.coordinator_thread_id)) {
-          await scheduleDetachedSelfReload(deps, current, line, pp.selfReload, "pr");
-          continue;
-        }
-        if (!deps.store.claimReleaseNotify(fresh.id)) {
-          deps.store.metaDelete(ppMarker);
-          continue;
-        }
-        const createErr = await createSelfReloadAutomation(
-          deps,
-          current,
-          line,
-          pp.selfReload,
-        );
-        if (createErr == null) {
-          deps.commandRunner?.holdForSelfReload();
-          await commentOnTask(deps, fresh.task_key, line);
-          deps.store.confirmReleaseNotify(fresh.id, line);
-          deps.store.metaDelete(ppMarker);
-          continue;
-        }
-        deps.store.releaseReleaseNotify(fresh.id);
-        deps.store.setReleaseNotice(
-          fresh.id,
-          "pr",
-          line + t("rel.selfReloadManual", { error: createErr }),
-        );
+        scheduleSelfReload(deps, fresh, line, pp.selfReload, "pr", {
+          transitionPrMerged: true,
+        });
       } else {
-        // §2 п.6: строка собрана и сохранена — затем запись уходит в
-        // merged (рестарт между ними досматривается без повтора).
-        deps.store.setReleaseNoticeWithMeta(
-          fresh.id,
-          "pr",
-          line,
-          ppMarker,
-          finishMeta,
-        );
-        deps.store.transitionPrState(fresh.id, ["merging"], "merged");
+        const finishMeta = JSON.stringify({ ...ppMeta, finish: line });
+        deps.store.inTransaction(() => {
+          deps.store.setReleaseNotice(fresh.id, "pr", line);
+          deps.store.metaSet(ppMarker, finishMeta);
+          deps.store.transitionPrState(fresh.id, ["merging"], "merged");
+          deps.store.metaDelete(ppMarker);
+        });
+        await deliverReleaseNotice(deps, fresh);
       }
-      deps.store.metaDelete(ppMarker);
-      await deliverReleaseNotice(deps, fresh);
     } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
       deps.log?.warn?.(
         `orchestrator release: PR merged ${row.task_key}: ${message(e)}`,
       );
+    } finally {
+      if (!keepFinishMark) inst.finishingReleases.delete(row.id);
     }
   }
   // §18.2: чистка журнала и запуск очереди — каждый такт.
@@ -7042,15 +7265,22 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
         }
         continue;
       }
-      deps.store.recordPrCheck(row.id, false, now);
       const state = view.state;
       if (state === "MERGED") {
-        // §2 п.6 (r11): «merging» — postPublish `on: merged` идёт до
-        // строки «PR влит … → sha7»; без настроенного postPublish насос
-        // переводит в «merged» и собирает строку тем же тактом.
+        // §48.3 п.1а: при закрытых воротах переход в merging не начинается
+        // (и pr_checked_at не двигаем, чтобы следующий такт сразу подхватил MERGED).
+        const inst = instOf(deps);
+        if (inst.isReloadGateClosed(deps.now?.() ?? Date.now())) continue;
+        deps.store.recordPrCheck(row.id, false, now);
+        // §2 п.6 (r11) + §48.3 п.1а: «merging» и отметка завершения (working=false)
+        // ставятся одним синхронным шагом до await tasks update.
         if (
           deps.store.transitionPrState(row.id, ["open", "closed"], "merging")
         ) {
+          inst.finishingReleases.set(row.id, {
+            taskKey: row.task_key,
+            working: false,
+          });
           deps.store.setPrMergeSha(row.id, view.mergeCommit);
           await runChecked(deps.bbCli, [
             "tasks", "update", row.task_key, "--status", "done",
@@ -7060,6 +7290,7 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
         }
         continue;
       }
+      deps.store.recordPrCheck(row.id, false, now);
       if (row.pr_state === "closed") {
         if (state === "OPEN") {
           deps.store.transitionPrState(row.id, ["closed"], "open", {
@@ -7113,6 +7344,7 @@ async function prWatch(deps: ReleaseDeps): Promise<void> {
         }
       }
     } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
       deps.log?.warn?.(
         `orchestrator release: PR watch ${row.task_key}: ${message(e)}`,
       );
@@ -7951,87 +8183,107 @@ async function finishPublished(
   prExisted: boolean | null,
 ): Promise<void> {
   const t = deps.t ?? T_RU;
-  const fresh = deps.store.getRelease(row.id) ?? row;
-  markPublishedFeatures(deps, fresh);
-  const headSha = fresh.published_sha ?? fresh.head_sha ?? "";
-  const pushedBranch =
-    fresh.target_action === "push"
-      ? fresh.target_branch
-      : (fresh.publish_branch ?? fresh.branch);
-  // §2 п.6 (r11): postPublish — до сбора строки и до пост-проверки;
-  // журнальные команды в полёте → такт уходит, работа досматривается
-  // следующим проходом (строка ещё не сохранена).
-  let selfReload: { rootDir: string; expectedSha: string } | null = null;
-  let ppSummary: string | null = null;
-  {
-    const pp = await runPostPublishGuarded(
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  const entry = inst.finishingReleases.get(row.id);
+  if (entry) {
+    if (entry.working) return;
+    entry.working = true;
+  } else {
+    if (inst.isReloadGateClosed(nowMs)) return;
+    inst.finishingReleases.set(row.id, { taskKey: row.task_key, working: true });
+  }
+  let keepMark = false;
+  try {
+    const fresh = deps.store.getRelease(row.id) ?? row;
+    markPublishedFeatures(deps, fresh);
+    const headSha = fresh.published_sha ?? fresh.head_sha ?? "";
+    const pushedBranch =
+      fresh.target_action === "push"
+        ? fresh.target_branch
+        : (fresh.publish_branch ?? fresh.branch);
+    // §2 п.6 (r11): postPublish — до сбора строки и до пост-проверки;
+    // журнальные команды в полёте → такт уходит, работа досматривается
+    // следующим проходом (строка ещё не сохранена, отметка остаётся с working=false).
+    let selfReload: { rootDir: string; expectedSha: string } | null = null;
+    let ppSummary: string | null = null;
+    {
+      const pp = await runPostPublishGuarded(
+        deps,
+        fresh,
+        "release.published",
+      );
+      if (!pp.done) {
+        keepMark = true;
+        const cur = inst.finishingReleases.get(fresh.id);
+        if (cur) cur.working = false;
+        return;
+      }
+      // Замок копии не переживает итог postPublish — в том числе при
+      // раннем done внутри runPostPublish (идемпотентно).
+      await releasePostPublishLock(inst, fresh.id);
+      ppSummary = pp.summary;
+      selfReload = pp.selfReload;
+    }
+    const checks = await postCheck(
       deps,
       fresh,
-      "release.published",
-    );
-    if (!pp.done) return;
-    // Замок копии не переживает итог postPublish — в том числе при
-    // раннем done внутри runPostPublish (идемпотентно).
-    await releasePostPublishLock(fresh.id);
-    ppSummary = pp.summary;
-    selfReload = pp.selfReload;
+      headSha,
+      pushedBranch,
+      fresh.pr_url,
+    ).catch((e) => [t("rel.postCheckFail", { error: message(e) })]);
+    const parts: string[] = [];
+    if (fresh.target_action === "push") {
+      parts.push(
+        t("rel.published", {
+          taskKey: fresh.task_key,
+          sha7: headSha.slice(0, 7),
+          branch: fresh.target_branch,
+        }),
+      );
+    } else if (!fresh.pr_url) {
+      // §18.3 `none` (или провайдер, не вернувший URL): ветка легла, PR
+      // нет и слежения нет — без строки «слежу до влития».
+      const provType = await releaseProject(deps, fresh)
+        .then((p) => p?.prProvider.type ?? "github")
+        .catch(() => "github" as const);
+      parts.push(
+        provType === "none"
+          ? t("rel.branchPublished", {
+              taskKey: fresh.task_key,
+              branch: pushedBranch,
+            })
+          : t("rel.prCreated", { taskKey: fresh.task_key }),
+      );
+    } else {
+      const existed =
+        prExisted ?? deps.store.otherReleaseByPrUrl(fresh.pr_url, fresh.id);
+      parts.push(
+        t("rel.prLine", {
+          word: existed ? t("rel.prUpdated") : t("rel.prOpened"),
+          taskKey: fresh.task_key,
+          url: fresh.pr_url,
+        }),
+      );
+    }
+    if (fresh.kb_note) {
+      parts.push(t("rel.kbNote", { note: fresh.kb_note }));
+    }
+    if (fresh.no_kb_reason) {
+      parts.push(t("rel.kbNone", { reason: fresh.no_kb_reason }));
+    }
+    for (const m of checks) parts.push(t("rel.postCheck", { msg: m }));
+    if (ppSummary) parts.push(ppSummary);
+    // §2 п.2 (r11.6): автоочистка копий задачи + контроль мусора — после
+    // подтверждения публикации шагами 6–7 (у `pr` — при влитии, см. насос).
+    if (fresh.target_action === "push") {
+      const cleanupLine = await runTaskCleanup(deps, fresh);
+      if (cleanupLine) parts.push(cleanupLine);
+    }
+    await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload);
+  } finally {
+    if (!keepMark) inst.finishingReleases.delete(row.id);
   }
-  const checks = await postCheck(
-    deps,
-    fresh,
-    headSha,
-    pushedBranch,
-    fresh.pr_url,
-  ).catch((e) => [t("rel.postCheckFail", { error: message(e) })]);
-  const parts: string[] = [];
-  if (fresh.target_action === "push") {
-    parts.push(
-      t("rel.published", {
-        taskKey: fresh.task_key,
-        sha7: headSha.slice(0, 7),
-        branch: fresh.target_branch,
-      }),
-    );
-  } else if (!fresh.pr_url) {
-    // §18.3 `none` (или провайдер, не вернувший URL): ветка легла, PR
-    // нет и слежения нет — без строки «слежу до влития».
-    const provType = await releaseProject(deps, fresh)
-      .then((p) => p?.prProvider.type ?? "github")
-      .catch(() => "github" as const);
-    parts.push(
-      provType === "none"
-        ? t("rel.branchPublished", {
-            taskKey: fresh.task_key,
-            branch: pushedBranch,
-          })
-        : t("rel.prCreated", { taskKey: fresh.task_key }),
-    );
-  } else {
-    const existed =
-      prExisted ?? deps.store.otherReleaseByPrUrl(fresh.pr_url, fresh.id);
-    parts.push(
-      t("rel.prLine", {
-        word: existed ? t("rel.prUpdated") : t("rel.prOpened"),
-        taskKey: fresh.task_key,
-        url: fresh.pr_url,
-      }),
-    );
-  }
-  if (fresh.kb_note) {
-    parts.push(t("rel.kbNote", { note: fresh.kb_note }));
-  }
-  if (fresh.no_kb_reason) {
-    parts.push(t("rel.kbNone", { reason: fresh.no_kb_reason }));
-  }
-  for (const m of checks) parts.push(t("rel.postCheck", { msg: m }));
-  if (ppSummary) parts.push(ppSummary);
-  // §2 п.2 (r11.6): автоочистка копий задачи + контроль мусора — после
-  // подтверждения публикации шагами 6–7 (у `pr` — при влитии, см. насос).
-  if (fresh.target_action === "push") {
-    const cleanupLine = await runTaskCleanup(deps, fresh);
-    if (cleanupLine) parts.push(cleanupLine);
-  }
-  await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload);
 }
 
 /** §2 шаг 0.1 (r11.5) / orchestrator §24.2 (r33.6): опубликованная
@@ -8060,61 +8312,27 @@ function markPublishedFeatures(deps: ReleaseDeps, fresh: ReleaseRow): void {
   }
 }
 
-/** §2 r10 п.5: работа выполнена и текст собран — сначала строка
- * сохраняется в записи, метка base снимается (повтор такта уже не
- * гоняет работу), затем отправка сохранённого текста. Общий хвост
- * finishPublished и finishMergedUpstream (п.0.2). */
+/** §2 r10 п.5 + §48.3 п.1а, п.2: работа выполнена и текст собран —
+ * сначала одним синхронным шагом снимаем отметку finishingReleases, затем
+ * одной транзакцией сохраняем строку (а у самоперезагрузки — метку
+ * selfreload_pending:<id>). Автоматизацию здесь никто не создаёт — это
+ * делает только насос. */
 async function deliverReleaseOutcome(
   deps: ReleaseDeps,
   fresh: ReleaseRow,
   line: string,
   selfReload: { rootDir: string; expectedSha: string } | null,
 ): Promise<void> {
-  const t = deps.t ?? T_RU;
-  deps.store.setReleaseNotice(
-    fresh.id,
-    selfReload ? "self-reload" : "published",
-    line,
-  );
+  const inst = instOf(deps);
+  inst.finishingReleases.delete(fresh.id);
   if (selfReload) {
-    // §6 r10: the plugin cannot reload ITSELF — a one-shot bb
-    // automation reloads orchestrator and delivers the outcome line
-    // (the claim is captured BEFORE `automation create`, confirmed
-    // after its success — the create IS the delivery, spec п.5).
-    const current = deps.store.getRelease(fresh.id) ?? fresh;
-    if (deps.store.isRoleDetached(current.coordinator_thread_id)) {
-      await scheduleDetachedSelfReload(deps, current, line, selfReload, "published");
-      return;
-    }
-    deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
-    if (!deps.store.claimReleaseNotify(fresh.id)) return;
-    const createErr = await createSelfReloadAutomation(
-      deps,
-      current,
-      line,
-      selfReload,
-    );
-    if (createErr == null) {
-      // §18.2: новые queued не стартуют в умирающем процессе.
-      deps.commandRunner?.holdForSelfReload();
-      // §2 шаг 6: комментарий «выложено» в задачу пишет сам плагин —
-      // скрипт доносит итоговую строку только до треда координатора.
-      await commentOnTask(deps, fresh.task_key, line);
-      deps.store.confirmReleaseNotify(fresh.id, line);
-      return;
-    }
-    // create упал — захват снимается и уходит обычная строка п.1 с
-    // «перезагрузи orchestrator вручную: <ошибка>» (спека §2 п.2).
-    deps.store.releaseReleaseNotify(fresh.id);
-    deps.store.setReleaseNotice(
-      fresh.id,
-      "published",
-      line + t("rel.selfReloadManual", { error: createErr }),
-    );
-    await deliverReleaseNotice(deps, fresh);
+    scheduleSelfReload(deps, fresh, line, selfReload, "published");
     return;
   }
-  deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
+  deps.store.inTransaction(() => {
+    deps.store.setReleaseNotice(fresh.id, "published", line);
+    deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
+  });
   await deliverReleaseNotice(deps, fresh);
 }
 
@@ -8133,22 +8351,23 @@ const POSTPUBLISH_META = (id: number) => `release-pp:${id}`;
  * фич — переводятся в `dropped` в finishPublished после публикации. */
 const DROP_UNMERGED_META = (id: number) => `release-drop-unmerged:${id}`;
 
-/** §6 r11: замок копии держится весь postPublish — в том числе пока
- * журнальные команды ждут/работают (карта по release id, переживает
- * такты внутри процесса; файл — между процессами). */
-const postPublishLocks = new Map<number, () => Promise<void>>();
-
-const releasePostPublishLock = async (id: number): Promise<void> => {
-  const release = postPublishLocks.get(id);
-  postPublishLocks.delete(id);
+const releasePostPublishLock = async (
+  state: OrchestratorInstanceState,
+  id: number,
+): Promise<void> => {
+  const release = state.postPublishLocks.get(id);
+  state.postPublishLocks.delete(id);
   await release?.();
 };
 
-/** Остановка плагина: все замки копий postPublish снимаются (PLUG-245
- * Б2 — замок не переживает экземпляр). */
-export async function releaseAllPostPublishLocks(): Promise<void> {
-  const all = [...postPublishLocks.values()];
-  postPublishLocks.clear();
+/** Остановка плагина (§48.1 п.5): все замки копий postPublish снимаются
+ * только у переданного экземпляра и чужого не касаются. */
+export async function releaseAllPostPublishLocks(
+  state?: OrchestratorInstanceState,
+): Promise<void> {
+  if (!state) return;
+  const all = [...state.postPublishLocks.values()];
+  state.postPublishLocks.clear();
   for (const release of all) await release();
 }
 
@@ -8314,12 +8533,14 @@ async function runPostPublishGuarded(
   try {
     return await runPostPublish(deps, row, event, opts);
   } catch (e) {
+    if (isPluginDisposedError(e)) throw e;
     let running = true;
     try {
       running = deps.store
         .commandRunsByGroup(`pp:${row.id}`)
         .some((r) => r.status === "running");
-    } catch {
+    } catch (dbErr) {
+      if (isPluginDisposedError(dbErr)) throw dbErr;
       // журнал не прочитан — считаем команду живой, замок и итог держим
     }
     if (running) {
@@ -8328,7 +8549,7 @@ async function runPostPublishGuarded(
       );
       return { done: false, summary: null, selfReload: null };
     }
-    await releasePostPublishLock(row.id);
+    await releasePostPublishLock(instOf(deps), row.id);
     return {
       done: true,
       summary: `postPublish: ${message(e)}`,
@@ -8366,12 +8587,13 @@ export async function runPostPublish(
   const t = deps.t ?? T_RU;
   const now = deps.now?.() ?? Date.now();
   const groupKey = `pp:${row.id}`;
+  const inst = instOf(deps);
   const done = async (summary: string | null = null): Promise<PostPublishResult> => {
     // PLUG-245 заход 4 (ревью Б1): любой done снимает замок копии.
     // Ранние выходы (нет настроек, проект не определён, `on` не совпал)
     // иначе оставляют замок от прошлого такта навсегда — с замком по
     // экземпляру следующие выкладки его уже не ломают. Идемпотентно.
-    await releasePostPublishLock(row.id);
+    await releasePostPublishLock(inst, row.id);
     return { done: true, summary, selfReload: null };
   };
   const pending: PostPublishResult = {
@@ -8549,7 +8771,7 @@ export async function runPostPublish(
     meta.waitSince ??= now;
     if (now - meta.waitSince >= waitMs) {
       const waiting =
-        pp.checkout && !postPublishLocks.has(row.id)
+        pp.checkout && !inst.postPublishLocks.has(row.id)
           ? PP_REASON.waitLock
           : groupRuns.some((r) => r.status === "queued")
             ? PP_REASON.waitQueue
@@ -8575,7 +8797,7 @@ export async function runPostPublish(
           now,
         );
       }
-      await releasePostPublishLock(row.id);
+      await releasePostPublishLock(inst, row.id);
       return fail(
         [...bits, ppReasonText(t, PP_REASON.notWaited(waiting))].join("; "),
       );
@@ -8609,8 +8831,10 @@ export async function runPostPublish(
   // полёте (их cwd по умолчанию — копия), и по перезагрузке. Мапа
   // in-memory: после рестарта замок перевооружается, протухший замок
   // умершего экземпляра ломается по владельцу (PLUG-245 Б2).
+  let ppLockPath = "";
+  const ppLockOwner = inst.instanceId;
   const ensureCopyLock = async (): Promise<boolean> => {
-    if (!co || postPublishLocks.has(row.id)) return true;
+    if (!co || inst.postPublishLocks.has(row.id)) return true;
     // §18.5: флаг «остановлен» — идущий такт новых замков не берёт.
     if (deps.commandRunner?.isStopped?.()) return false;
     // §24.1 п.2–3: живая копия опознаётся по маркеру/реестру (любой
@@ -8626,9 +8850,15 @@ export async function runPostPublish(
     const lockPath = isLive
       ? liveCopyLockPath(co)
       : join(gitDir || join(co, ".git"), MERGE_LOCK_NAME);
+    ppLockPath = lockPath;
     try {
       const release = await acquireCopyLock(coGit, co, lockPath, {
-        owner: deps.instanceId ?? `postPublish:${process.pid}`,
+        owner: ppLockOwner,
+        label: "обновление живой копии",
+        instanceState: inst,
+        store: deps.store,
+        gitDir: gitDir || join(co, ".git"),
+        now: deps.now,
         t,
       });
       // §18.5 (заход 4): stop мог прийти, пока ждали acquire — такой
@@ -8641,16 +8871,17 @@ export async function runPostPublish(
       // живая копия целиком снова «только чтение».
       const combinedRelease = async () => {
         try {
-          if (isLive) {
+          if (isLive && lockOwnedBy(lockPath, ppLockOwner)) {
             await chmodRecursive(co, false);
           }
         } catch {}
         release();
       };
-      postPublishLocks.set(row.id, combinedRelease);
+      inst.postPublishLocks.set(row.id, combinedRelease);
       return true;
     } catch (e) {
-      // §6 r11: копия занята merge — такт уходит, команды ждут.
+      if (isPluginDisposedError(e)) throw e;
+      // §6 r11 / §48.3 п.8: копия занята или ворота закрыты — такт уходит, команды ждут.
       deps.log?.warn?.(
         `orchestrator: postPublish lock ${row.task_key}: ${message(e)}`,
       );
@@ -8900,6 +9131,7 @@ export async function runPostPublish(
                 if (dirtyN > 0) {
                   copyErr = t("pp.copyDirty", { n: dirtyN });
                 } else {
+                  if (ppLockPath) assertLockOwned(ppLockPath, ppLockOwner, t);
                   const ffRes = await deps.cmd.run(
                     "git",
                     ["-C", co, "merge", "--ff-only", origin],
@@ -9163,17 +9395,8 @@ export async function runPostPublish(
           continue;
         }
         if (id === "orchestrator") {
-          // §6 r11: самоперезагрузка — когда в журнале нет running.
-          if (
-            deps.store
-              .runningCommandRuns()
-              .some((r) => r.source === "postPublish" || r.source === "hook")
-          ) {
-            skipped.push(
-              t("pp.cmdsRunning"),
-            );
-            continue;
-          }
+          // §48.3 п.1: прежний пропуск pp.cmdsRunning отменён — самоперезагрузка
+          // всегда ставится в ожидание и сама дождётся свободного окна.
           selfReload = { rootDir: rootReal, expectedSha: newHead };
           // §22.4: the orchestrator itself may carry an interface — a
           // self-reload still needs the reload-page tail.
@@ -9202,9 +9425,6 @@ export async function runPostPublish(
       if (skipped.length) {
         bits.push(t("pp.skipped", { list: skipped.join(", ") }));
       }
-      if (selfReload) {
-        bits.push(t("pp.selfReloading"));
-      }
       if (!reloaded.length && !skipped.length && !selfReload) {
         bits.push(t("pp.noChanges"));
       }
@@ -9222,12 +9442,12 @@ export async function runPostPublish(
     bits.push(t("pp.reloadPage", { list: appPlugins.join(", ") }));
   }
 
-  if (co && isLiveCheckoutPath(co)) {
+  if (co && isLiveCheckoutPath(co) && (!ppLockPath || lockOwnedBy(ppLockPath, ppLockOwner))) {
     try {
       await chmodRecursive(co, false);
     } catch {}
   }
-  await releasePostPublishLock(row.id);
+  await releasePostPublishLock(inst, row.id);
   if (!bits.length) return { done: true, summary: null, selfReload };
   return {
     done: true,
@@ -9260,90 +9480,438 @@ async function pluginHasApp(rootDir: string): Promise<boolean> {
   return false;
 }
 
-const SELF_RELOAD_PENDING_PREFIX = "selfreload_pending:";
-type SelfReloadPending = {
+// ── Самоперезагрузка orchestrator (§48.3, r34.72, PLUG-595) ───────────
+
+export const SELF_RELOAD_PENDING_PREFIX = "selfreload_pending:";
+export const SELF_RELOAD_RUN_KEY = "selfreload_run";
+const SELF_RELOAD_RUN_TIMEOUT_MS = 11 * 60_000;
+const SELF_RELOAD_RETRY_DELAY_MS = 60_000;
+const SELF_RELOAD_MAX_ATTEMPTS = 3;
+
+export interface SelfReloadPending {
   rootDir: string;
   expectedSha: string;
   instanceId: string | null;
   createdAt: number;
   targetKind: "published" | "pr";
-};
+  line: string;
+  announced: boolean;
+  deferred: boolean;
+  warnedAt: number | null;
+}
 
-async function scheduleDetachedSelfReload(
+export interface SelfReloadRun {
+  runId: string | null;
+  instanceId: string;
+  startedAt: number | null;
+  claimedAt: number | null;
+  attempts: number;
+  nextAt: number;
+  failKind: "reload" | "create" | null;
+  lastError: string | null;
+}
+
+export interface SelfReloadBlockers {
+  blocked: boolean;
+  labels: string[];
+  formatted: string;
+}
+
+/**
+ * §48.3 п.1: проверяет, мешает ли что-то самоперезагрузке orchestrator, и
+ * возвращает человекочитаемые подписи без путей (повторы убраны, >5 → «и ещё N»).
+ */
+export function selfReloadBlockers(
+  deps: Pick<ReleaseDeps, "store" | "instanceState" | "instanceId" | "t">,
+): SelfReloadBlockers {
+  const t = deps.t ?? T_RU;
+  const inst = instOf(deps);
+  const isEn = t.lang === "en";
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  const add = (label: string) => {
+    const clean = label.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    labels.push(clean);
+  };
+
+  // 1. Активные выкладки любого проекта
+  for (const r of deps.store.releasesByStatuses(["auditing", "publishing"])) {
+    add(r.task_key);
+  }
+
+  // 2. Завершение опубликованных выкладок в памяти экземпляра (§48.3 п.1а)
+  const finishingIds = new Set<number>();
+  for (const [id, entry] of inst.finishingReleases.entries()) {
+    finishingIds.add(id);
+    add(
+      isEn
+        ? `finishing release ${entry.taskKey}`
+        : `завершение выкладки ${entry.taskKey}`,
+    );
+  }
+
+  // 3. Running command_runs с любым source (check, postPublish, hook)
+  for (const cr of deps.store.runningCommandRuns()) {
+    if (cr.source === "hook") {
+      add(isEn ? `hook ${cr.name}` : `хук ${cr.name}`);
+      continue;
+    }
+    const m = /^(\d+):/.exec(cr.run_key);
+    if (m) {
+      const rid = Number(m[1]);
+      if (finishingIds.has(rid)) continue;
+      const rel = deps.store.getRelease(rid);
+      if (rel) {
+        add(rel.task_key);
+        continue;
+      }
+    }
+    add(cr.name);
+  }
+
+  // 4. Занятые замки копий этого экземпляра (включая снятие протухших и восстановление)
+  for (const entry of inst.heldCopyLocks.values()) {
+    add(entry.label);
+  }
+
+  const formatted =
+    labels.length <= 5
+      ? labels.join(", ")
+      : `${labels.slice(0, 5).join(", ")} ${
+          isEn
+            ? `and ${labels.length - 5} more`
+            : `и ещё ${labels.length - 5}`
+        }`;
+  return { blocked: labels.length > 0, labels, formatted };
+}
+
+function readSelfReloadRun(store: DelegationStore): SelfReloadRun | null {
+  const raw = store.metaGet(SELF_RELOAD_RUN_KEY);
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw) as Partial<SelfReloadRun>;
+    if (!p || typeof p !== "object" || typeof p.instanceId !== "string") {
+      return null;
+    }
+    return {
+      runId: typeof p.runId === "string" ? p.runId : null,
+      instanceId: p.instanceId,
+      startedAt: typeof p.startedAt === "number" ? p.startedAt : null,
+      claimedAt: typeof p.claimedAt === "number" ? p.claimedAt : null,
+      attempts: typeof p.attempts === "number" ? p.attempts : 0,
+      nextAt: typeof p.nextAt === "number" ? p.nextAt : 0,
+      failKind:
+        p.failKind === "reload" || p.failKind === "create" ? p.failKind : null,
+      lastError: typeof p.lastError === "string" ? p.lastError : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeSelfReloadRun(store: DelegationStore, run: SelfReloadRun): void {
+  store.metaSet(SELF_RELOAD_RUN_KEY, JSON.stringify(run));
+}
+
+function parseSelfReloadMarker(
+  store: DelegationStore,
+  id: number,
+  raw: string,
+): SelfReloadPending {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("marker is not an object");
+  }
+  const m = parsed as Partial<SelfReloadPending>;
+  if (
+    typeof m.rootDir !== "string" ||
+    !m.rootDir ||
+    typeof m.expectedSha !== "string" ||
+    !m.expectedSha ||
+    (m.instanceId !== null && typeof m.instanceId !== "string") ||
+    typeof m.createdAt !== "number" ||
+    !Number.isFinite(m.createdAt) ||
+    (m.targetKind !== "published" && m.targetKind !== "pr")
+  ) {
+    throw new Error("marker fields invalid");
+  }
+  // §48.3 п.7: метка старого формата (без line) читается с line = notice_text, announced = false.
+  const line =
+    typeof m.line === "string"
+      ? m.line
+      : (store.getRelease(id)?.notice_text ?? "");
+  return {
+    rootDir: m.rootDir,
+    expectedSha: m.expectedSha,
+    instanceId: m.instanceId ?? null,
+    createdAt: m.createdAt,
+    targetKind: m.targetKind,
+    line,
+    announced: m.announced === true,
+    deferred: m.deferred === true,
+    warnedAt: typeof m.warnedAt === "number" ? m.warnedAt : null,
+  };
+}
+
+function isReleaseDeliveryInFlight(row: ReleaseRow, nowMs: number): boolean {
+  return (
+    row.notified_at !== null &&
+    row.notified_at < 0 &&
+    row.notified_at < -(nowMs - 120_000)
+  );
+}
+
+/** §48.3 п.2: поставить метку самоперезагрузки одной транзакцией со строкой. */
+function scheduleSelfReload(
   deps: ReleaseDeps,
   row: ReleaseRow,
   line: string,
-  reload: Pick<SelfReloadPending, "rootDir" | "expectedSha">,
-  targetKind: SelfReloadPending["targetKind"],
-): Promise<void> {
+  reload: { rootDir: string; expectedSha: string },
+  targetKind: "published" | "pr",
+  opts?: { transitionPrMerged?: boolean },
+): void {
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
   const key = SELF_RELOAD_PENDING_PREFIX + row.id;
   const marker: SelfReloadPending = {
-    ...reload,
-    instanceId: deps.instanceId ?? null,
-    createdAt: (deps.now ?? Date.now)(),
+    rootDir: reload.rootDir,
+    expectedSha: reload.expectedSha,
+    instanceId: inst.instanceId,
+    createdAt: nowMs,
     targetKind,
+    line,
+    announced: false,
+    deferred: false,
+    warnedAt: null,
   };
   deps.store.inTransaction(() => {
     deps.store.setReleaseNotice(row.id, "self-reload-pending", line);
     deps.store.metaSet(key, JSON.stringify(marker));
     deps.store.metaDelete(POSTPUBLISH_META(row.id));
+    if (opts?.transitionPrMerged) {
+      deps.store.transitionPrState(row.id, ["merging"], "merged");
+    }
+    const existingRun = readSelfReloadRun(deps.store);
+    if (existingRun && existingRun.instanceId === inst.instanceId) {
+      writeSelfReloadRun(deps.store, {
+        ...existingRun,
+        attempts: 0,
+        nextAt: 0,
+        failKind: null,
+        lastError: null,
+      });
+    }
   });
-  const createError = await createSelfReloadAutomation(deps, row, line, reload, { tell: false })
-    .catch((error) => message(error).slice(0, 200));
-  if (createError === null) {
-    deps.commandRunner?.holdForSelfReload();
-  } else {
-    const t = deps.t ?? T_RU;
+}
+
+function finalizeSelfReloadMarker(
+  deps: ReleaseDeps,
+  id: number,
+  marker: SelfReloadPending,
+  outcome: "reloaded" | "failed" | "manual",
+  suffix: string,
+  nowMs: number,
+  deleteRunToo: boolean,
+): boolean {
+  const t = deps.t ?? T_RU;
+  const inst = instOf(deps);
+  const key = SELF_RELOAD_PENDING_PREFIX + id;
+  const row = deps.store.getRelease(id);
+  if (!row) {
     deps.store.inTransaction(() => {
-      deps.store.setReleaseNotice(row.id, targetKind, line + t("rel.selfReloadManual", { error: createError }));
       deps.store.metaDelete(key);
+      if (deleteRunToo) deps.store.metaDelete(SELF_RELOAD_RUN_KEY);
+    });
+    return true;
+  }
+  if (isReleaseDeliveryInFlight(row, nowMs)) {
+    return false;
+  }
+  const announcementDelivered = marker.announced && row.notice_text === null;
+  const baseText = announcementDelivered
+    ? t("rel.selfReloadLate", { taskKey: row.task_key })
+    : marker.line;
+  const finalText = baseText + suffix;
+  deps.store.inTransaction(() => {
+    deps.store.setReleaseNotice(id, marker.targetKind, finalText);
+    deps.store.metaDelete(key);
+    deps.store.recordTaskEvent(
+      "plugin.self_reload",
+      {
+        task: row.task_key,
+        project: row.settings_project_id ?? row.project_id,
+        releaseId: id,
+        outcome,
+        deferred: marker.deferred,
+        waitedMs: Math.max(0, nowMs - marker.createdAt),
+        instance: inst.instanceId,
+      },
+      nowMs,
+    );
+    if (deleteRunToo) deps.store.metaDelete(SELF_RELOAD_RUN_KEY);
+  });
+  return true;
+}
+
+function listOwnValidMarkers(
+  deps: Pick<ReleaseDeps, "store" | "instanceState" | "instanceId">,
+): Array<{ id: number; key: string; marker: SelfReloadPending }> {
+  const inst = instOf(deps);
+  const out: Array<{ id: number; key: string; marker: SelfReloadPending }> = [];
+  for (const { key, value } of deps.store.metaListByPrefix(
+    SELF_RELOAD_PENDING_PREFIX,
+  )) {
+    const id = Number(key.slice(SELF_RELOAD_PENDING_PREFIX.length));
+    if (!Number.isInteger(id) || id <= 0) continue;
+    try {
+      const marker = parseSelfReloadMarker(deps.store, id, value);
+      if (marker.instanceId === inst.instanceId) {
+        out.push({ id, key, marker });
+      }
+    } catch {
+      /* corrupt markers are handled by resolvePendingSelfReloads */
+    }
+  }
+  return out;
+}
+
+function announceSelfReloadWait(
+  deps: ReleaseDeps,
+  entries: Array<{ id: number; key: string; marker: SelfReloadPending }>,
+  suffix: string,
+  markDeferred: boolean,
+): void {
+  for (const { id, key, marker } of entries) {
+    const row = deps.store.getRelease(id);
+    const updatedMarker: SelfReloadPending = {
+      ...marker,
+      deferred: markDeferred ? true : marker.deferred,
+    };
+    if (!row || marker.announced || deps.store.isRoleDetached(row.coordinator_thread_id)) {
+      if (markDeferred && !marker.deferred) {
+        deps.store.metaSet(key, JSON.stringify(updatedMarker));
+      }
+      continue;
+    }
+    updatedMarker.announced = true;
+    deps.store.inTransaction(() => {
+      deps.store.setReleaseNotice(id, marker.targetKind, marker.line + suffix);
+      deps.store.metaSet(key, JSON.stringify(updatedMarker));
     });
   }
 }
 
+function recordSelfReloadFailure(
+  deps: ReleaseDeps,
+  failKind: "reload" | "create",
+  lastError: string,
+  nowMs: number,
+): SelfReloadRun {
+  const t = deps.t ?? T_RU;
+  const inst = instOf(deps);
+  inst.openReloadGate();
+  deps.commandRunner?.releaseSelfReloadHold?.();
+  const prev = readSelfReloadRun(deps.store);
+  const attempts =
+    (prev && prev.instanceId === inst.instanceId ? prev.attempts : 0) + 1;
+  const next: SelfReloadRun = {
+    runId: null,
+    instanceId: inst.instanceId,
+    startedAt: null,
+    claimedAt: null,
+    attempts,
+    nextAt: nowMs + SELF_RELOAD_RETRY_DELAY_MS,
+    failKind,
+    lastError,
+  };
+  writeSelfReloadRun(deps.store, next);
+  if (attempts < SELF_RELOAD_MAX_ATTEMPTS) {
+    const own = listOwnValidMarkers(deps);
+    announceSelfReloadWait(
+      deps,
+      own,
+      t("rel.selfReloadRetry", { attempt: attempts }),
+      false,
+    );
+  }
+  return next;
+}
+
+async function resolveExhaustedSelfReloadMarkers(
+  deps: ReleaseDeps,
+  ownMarkers: Array<{ id: number; key: string; marker: SelfReloadPending }>,
+  run: SelfReloadRun,
+  nowMs: number,
+): Promise<void> {
+  const t = deps.t ?? T_RU;
+  let remaining = ownMarkers.length;
+  for (const { id, marker } of ownMarkers) {
+    let outcome: "failed" | "manual";
+    let suffix: string;
+    if (run.failKind === "create") {
+      outcome = "manual";
+      suffix = t("rel.selfReloadManual", {
+        error: run.lastError || "automation create failed",
+      });
+    } else {
+      const last = await git(deps, marker.rootDir, ["rev-parse", "HEAD"]).catch(
+        () => "?",
+      );
+      outcome = "failed";
+      suffix = t("rel.selfReloadFail", {
+        last: last || "?",
+        expected: marker.expectedSha,
+      });
+    }
+    const finalized = finalizeSelfReloadMarker(
+      deps,
+      id,
+      marker,
+      outcome,
+      suffix,
+      nowMs,
+      remaining === 1,
+    );
+    if (finalized) remaining -= 1;
+  }
+}
+
+/** §48.3 п.3: такт насоса — разбор меток самоперезагрузки строго по шагам 1–6. */
 async function resolvePendingSelfReloads(deps: ReleaseDeps): Promise<void> {
   const t = deps.t ?? T_RU;
-  const now = (deps.now ?? Date.now)();
-  for (const { key, value } of deps.store.metaListByPrefix(SELF_RELOAD_PENDING_PREFIX)) {
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+
+  // Шаг 1 (начало): чужой selfreload_run удаляется сразу и безусловно.
+  let run = readSelfReloadRun(deps.store);
+  if (run && run.instanceId !== inst.instanceId) {
+    deps.store.metaDelete(SELF_RELOAD_RUN_KEY);
+    run = null;
+  }
+
+  const foreignMarkers: Array<{ id: number; key: string; marker: SelfReloadPending }> = [];
+  const ownMarkers: Array<{ id: number; key: string; marker: SelfReloadPending }> = [];
+
+  for (const { key, value } of deps.store.metaListByPrefix(
+    SELF_RELOAD_PENDING_PREFIX,
+  )) {
     const id = Number(key.slice(SELF_RELOAD_PENDING_PREFIX.length));
     try {
       if (!Number.isInteger(id) || id <= 0) {
         throw new Error(`invalid release id in ${key}`);
       }
-      const parsed: unknown = JSON.parse(value);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("marker is not an object");
+      const marker = parseSelfReloadMarker(deps.store, id, value);
+      if (marker.instanceId === inst.instanceId) {
+        ownMarkers.push({ id, key, marker });
+      } else {
+        foreignMarkers.push({ id, key, marker });
       }
-      const marker = parsed as Partial<SelfReloadPending>;
-      if (
-        typeof marker.rootDir !== "string" ||
-        !marker.rootDir ||
-        typeof marker.expectedSha !== "string" ||
-        !marker.expectedSha ||
-        (marker.instanceId !== null && typeof marker.instanceId !== "string") ||
-        typeof marker.createdAt !== "number" ||
-        !Number.isFinite(marker.createdAt) ||
-        (marker.targetKind !== "published" && marker.targetKind !== "pr")
-      ) {
-        throw new Error("marker fields invalid");
-      }
-      const targetKind: SelfReloadPending["targetKind"] = marker.targetKind;
-      const restarted = marker.instanceId != null && deps.instanceId != null &&
-        marker.instanceId !== deps.instanceId;
-      if (!restarted && now - marker.createdAt <= 360_000) continue;
-      const last = await git(deps, marker.rootDir, ["rev-parse", "HEAD"]).catch(() => "?");
-      const suffix = restarted && last === marker.expectedSha
-        ? t("rel.selfReloadOk")
-        : t("rel.selfReloadFail", { last: last || "?", expected: marker.expectedSha });
-      deps.store.inTransaction(() => {
-        const row = deps.store.getRelease(id);
-        if (row?.notice_kind === "self-reload-pending" && row.notice_text != null) {
-          deps.store.setReleaseNotice(id, targetKind, row.notice_text + suffix);
-        }
-        deps.store.metaDelete(key);
-      });
     } catch (error) {
-      deps.log?.warn?.(`orchestrator: corrupt self-reload marker ${key}: ${message(error)}`);
+      deps.log?.warn?.(
+        `orchestrator: corrupt self-reload marker ${key}: ${message(error)}`,
+      );
       deps.store.inTransaction(() => {
         if (Number.isInteger(id) && id > 0) {
           const row = deps.store.getRelease(id);
@@ -9351,10 +9919,11 @@ async function resolvePendingSelfReloads(deps: ReleaseDeps): Promise<void> {
             deps.store.setReleaseNotice(
               id,
               "published",
-              row.notice_text + t("rel.selfReloadFail", {
-                last: "?",
-                expected: row.published_sha ?? "?",
-              }),
+              row.notice_text +
+                t("rel.selfReloadFail", {
+                  last: "?",
+                  expected: row.published_sha ?? "?",
+                }),
             );
           }
         }
@@ -9362,76 +9931,417 @@ async function resolvePendingSelfReloads(deps: ReleaseDeps): Promise<void> {
       });
     }
   }
+
+  // Шаг 1 (продолжение): метки чужого экземпляра — разбор по §48.3 п.7.
+  for (const { id, key, marker } of foreignMarkers) {
+    if (marker.createdAt > inst.bornAt) {
+      // Новый код мог в эту загрузку не попасть — переписываем на текущий экземпляр.
+      const adopted: SelfReloadPending = {
+        ...marker,
+        instanceId: inst.instanceId,
+      };
+      deps.store.metaSet(key, JSON.stringify(adopted));
+      ownMarkers.push({ id, key, marker: adopted });
+      continue;
+    }
+    const last = await git(deps, marker.rootDir, ["rev-parse", "HEAD"]).catch(
+      () => "?",
+    );
+    const landed =
+      last !== "" &&
+      last !== "?" &&
+      (last === marker.expectedSha ||
+        (await isAncestor(deps, marker.rootDir, marker.expectedSha, last)));
+    const outcome = landed ? "reloaded" : "failed";
+    const suffix = landed
+      ? t("rel.selfReloadOk")
+      : t("rel.selfReloadFail", {
+          last: last || "?",
+          expected: marker.expectedSha,
+        });
+    finalizeSelfReloadMarker(deps, id, marker, outcome, suffix, nowMs, false);
+  }
+
+  // Шаг 2: своих меток нет — оставшийся заход удаляется.
+  if (ownMarkers.length === 0) {
+    if (run) deps.store.metaDelete(SELF_RELOAD_RUN_KEY);
+    return;
+  }
+
+  // Шаг 3: попытки исчерпаны (runId = null, attempts >= 3) — довести метки до итога.
+  run = readSelfReloadRun(deps.store);
+  if (run && run.runId === null && run.attempts >= SELF_RELOAD_MAX_ATTEMPTS) {
+    await resolveExhaustedSelfReloadMarkers(deps, ownMarkers, run, nowMs);
+    return;
+  }
+
+  // Шаг 4: заход идёт — ждать до 11 минут; больше — неудачная попытка.
+  if (run && run.runId !== null) {
+    if (
+      run.startedAt !== null &&
+      nowMs - run.startedAt <= SELF_RELOAD_RUN_TIMEOUT_MS
+    ) {
+      return;
+    }
+    const updated = recordSelfReloadFailure(
+      deps,
+      "reload",
+      "self-reload automation timed out (11m)",
+      nowMs,
+    );
+    if (updated.attempts >= SELF_RELOAD_MAX_ATTEMPTS) {
+      await resolveExhaustedSelfReloadMarkers(deps, ownMarkers, updated, nowMs);
+    }
+    return;
+  }
+
+  // Шаг 5: есть мешающая работа — deferred=true и объявить ожидание необъявленным.
+  const blockers = selfReloadBlockers(deps);
+  if (blockers.blocked) {
+    announceSelfReloadWait(
+      deps,
+      ownMarkers,
+      t("rel.selfReloadDeferred", { blockers: blockers.formatted }),
+      true,
+    );
+    return;
+  }
+
+  // Шаг 6: мешать некому и nextAt наступил — создать заход и автоматизацию.
+  const nextAt = run?.nextAt ?? 0;
+  if (nowMs < nextAt) return;
+  const runId = randomBytes(12).toString("hex");
+  const newRun: SelfReloadRun = {
+    runId,
+    instanceId: inst.instanceId,
+    startedAt: nowMs,
+    claimedAt: null,
+    attempts: run?.attempts ?? 0,
+    nextAt: 0,
+    failKind: run?.failKind ?? null,
+    lastError: run?.lastError ?? null,
+  };
+  writeSelfReloadRun(deps.store, newRun);
+  const createErr = await createSelfReloadAutomation(
+    deps,
+    ownMarkers,
+    runId,
+  ).catch((e) => message(e).slice(0, 200));
+  if (createErr !== null) {
+    const updated = recordSelfReloadFailure(deps, "create", createErr, nowMs);
+    if (updated.attempts >= SELF_RELOAD_MAX_ATTEMPTS) {
+      await resolveExhaustedSelfReloadMarkers(deps, ownMarkers, updated, nowMs);
+    }
+  }
+}
+
+/** §48.3 п.5: служебная подкоманда `bb orchestrator self-reload claim <runId>`. */
+export function handleSelfReloadClaim(
+  deps: Pick<
+    ReleaseDeps,
+    "store" | "instanceState" | "instanceId" | "commandRunner" | "now" | "t"
+  >,
+  runId: string,
+): { status: "claimed" | "busy" | "stale"; coordinators: string[] } {
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  const run = readSelfReloadRun(deps.store);
+  if (!run || !runId || run.runId !== runId || run.instanceId !== inst.instanceId) {
+    return { status: "stale", coordinators: [] };
+  }
+  const blockers = selfReloadBlockers(deps);
+  if (blockers.blocked) {
+    if (run.claimedAt !== null) {
+      inst.openReloadGate();
+      deps.commandRunner?.releaseSelfReloadHold?.();
+      writeSelfReloadRun(deps.store, { ...run, claimedAt: null });
+    }
+    return { status: "busy", coordinators: [] };
+  }
+  inst.closeReloadGate(nowMs, SELF_RELOAD_GATE_TTL_MS);
+  deps.commandRunner?.holdForSelfReload();
+  writeSelfReloadRun(deps.store, { ...run, claimedAt: nowMs });
+  const coords = new Set<string>();
+  for (const { id } of listOwnValidMarkers(deps)) {
+    const row = deps.store.getRelease(id);
+    if (
+      row?.coordinator_thread_id &&
+      !deps.store.isRoleDetached(row.coordinator_thread_id)
+    ) {
+      coords.add(row.coordinator_thread_id);
+    }
+  }
+  return { status: "claimed", coordinators: [...coords] };
+}
+
+/** §48.3 п.5: служебная подкоманда `bb orchestrator self-reload defer <runId>`. */
+export function handleSelfReloadDefer(
+  deps: Pick<
+    ReleaseDeps,
+    "store" | "instanceState" | "instanceId" | "commandRunner" | "now"
+  >,
+  runId: string,
+): { status: "deferred" | "stale" } {
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  const run = readSelfReloadRun(deps.store);
+  if (!run || !runId || run.runId !== runId || run.instanceId !== inst.instanceId) {
+    return { status: "stale" };
+  }
+  inst.openReloadGate();
+  deps.commandRunner?.releaseSelfReloadHold?.();
+  const own = listOwnValidMarkers(deps);
+  deps.store.inTransaction(() => {
+    writeSelfReloadRun(deps.store, {
+      ...run,
+      runId: null,
+      startedAt: null,
+      claimedAt: null,
+      nextAt: nowMs + SELF_RELOAD_RETRY_DELAY_MS,
+    });
+    for (const { key, marker } of own) {
+      if (!marker.deferred) {
+        deps.store.metaSet(key, JSON.stringify({ ...marker, deferred: true }));
+      }
+    }
+  });
+  return { status: "deferred" };
+}
+
+/** §48.3 п.5: служебная подкоманда `bb orchestrator self-reload finish <runId> <rc>`. */
+export function handleSelfReloadFinish(
+  deps: ReleaseDeps,
+  runId: string,
+  rc: number,
+): { status: "done" | "pending" | "failed" } {
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  const run = readSelfReloadRun(deps.store);
+  if (!run || !runId || run.runId !== runId || run.instanceId !== inst.instanceId) {
+    return { status: "done" };
+  }
+  if (rc !== 0) {
+    recordSelfReloadFailure(
+      deps,
+      "reload",
+      `bb plugin reload orchestrator exited with code ${rc}`,
+      nowMs,
+    );
+    return { status: "failed" };
+  }
+  return { status: "pending" };
+}
+
+/** §48.3 п.9: потолок ожидания `max(45, max(checksMinutes) + 15)` мин. */
+export function selfReloadCeilingMinutes(
+  deps: Pick<ReleaseDeps, "loadReleaseConfig">,
+): number {
+  const cfg = deps.loadReleaseConfig().config;
+  let maxChecks = cfg?.defaults?.timing?.checksMinutes ?? DEFAULT_TIMING.checksMinutes;
+  if (cfg?.projects) {
+    for (const p of Object.values(cfg.projects)) {
+      const c = p.timing?.checksMinutes;
+      if (typeof c === "number" && Number.isFinite(c) && c > maxChecks) {
+        maxChecks = c;
+      }
+    }
+  }
+  return Math.max(45, maxChecks + 15);
+}
+
+/** §48.3 п.9: проход проверки потолка ожидания (раз в 60 с, вне такта насоса). */
+export async function checkSelfReloadCeiling(deps: ReleaseDeps): Promise<void> {
+  const t = deps.t ?? T_RU;
+  const nowMs = (deps.now ?? Date.now)();
+  const own = listOwnValidMarkers(deps);
+  if (own.length === 0) return;
+  const ceilingMin = selfReloadCeilingMinutes(deps);
+  const ceilingMs = ceilingMin * 60_000;
+  for (const { id, key, marker } of own) {
+    if (marker.warnedAt !== null) continue;
+    const waitedMs = nowMs - marker.createdAt;
+    if (waitedMs < ceilingMs) continue;
+    const row = deps.store.getRelease(id);
+    if (!row) continue;
+    const blockers = selfReloadBlockers(deps);
+    const min = Math.max(ceilingMin, Math.floor(waitedMs / 60_000));
+    const text = t("rel.selfReloadStillWaiting", {
+      taskKey: row.task_key,
+      min,
+      blockers: blockers.formatted || "—",
+    });
+    deps.log?.warn?.(`orchestrator: ${text}`);
+    let sent = false;
+    try {
+      if (deps.store.isRoleDetached(row.coordinator_thread_id)) {
+        await runChecked(deps.bbCli, [
+          "tasks",
+          "comment",
+          row.task_key,
+          "--body",
+          text,
+        ]);
+        sent = true;
+      } else {
+        await deps.threads.send({
+          threadId: row.coordinator_thread_id,
+          mode: "queue-if-active",
+          input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
+        });
+        sent = true;
+      }
+    } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
+      deps.log?.warn?.(
+        `orchestrator: self-reload ceiling warning ${row.task_key}: ${message(e)}`,
+      );
+    }
+    if (sent) {
+      const latestRaw = deps.store.metaGet(key);
+      if (latestRaw) {
+        try {
+          const latest = parseSelfReloadMarker(deps.store, id, latestRaw);
+          deps.store.metaSet(
+            key,
+            JSON.stringify({ ...latest, warnedAt: nowMs }),
+          );
+        } catch {}
+      }
+    }
+  }
+}
+
+/** §48.3 п.10: строка видимости ожидания самоперезагрузки для `bb orchestrator status`. */
+export function selfReloadStatusLine(
+  deps: Pick<ReleaseDeps, "store" | "instanceState" | "instanceId" | "now" | "t">,
+): string | null {
+  const t = deps.t ?? T_RU;
+  const nowMs = (deps.now ?? Date.now)();
+  let oldest: number | null = null;
+  for (const { key, value } of deps.store.metaListByPrefix(
+    SELF_RELOAD_PENDING_PREFIX,
+  )) {
+    const id = Number(key.slice(SELF_RELOAD_PENDING_PREFIX.length));
+    if (!Number.isInteger(id) || id <= 0) continue;
+    try {
+      const m = parseSelfReloadMarker(deps.store, id, value);
+      if (oldest === null || m.createdAt < oldest) oldest = m.createdAt;
+    } catch {}
+  }
+  if (oldest === null) return null;
+  const min = Math.max(0, Math.floor((nowMs - oldest) / 60_000));
+  const blockers = selfReloadBlockers(deps).formatted || "—";
+  return t("status.selfReloadWaiting", { min, blockers });
 }
 
 /**
- * §6 r10: a one-shot script automation reloads the orchestrator plugin
- * (it cannot reload itself), then waits up to 3 min for `bb orchestrator
- * status` and the checkout HEAD == the expected sha, and delivers the
- * outcome line via `bb thread tell`. Returns null when `bb automation
- * create` succeeded, else the error text for «перезагрузи orchestrator
- * вручную: <ошибка>» (спека §2 п.2).
+ * §48.3 п.5: сценарий самоперезагрузки — срок 10 мин, содержит только runId
+ * (без списка выкладок, текстов строк и адресатов). Берёт разрешение через
+ * `self-reload claim`, перезагружает плагин и докладывает через `self-reload finish`.
  */
 async function createSelfReloadAutomation(
   deps: ReleaseDeps,
-  row: ReleaseRow,
-  line: string,
-  selfReload: { rootDir: string; expectedSha: string },
-  { tell } = { tell: true },
+  markers: Array<{ id: number; key: string; marker: SelfReloadPending }>,
+  runId: string,
 ): Promise<string | null> {
   const t = deps.t ?? T_RU;
-  // §6 r11: значения в скрипт — base64, не интерполяцией в shell.
   const b64 = (v: string) => Buffer.from(v, "utf8").toString("base64");
   const dec = (v: string) => `$(printf %s '${b64(v)}' | base64 -d)`;
+  const downMsg = `[orchestrator] ${t("rel.selfReloadDown")}`;
   const script = [
     "#!/bin/sh",
-    ...(tell ? [`COORD=${dec(row.coordinator_thread_id)}`] : []),
-    `EXPECTED=${dec(selfReload.expectedSha)}`,
-    `ROOT=${dec(selfReload.rootDir)}`,
-    ...(tell ? [`TEXT=${dec(`[orchestrator] ${line}`)}`] : []),
-    "sleep 15",
-    "bb plugin reload orchestrator >/dev/null 2>&1 || true",
+    `RUN_ID=${dec(runId)}`,
+    `DOWN_MSG=${dec(downMsg)}`,
+    "COORDS=''",
+    "claim_ok=0",
+    "claim_ts=0",
+    "try_claim() {",
+    "  claim_ts=$(date +%s)",
+    '  out=$(bb orchestrator self-reload claim "$RUN_ID" 2>/dev/null || echo "error")',
+    '  st=$(printf %s "$out" | head -n 1)',
+    '  if [ "$st" = "stale" ]; then exit 0; fi',
+    '  if [ "$st" = "claimed" ]; then',
+    '    COORDS=$(printf %s "$out" | tail -n +2)',
+    "    claim_ok=1",
+    "    return 0",
+    "  fi",
+    "  claim_ok=0",
+    "  return 1",
+    "}",
+    "attempt=0",
+    "while [ $attempt -lt 24 ]; do",
+    "  if try_claim; then",
+    "    now_ts=$(date +%s)",
+    "    if [ $((now_ts - claim_ts)) -le 60 ]; then",
+    "      break",
+    "    fi",
+    "    claim_ok=0",
+    "  fi",
+    "  attempt=$((attempt + 1))",
+    "  if [ $attempt -lt 24 ]; then sleep 5; fi",
+    "done",
+    "if [ $claim_ok -ne 1 ]; then",
+    '  bb orchestrator self-reload defer "$RUN_ID" >/dev/null 2>&1 || true',
+    "  exit 0",
+    "fi",
+    "now_ts=$(date +%s)",
+    "if [ $((now_ts - claim_ts)) -gt 60 ]; then",
+    "  if ! try_claim; then",
+    '    bb orchestrator self-reload defer "$RUN_ID" >/dev/null 2>&1 || true',
+    "    exit 0",
+    "  fi",
+    "fi",
+    "bb plugin reload orchestrator >/dev/null 2>&1",
+    "rc=$?",
+    "responded=0",
     "i=0",
     "while [ $i -lt 16 ]; do",
     "  sleep 10",
-    "  i=$((i+1))",
-    '  cur=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "?")',
-    '  if bb orchestrator status >/dev/null 2>&1 && [ "$cur" = "$EXPECTED" ]; then',
-    ...(tell ? [`    bb thread tell "$COORD" --mode queue "$TEXT${t("rel.selfReloadOk")}" >/dev/null 2>&1 || true`] : []),
+    "  i=$((i + 1))",
+    '  fin=$(bb orchestrator self-reload finish "$RUN_ID" "$rc" 2>/dev/null || echo "unreachable")',
+    '  if [ "$fin" = "done" ] || [ "$fin" = "failed" ]; then',
     "    exit 0",
     "  fi",
+    '  if [ "$fin" = "pending" ]; then',
+    "    responded=1",
+    "  fi",
     "done",
-    ...(tell ? [
-      'last=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "?")',
-      `bb thread tell "$COORD" --mode queue "$TEXT${t("rel.selfReloadFail", { last: "$last", expected: "$EXPECTED" })}" >/dev/null 2>&1 || true`,
-    ] : []),
+    "if [ $responded -eq 0 ] && [ -n \"$COORDS\" ]; then",
+    '  printf "%s\\n" "$COORDS" | while IFS= read -r tid; do',
+    '    [ -n "$tid" ] && bb thread tell "$tid" --mode queue "$DOWN_MSG" >/dev/null 2>&1 || true',
+    "  done",
+    "fi",
   ].join("\n");
-  // §6 r10: автоматизация — в проекте КООРДИНАТОРА
-  // (`--project <проект координатора>`), не делегирования.
-  const coordProject = (tell
-    ? await deps.threads
-      .get({ threadId: row.coordinator_thread_id })
-      .then((t) => t.projectId)
-      .catch(() => undefined)
-    : undefined) ?? row.project_id;
+
+  const firstRow = markers.length
+    ? deps.store.getRelease(markers[0]!.id)
+    : undefined;
+  let projectId = firstRow?.project_id ?? "";
+  if (
+    firstRow?.coordinator_thread_id &&
+    !deps.store.isRoleDetached(firstRow.coordinator_thread_id)
+  ) {
+    const coordProject = await deps.threads
+      .get({ threadId: firstRow.coordinator_thread_id })
+      .then((thr) => thr.projectId)
+      .catch(() => undefined);
+    if (coordProject) projectId = coordProject;
+  }
   const res = await deps.bbCli.run([
     "automation",
     "create",
     "--in",
     "1m",
-    // `--name` обязателен (bb automation create --help), `--timeout` —
-    // скрипт спит 15 с и ждёт до ~3 мин, дефолтные 120 с его резали;
-    // `--interpreter sh` — тело на POSIX sh (ревью PLUG-244 заход 1, Б1).
     "--name",
-    `release ${row.task_key} reload`,
+    `orchestrator self-reload ${runId.slice(0, 8)}`,
     "--script",
     script,
     "--interpreter",
     "sh",
     "--timeout",
-    "5m",
+    "10m",
     "--project",
-    coordProject,
+    projectId,
   ]);
   if (res.exitCode !== 0) {
     const err = (res.stderr || res.stdout || `exit ${res.exitCode}`)
