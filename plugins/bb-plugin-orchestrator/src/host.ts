@@ -1595,9 +1595,9 @@ export function selectDepsDirsForDiff(args: {
   }
   const selected = new Set<string>();
   if (lockDirs.has(".")) selected.add(".");
-  const scriptChanged = args.changedFiles.includes(
-    "scripts/check-changed-plugins.sh",
-  );
+  const scriptChanged =
+    args.changedFiles.includes("scripts/check-changed-plugins.sh") ||
+    args.changedFiles.includes("scripts/check-docs-emails.mjs");
   if (scriptChanged && lockDirs.has("plugins/bb-plugin-orchestrator")) {
     selected.add("plugins/bb-plugin-orchestrator");
   }

@@ -138,3 +138,31 @@ export const DLP_CONFIG_SECRETS = {
   yamlEscapedValue: String.raw`exa\u006dple-quoted`,
   yamlEscapedProxy: String.raw`https://user:exa\u006dple-proxy@proxy.example.test`,
 } as const;
+
+/** Literal samples for PLUG-614 docs email check (orchestrator-release §4 r11.37).
+ * None use real addresses or personal-provider domains; tests import these
+ * literals directly instead of assembling addresses from parts. */
+export const DOCS_EMAIL_HYPHEN_TLD = "qzpuser@zqxcorp.x-y";
+export const DOCS_EMAIL_HYPHEN_TLD_LOCAL = "qzpuser";
+export const DOCS_EMAIL_HYPHEN_TLD_DOMAIN = "zqxcorp.x-y";
+export const DOCS_EMAIL_SUBDOMAIN = "qzpuser@sub.example.com";
+export const DOCS_EMAIL_SUBDOMAIN_DOMAIN = "sub.example.com";
+export const DOCS_EMAIL_PREFIX_SPOOF = "qzpuser@example.com.zqx";
+export const DOCS_EMAIL_PREFIX_SPOOF_DOMAIN = "example.com.zqx";
+export const DOCS_EMAIL_PREFIX_HYPHEN = "qzpuser@example.com-zqx.tld";
+export const DOCS_EMAIL_PREFIX_HYPHEN_DOMAIN = "example.com-zqx.tld";
+export const DOCS_EMAIL_ENC_BACKSLASH = String.raw`qzpuser\@zqxcorp.x-y`;
+export const DOCS_EMAIL_ENC_PERCENT = "qzpuser%40zqxcorp.x-y";
+export const DOCS_EMAIL_ENC_PERCENT_UPPER = "qzpuser%40ZQXCORP.X-Y";
+export const DOCS_EMAIL_ENC_DEC = "qzpuser&#64;zqxcorp.x-y";
+export const DOCS_EMAIL_ENC_HEX = "qzpuser&#x40;zqxcorp.x-y";
+export const DOCS_EMAIL_ENC_HEX_UPPER = "qzpuser&#X40;ZQXCORP.X-Y";
+export const DOCS_EMAIL_ENC_COMMAT = "qzpuser&commat;zqxcorp.x-y";
+export const DOCS_EMAIL_ENC_COMMAT_UPPER = "qzpuser&COMMAT;ZQXCORP.X-Y";
+export const DOCS_EMAIL_CYRILLIC = "иванч@почтаз.рф";
+export const DOCS_EMAIL_CYRILLIC_LOCAL = "иванч";
+export const DOCS_EMAIL_CYRILLIC_DOMAIN = "почтаз.рф";
+export const DOCS_EMAIL_MIXED_LINE = "ok user@example.com and qzpuser@zqxcorp.x-y";
+export const DOCS_EMAIL_DOUBLE_DISALLOWED = "qzpuser@zqxcorp.x-y and secondqzp@zqxother.x-y";
+export const DOCS_EMAIL_INVALID_TRAIL = "qzpuser@example.com.1";
+export const DOCS_EMAIL_INVALID_TRAIL_HYPHEN = "qzpuser@example.com.-zqx";

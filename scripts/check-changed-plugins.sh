@@ -50,13 +50,32 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   exit 1
 fi
 
+DOCS_TYPE=$(git cat-file -t HEAD:docs 2>/dev/null || true)
+if [ "$DOCS_TYPE" = "tree" ]; then
+  DOCS_EMAILS_SCRIPT="scripts/check-docs-emails.mjs"
+  if [ ! -f "$DOCS_EMAILS_SCRIPT" ]; then
+    echo "check-changed-plugins: missing $DOCS_EMAILS_SCRIPT" >&2
+    echo "check-changed-plugins: FAILED: docs-emails" >&2
+    exit 1
+  fi
+  if ! command -v node >/dev/null 2>&1; then
+    echo "check-changed-plugins: node not found in PATH" >&2
+    echo "check-changed-plugins: FAILED: docs-emails" >&2
+    exit 1
+  fi
+  if ! node "$DOCS_EMAILS_SCRIPT"; then
+    echo "check-changed-plugins: FAILED: docs-emails" >&2
+    exit 1
+  fi
+fi
+
 CHANGED=$(git diff --name-only "$BASE"...HEAD) || {
   echo "check-changed-plugins: git diff failed" >&2
   exit 1
 }
 
 SCRIPT_CHANGED=0
-if printf '%s\n' "$CHANGED" | grep -qx 'scripts/check-changed-plugins.sh'; then
+if printf '%s\n' "$CHANGED" | grep -qxE 'scripts/(check-changed-plugins\.sh|check-docs-emails\.mjs)'; then
   SCRIPT_CHANGED=1
 fi
 

@@ -159,6 +159,20 @@ test("PLUG-485 (P6) sandboxed npm ci --include=dev cache under flock, clone --sh
     "plugins/p-alpha",
   ]);
 
+  // PLUG-614 (E11): changing only scripts/check-docs-emails.mjs also selects bb-plugin-orchestrator
+  const selectedForDocsEmailScript = selectDepsDirsForDiff({
+    allLockfileRelPaths: [
+      "package-lock.json",
+      "plugins/p-alpha/package-lock.json",
+      "plugins/bb-plugin-orchestrator/package-lock.json",
+    ],
+    changedFiles: ["scripts/check-docs-emails.mjs"],
+  });
+  assert.deepEqual(selectedForDocsEmailScript, [
+    ".",
+    "plugins/bb-plugin-orchestrator",
+  ]);
+
   // (c) Candidate package.json scripts stripping & sandbox-registry-only lockfile validation
   const stripped = stripPackageJsonScripts(
     JSON.stringify({

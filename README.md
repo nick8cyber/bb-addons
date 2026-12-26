@@ -388,11 +388,15 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 
 ## Development
 
-`scripts/check-changed-plugins.sh [base-ref]` — release gate: runs `npm test`
-and `tsc --noEmit` only in the `plugins/` directories changed vs the base ref
-(default `origin/main`); exits non-zero on any failure, exits 0 when no plugin
-is affected. Changing `scripts/check-changed-plugins.sh` itself also selects
-`bb-plugin-orchestrator` (when present) so the script's lock tests run.
+`scripts/check-changed-plugins.sh [base-ref]` — release gate: first runs
+`scripts/check-docs-emails.mjs` over the entire `docs/` tree on `HEAD` whenever
+`docs/` exists (including commits where no plugin is affected, exiting non-zero
+on any disallowed email address or when `scripts/check-docs-emails.mjs` or
+`node` is missing), then runs `npm test` and `tsc --noEmit` only in the
+`plugins/` directories changed vs the base ref (default `origin/main`); exits
+non-zero on any failure, exits 0 when no plugin is affected. Changing
+`scripts/check-changed-plugins.sh` or `scripts/check-docs-emails.mjs` itself
+also selects `bb-plugin-orchestrator` (when present) so the script's tests run.
 Requires a clean working tree (untracked files are ignored) — only committed
 changes are checked. A plugin's `node_modules` must be a real directory
 carrying every `devDependencies` binary under `.bin`: a symlink (shared store)
