@@ -929,6 +929,9 @@ server.startServer({ webDriver: { async sendPrompt(options) {
       });
     const ns = await send("session/new", { cwd });
     const sessionId = ns.result.sessionId;
+    if (driverResult._thinking) {
+      await send("session/set_config_option", { sessionId, configId: "thinking", value: driverResult._thinking });
+    }
     await send("session/prompt", { sessionId, prompt: [{ type: "text", text: "hi" }] });
     const logText = readFileSync(join(state, "acp-server.log"), "utf8");
     const doneLine = logText
@@ -942,10 +945,22 @@ server.startServer({ webDriver: { async sendPrompt(options) {
     generationMs: 4200,
     firstTextMs: 1100,
     maxQuietMs: 900,
+    maxStopGapMs: 3400,
+    _thinking: "high",
   });
   assert.equal(geminiDone.generationMs, 4200);
   assert.equal(geminiDone.firstTextMs, 1100);
   assert.equal(geminiDone.maxQuietMs, 900);
+  assert.equal(geminiDone.maxStopGapMs, 3400);
+
+  const geminiNoGap = await runServerOnce("gemini", {
+    generationMs: 2100,
+    firstTextMs: 500,
+    maxQuietMs: 200,
+    maxStopGapMs: null,
+    _thinking: "high",
+  });
+  assert.equal(geminiNoGap.maxStopGapMs, null);
 
   const studioDone = await runServerOnce("aistudio", {
     generationMs: 3100,

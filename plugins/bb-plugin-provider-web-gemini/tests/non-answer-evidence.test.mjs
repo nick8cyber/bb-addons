@@ -460,6 +460,14 @@ test("a non-answer leaves page evidence", async (t) => {
 
   //    (b) "refusal -> turn deadline expired before the next send" => legacy deadline reason, no -non-answer.json
   const wsDeadlineAfter = workspace(t, ["a", "b"]);
+  writeFileSync(wsDeadlineAfter.pool, JSON.stringify({
+    accounts: [{ id: "a", cdpPort: 32100 }, { id: "b", cdpPort: 32101 }],
+    accountOrder: { neon: ["a", "b"] },
+  }));
+  writeFileSync(join(wsDeadlineAfter.state, "accounts-state.json"), JSON.stringify({
+    accounts: {},
+    leases: { b: { pid: process.pid, acquiredMs: Date.now(), startedMs: Date.now(), cdp: "32101", model: "neon", site: "gemini" } },
+  }));
   const appDeadlineAfter = provider(
     wsDeadlineAfter,
     `async (options, count) => {
@@ -473,9 +481,9 @@ test("a non-answer leaves page evidence", async (t) => {
         const response = { text: ${JSON.stringify(REFUSAL_RU)}, selection };
         const ev = maybeWriteNonAnswerEvidence(options, response, selection);
         if (ev) response.nonAnswerEvidence = ev;
-        // Generation runs under WEB_GEMINI_SESSION_CAP_MS (120s), while turnDeadline is
-        // started + WEB_GEMINI_SEND_DEADLINE_MS (800ms): Send 1 completes at 900ms,
-        // restarts, and hits Date.now() >= turnDeadline BEFORE Send 2 starts.
+        // PLUG-598: after restart, the current stage deadline is now + 800ms.
+        // Account "b" stays busy past that deadline so the turn expires between
+        // Send 1 (refusal) and Send 2 (never started), exercising inner-agent §7.4.5.
         await new Promise((r) => setTimeout(r, 900));
         return response;
       }

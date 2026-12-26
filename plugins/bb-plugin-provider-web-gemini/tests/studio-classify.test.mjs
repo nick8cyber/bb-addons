@@ -29,6 +29,7 @@ const rows = [
   [studio + "CAPTURE_FAILED", "capture-failed", 0, false, null, "capture failed:"],
   [studio + "LAYOUT", "layout", 0, false, null, "page layout changed:"],
   [studio + "PAGE_ERROR", "site-error", 0, false, null, "site error:"],
+  [studio + "EMPTY_ANSWER", "empty-answer", 0, false, null, "empty answer:"],
   ["WEB_GEMINI_STALLED", "transient", 0, true, null, "stalled (stalled):"],
   ["WEB_GEMINI_STREAM_TIMEOUT", "transient", 0, true, null, "stream timeout:"],
 ];

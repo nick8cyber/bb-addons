@@ -13,6 +13,7 @@ const MOCK_HTML = `<!doctype html><meta charset="utf-8"><title>Mock AI Studio</t
 <style>.hidden{display:none}</style>
 <button class="account-switcher-button" aria-label="Google Account: Test (test@example.com)">test@example.com PRO</button>
 <div id="hdr"></div>
+<aside id="settings-panel">SETTINGS_SIDEBAR_SHOULD_NOT_BE_IN_EMPTY_TAIL</aside>
 <button aria-label="View more actions" id="more">more_vert</button>
 <div id="menu" class="cdk-overlay-pane hidden"><button role="menuitem" id="temp">incognito Temporary chat</button></div>
 <button class="model-selector-card" id="card">Gemini 4 Neon gemini-4-neon</button>
@@ -120,6 +121,40 @@ function send(rerun = false) {
   }
   const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
   if (text === 'wait for stop') return;
+  if (MODE === 'unrecognized') {
+    setTimeout(() => {
+      m.querySelector('.model').innerHTML =
+        '<div class="unrecognized-wrapper"><span class="unrecognized-body">UNRECOGNIZED_MODEL_PAYLOAD_TEXT</span></div>' +
+        '<button aria-label="Open options">more_vert</button>';
+      m.querySelector('[aria-label="Open options"]').onclick = () => {
+        const mi = document.createElement('button');
+        mi.setAttribute('role', 'menuitem');
+        mi.textContent = 'markdown_copy Copy as markdown';
+        mi.onclick = () => {
+          const copy = document.createElement('textarea');
+          copy.value = 'COPIED_MARKDOWN_FROM_EMPTY_TURN_42';
+          document.body.append(copy);
+          copy.select();
+          document.execCommand('copy');
+          copy.remove();
+          mi.remove();
+        };
+        document.body.appendChild(mi);
+      };
+      generating = false;
+      $('run').textContent = 'Run Ctrl';
+    }, 50);
+    return;
+  }
+  if (MODE === 'thinkthenhang') {
+    if (!localStorage.getItem('emptied_once')) {
+      localStorage.setItem('emptied_once', 'yes');
+      setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking only</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 50);
+      return;
+    }
+    // Second send (the ask) stays generating with Stop visible until recovery timeout clicks Stop.
+    return;
+  }
   if (text === 'think only' || text.startsWith('think always') || (MODE === 'thinkalways')) {
     setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking only</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 50);
     return;

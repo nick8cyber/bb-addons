@@ -23,6 +23,7 @@ const rows = new Map([
   [STUDIO + "CAPTURE_FAILED", ["capture-failed", "capture failed"]],
   [STUDIO + "LAYOUT", ["layout", "page layout changed"]],
   [STUDIO + "PAGE_ERROR", ["site-error", "site error"]],
+  [STUDIO + "EMPTY_ANSWER", ["empty-answer", "empty answer"]],
   ["WEB_GEMINI_STALLED", ["transient", "stalled", 0, true]],
   ["WEB_GEMINI_STREAM_TIMEOUT", ["transient", "stream timeout", 0, true]],
 ]);
@@ -70,7 +71,7 @@ const duration = (ms = 0) => {
   return `${Math.floor(seconds / 60)}m${seconds % 60}s`;
 };
 
-export function studioOutcomeReason(err, evidence, { accounts = 0, retries = 0, waitedMs = 0 } = {}) {
+export function studioOutcomeReason(err, evidence, { accounts = 0, retries = 0, waitedMs = 0, emptyAnswer = null } = {}) {
   const [category, prefix] = rows.get(err?.code) ?? ["site-error", "site error"];
   let lead = prefix;
   let fields = "";
@@ -83,6 +84,14 @@ export function studioOutcomeReason(err, evidence, { accounts = 0, retries = 0, 
   } else if (category === "request-size" && Number.isFinite(err.limit)) {
     const unit = ["chars", "bytes", "tokens"].find((unit) => Number.isFinite(err[unit]));
     if (unit) fields = ` ${unit}=${err[unit]} limit=${err.limit}`;
+  } else if (category === "empty-answer") {
+    const info = emptyAnswer ?? err?.emptyAnswer ?? {};
+    const asked = info.asked ? "yes" : "no";
+    const newChat = ["yes", "no", "too-large"].includes(info.newChat) ? info.newChat : "no";
+    const last = info.last === "timeout" ? "timeout" : "empty";
+    const generationMs = Number.isFinite(info.generationMs) && info.generationMs >= 0 ? info.generationMs : 0;
+    const rounds = Number.isSafeInteger(info.rounds) && info.rounds >= 0 ? info.rounds : 0;
+    fields = ` asked=${asked} newChat=${newChat} last=${last} generation=${duration(generationMs)} rounds=${rounds}`;
   } else if (prefix === "stalled") {
     const branch = ["stalled", "target-lost", "still-working"].includes(evidence?.branch) ? evidence.branch : "stalled";
     lead += ` (${branch})`;
