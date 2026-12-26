@@ -35,6 +35,8 @@ const MOCK_HTML = `<!doctype html><meta charset="utf-8"><title>Mock AI Studio</t
 <script>
 const Q = new URLSearchParams(location.search);
 const MODE = (document.cookie.match(/mockmode=(\\w+)/) || [])[1] || 'ok';
+const SLOW_MENU_MS = Number((document.cookie.match(/slowmenums=(\\d+)/) || [])[1]) || 47000;
+const PRESS_BLOCK_MS = Number((document.cookie.match(/pressblockms=(\\d+)/) || [])[1]) || 11500;
 const $ = (id) => document.getElementById(id);
 let temporary = false, generating = false, lastAnswer = '';
 $('more').onclick = () => $('menu').classList.toggle('hidden');
@@ -48,7 +50,7 @@ $('think').onclick = () => {
   $('opts').classList.toggle('hidden');
   if (MODE === 'slowmenu' && !localStorage.getItem('slowed')) {
     localStorage.setItem('slowed', 'yes');
-    const until = Date.now() + 47000; while (Date.now() < until);
+    const until = Date.now() + SLOW_MENU_MS; while (Date.now() < until);
   }
 };
 document.querySelectorAll('mat-option').forEach((o) => o.onclick = () => { $('think').textContent = o.textContent; $('opts').classList.add('hidden'); });
@@ -88,7 +90,7 @@ function send(rerun = false) {
   $('shelf').replaceChildren();
   if (!rerun) turn('user', '<ms-text-chunk></ms-text-chunk>').querySelector('ms-text-chunk').textContent = text.slice(0, 40);
   generating = true; $('run').textContent = 'progress_activity Stop';
-  if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 800); return; }
+  if (MODE === 'reset') { setTimeout(() => { $('chat').innerHTML = ''; generating = false; $('run').textContent = 'Run Ctrl'; }, 150); return; }
   const m = turn('model', '<ms-chat-loading-indicator>Thinking</ms-chat-loading-indicator>');
   if (MODE === 'overflow' || MODE === 'overflowtoast') {
     if (MODE === 'overflow') m.querySelector('.model').innerHTML = '<div class="model-error">Input token count exceeds the maximum number of tokens allowed for this model.</div>';
@@ -113,13 +115,13 @@ function send(rerun = false) {
       toast.textContent = 'error Network error, try again. close';
       document.body.append(toast);
       generating = false; $('run').textContent = 'Run Ctrl';
-    }, 700);
+    }, 80);
     return;
   }
   const errorOnce = text === 'capacity retry' && !localStorage.getItem('tried');
   if (text === 'wait for stop') return;
   if (text === 'think only' || text.startsWith('think always') || (MODE === 'thinkalways')) {
-    setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking only</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 300);
+    setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking only</div>'; generating = false; $('run').textContent = 'Run Ctrl'; }, 50);
     return;
   }
   if (MODE === 'error' || MODE === 'throttled' || errorOnce) {
@@ -128,10 +130,10 @@ function send(rerun = false) {
     rerunButton.setAttribute('aria-label', 'Rerun this turn');
     m.append(rerunButton);
     rerunButton.onclick = () => { m.remove(); send(true); };
-    setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="model-error">error Model isn\\'t available right now. Please wait a minute and try again.</div>'; if (MODE === 'throttled') m.querySelector('.model-error').textContent = 'Rate limit exceeded'; generating = false; $('run').textContent = 'Run Ctrl'; }, 700);
+    setTimeout(() => { m.querySelector('.model').innerHTML = '<div class="model-error">error Model isn\\'t available right now. Please wait a minute and try again.</div>'; if (MODE === 'throttled') m.querySelector('.model-error').textContent = 'Rate limit exceeded'; generating = false; $('run').textContent = 'Run Ctrl'; }, 80);
     return;
   }
-  setTimeout(() => { m.className = 'thought-activity-host'; m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking about it</div>'; }, 500);
+  setTimeout(() => { m.className = 'thought-activity-host'; m.querySelector('.model').innerHTML = '<div class="thought-detail-text">thinking about it</div>'; }, 50);
   setTimeout(() => {
     lastAnswer = '# Verdict\\n\\n* finding one\\n* finding two with **bold**';
     const a = turn('model', '<ms-text-chunk># Verdict\\nfinding one\\nfinding two with bold</ms-text-chunk><button aria-label="Open options">more_vert</button>');
@@ -145,12 +147,12 @@ function send(rerun = false) {
       mi.onclick = () => { document.body.dataset.copies = String(Number(document.body.dataset.copies || 0) + 1); if (text === 'empty capture') { mi.remove(); return; } const copy = document.createElement('textarea'); copy.value = text === 'copy mismatch' ? 'unrelated response' : lastAnswer; document.body.append(copy); copy.select(); document.execCommand('copy'); copy.remove(); mi.remove(); };
       document.body.appendChild(mi);
     };
-  }, 2200);
+  }, 150);
 }
 $('tb').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || !e.ctrlKey) return;
   document.body.dataset.presses = String(Number(document.body.dataset.presses || 0) + 1);
-  if (MODE === 'latepress' || MODE === 'lostpress') { const until = Date.now() + 11500; while (Date.now() < until); }
+  if (MODE === 'latepress' || MODE === 'lostpress') { const until = Date.now() + PRESS_BLOCK_MS; while (Date.now() < until); }
   const planDialogs = {
     plan: 'Unlock Gemini Carbon close Gemini Carbon needs a Google AI Ultra plan or a Gemini API key.',
     noplan: 'Unlock Gemini Neon close Gemini Neon needs a Google AI plan or a Gemini API key.',
@@ -254,15 +256,33 @@ export async function makeStudioPage() {
   const oldUrl = process.env.WEB_GEMINI_AISTUDIO_URL;
   process.env.WEB_GEMINI_AISTUDIO_URL = mock.url;
   const driver = require("../../src/aistudio-driver.js");
-  driver._setHooks({ ensureChrome: async ({ headless }) => {
-    if (headless !== "xvfb") throw new Error("expected xvfb");
-  } });
+  driver._setHooks({
+    ensureChrome: async ({ headless }) => {
+      if (headless !== "xvfb") throw new Error("expected xvfb");
+    },
+    submitPollMs: 50,
+    uiSettleMs: 10,
+  });
   const connect = () => driver.getPlaywright().chromium.connectOverCDP("http://127.0.0.1:" + chrome.port);
+  const run = (options) => driver.sendPrompt({ prompt: "audit this\nline two", model: "neon", thinking: "high",
+    isNewChat: true, cdpPort: chrome.port, pollMs: 50, ...options });
   return {
-    mock, chrome, driver, connect,
-    run: (options) => driver.sendPrompt({ prompt: "audit this\nline two", model: "neon", thinking: "high",
-      isNewChat: true, cdpPort: chrome.port, pollMs: 200, ...options }),
+    mock, chrome, driver, connect, run,
+    async runWithCookie(mode, options, extraCookies = []) {
+      const b = await connect();
+      try {
+        await b.contexts()[0].addCookies([
+          { name: "mockmode", value: mode, url: mock.url },
+          ...extraCookies.map(([name, value]) => ({ name, value: String(value), url: mock.url })),
+        ]);
+        return await run(options);
+      } finally {
+        await b.contexts()[0].clearCookies().catch(() => {});
+        await b.close().catch(() => {});
+      }
+    },
     async close() {
+      driver._resetHooks();
       mock.srv.close();
       try { await stopChrome(chrome.proc, chrome.dir); }
       finally {

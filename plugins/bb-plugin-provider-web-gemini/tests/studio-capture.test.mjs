@@ -54,8 +54,10 @@ test("chat falls back to page text and mismatch is diagnostic only", async () =>
 
 test("driver tests cannot be skipped", () => {
   const tests = readFileSync(new URL("./aistudio-driver.test.mjs", import.meta.url), "utf8");
+  const recovery = readFileSync(new URL("./aistudio-driver-recovery.test.mjs", import.meta.url), "utf8");
   const browser = readFileSync(new URL("./fixtures/studio-page.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(tests, /\bskip\s*:/);
+  assert.doesNotMatch(recovery, /\bskip\s*:/);
   assert.doesNotMatch(browser, /\bskip\s*:/);
   assert.match(browser, /GEMINI_CHROME_BIN \|\| process\.env\.CHROME_BIN \|\| chromium\.executablePath\(\)/);
   assert.match(browser, /fs\.accessSync\(browserPath, fs\.constants\.X_OK\)/);

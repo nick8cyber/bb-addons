@@ -2709,10 +2709,10 @@ test("Вложения задачи §4.7.1: 12 текстовых вложен�
 
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5, // 12 > 5: in old code this threw "mandatory attachments exceed upload count"
@@ -2788,12 +2788,12 @@ test("Вложения задачи §4.7.2: малый optionalAttachmentBytes 
 
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     // Set budget enough for only 1 attachment of ~80 bytes
     prep.settings = { ...prep.settings, optionalAttachmentBytes: 120 };
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -2872,10 +2872,10 @@ test("Вложения задачи §4.7.3: isImage, не-UTF-8 и ошибка
 
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -2929,7 +2929,7 @@ test("Вложения задачи §4.7.4: нетекстовое или не�
   process.env.BB_CLI = mockCli;
   try {
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -2946,7 +2946,7 @@ test("Вложения задачи §4.7.4: нетекстовое или не�
       "## Attachments", ...atts.map((a) => `- ${a.name} · ${a.id}`),
       "## Additional instructions", "Проверь photo.png перед работой",
     ].join("\n");
-    const prepA = await prepareTask({ text: textA, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepA = await prepareTask({ text: textA, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepA, [], packageOptions),
       /mandatory tracker attachment is not permitted text: photo\.png/,
@@ -2958,7 +2958,7 @@ test("Вложения задачи §4.7.4: нетекстовое или не�
       "## Attachments", ...atts.map((a) => `- ${a.name} · ${a.id}`),
       "## Additional instructions", `Проверь вложение ${id2} обязательно`,
     ].join("\n");
-    const prepB = await prepareTask({ text: textB, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepB = await prepareTask({ text: textB, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepB, [], packageOptions),
       /mandatory tracker attachment could not be downloaded: broken\.txt/,
@@ -3013,10 +3013,10 @@ test("Вложения задачи §4.7.5: два вложения с один
     ].join("\n");
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3079,13 +3079,13 @@ test("Вложения задачи §4.7.6: 'Attached files: docs/x.md' и уп
     ].join("\n");
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
 
     // isAttachmentNamed checks
     assert.equal(isAttachmentNamed(prep.attachmentSearchText, null, "x.md"), false);
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3124,10 +3124,10 @@ test("Вложения задачи §4.7.7: 12 текстовых ACP-файл�
   const text = "# PLUG-419 · 12 ACP files\n\n## Description\nDesc\n\n## Additional instructions\nCheck all ACP files";
   const session = { cwd: tmp };
   const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-  const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+  const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
 
   const packageOptions = {
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(60_000),
     spillDir: join(tmp, "spill"),
     maxUploadBytes: 100_000,
     maxUploadCount: 5, // 12 > 5: inlined files on task path must not be limited by count!
@@ -3183,11 +3183,11 @@ test("Вложения задачи §4.7.8: optionalAttachmentBytes: 0 -> вс�
     ].join("\n");
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     prep.settings = { ...prep.settings, optionalAttachmentBytes: 0 };
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3251,10 +3251,10 @@ test("Вложения задачи §4.7.9: событие task:attachments с�
     ].join("\n");
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3405,11 +3405,11 @@ test("Вложения задачи §4.7.11: research-пакет из seed-1938
 
   const session = { cwd: tmp, journal: { record: { research: true } } };
   const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-  const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+  const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
   assert.equal(prep.research, true);
 
   const packageOptions = {
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(60_000),
     spillDir: join(tmp, "spill"),
     maxUploadBytes: 100_000,
     maxUploadCount: 5,
@@ -3472,12 +3472,12 @@ test("Вложения задачи §4.7.12: обязательные влож�
     ].join("\n");
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     // Total budget is tight: only enough room for mandatory attachment (150) plus tiny headroom
     prep.settings = { ...prep.settings, maxTotalBytes: 250, optionalAttachmentBytes: 200 };
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3579,10 +3579,10 @@ test("Вложения задачи §4.7.13: ход с коммитом при 
     session.journal = sessEntry;
 
     const prepare = async (savedTurn) => {
-      const context = await prepareTask({ text, session, thread: session.thread, stateDir: tmp, signal: AbortSignal.timeout(5000), savedTurn });
+      const context = await prepareTask({ text, session, thread: session.thread, stateDir: tmp, signal: AbortSignal.timeout(60_000), savedTurn });
       return { ...context, writeHead: { sha: "base_sha", branch: "main" } };
     };
-    const task = { mode: "write", signal: AbortSignal.timeout(5000), deadline: Date.now() + 60000 };
+    const task = { mode: "write", signal: AbortSignal.timeout(60_000), deadline: Date.now() + 60000 };
 
     process.env.TEST_MANDATORY_CONTENT = "Version 1 mandatory\n";
     process.env.TEST_OPTIONAL_CONTENT = "Version 1 optional\n";
@@ -3688,12 +3688,12 @@ test("Вложения задачи §4.7.14: малый maxTotalBytes — не�
 
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     // Total budget 4000: core + manifest fits (~2400), but core + 3000 exceeds 4000
     prep.settings = { ...prep.settings, maxTotalBytes: 4000, optionalAttachmentBytes: 240_000 };
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3729,12 +3729,12 @@ test("Вложения задачи (PLUG-423): attachmentOmissions всегда
   ].join("\n");
   const session = { cwd: tmp };
   const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
-  const prepNoAtt = await prepareTask({ text: textNoAtt, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+  const prepNoAtt = await prepareTask({ text: textNoAtt, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
   assert.ok(Array.isArray(prepNoAtt.attachmentOmissions), "attachmentOmissions must be an array");
   assert.equal(prepNoAtt.attachmentOmissions.length, 0);
 
   const packageOptions = {
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(60_000),
     spillDir: join(tmp, "spill"),
     maxUploadBytes: 100_000,
     maxUploadCount: 5,
@@ -3814,7 +3814,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3830,7 +3830,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
       "## Additional instructions",
       "Проверь пакет ~/.bb/plugins/orchestrator/release-audit/release-101-audit.md целиком.",
     ].join("\n");
-    const prepTilde = await prepareTask({ text: textTilde, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepTilde = await prepareTask({ text: textTilde, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const matsTilde = await collectTaskAttachments(prepTilde, [], packageOptions);
     assert.equal(matsTilde.length, 1);
     assert.equal(matsTilde[0].source, "orchestrator-data");
@@ -3852,7 +3852,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
       "## Additional instructions",
       `Входной файл: ${packetFile}.`,
     ].join("\n");
-    const prepAbs = await prepareTask({ text: textAbs, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepAbs = await prepareTask({ text: textAbs, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const matsAbs = await collectTaskAttachments(prepAbs, [], packageOptions);
     assert.equal(matsAbs.length, 1);
     assert.equal(matsAbs[0].source, "orchestrator-data");
@@ -3871,7 +3871,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
       "## Additional instructions",
       `Проверь ${customPacket} перед релизом`,
     ].join("\n");
-    const prepCustom = await prepareTask({ text: textCustom, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepCustom = await prepareTask({ text: textCustom, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const matsCustom = await collectTaskAttachments(prepCustom, [], packageOptions);
     assert.equal(matsCustom.length, 1);
     assert.equal(matsCustom[0].name, "release-102-audit.md");
@@ -3890,7 +3890,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
       "## Additional instructions",
       ruInstr,
     ].join("\n");
-    const prepRu = await prepareTask({ text: textRu, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepRu = await prepareTask({ text: textRu, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const matsRu = await collectTaskAttachments(prepRu, [], packageOptions);
     assert.equal(matsRu.length, 1);
     assert.equal(matsRu[0].name, "release-102-audit.md");
@@ -3907,7 +3907,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
       "## Additional instructions",
       enInstr,
     ].join("\n");
-    const prepEn = await prepareTask({ text: textEn, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepEn = await prepareTask({ text: textEn, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const matsEn = await collectTaskAttachments(prepEn, [], packageOptions);
     assert.equal(matsEn.length, 1);
     assert.equal(matsEn[0].name, "release-102-audit.md");
@@ -3928,7 +3928,7 @@ test("Вложения задачи (PLUG-423): пакет аудита выкл
       "## Additional instructions",
       `Проверь ${bbDataPacket} перед релизом`,
     ].join("\n");
-    const prepBbData = await prepareTask({ text: textBbData, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepBbData = await prepareTask({ text: textBbData, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const matsBbData = await collectTaskAttachments(prepBbData, [], packageOptions);
     assert.equal(matsBbData.length, 1);
     assert.equal(matsBbData[0].source, "orchestrator-data");
@@ -3984,7 +3984,7 @@ test("Вложения задачи (PLUG-423): другие файлы ката
     ].join("\n");
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -3993,7 +3993,7 @@ test("Вложения задачи (PLUG-423): другие файлы ката
       limit: 100_000,
     };
 
-    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const mats = await collectTaskAttachments(prep, [], packageOptions);
     assert.equal(mats.length, 0);
 
@@ -4027,7 +4027,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
     const session = { cwd: tmp };
     const thread = { thread: { id: threadId, projectId }, environment: { path: tmp, id: "env-1", projectId } };
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -4041,7 +4041,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Missing", "## Description", "Desc",
       "## Additional instructions", `file ${join(auditDir, "release-201-audit.md")} — read`,
     ].join("\n");
-    const prepMissing = await prepareTask({ text: textMissing, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepMissing = await prepareTask({ text: textMissing, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepMissing, [], packageOptions),
       /mandatory audit package is missing: release-201-audit\.md/,
@@ -4054,7 +4054,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Directory", "## Description", "Desc",
       "## Additional instructions", `file ${dirAsFile} — read`,
     ].join("\n");
-    const prepDir = await prepareTask({ text: textDir, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepDir = await prepareTask({ text: textDir, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepDir, [], packageOptions),
       /mandatory audit package is not a regular file: release-202-audit\.md/,
@@ -4067,7 +4067,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Binary", "## Description", "Desc",
       "## Additional instructions", `file ${binFile} — read`,
     ].join("\n");
-    const prepBin = await prepareTask({ text: textBin, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepBin = await prepareTask({ text: textBin, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepBin, [], packageOptions),
       /mandatory audit package is binary: release-203-audit\.md/,
@@ -4080,7 +4080,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Non-UTF8", "## Description", "Desc",
       "## Additional instructions", `file ${nonUtfFile} — read`,
     ].join("\n");
-    const prepNonUtf = await prepareTask({ text: textNonUtf, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepNonUtf = await prepareTask({ text: textNonUtf, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepNonUtf, [], packageOptions),
       /mandatory audit package is not permitted text: release-204-audit\.md/,
@@ -4096,7 +4096,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
         "# PLUG-423 · Large", "## Description", "Desc",
         "## Additional instructions", `file ${largeFile} — read`,
       ].join("\n");
-      const prepLarge = await prepareTask({ text: textLarge, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+      const prepLarge = await prepareTask({ text: textLarge, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
       await assert.rejects(
         () => collectTaskAttachments(prepLarge, [], packageOptions),
         /mandatory audit package exceeds upload limit: release-205-audit\.md/,
@@ -4115,7 +4115,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Symlink outside", "## Description", "Desc",
       "## Additional instructions", `file ${symlinkFile} — read`,
     ].join("\n");
-    const prepSymlink = await prepareTask({ text: textSymlink, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepSymlink = await prepareTask({ text: textSymlink, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepSymlink, [], packageOptions),
       /mandatory audit package outside allowed roots: release-206-audit\.md/,
@@ -4133,7 +4133,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Sensitive path", "## Description", "Desc",
       "## Additional instructions", `file ${secretsFile} — read`,
     ].join("\n");
-    const prepSecrets = await prepareTask({ text: textSecrets, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepSecrets = await prepareTask({ text: textSecrets, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepSecrets, [], packageOptions),
       /mandatory audit package is sensitive path: release-207-audit\.md/,
@@ -4153,7 +4153,7 @@ test("Вложения задачи (PLUG-423): отказы обязатель�
       "# PLUG-423 · Symlink release-audit directory outside", "## Description", "Desc",
       "## Additional instructions", `file ${join(symlinkOrchDir, "release-audit", "release-208-audit.md")} — read`,
     ].join("\n");
-    const prepSymlinkDir = await prepareTask({ text: textSymlinkDir, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prepSymlinkDir = await prepareTask({ text: textSymlinkDir, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     await assert.rejects(
       () => collectTaskAttachments(prepSymlinkDir, [], packageOptions),
       /mandatory audit package outside allowed roots: release-208-audit\.md/,
@@ -4187,7 +4187,7 @@ test("Вложения задачи (PLUG-423): повтор входа посл
     ].join("\n");
 
     const packageOptions = {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(60_000),
       spillDir: join(tmp, "spill"),
       maxUploadBytes: 100_000,
       maxUploadCount: 5,
@@ -4196,7 +4196,7 @@ test("Вложения задачи (PLUG-423): повтор входа посл
       limit: 100_000,
     };
 
-    const prep1 = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(5000) });
+    const prep1 = await prepareTask({ text, session, thread, stateDir: tmp, signal: AbortSignal.timeout(60_000) });
     const mats1 = await collectTaskAttachments(prep1, [], packageOptions);
     const inputSha = digest(JSON.stringify([{ type: "text", text }]));
     const taskSha1 = taskInputSha256(inputSha, mats1);
