@@ -29,8 +29,14 @@ import { isCoordinator, type ThreadFacts } from "./agent-config.js";
 import type { CmdRunner } from "./cmd.js";
 import { OrchestratorError } from "./errors.js";
 import { T_RU, type T } from "./i18n/index.js";
+import { resolveInstanceState } from "./instance-state.js";
 import { isLiveCheckoutMigrating } from "./live-checkout.js";
-import { acquireCopyLock, type MergeGit } from "./merge.js";
+import {
+  acquireCopyLock,
+  assertLockOwned,
+  BOOTSTRAP_COPY_LOCK_PREFIX,
+  type MergeGit,
+} from "./merge.js";
 import { resolveProject } from "./release-config.js";
 import {
   applyEffectiveReleasePublic,
@@ -1018,10 +1024,24 @@ export async function runBootstrap(
       timeoutMs: opts?.timeoutMs ?? 60_000,
     });
   const lockPath = join(commonDir, BOOTSTRAP_LOCK_NAME);
+  const instState = resolveInstanceState(
+    deps.instanceState,
+    deps.store,
+    deps.instanceId,
+  );
+  const bootstrapOwner = `${BOOTSTRAP_COPY_LOCK_PREFIX}${instState.instanceId}:${randomBytes(12).toString("hex")}`;
 
   const acquireBootstrapLock = async () => {
     try {
-      return await acquireCopyLock(bgit, copy, lockPath, { t });
+      return await acquireCopyLock(bgit, copy, lockPath, {
+        owner: bootstrapOwner,
+        label: "bootstrap",
+        instanceState: instState,
+        store: deps.store,
+        gitDir: commonDir,
+        now: deps.now,
+        t,
+      });
     } catch (e) {
       if (
         e instanceof OrchestratorError &&
@@ -1106,6 +1126,7 @@ export async function runBootstrap(
         curHeadRef.stdout.trim() === `refs/remotes/origin/${targetBranch}`;
 
       if (!alreadyDone) {
+        assertLockOwned(lockPath, bootstrapOwner, t);
         await syncLocalRefsStep13b(deps.cmd, copy, targetBranch, remoteSha, bootstrapEnv, t);
       }
       deps.store.recordTaskEvent(
@@ -1938,6 +1959,7 @@ export async function runBootstrap(
           GIT_COMMITTER_NAME: repoId.name,
           GIT_COMMITTER_EMAIL: repoId.email,
         });
+        assertLockOwned(lockPath, bootstrapOwner, t);
         const ctRes = await deps.cmd.run(
           "git",
           ["-C", copy, "commit-tree", EMPTY_TREE_SHA, "-m", "chore: init repository"],
@@ -1948,6 +1970,7 @@ export async function runBootstrap(
         }
         startSha = ctRes.stdout.trim();
         if (!hasLocalTarget) {
+          assertLockOwned(lockPath, bootstrapOwner, t);
           const urRes = await deps.cmd.run(
             "git",
             ["-C", copy, "update-ref", `refs/heads/${targetBranch}`, startSha, ""],
@@ -2194,6 +2217,7 @@ export async function runBootstrap(
     let pushFailed = false;
     let pushErrDetail = "";
     try {
+      assertLockOwned(lockPath, bootstrapOwner, t);
       const pushRes = await deps.cmd.run(
         "git",
         ["-C", copy, "push", "origin", `${startSha!}:refs/heads/${targetBranch}`],
@@ -2257,6 +2281,7 @@ export async function runBootstrap(
     );
 
     // Step 13b: sync local origin/<branch> and origin/HEAD
+    assertLockOwned(lockPath, bootstrapOwner, t);
     await syncLocalRefsStep13b(deps.cmd, copy, targetBranch, startSha!, bootstrapEnv, t);
 
     const emptyRootLocalKept =

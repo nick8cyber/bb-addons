@@ -548,6 +548,19 @@ export const RU: Record<string, string> = {
   "rel.selfReloadFail":
     "; orchestrator после перезагрузки не поднялся / копия на {last}, " +
     "ожидался {expected}",
+  "rel.selfReloadDeferred":
+    "; orchestrator перезагрузится сам, когда закончатся: {blockers}",
+  "rel.selfReloadRetry":
+    "; orchestrator пока не перезагружен (попытка {attempt} из 3) — повторит сам",
+  "rel.selfReloadLate": "{taskKey}: отложенная перезагрузка orchestrator",
+  "rel.selfReloadStillWaiting":
+    "{taskKey}: orchestrator не перезагружен уже {min} мин — ждёт: {blockers}. Перезагрузится сам, когда они закончатся; делать ничего не нужно",
+  "rel.selfReloadDown":
+    "orchestrator не отвечает 3 мин после перезагрузки; итоги выкладок придут, когда он поднимется",
+  "rel.pluginReloading":
+    "orchestrator перезагружается после выкладки — повтори через минуту",
+  "rel.pluginDisposed":
+    "orchestrator перезапускается — операция прервана, повтори через минуту",
   "rel.fetchFailed": "fetch не удался — {error}",
   "rel.landedOutside": "в {branch} легли коммиты вне release: {list}",
   "rel.notAncestor":
@@ -633,11 +646,9 @@ export const RU: Record<string, string> = {
   "pp.registryUnread":
     "{id}: реестр провайдеров не прочитан — перезагрузи вручную",
   "pp.turnsRunning": "{id}: идут ходы — перезагрузи позже",
-  "pp.cmdsRunning": "orchestrator: идут команды — перезагрузи позже",
   "pp.reloadFailed": "{id}: перезагрузка не удалась: {err}",
   "pp.reloaded": "перезагружено: {list}",
   "pp.skipped": "пропущено: {list}",
-  "pp.selfReloading": "orchestrator перезагружается автоматизацией",
   "pp.noChanges": "плагины не менялись",
   "store.busyTarget":
     "в цель {target} уже идёт выкладка {busyKey} — одна выкладка в цель за раз",
@@ -688,6 +699,8 @@ export const RU: Record<string, string> = {
   "status.notifyMuted":
     " (уведомления заглушены, ждут восстановления auto)",
   "status.coordCancel": " (отменено координатором)",
+  "status.selfReloadWaiting":
+    "orchestrator ждёт перезагрузки {min} мин: {blockers}",
   "cli.reminder": "Ответ исполнителя придёт сообщением — закончи ход.",
   "cli.noCodeDescribe":
     "Пометить делегирование «задача без кода» (§4.1 r28): исполнитель " +

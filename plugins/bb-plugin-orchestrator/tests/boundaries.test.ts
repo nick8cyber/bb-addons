@@ -51,7 +51,6 @@ import {
   rollbackOrder,
   runLiveCheckoutMigration,
   saveLiveCheckoutRequest,
-  setLiveCheckoutMigrating,
   writeLiveRegistry,
   writeTargetsRegistry,
   assertStandaloneClone,
@@ -1198,12 +1197,12 @@ test("§24.1 п.2: успешная миграция — оба плагина, 
 
 test("§24.1 п.6: release во время миграции → live-checkout-migrating; публикация в полёте → миграция отказывает", async () => {
   const f = migrationFixture("orch-live-mig-lock-");
-  setLiveCheckoutMigrating(f.store, f.repo, true);
+  saveLiveCheckoutRequest(f.store, { ...f.approved, status: "migrating" });
   assert.throws(
     () => beginPublish(f.store, f.repo, 7),
     (e: unknown) => e instanceof OrchestratorError && e.code === "live-checkout-migrating",
   );
-  setLiveCheckoutMigrating(f.store, f.repo, false);
+  saveLiveCheckoutRequest(f.store, { ...f.approved, status: "approved" });
   const end = beginPublish(f.store, f.repo, 8);
   try {
     await assert.rejects(
@@ -1217,24 +1216,23 @@ test("§24.1 п.6: release во время миграции → live-checkout-mi
   f.db.close();
 });
 
-test("§24.1 п.3 (аудит р.3 п.2): замок живой копии того же экземпляра не крадётся; замок миграции = migrating", async () => {
-  const tmp = makeTempDir("orch-live-lock-");
-  const live = join(tmp, "live");
-  mkdirSync(live);
+test("§24.1 п.3 (аудит р.3 п.2): замок живой копии того же экземпляра не крадётся; признак миграции = заявка migrating", async () => {
+  const f = migrationFixture("orch-live-lock-");
   const git0 = async () => ({ exitCode: 0, stdout: "", stderr: "" });
-  const rel = await acquireCopyLock(git0, live, liveCopyLockPath(live), { owner: "inst-A" });
+  const rel = await acquireCopyLock(git0, f.liveDir, liveCopyLockPath(f.liveDir), { owner: "inst-A" });
   await assert.rejects(
-    acquireCopyLock(git0, live, liveCopyLockPath(live), { owner: "inst-A" }),
+    acquireCopyLock(git0, f.liveDir, liveCopyLockPath(f.liveDir), { owner: "inst-A" }),
     /already running/,
   );
   rel();
-  const repo = join(tmp, "repo");
-  initRepo(repo);
-  const relM = await acquireCopyLock(git0, repo, migrationLockPath(repo), { owner: "inst-A" });
-  assert.equal(isLiveCheckoutMigrating(null, repo), true);
-  relM();
-  assert.equal(isLiveCheckoutMigrating(null, repo), false);
-  assert.ok(!liveCopyLockPath(live).startsWith(live), "lock lives outside the protected copy");
+  // Заявка в migrating — единственный признак миграции (§48.2 п.7, §48.5 п.4)
+  assert.equal(isLiveCheckoutMigrating(f.store, f.repo), false);
+  saveLiveCheckoutRequest(f.store, { ...f.approved, status: "migrating" });
+  assert.equal(isLiveCheckoutMigrating(f.store, f.repo), true);
+  saveLiveCheckoutRequest(f.store, { ...f.approved, status: "done" });
+  assert.equal(isLiveCheckoutMigrating(f.store, f.repo), false);
+  assert.ok(!liveCopyLockPath(f.liveDir).startsWith(f.liveDir), "lock lives outside the protected copy");
+  f.db.close();
 });
 
 // ────────────────────────────────────────────────────────────────────────

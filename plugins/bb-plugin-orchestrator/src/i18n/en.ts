@@ -550,6 +550,19 @@ export const EN: Record<string, string> = {
   "rel.selfReloadFail":
     "; orchestrator did not come up after the reload / the copy is at " +
     "{last}, expected {expected}",
+  "rel.selfReloadDeferred":
+    "; orchestrator will reload itself once finished: {blockers}",
+  "rel.selfReloadRetry":
+    "; orchestrator has not reloaded yet (attempt {attempt} of 3) — will retry automatically",
+  "rel.selfReloadLate": "{taskKey}: deferred orchestrator reload",
+  "rel.selfReloadStillWaiting":
+    "{taskKey}: orchestrator has not reloaded for {min} min — waiting for: {blockers}. It will reload automatically once they finish; no action needed",
+  "rel.selfReloadDown":
+    "orchestrator has not responded for 3 min after reload; release outcomes will arrive once it is back up",
+  "rel.pluginReloading":
+    "orchestrator is reloading after a release — retry in a minute",
+  "rel.pluginDisposed":
+    "orchestrator is restarting — operation interrupted, retry in a minute",
   "rel.fetchFailed": "fetch failed — {error}",
   "rel.landedOutside": "commits outside release landed on {branch}: {list}",
   "rel.notAncestor":
@@ -633,11 +646,9 @@ export const EN: Record<string, string> = {
   "pp.registryUnread":
     "{id}: the provider registry could not be read — reload manually",
   "pp.turnsRunning": "{id}: turns in flight — reload later",
-  "pp.cmdsRunning": "orchestrator: commands in flight — reload later",
   "pp.reloadFailed": "{id}: reload failed: {err}",
   "pp.reloaded": "reloaded: {list}",
   "pp.skipped": "skipped: {list}",
-  "pp.selfReloading": "orchestrator is being reloaded by an automation",
   "pp.noChanges": "no plugins changed",
   "store.busyTarget":
     "a release to {target} is already running for {busyKey} — " +
@@ -689,6 +700,8 @@ export const EN: Record<string, string> = {
   "status.noDelegations": "no delegations",
   "status.notifyMuted": " (notifications muted, pending auto restore)",
   "status.coordCancel": " (cancelled by the coordinator)",
+  "status.selfReloadWaiting":
+    "orchestrator waiting to reload ({min} min): {blockers}",
   "cli.reminder":
     "The executor's report arrives as a message — end your turn.",
   "cli.noCodeDescribe":

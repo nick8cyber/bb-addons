@@ -10,7 +10,7 @@ import {
   resolve as resolvePath,
   sep,
 } from "node:path";
-import { OrchestratorError } from "./errors.js";
+import { OrchestratorError, PLUGIN_DISPOSED_CODE } from "./errors.js";
 import type { EventHookSetting } from "./events.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
@@ -1637,6 +1637,168 @@ export const normalizeTaskKey = (key: string) => key.trim().toUpperCase();
 type EventObserver = (kind: string, doc: Record<string, unknown>) => void;
 const EVENT_OBSERVERS = new WeakMap<Database, EventObserver>();
 
+const GUARDED_DBS = new WeakMap<Database, Database>();
+const IS_GUARDED_DB = new WeakSet<Database>();
+
+function closedDbError(): OrchestratorError {
+  return new OrchestratorError(
+    PLUGIN_DISPOSED_CODE,
+    "orchestrator database is closed",
+  );
+}
+
+function assertDbOpen(rawDb: Database): void {
+  if ((rawDb as { open?: boolean }).open === false) {
+    throw closedDbError();
+  }
+}
+
+function isClosedDbNativeError(e: unknown, rawDb: Database): boolean {
+  if ((rawDb as { open?: boolean }).open === false) return true;
+  if (e instanceof Error && /database connection is not open/i.test(e.message)) {
+    return true;
+  }
+  return false;
+}
+
+const GUARDED_STMT_METHODS = new Set<string | symbol>([
+  "run",
+  "get",
+  "all",
+  "iterate",
+  "pluck",
+  "raw",
+  "expand",
+  "bind",
+  "columns",
+  "safeIntegers",
+]);
+
+function wrapStatement<T extends object>(rawDb: Database, stmt: T): T {
+  const proxy: T = new Proxy(stmt, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      if (!GUARDED_STMT_METHODS.has(prop)) {
+        return value.bind(target);
+      }
+      return (...args: unknown[]) => {
+        assertDbOpen(rawDb);
+        try {
+          const res = Reflect.apply(value, target, args);
+          return res === target ? proxy : res;
+        } catch (e) {
+          if (isClosedDbNativeError(e, rawDb)) throw closedDbError();
+          throw e;
+        }
+      };
+    },
+  });
+  return proxy;
+}
+
+function wrapTransactionFn<T extends Function>(rawDb: Database, tx: T): T {
+  const wrapCallable = (fn: Function): Function =>
+    function (this: unknown, ...args: unknown[]) {
+      assertDbOpen(rawDb);
+      try {
+        return Reflect.apply(fn, this, args);
+      } catch (e) {
+        if (isClosedDbNativeError(e, rawDb)) throw closedDbError();
+        throw e;
+      }
+    };
+  // SQLite transaction helpers define `.default`, `.deferred`, `.immediate`,
+  // and `.exclusive` as non-configurable read-only properties on the returned
+  // function, so wrapping `tx` directly in a Proxy violates the Proxy `get`
+  // invariant. Wrap with a fresh function and expose guarded sub-methods.
+  const wrapped = wrapCallable(tx) as unknown as Record<string, unknown>;
+  for (const mode of ["default", "deferred", "immediate", "exclusive"]) {
+    const sub = (tx as unknown as Record<string, unknown>)[mode];
+    if (typeof sub === "function") {
+      wrapped[mode] = wrapCallable(sub);
+    }
+  }
+  return wrapped as unknown as T;
+}
+
+/**
+ * §48.4 п.2 (r34.72, PLUG-595): единый барьер закрытой базы для всех
+ * хранилищ (`DelegationStore`, `JanitorStore`, `CoordinatorWorktreeStore`).
+ * Проверяет `db.open` перед `prepare`, `exec`, `transaction`, `pragma` и
+ * перед выполнением заранее подготовленных выражений; при закрытой базе
+ * бросает `OrchestratorError("plugin-disposed")`. Повторный вызов с тем же
+ * соединением или с самой обёрткой возвращает ту же обёртку (`WeakMap`),
+ * поэтому `EVENT_OBSERVERS` сохраняет общий ключ между хранилищами.
+ */
+export function guardDatabase(db: Database): Database {
+  if (IS_GUARDED_DB.has(db)) return db;
+  const existing = GUARDED_DBS.get(db);
+  if (existing) return existing;
+  const guarded = new Proxy(db, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (...args: unknown[]) => {
+          assertDbOpen(target);
+          try {
+            const stmt = Reflect.apply(target.prepare, target, args);
+            return stmt && typeof stmt === "object"
+              ? wrapStatement(target, stmt as object)
+              : stmt;
+          } catch (e) {
+            if (isClosedDbNativeError(e, target)) throw closedDbError();
+            throw e;
+          }
+        };
+      }
+      if (prop === "exec") {
+        return (...args: unknown[]) => {
+          assertDbOpen(target);
+          try {
+            const res = Reflect.apply(target.exec, target, args);
+            return res === target ? guarded : res;
+          } catch (e) {
+            if (isClosedDbNativeError(e, target)) throw closedDbError();
+            throw e;
+          }
+        };
+      }
+      if (prop === "transaction") {
+        return (...args: unknown[]) => {
+          assertDbOpen(target);
+          try {
+            const tx = Reflect.apply(target.transaction, target, args);
+            return typeof tx === "function"
+              ? wrapTransactionFn(target, tx)
+              : tx;
+          } catch (e) {
+            if (isClosedDbNativeError(e, target)) throw closedDbError();
+            throw e;
+          }
+        };
+      }
+      if (prop === "pragma") {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          assertDbOpen(target);
+          try {
+            return Reflect.apply(value, target, args);
+          } catch (e) {
+            if (isClosedDbNativeError(e, target)) throw closedDbError();
+            throw e;
+          }
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  GUARDED_DBS.set(db, guarded);
+  IS_GUARDED_DB.add(guarded);
+  return guarded;
+}
+
 export interface HandoffRoleMark {
   source?: string;
   role?: string;
@@ -1761,7 +1923,7 @@ export class DelegationStore {
   }
 
   constructor(db: Database) {
-    this.db = db;
+    this.db = guardDatabase(db);
   }
 
   /** custom-roles §2 (PLUG-539): does the schema already carry the
@@ -10480,7 +10642,7 @@ export class JanitorStore {
   private readonly db: Database;
 
   constructor(db: Database) {
-    this.db = db;
+    this.db = guardDatabase(db);
   }
 
   item(envId: string): JanitorItemRow | undefined {
@@ -10832,7 +10994,7 @@ export class CoordinatorWorktreeStore {
   private readonly db: Database;
 
   constructor(db: Database) {
-    this.db = db;
+    this.db = guardDatabase(db);
   }
 
   /** Latest non-removed binding of the thread (any project). */

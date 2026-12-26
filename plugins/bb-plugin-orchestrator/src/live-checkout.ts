@@ -45,10 +45,11 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { OrchestratorError } from "./errors.js";
+import { OrchestratorError, PLUGIN_DISPOSED_CODE, isPluginDisposedError } from "./errors.js";
+import { resolveInstanceState, type OrchestratorInstanceState } from "./instance-state.js";
 import type { DelegationStore } from "./store.js";
 import type { BbCli } from "./bb-cli.js";
-import { acquireCopyLock, type MergeGit } from "./merge.js";
+import { acquireCopyLock, lockOwnedBy, type MergeGit } from "./merge.js";
 
 export const LIVE_MARKER = ".bb-live-checkout";
 
@@ -767,36 +768,17 @@ function lockPid(file: string): number | null {
   }
 }
 
-function migratingMetaKey(repo: string): string {
-  return `live-checkout:migrating:${canonicalRepoPath(repo)}`;
-}
-
-/** Миграция идёт: живой замок миграции проекта или метка в базе с живым pid. */
+/** §48.2 п.7 / §48.5 п.4 (r34.72, PLUG-595): признак миграции live-checkout
+ * один — заявка в статусе `migrating` для этого репозитория. Прежняя метка
+ * `live-checkout:migrating:*` и pid замка не читаются. */
 export function isLiveCheckoutMigrating(
   store: DelegationStore | null | undefined,
   repo: string,
 ): boolean {
-  const pid = lockPid(migrationLockPath(repo));
-  if (pid !== null && pidAlive(pid)) return true;
-  const raw = store?.metaGet?.(migratingMetaKey(repo));
-  if (!raw) return false;
-  try {
-    const v = JSON.parse(raw) as { pid?: number };
-    return typeof v.pid === "number" && pidAlive(v.pid);
-  } catch {
-    return raw === "true";
-  }
-}
-
-export function setLiveCheckoutMigrating(
-  store: DelegationStore | null | undefined,
-  repo: string,
-  migrating: boolean,
-): void {
-  if (!store?.metaSet) return;
-  store.metaSet(
-    migratingMetaKey(repo),
-    migrating ? JSON.stringify({ pid: process.pid, at: Date.now() }) : "",
+  if (!store?.metaGet) return false;
+  const canon = canonicalRepoPath(repo);
+  return listLiveCheckoutRequests(store).some(
+    (r) => r.status === "migrating" && r.canonicalRoot === canon,
   );
 }
 
@@ -808,8 +790,9 @@ function publishMarkerPrefix(repo: string): string {
 
 /**
  * Шаг 6 release: метка «идёт публикация» ставится ДО проверки миграции,
- * setup проверяет метки ПОСЛЕ взятия замка миграции — одна из сторон
- * обязательно видит другую. Возвращает снятие метки.
+ * setup проверяет метки ПОСЛЕ взятия замка миграции и установки `migrating` —
+ * одна из сторон обязательно видит другую. Если проверка миграции бросила
+ * ошибку (в том числе на закрытой базе), файл удаляется (§48.2 п.7).
  */
 export function beginPublish(
   store: DelegationStore | null | undefined,
@@ -819,12 +802,17 @@ export function beginPublish(
   const file = join(projectLockDir(), `${publishMarkerPrefix(repo)}${releaseId}.lock`);
   writeFileSync(file, `${process.pid}\n${new Date().toISOString()}\n`);
   const done = () => rmSync(file, { force: true });
-  if (isLiveCheckoutMigrating(store, repo)) {
+  try {
+    if (isLiveCheckoutMigrating(store, repo)) {
+      done();
+      throw new OrchestratorError(
+        "live-checkout-migrating",
+        "live-checkout-migrating: идёт миграция служебной копии live-checkout",
+      );
+    }
+  } catch (e) {
     done();
-    throw new OrchestratorError(
-      "live-checkout-migrating",
-      "live-checkout-migrating: идёт миграция служебной копии live-checkout",
-    );
+    throw e;
   }
   return done;
 }
@@ -889,9 +877,10 @@ export function getLiveCheckoutRequest(
 
 export function saveLiveCheckoutRequest(store: DelegationStore, req: LiveCheckoutRequest): void {
   store.metaSet(reqKey(req.id), JSON.stringify(req));
+  const rawIndex = store.metaGet(REQ_INDEX);
   let ids: string[] = [];
   try {
-    ids = JSON.parse(store.metaGet(REQ_INDEX) ?? "[]");
+    ids = JSON.parse(rawIndex ?? "[]");
   } catch {}
   if (!ids.includes(req.id)) {
     ids.push(req.id);
@@ -901,9 +890,10 @@ export function saveLiveCheckoutRequest(store: DelegationStore, req: LiveCheckou
 
 export function listLiveCheckoutRequests(store: DelegationStore | null | undefined): LiveCheckoutRequest[] {
   if (!store?.metaGet) return [];
+  const rawIndex = store.metaGet(REQ_INDEX);
   let ids: string[] = [];
   try {
-    ids = JSON.parse(store.metaGet(REQ_INDEX) ?? "[]");
+    ids = JSON.parse(rawIndex ?? "[]");
   } catch {}
   return ids
     .map((id) => getLiveCheckoutRequest(store, id))
@@ -1036,6 +1026,8 @@ export interface MigrationDeps {
   store: DelegationStore;
   /** Владелец замков — экземпляр плагина (как у postPublish). */
   instanceId: string;
+  instanceState?: OrchestratorInstanceState;
+  now?: () => number;
   /** id этого плагина — переводится последним. */
   selfPluginId?: string;
   /** Корень этого экземпляра плагина (где лежит его dist). */
@@ -1242,17 +1234,55 @@ export async function runLiveCheckoutMigration(
   const repoRoot = req.canonicalRoot;
   const liveDir = req.liveDir;
   const owner = deps.instanceId;
+  const instState = resolveInstanceState(
+    deps.instanceState,
+    store,
+    owner,
+  );
+  const nowFn = deps.now ?? Date.now;
+  const liveLockPath = liveCopyLockPath(liveDir);
 
-  // Замки: миграция проекта, затем живая копия. Отказ захвата — прерывание.
+  // §48.2 п.3: для замка миграции проверяется служебная копия (`gitCheckDir: liveDir`),
+  // а не репозиторий владельца: его собственный `git` миграции не помеха.
   const releaseMigrate = await acquireCopyLock(dummyGit, repoRoot, migrationLockPath(repoRoot), {
     owner,
+    label: "обновление живой копии",
+    instanceState: instState,
+    store,
+    gitCheckDir: liveDir,
+    now: nowFn,
   });
   let releaseLive: (() => void) | null = null;
   const switched: Array<{ id: string; prevDir: string }> = [];
   let token: string | null = null;
-  let selfHandoff = false;
+  let abortedExternally = false;
+  const assertStillMigrating = (): void => {
+    const cur = getLiveCheckoutRequest(store, req.id);
+    if (!cur || cur.status !== "migrating") {
+      abortedExternally = true;
+      throw new OrchestratorError(
+        PLUGIN_DISPOSED_CODE,
+        `live-checkout ${req.id} остановлена: заявка уже в статусе ${cur?.status ?? "missing"}`,
+      );
+    }
+  };
   try {
-    setLiveCheckoutMigrating(store, repoRoot, true);
+    // §48.5 п.4: другая заявка `migrating` того же репозитория → live-checkout-migrating.
+    const otherMigrating = listLiveCheckoutRequests(store).some(
+      (r) =>
+        r.id !== req.id &&
+        r.status === "migrating" &&
+        r.canonicalRoot === repoRoot,
+    );
+    if (otherMigrating) {
+      throw new OrchestratorError(
+        "live-checkout-migrating",
+        "live-checkout-migrating: уже идёт другая миграция служебной копии live-checkout",
+      );
+    }
+    // §48.5 п.4: `migrating` ставится сразу после захвата замка миграции и ДО
+    // проверки меток публикации, чтобы публикация и миграция видели друг друга.
+    finishRequest(store, req, "migrating", "");
     const busy = await activePublishes(repoRoot);
     if (busy.length) {
       throw new OrchestratorError(
@@ -1261,10 +1291,16 @@ export async function runLiveCheckoutMigration(
       );
     }
     mkdirSync(dirname(liveDir), { recursive: true, mode: 0o700 });
-    releaseLive = await acquireCopyLock(dummyGit, liveDir, liveCopyLockPath(liveDir), { owner });
-    finishRequest(store, req, "migrating", "");
+    releaseLive = await acquireCopyLock(dummyGit, liveDir, liveLockPath, {
+      owner,
+      label: "обновление живой копии",
+      instanceState: instState,
+      store,
+      now: nowFn,
+    });
 
     // (а) служебная копия: clone на origin/<target> либо fetch + ff.
+    assertStillMigrating();
     let origin = repoRoot;
     try {
       origin = (await gitRun(["-C", repoRoot, "remote", "get-url", "origin"], { timeoutMs: 30_000 })) || repoRoot;
@@ -1273,12 +1309,21 @@ export async function runLiveCheckoutMigration(
     delete env.GIT_DIR;
     delete env.GIT_WORK_TREE;
     delete env.GIT_INDEX_FILE;
+    assertStillMigrating();
     if (!existsSync(liveDir)) {
+      if (!lockOwnedBy(liveLockPath, owner)) {
+        abortedExternally = true;
+        throw new OrchestratorError(PLUGIN_DISPOSED_CODE, "copy lock lost");
+      }
       await gitRun(["clone", "--branch", req.targetBranch, origin, liveDir], {
         env,
         timeoutMs: LIVE_TIMEOUTS.cloneMs,
       });
     } else {
+      if (!lockOwnedBy(liveLockPath, owner)) {
+        abortedExternally = true;
+        throw new OrchestratorError(PLUGIN_DISPOSED_CODE, "copy lock lost");
+      }
       // Старый маркер — разовая миграция u+w node_modules до сборки
       // (§24.1 п.7.4); без маркера — строгий no-op.
       await migrateLiveCopyNodeModules(liveDir);
@@ -1286,6 +1331,7 @@ export async function runLiveCheckoutMigration(
       token = issueLiveToken(liveDir);
       const tenv = { ...env, ORCH_LIVE_TOKEN: token };
       await gitRun(["-C", liveDir, "fetch", "origin"], { env: tenv, timeoutMs: LIVE_TIMEOUTS.fetchMs });
+      assertStillMigrating();
       const br = await gitRun(["-C", liveDir, "symbolic-ref", "--short", "-q", "HEAD"], {
         env: tenv,
         timeoutMs: 30_000,
@@ -1296,15 +1342,21 @@ export async function runLiveCheckoutMigration(
           `служебная копия ${liveDir} на ветке ${br || "detached"}, ожидалась ${req.targetBranch}`,
         );
       }
+      if (!lockOwnedBy(liveLockPath, owner)) {
+        abortedExternally = true;
+        throw new OrchestratorError(PLUGIN_DISPOSED_CODE, "copy lock lost");
+      }
       await gitRun(["-C", liveDir, "merge", "--ff-only", `origin/${req.targetBranch}`], {
         env: tenv,
         timeoutMs: LIVE_TIMEOUTS.fetchMs,
       });
     }
+    assertStillMigrating();
     const liveSha = await gitRun(["-C", liveDir, "rev-parse", "HEAD"], { env, timeoutMs: 30_000 });
     if (!liveSha) throw new OrchestratorError("live-checkout-failed", `нет HEAD в ${liveDir}`);
 
     // Плагины проекта: источник path: внутри репозитория.
+    assertStillMigrating();
     const before = await defaultList(deps);
     const roots = [real(req.repoRoot), repoRoot];
     const plan = before
@@ -1329,9 +1381,15 @@ export async function runLiveCheckoutMigration(
 
     // (б) сборка переводимых плагинов в служебной копии.
     for (const p of plan) {
+      assertStillMigrating();
+      if (!lockOwnedBy(liveLockPath, owner)) {
+        abortedExternally = true;
+        throw new OrchestratorError(PLUGIN_DISPOSED_CODE, "copy lock lost");
+      }
       try {
         await defaultBuild(deps, join(liveDir, p.rel), liveSha);
       } catch (e) {
+        if (isPluginDisposedError(e)) throw e;
         throw new OrchestratorError(
           "live-checkout-failed",
           `сборка ${p.info.id}: ${(e as Error).message ?? String(e)}`,
@@ -1341,6 +1399,7 @@ export async function runLiveCheckoutMigration(
 
     // (в) перевод по одному.
     for (const p of plan) {
+      assertStillMigrating();
       const newDir = join(liveDir, p.rel);
       const wasRunning = p.info.status === "running";
       if (p.info.id === selfId) {
@@ -1354,7 +1413,7 @@ export async function runLiveCheckoutMigration(
           selfId,
           selfPrev: p.root,
           selfNew: real(newDir),
-          at: Date.now(),
+          at: nowFn(),
         };
         store.metaSet(INFLIGHT(repoRoot), JSON.stringify(inflight));
       }
@@ -1363,7 +1422,7 @@ export async function runLiveCheckoutMigration(
         switched.push({ id: p.info.id, prevDir: p.root });
         if (p.info.id === selfId && deps.selfRoot && real(deps.selfRoot) !== real(newDir)) {
           // Этот экземпляр — прежний orchestrator: итог допишет новый.
-          selfHandoff = true;
+          // Замок миграции снимается в finally как любой другой (§48.5 п.4).
           return {
             ok: true,
             pendingSelf: true,
@@ -1373,8 +1432,10 @@ export async function runLiveCheckoutMigration(
             message: `orchestrator переведён на ${newDir}; запись postPublish.checkout сделает новый экземпляр после проверки`,
           };
         }
+        assertStillMigrating();
         await verifySwitched(deps, p.info.id, newDir, liveSha, wasRunning);
       } catch (e) {
+        if (isPluginDisposedError(e) || abortedExternally) throw e;
         if (!switched.some((s) => s.id === p.info.id)) {
           // install мог частично переключить — возвращаем и этот плагин
           switched.push({ id: p.info.id, prevDir: p.root });
@@ -1387,6 +1448,7 @@ export async function runLiveCheckoutMigration(
         );
       }
     }
+    assertStillMigrating();
     store.metaSet(INFLIGHT(repoRoot), "");
 
     // (г) атомарность маркера (§24.1 п.5): служебная копия обязана быть
@@ -1404,6 +1466,7 @@ export async function runLiveCheckoutMigration(
         throw e;
       }
     } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
       const errs = await rollback(deps, switched);
       throw new OrchestratorError(
         "live-checkout-failed",
@@ -1422,8 +1485,16 @@ export async function runLiveCheckoutMigration(
       .catch(() => false);
     return { ok: true, liveDir, headSha: liveSha, switchedPlugins: switched.map((s) => s.id), message: msg };
   } catch (e) {
+    if (isPluginDisposedError(e) || abortedExternally) {
+      throw e;
+    }
     const reason = (e as Error).message ?? String(e);
-    finishRequest(store, req, "failed", reason);
+    try {
+      finishRequest(store, req, "failed", reason);
+    } catch (dbErr) {
+      if (isPluginDisposedError(dbErr)) throw dbErr;
+      throw dbErr;
+    }
     await deps
       .notifyOwner(
         `live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`,
@@ -1434,15 +1505,12 @@ export async function runLiveCheckoutMigration(
     throw e instanceof OrchestratorError ? e : new OrchestratorError("live-checkout-failed", reason);
   } finally {
     if (token) revokeLiveToken(liveDir, token);
-    if (existsSync(liveDir)) await chmodRecursive(liveDir, false);
-    if (!selfHandoff) setLiveCheckoutMigrating(store, repoRoot, false);
-    releaseLive?.();
-    if (!selfHandoff) releaseMigrate();
-    else {
-      // Замок миграции держится до итога нового экземпляра: его pid тот
-      // же процесс BB, владелец — прежний экземпляр; новый снимает его в
-      // resumeLiveCheckout.
+    // §48.4 п.4: меняет права копии, только пока замок копии её, и оба замка снимает без базы.
+    if (releaseLive && existsSync(liveDir) && lockOwnedBy(liveLockPath, owner)) {
+      await chmodRecursive(liveDir, false).catch(() => {});
     }
+    releaseLive?.();
+    releaseMigrate();
   }
 }
 
@@ -1456,91 +1524,167 @@ function readRegistry(hooksDir: string): string[] {
 }
 
 /**
- * Старт экземпляра: незавершённая миграция с переводом самого
- * orchestrator. Этот экземпляр загружен из служебной копии и его
- * build-info = SHA копии → запись postPublish.checkout. Иначе (перевод
- * не состоялся или истёк срок) — откат остальных и строка владельцу.
+ * §48.5 п.4 (r34.72, PLUG-595): разбор заявок `migrating`, чей замок
+ * миграции не числится в `heldCopyLocks` этого экземпляра (вести их некому).
+ * Вызывается на первом такте службы и каждом следующем; на одну заявку —
+ * не больше одного разбора одновременно. Файл замка не трогает.
+ * - есть запись `live-checkout:inflight:*` (перевод самого orchestrator):
+ *   загружен из служебной копии с верным build-info → запись postPublish.checkout;
+ *   иначе ждать до 15 мин, затем откат остальных и строка владельцу.
+ * - записи нет или она битая: заявка сразу `failed` («прервана перезапуском плагина»),
+ *   владельцу — какие плагины уже работают из служебной копии и что новая
+ *   `live-checkout setup` их пропустит и доделает остальное.
  */
 export async function resumeLiveCheckout(
   deps: MigrationDeps,
   opts: { maxAgeMs?: number } = {},
 ): Promise<MigrationResult[]> {
   const store = deps.store;
+  const nowFn = deps.now ?? Date.now;
+  const instState = resolveInstanceState(
+    deps.instanceState,
+    store,
+    deps.instanceId,
+  );
   const out: MigrationResult[] = [];
   for (const req of listLiveCheckoutRequests(store)) {
     if (req.status !== "migrating") continue;
-    const raw = store.metaGet(INFLIGHT(req.canonicalRoot));
-    if (!raw) continue;
-    let inf: Inflight;
+    const migLock = migrationLockPath(req.canonicalRoot);
+    if (instState.heldCopyLocks.has(migLock)) continue;
+    if (instState.reconcilingMigrations.has(req.id)) continue;
+    instState.reconcilingMigrations.add(req.id);
     try {
-      inf = JSON.parse(raw) as Inflight;
-    } catch {
-      continue;
-    }
-    const selfRoot = deps.selfRoot ? real(deps.selfRoot) : "";
-    const newSelf = inf.selfNew;
-    const switchedAll = [...inf.switched, { id: inf.selfId, prevDir: inf.selfPrev }];
-    const migrateLock = migrationLockPath(inf.canonicalRoot);
-    const done = () => {
-      store.metaSet(INFLIGHT(inf.canonicalRoot), "");
-      setLiveCheckoutMigrating(store, inf.canonicalRoot, false);
-      rmSync(migrateLock, { force: true });
-    };
-    const loadedFromLive = selfRoot !== "" && selfRoot === newSelf;
-    if (loadedFromLive && readBuildSha(selfRoot) === inf.liveSha) {
-      try {
-        assertStandaloneClone(inf.liveDir);
-        await writeLiveMarker(inf.liveDir, { projectId: inf.projectId, repo: inf.canonicalRoot, sha: inf.liveSha });
+      const raw = store.metaGet(INFLIGHT(req.canonicalRoot));
+      let inf: Inflight | null = null;
+      if (raw) {
         try {
-          await deps.writeCheckout(inf.projectId, inf.liveDir);
-        } catch (e) {
-          await removeLiveMarker(inf.liveDir).catch(() => {});
-          throw e;
+          const parsed = JSON.parse(raw) as Partial<Inflight>;
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            typeof parsed.requestId === "string" &&
+            typeof parsed.projectId === "string" &&
+            typeof parsed.canonicalRoot === "string" &&
+            typeof parsed.liveDir === "string" &&
+            typeof parsed.liveSha === "string" &&
+            typeof parsed.selfId === "string" &&
+            typeof parsed.selfPrev === "string" &&
+            typeof parsed.selfNew === "string" &&
+            typeof parsed.at === "number" &&
+            Array.isArray(parsed.switched)
+          ) {
+            inf = parsed as Inflight;
+          }
+        } catch {
+          inf = null;
         }
-        if (deps.hooksDir) {
-          try {
-            registerLiveCopy(deps.hooksDir, inf.liveDir);
-          } catch {}
-        }
-        const msg = `live-checkout ${req.id}: переведены ${switchedAll.map((s) => s.id).join(", ")}; postPublish.checkout проекта ${inf.projectId} → ${inf.liveDir} (${inf.liveSha.slice(0, 7)})`;
-        finishRequest(store, req, "done", msg);
-        done();
-        await deps
-          .notifyOwner(msg, req.requestedBy ? [req.requestedBy] : [], { projectId: req.projectId })
-          .catch(() => false);
-        out.push({ ok: true, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: switchedAll.map((s) => s.id), message: msg });
-      } catch (e) {
-        const errs = await rollback(deps, switchedAll);
-        const reason = `сбой записи postPublish.checkout: ${(e as Error).message ?? String(e)}; ${rollbackText(errs)}`;
+      }
+      if (!inf) {
+        if (raw) store.metaSet(INFLIGHT(req.canonicalRoot), "");
+        const reason = "прервана перезапуском плагина";
         finishRequest(store, req, "failed", reason);
-        done();
+        let alreadySwitched: string[] = [];
+        let listObtained = false;
+        try {
+          const list = await defaultList(deps);
+          listObtained = true;
+          const liveReal = real(req.liveDir);
+          alreadySwitched = list
+            .filter((p) => {
+              if (!p.source.startsWith("path:")) return false;
+              const pr = real(p.rootDir);
+              return pr === liveReal || pr.startsWith(liveReal + "/");
+            })
+            .map((p) => p.id);
+        } catch {
+          listObtained = false;
+        }
+        const pluginsNote = listObtained
+          ? alreadySwitched.length
+            ? `уже работают из служебной копии: ${alreadySwitched.join(", ")}; `
+            : "из служебной копии плагины ещё не запущены; "
+          : "";
+        const line = `live-checkout ${req.id}: ${reason}; ${pluginsNote}новая \`live-checkout setup\` пропустит уже переведённые и доделает остальное`;
+        await deps
+          .notifyOwner(line, req.requestedBy ? [req.requestedBy] : [], {
+            projectId: req.projectId,
+          })
+          .catch(() => false);
+        out.push({
+          ok: false,
+          liveDir: req.liveDir,
+          headSha: "",
+          switchedPlugins: alreadySwitched,
+          message: line,
+        });
+        continue;
+      }
+
+      const selfRoot = deps.selfRoot ? real(deps.selfRoot) : "";
+      const newSelf = inf.selfNew;
+      const switchedAll = [...inf.switched, { id: inf.selfId, prevDir: inf.selfPrev }];
+      const clearInflight = () => {
+        store.metaSet(INFLIGHT(inf.canonicalRoot), "");
+      };
+      const loadedFromLive = selfRoot !== "" && selfRoot === newSelf;
+      if (loadedFromLive && readBuildSha(selfRoot) === inf.liveSha) {
+        try {
+          assertStandaloneClone(inf.liveDir);
+          await writeLiveMarker(inf.liveDir, { projectId: inf.projectId, repo: inf.canonicalRoot, sha: inf.liveSha });
+          try {
+            await deps.writeCheckout(inf.projectId, inf.liveDir);
+          } catch (e) {
+            await removeLiveMarker(inf.liveDir).catch(() => {});
+            throw e;
+          }
+          if (deps.hooksDir) {
+            try {
+              registerLiveCopy(deps.hooksDir, inf.liveDir);
+            } catch {}
+          }
+          const msg = `live-checkout ${req.id}: переведены ${switchedAll.map((s) => s.id).join(", ")}; postPublish.checkout проекта ${inf.projectId} → ${inf.liveDir} (${inf.liveSha.slice(0, 7)})`;
+          finishRequest(store, req, "done", msg);
+          clearInflight();
+          await deps
+            .notifyOwner(msg, req.requestedBy ? [req.requestedBy] : [], { projectId: req.projectId })
+            .catch(() => false);
+          out.push({ ok: true, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: switchedAll.map((s) => s.id), message: msg });
+        } catch (e) {
+          if (isPluginDisposedError(e)) throw e;
+          const errs = await rollback(deps, switchedAll);
+          const reason = `сбой записи postPublish.checkout: ${(e as Error).message ?? String(e)}; ${rollbackText(errs)}`;
+          finishRequest(store, req, "failed", reason);
+          clearInflight();
+          await deps
+            .notifyOwner(
+              `live-checkout ${req.id} не выполнен: ${reason}`,
+              req.requestedBy ? [req.requestedBy] : [],
+              { projectId: req.projectId },
+            )
+            .catch(() => false);
+          out.push({ ok: false, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: [], message: reason });
+        }
+        continue;
+      }
+      const age = nowFn() - inf.at;
+      if (loadedFromLive || age >= (opts.maxAgeMs ?? 15 * 60_000)) {
+        const errs = await rollback(deps, loadedFromLive ? switchedAll : inf.switched);
+        const reason = loadedFromLive
+          ? `orchestrator поднялся из ${selfRoot}, но build-info ≠ ${inf.liveSha}; ${rollbackText(errs)}`
+          : `перевод orchestrator не завершился за ${Math.round(age / 60000)} мин; ${rollbackText(errs)}`;
+        finishRequest(store, req, "failed", reason);
+        clearInflight();
         await deps
           .notifyOwner(
-            `live-checkout ${req.id} не выполнен: ${reason}`,
+            `live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`,
             req.requestedBy ? [req.requestedBy] : [],
             { projectId: req.projectId },
           )
           .catch(() => false);
         out.push({ ok: false, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: [], message: reason });
       }
-      continue;
-    }
-    const age = Date.now() - inf.at;
-    if (loadedFromLive || age > (opts.maxAgeMs ?? 15 * 60_000)) {
-      const errs = await rollback(deps, loadedFromLive ? switchedAll : inf.switched);
-      const reason = loadedFromLive
-        ? `orchestrator поднялся из ${selfRoot}, но build-info ≠ ${inf.liveSha}; ${rollbackText(errs)}`
-        : `перевод orchestrator не завершился за ${Math.round(age / 60000)} мин; ${rollbackText(errs)}`;
-      finishRequest(store, req, "failed", reason);
-      done();
-      await deps
-        .notifyOwner(
-          `live-checkout ${req.id} не выполнен: ${reason}; postPublish.checkout не менялся`,
-          req.requestedBy ? [req.requestedBy] : [],
-          { projectId: req.projectId },
-        )
-        .catch(() => false);
-      out.push({ ok: false, liveDir: inf.liveDir, headSha: inf.liveSha, switchedPlugins: [], message: reason });
+    } finally {
+      instState.reconcilingMigrations.delete(req.id);
     }
   }
   return out;
@@ -1554,6 +1698,8 @@ export interface StartupRecoveryDeps {
   configuredCheckouts: string[];
   /** Владелец замков — экземпляр плагина. */
   instanceId: string;
+  instanceState?: OrchestratorInstanceState;
+  store?: DelegationStore;
   notifyOwner?: (line: string) => Promise<boolean>;
 }
 
@@ -1610,6 +1756,9 @@ export async function recoverLiveCopiesAtStartup(
     try {
       release = await acquireCopyLock(dummyGit, copy, liveCopyLockPath(copy), {
         owner: deps.instanceId,
+        label: "обновление живой копии",
+        instanceState: deps.instanceState,
+        store: deps.store,
       });
       const common = gitCommonDirFromFs(copy);
       let wasWritable = false;

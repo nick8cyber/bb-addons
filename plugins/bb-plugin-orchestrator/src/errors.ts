@@ -61,3 +61,17 @@ export function isThreadGoneError(e: unknown): boolean {
   const code = (e as { code?: unknown }).code;
   return typeof code === "string" && THREAD_GONE_CODE_SET.has(code);
 }
+
+/** §48.3 п.8 / §48.4 п.2 (r34.72, PLUG-595): self-reload gate and closed-DB barrier codes. */
+export const PLUGIN_RELOADING_CODE = "plugin-reloading";
+export const PLUGIN_DISPOSED_CODE = "plugin-disposed";
+
+export function isPluginDisposedError(e: unknown): boolean {
+  if (e instanceof OrchestratorError && e.code === PLUGIN_DISPOSED_CODE) {
+    return true;
+  }
+  if (typeof e === "object" && e !== null) {
+    return (e as { code?: unknown }).code === PLUGIN_DISPOSED_CODE;
+  }
+  return false;
+}
