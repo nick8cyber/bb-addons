@@ -32,8 +32,10 @@ import {
   CONFIRM_RETRY_DELAY_MS,
   CONFIRM_TOTAL_BUDGET_MS,
   confirmTaskProject,
+  isTaskProjectMismatch,
   storedTaskProjectId,
   taskQueueProjectId,
+  workingTaskProject,
 } from "../src/task-project.js";
 import { createWatchdog } from "../src/watchdog.js";
 import { runEnqueue } from "../src/workgraph.js";
@@ -41,6 +43,7 @@ import {
   setSandboxImplementedOverrideForTests,
   zeroLeakGate,
 } from "../src/zero-leak-gate.js";
+import { registerSandboxProber } from "../src/zero-leak-sandbox.js";
 import type { ThreadFacts } from "../src/agent-config.js";
 import { makeTempDir } from "./helpers/temp.js";
 
@@ -51,6 +54,7 @@ beforeEach(() => {
 });
 after(() => {
   setSandboxImplementedOverrideForTests(undefined);
+  registerSandboxProber(null);
   if (ORIGINAL_BB_THREAD_ID !== undefined) {
     process.env.BB_THREAD_ID = ORIGINAL_BB_THREAD_ID;
   } else {
@@ -252,11 +256,22 @@ async function createPluginHarness(opts: {
   workGraph?: string;
   workGraphProjects?: string;
   projectConfigs?: string;
+  approvalMode?: "auto" | "manual";
   language?: "ru" | "en";
   coordinatorProject?: string;
   projects?: Array<{ id: string; path: string; remote?: string }>;
-  threads?: Record<string, { id: string; projectId: string; environmentId?: string | null; parentThreadId?: string | null }>;
+  threads?: Record<
+    string,
+    {
+      id: string;
+      projectId: string;
+      environmentId?: string | null;
+      parentThreadId?: string | null;
+      environment?: Record<string, unknown>;
+    }
+  >;
   envs?: Record<string, { id: string; path: string; mergeBaseBranch?: string }>;
+  trackerStatus?: string;
   onTasksShow: (arg: string, attemptIdx: number, timeoutMs?: number) => BbCliResult | Promise<BbCliResult>;
   cmd?: CmdRunner;
 }) {
@@ -271,7 +286,13 @@ async function createPluginHarness(opts: {
   const coordProj = opts.coordinatorProject ?? "proj_coord";
   const threadsMap: Record<
     string,
-    { id: string; projectId: string; environmentId?: string | null; parentThreadId?: string | null }
+    {
+      id: string;
+      projectId: string;
+      environmentId?: string | null;
+      parentThreadId?: string | null;
+      environment?: Record<string, unknown>;
+    }
   > = {
     [coordId]: { id: coordId, projectId: coordProj, environmentId: null, parentThreadId: null },
     ...(opts.threads ?? {}),
@@ -302,13 +323,13 @@ async function createPluginHarness(opts: {
         return ok({ project: { id: a, gitRemoteUrl: p?.remote ?? null } });
       }
       if (g === "project" && c === "list") {
-        return ok({
-          projects: (opts.projects ?? []).map((p) => ({
+        return ok(
+          (opts.projects ?? []).map((p) => ({
             id: p.id,
             name: p.id,
             sources: [{ type: "local_path", path: p.path, hostId: "host_1", isDefault: true }],
           })),
-        });
+        );
       }
       if (g === "environment" && c === "show") {
         const env = opts.envs?.[a ?? ""];
@@ -337,6 +358,7 @@ async function createPluginHarness(opts: {
       workGraph: opts.workGraph ?? "off",
       ...(opts.workGraphProjects ? { workGraphProjects: opts.workGraphProjects } : {}),
       ...(opts.projectConfigs ? { projectConfigs: opts.projectConfigs } : {}),
+      ...(opts.approvalMode ? { approvalMode: opts.approvalMode } : {}),
     },
     agentSkillIds: [
       "orchestrator-setup",
@@ -391,6 +413,18 @@ async function createPluginHarness(opts: {
       system: {
         config: async () => ({ primaryHostId: "host_1" }),
       },
+      ...(opts.trackerStatus
+        ? {
+            plugins: {
+              callRpc: async ({ pluginId, method }: { pluginId: string; method: string }) => {
+                if (pluginId === "tasks" && method === "getTaskByKey") {
+                  return { task: { status: opts.trackerStatus } };
+                }
+                return {};
+              },
+            },
+          }
+        : {}),
     } as never,
   });
 
@@ -984,8 +1018,12 @@ test("§49.3 п.3: zeroLeakGate treats empty projectId as unconfirmedRepository 
 
 function makeWatchdogHarness(opts: {
   policyText?: string;
+  policyByProject?: Record<string, string>;
   onTasksShow: (key: string, callIndex: number, timeoutMs?: number) => BbCliResult | Promise<BbCliResult>;
   workGraphMode?: (pid?: string | null) => string;
+  projects?: Array<{ id: string; path: string }>;
+  coordinatorProject?: string;
+  threadStatus?: (threadId: string) => string;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }) {
@@ -1009,6 +1047,12 @@ function makeWatchdogHarness(opts: {
   });
   const policyLoad = parsePolicy(policyText, new Set(["p_trusted", "p_public"]));
   assert.ok(policyLoad.policy);
+  const projectPolicyLoads = new Map<string, ReturnType<typeof parsePolicy>>();
+  for (const [pid, raw] of Object.entries(opts.policyByProject ?? {})) {
+    const parsed = parsePolicy(raw, new Set(["p_trusted", "p_public"]));
+    assert.ok(parsed.policy, `invalid policy for ${pid}`);
+    projectPolicyLoads.set(pid, parsed);
+  }
 
   const taskShowCalls: string[] = [];
   const comments: Array<{ taskKey: string; body: string }> = [];
@@ -1016,6 +1060,14 @@ function makeWatchdogHarness(opts: {
   const spawnCalls: Array<Record<string, unknown>> = [];
   const graphModeQueries: Array<string | null | undefined> = [];
   const dispatchCalls: Array<{ rowId: number; confirmedProject: unknown }> = [];
+  const warnings: string[] = [];
+  const log = {
+    info: () => {},
+    warn: (msg: string) => {
+      warnings.push(msg);
+    },
+    error: () => {},
+  };
 
   const bbCli: BbCli = {
     run: async (args, runOpts) => {
@@ -1032,6 +1084,14 @@ function makeWatchdogHarness(opts: {
         const name = args[3];
         return ok({ preset: name === "p_public" ? PUBLIC_PRESET : TRUSTED_PRESET });
       }
+      if (g === "project" && c === "list" && opts.projects) {
+        return ok(
+          opts.projects.map((p) => ({
+            id: p.id,
+            sources: [{ type: "local_path", path: p.path, isDefault: true, hostId: "host_1" }],
+          })),
+        );
+      }
       if (g === "thread" && c === "show") {
         return ok({
           thread: {
@@ -1046,12 +1106,25 @@ function makeWatchdogHarness(opts: {
     },
   };
 
+  const coordProj = opts.coordinatorProject ?? "proj_pub";
+  const coordRepo = opts.projects?.find((p) => p.id === coordProj)?.path;
   let nextThr = 1;
   const threads = {
     get: async (a: { threadId: string }) => ({
       id: a.threadId,
-      status: "error",
-      projectId: "proj_pub",
+      status: opts.threadStatus ? opts.threadStatus(a.threadId) : "error",
+      projectId: coordProj,
+      ...(coordRepo
+        ? {
+            environment: {
+              projectId: coordProj,
+              hostId: "host_1",
+              path: coordRepo,
+              isGitRepo: true,
+              status: "ready",
+            },
+          }
+        : {}),
     }),
     events: { list: async () => [] },
     queuedMessages: { list: async () => [] },
@@ -1074,12 +1147,31 @@ function makeWatchdogHarness(opts: {
     },
   };
 
+  const loadPolicyForProject = projectPolicyLoads.size
+    ? async (pid: string | null | undefined) => {
+        const found = pid ? projectPolicyLoads.get(pid) : undefined;
+        return {
+          ...(found ?? policyLoad),
+          projectId: pid ?? null,
+          source: found ? ("project" as const) : ("global" as const),
+        };
+      }
+    : undefined;
+
   const stepsDeps: DispatchStepsDeps = {
     store,
     bbCli,
     threads: threads as unknown as DelegateThreads,
     primaryHostId: async () => "host_1",
+    localHostId: async () => "host_1",
     policy: () => policyLoad.policy,
+    ...(loadPolicyForProject
+      ? {
+          policyForProject: (pid: string | null | undefined) =>
+            (pid ? projectPolicyLoads.get(pid)?.policy : undefined) ?? policyLoad.policy,
+        }
+      : {}),
+    log,
     t: T_RU,
     now,
     sleep,
@@ -1092,6 +1184,7 @@ function makeWatchdogHarness(opts: {
     bbCli,
     threads: threads as any,
     loadPolicy: async () => policyLoad,
+    ...(loadPolicyForProject ? { loadPolicyForProject } : {}),
     dispatch: async (fresh, dOpts) => {
       dispatchCalls.push({ rowId: fresh.id, confirmedProject: dOpts?.confirmedProject });
       return dispatchToRoute(fresh, dOpts ?? {}, stepsDeps);
@@ -1099,6 +1192,7 @@ function makeWatchdogHarness(opts: {
     finalize: async () => ({ status: "running", setupErrors: [] }),
     retrySetup: async () => [],
     enqueue: async (fn) => fn(),
+    log,
     t: T_RU,
     now,
     sleep,
@@ -1119,6 +1213,7 @@ function makeWatchdogHarness(opts: {
     spawnCalls,
     graphModeQueries,
     dispatchCalls,
+    warnings,
   };
 }
 
@@ -1543,22 +1638,25 @@ test("§49.4 (4a-4f): watchdog handles tracker silence and task_not_found across
 // ── §49.4 п.4(ж) + design_check note #2: reissue row project, read count, heal count ──
 
 test("§49.4 (4ж): reissue row project follows selection outcome, reads tracker once, and heals only when eligible", async (t) => {
-  // Case 1: confirmed A, task_queue and completed row have B -> new row A, spawn A, graphMode(A), queue untouched (B), healTaskProject NOT called
-  {
+  // Case 1: confirmed A, task_queue (project_id OR payload.project_id) and completed row have B ->
+  // new row B, graphMode(B), spawn A, 1 mismatch warning noting closed public routes, queue untouched, healTaskProject 0
+  for (const viaPayload of [false, true]) {
+    const key = viaPayload ? "WD-4G1P" : "WD-4G1";
     const h = makeWatchdogHarness({
       onTasksShow: (k) => confirmedShow(k, "proj_A"),
     });
     const healSpy = t.mock.method(h.store, "healTaskProject");
     h.store.insertTask({
-      taskKey: "WD-4G1",
-      projectId: "proj_B",
+      taskKey: key,
+      projectId: viaPayload ? "" : "proj_B",
+      payload: viaPayload ? JSON.stringify({ project_id: "proj_B" }) : null,
       coordinatorThreadId: "thr_coord",
       route: "feature",
       level: "simple",
       confirmationMode: "auto",
     });
     const r0 = h.store.insert({
-      taskKey: "WD-4G1",
+      taskKey: key,
       projectId: "proj_B",
       coordinatorThreadId: "thr_coord",
       level: "trustedonly",
@@ -1571,14 +1669,54 @@ test("§49.4 (4ж): reissue row project follows selection outcome, reads tracker
     h.store.setStatus(r0.id, "running");
 
     await h.wd.onThreadFailed({ id: "thr_r0", status: "error" }, "boom");
-    const fresh = h.store.delegationsByTask("WD-4G1").find((d) => d.reissue_of === r0.id)!;
-    assert.equal(fresh.project_id, "proj_A");
+    const fresh = h.store.delegationsByTask(key).find((d) => d.reissue_of === r0.id)!;
+    assert.equal(fresh.project_id, "proj_B");
     assert.equal(h.spawnCalls[0]?.projectId, "proj_A");
-    assert.ok(h.graphModeQueries.includes("proj_A"));
-    assert.equal(h.store.getTask("WD-4G1")?.project_id, "proj_B");
+    assert.ok(h.graphModeQueries.includes("proj_B"));
+    assert.equal(h.store.getTask(key)?.project_id, viaPayload ? "" : "proj_B");
     assert.equal(healSpy.mock.callCount(), 0);
     assert.equal((h.dispatchCalls[0]?.confirmedProject as any)?.status, "confirmed");
+    const mismatchWarns = h.warnings.filter(
+      (w) => w.includes(key) && w.includes("proj_B") && w.includes("proj_A") && w.includes("public routes closed"),
+    );
+    assert.equal(mismatchWarns.length, 1);
     // 1 confirm at selection + 1 pre-spawn card read = 2 total (0 extra confirm reads)
+    assert.equal(h.taskShowCalls.length, 2);
+  }
+
+  // Case 1b: confirmed A, task_queue.project_id has tracker project ID -> new row keeps tracker ID, spawn A, queue untouched
+  {
+    const h = makeWatchdogHarness({
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    const healSpy = t.mock.method(h.store, "healTaskProject");
+    h.store.insertTask({
+      taskKey: "WD-4G1T",
+      projectId: "trk_proj_1",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    const r0 = h.store.insert({
+      taskKey: "WD-4G1T",
+      projectId: "trk_proj_1",
+      coordinatorThreadId: "thr_coord",
+      level: "trustedonly",
+      route: "r0",
+      preset: "p_trusted",
+      provider: "claude-code",
+      round: 1,
+    });
+    h.store.setThreadInfo(r0.id, "thr_r0");
+    h.store.setStatus(r0.id, "running");
+
+    await h.wd.onThreadFailed({ id: "thr_r0", status: "error" }, "boom");
+    const fresh = h.store.delegationsByTask("WD-4G1T").find((d) => d.reissue_of === r0.id)!;
+    assert.equal(fresh.project_id, "trk_proj_1");
+    assert.equal(h.spawnCalls[0]?.projectId, "proj_A");
+    assert.equal(h.store.getTask("WD-4G1T")?.project_id, "trk_proj_1");
+    assert.equal(healSpy.mock.callCount(), 0);
     assert.equal(h.taskShowCalls.length, 2);
   }
 
@@ -1967,34 +2105,69 @@ test("§49.4 (6): strict project with global workGraph=off refuses task-project-
 test("§49.4 (7): open queue mismatch warns once and keeps queue row; history heals only after successful write", async (t) => {
   const repoA = makeGitRepo("plug596-t7");
 
-  // 1. Open task_queue row has B, tracker confirms A -> dispatch in A, queue row stays B, 1 warning
-  {
-    const h = await createPluginHarness({
-      workGraph: "off",
-      coordinatorProject: "proj_B",
-      projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
-      onTasksShow: (k) => confirmedShow(k, "proj_A"),
-    });
-    h.store.insertTask({
-      taskKey: "PLUG-MIS1",
-      projectId: "proj_B",
-      coordinatorThreadId: h.coordId,
-      route: "feature",
-      level: "simple",
-      confirmationMode: "auto",
-    });
-    const res = await h.host.harness.runCli(
-      ["delegate", "PLUG-MIS1", "--level", "simple", "--no-code", "--json"],
-      { threadId: h.coordId },
-    );
-    assert.equal(res.exitCode, 0, res.stdout + res.stderr);
-    const body = JSON.parse(res.stdout);
-    assert.equal(h.store.get(body.delegationId)?.project_id, "proj_A");
-    assert.equal(h.store.getTask("PLUG-MIS1")?.project_id, "proj_B");
-    const mismatchWarns = h.warnings.filter(
-      (w) => w.includes("PLUG-MIS1") && w.includes("proj_B") && w.includes("proj_A"),
-    );
-    assert.equal(mismatchWarns.length, 1);
+  // 1. Queue row (open/closed, project_id/payload.project_id) has B, tracker confirms A ->
+  //    delegations.project_id = B, spawn = A, queue row stays B, 1 mismatch warning mentioning closed public routes
+  for (const surface of ["cli", "tool"] as const) {
+    for (const rowState of ["open-col", "open-payload", "closed-col"] as const) {
+      const key = `PLUG-MIS-${surface.toUpperCase()}-${rowState.toUpperCase()}`;
+      const h = await createPluginHarness({
+        workGraph: "off",
+        coordinatorProject: "proj_B",
+        projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      h.store.insertTask({
+        taskKey: key,
+        projectId: rowState === "open-payload" ? "" : "proj_B",
+        payload: rowState === "open-payload" ? JSON.stringify({ project_id: "proj_B" }) : null,
+        coordinatorThreadId: h.coordId,
+        route: "feature",
+        level: "simple",
+        confirmationMode: "auto",
+      });
+      if (rowState === "closed-col") {
+        h.store.transitionTask({
+          taskKey: key,
+          expectedNode: "start",
+          expectedStatus: "queued",
+          toNode: "release",
+          toStatus: "done",
+          actor: "test",
+          reason: "done",
+        });
+      }
+      const body =
+        surface === "cli"
+          ? JSON.parse(
+              (
+                await h.host.harness.runCli(
+                  ["delegate", key, "--level", "simple", "--no-code", "--json"],
+                  { threadId: h.coordId },
+                )
+              ).stdout,
+            )
+          : JSON.parse(
+              String(
+                await h.host.harness.callAgentTool(
+                  "orchestrator_delegate",
+                  { taskKey: key, level: "simple", noCode: true },
+                  { threadId: h.coordId },
+                ),
+              ),
+            );
+      assert.equal(body.ok, true, `${surface}/${rowState}: ${JSON.stringify(body)}`);
+      assert.equal(h.store.get(body.delegationId)?.project_id, "proj_B");
+      assert.equal(h.spawnCalls[0]?.projectId, "proj_A");
+      assert.equal(h.store.getTask(key)?.project_id, rowState === "open-payload" ? "" : "proj_B");
+      const mismatchWarns = h.warnings.filter(
+        (w) =>
+          w.includes(key) &&
+          w.includes("proj_B") &&
+          w.includes("proj_A") &&
+          w.includes("public routes closed"),
+      );
+      assert.equal(mismatchWarns.length, 1, `${surface}/${rowState}: expected 1 mismatch warning, got ${JSON.stringify(h.warnings)}`);
+    }
   }
 
   // Helper to seed a historical completed delegation in proj_B with no task_queue row
@@ -2528,4 +2701,1076 @@ test("i18n RU and EN texts for task-project-unavailable and watchdog task-not-fo
   assert.doesNotMatch(ru("tp.notFoundWatchdog", { task: "PLUG-1" }), /трекер не ответил/);
   assert.match(en("tp.unavailableCommand", { task: "PLUG-1", attempts: 2, seconds: 20 }), /command was not executed/);
   assert.match(en("tp.notFoundWatchdog", { task: "PLUG-1" }), /not found in the tracker/);
+});
+
+// ── §49.4 п.5 (r34.76–r34.77): enqueue mismatch & tracker ID handling ───
+
+test("§49.4 (5) mismatch: enqueue keeps queue project B (col & payload), uses copy/mode/policy of B, fills empty closed row, skips tracker ID on confirmed", async (t) => {
+  const repoA = makeGitRepo("plug596-enqm-a");
+  const repoB = makeGitRepo("plug596-enqm-b");
+
+  // 1. Closed row B (col and payload.project_id), tracker confirms A -> uses copy/mode/policy B, project_id stays B, 1 warning, heal=0
+  for (const viaPayload of [false, true]) {
+    const key = viaPayload ? "ENQM-CLOSED-PL" : "ENQM-CLOSED-COL";
+    const h = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_B: "strict", proj_A: "off" }),
+      projects: [
+        { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+        { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+      ],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: key,
+      projectId: viaPayload ? "" : "proj_B",
+      payload: viaPayload ? JSON.stringify({ project_id: "proj_B" }) : null,
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    });
+    h.store.transitionTask({
+      taskKey: key,
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "release",
+      toStatus: "done",
+      actor: "test",
+      reason: "done",
+    });
+    const oldDel = h.store.insert({
+      taskKey: key,
+      projectId: "proj_C",
+      coordinatorThreadId: h.coordId,
+      level: "simple",
+      route: "trusted",
+      preset: "p_trusted",
+      provider: "claude-code",
+      round: 1,
+    });
+    h.store.setStatus(oldDel.id, "done");
+
+    const res = await h.host.harness.runCli(["enqueue", key, "--route", "feature", "--json"], {
+      cwd: repoA.repo,
+      threadId: h.coordId,
+    });
+    assert.equal(res.exitCode, 0, res.stdout + res.stderr);
+    assert.equal(h.store.getTask(key)?.project_id, "proj_B", `${key}: project_id must be proj_B after reset`);
+    assert.equal(h.store.get(oldDel.id)?.project_id, "proj_C", "history must NOT be healed on mismatch");
+    const gitCalls = h.cmdCalls.filter((c) => c.file === "git");
+    assert.ok(gitCalls.length > 0 && gitCalls.every((c) => c.cwd === repoB.repo), "git must run in copy B");
+    const warns = h.warnings.filter(
+      (w) => w.includes(key) && w.includes("proj_B") && w.includes("proj_A") && w.includes("public routes closed"),
+    );
+    assert.equal(warns.length, 1, `expected 1 mismatch warning, got ${JSON.stringify(h.warnings)}`);
+  }
+
+  // 2. Open row B: owner_gate acceptance update commits in copy B (1 warning); other state -> task-already-enqueued (1 warning)
+  {
+    const h = await createPluginHarness({
+      workGraph: "strict",
+      projects: [
+        { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+        { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+      ],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: "ENQM-OPEN-OTHER",
+      projectId: "proj_B",
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    });
+    const rAlready = await h.host.harness.runCli(["enqueue", "ENQM-OPEN-OTHER", "--json"], {
+      cwd: repoA.repo,
+    });
+    assert.equal(rAlready.exitCode, 1);
+    assert.equal(JSON.parse(rAlready.stdout).error.code, "task-already-enqueued");
+    assert.equal(h.store.getTask("ENQM-OPEN-OTHER")?.project_id, "proj_B");
+    assert.equal(
+      h.warnings.filter((w) => w.includes("ENQM-OPEN-OTHER") && w.includes("proj_B") && w.includes("proj_A")).length,
+      1,
+    );
+
+    // owner_gate acceptance update (direct runEnqueue to avoid TDD runner dependency, verifies copy B + 1 warning)
+    const storeOg = makeMemStore();
+    const ogWarns: string[] = [];
+    storeOg.insertTask({
+      taskKey: "ENQM-OG",
+      projectId: "proj_B",
+      coordinatorThreadId: "thr_coord",
+      route: "fix",
+      level: "simple",
+      branch: "main",
+      confirmationMode: "manual",
+    });
+    storeOg.transitionTask({
+      taskKey: "ENQM-OG",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "owner_gate",
+      toStatus: "waiting_approval",
+      actor: "test",
+      reason: "gate",
+    });
+    const ogGitCwds: string[] = [];
+    const ogCmd: CmdRunner = {
+      run: async (file, args, runOpts) => {
+        if (file === "git" && runOpts?.cwd) ogGitCwds.push(runOpts.cwd);
+        return createCmd().run(file, args, runOpts);
+      },
+    };
+    const rOg = await runEnqueue(
+      { taskKey: "ENQM-OG", route: "fix", level: "simple", acceptance: "# Acceptance\n- check works\n" },
+      {
+        store: storeOg,
+        cmd: ogCmd,
+        ctx: { cwd: repoA.repo } as any,
+        workGraphMode: "strict",
+        repoRoot: repoB.repo,
+        confirmedProject: { status: "confirmed", taskKey: "ENQM-OG", projectId: "proj_A", trackerProjectIds: ["trk_proj_1"], attempts: 1, elapsedMs: 1 },
+        runTddCheck: async () => ({ ok: true, failedAsExpected: true, notRun: false, outcome: "red_confirmed", output: "" }),
+        log: { warn: (m) => ogWarns.push(m) },
+      },
+    );
+    assert.equal(rOg.ok, true);
+    assert.equal(storeOg.getTask("ENQM-OG")?.project_id, "proj_B");
+    assert.ok(ogGitCwds.length > 0 && ogGitCwds.every((c) => c === repoB.repo), "acceptance committed in copy B");
+    assert.equal(
+      ogWarns.filter((w) => w.includes("ENQM-OG") && w.includes("proj_B") && w.includes("proj_A") && w.includes("public routes closed")).length,
+      1,
+    );
+  }
+
+  // 3. Mode B=off, A=strict -> graph-disabled
+  {
+    const h = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_B: "off", proj_A: "strict" }),
+      projects: [
+        { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+        { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+      ],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: "ENQM-BOFF",
+      projectId: "proj_B",
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    });
+    const res = await h.host.harness.runCli(["enqueue", "ENQM-BOFF", "--json"], {
+      cwd: repoA.repo,
+    });
+    assert.equal(res.exitCode, 1);
+    assert.equal(JSON.parse(res.stdout).error.code, "graph-disabled");
+  }
+
+  // 4. Closed row with EMPTY project -> confirmed A writes A
+  {
+    const h = await createPluginHarness({
+      workGraph: "strict",
+      projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: "ENQM-EMPTY",
+      projectId: "",
+      coordinatorThreadId: h.coordId,
+      route: "research",
+      level: "research",
+      confirmationMode: "auto",
+    });
+    h.store.transitionTask({
+      taskKey: "ENQM-EMPTY",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "release",
+      toStatus: "done",
+      actor: "test",
+      reason: "done",
+    });
+    const res = await h.host.harness.runCli(["enqueue", "ENQM-EMPTY", "--route", "research", "--json"], {
+      cwd: repoB.repo,
+    });
+    assert.equal(res.exitCode, 0, res.stdout + res.stderr);
+    assert.equal(h.store.getTask("ENQM-EMPTY")?.project_id, "proj_A");
+    assert.equal(h.warnings.filter((w) => w.includes("project mismatch")).length, 0);
+  }
+
+  // 5. Open and closed row with tracker project ID ("trk_proj_1"), confirmed A ->
+  //    mode, policy, copy taken for A; NO no-repo; row value stays "trk_proj_1"; 0 warnings
+  for (const isClosed of [true, false]) {
+    const key = isClosed ? "ENQM-TRK-CLOSED" : "ENQM-TRK-OPEN";
+    const h = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_A: "strict" }),
+      projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: key,
+      projectId: "trk_proj_1",
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "complex",
+      confirmationMode: "auto",
+    });
+    if (isClosed) {
+      h.store.transitionTask({
+        taskKey: key,
+        expectedNode: "start",
+        expectedStatus: "queued",
+        toNode: "release",
+        toStatus: "done",
+        actor: "test",
+        reason: "done",
+      });
+    }
+    const res = await h.host.harness.runCli(["enqueue", key, "--route", "feature", "--json"], {
+      cwd: repoB.repo,
+    });
+    if (isClosed) {
+      assert.equal(res.exitCode, 0, res.stdout + res.stderr);
+      const gitCalls = h.cmdCalls.filter((c) => c.file === "git");
+      assert.ok(gitCalls.length > 0 && gitCalls.every((c) => c.cwd === repoA.repo), "copy A used");
+    } else {
+      assert.equal(res.exitCode, 1);
+      assert.equal(JSON.parse(res.stdout).error.code, "task-already-enqueued");
+    }
+    assert.equal(h.store.getTask(key)?.project_id, "trk_proj_1", "row tracker project ID must remain unchanged");
+    assert.equal(
+      h.warnings.filter((w) => w.includes(key) && w.includes("project mismatch")).length,
+      0,
+      "no mismatch warning when enqueue skips trackerProjectId",
+    );
+  }
+  void t;
+});
+
+// ── §49.4 п.7 (r34.76): full round (spec_review -> executor) & graph gate ──
+
+test("§49.4 (7) full round & graph gate: queue B / tracker A runs spec_review -> executor in B without spec-gate-violation, spawns in A", async () => {
+  const repoB = makeGitRepo("plug596-round-b");
+  const repoA = makeGitRepo("plug596-round-a");
+  // Add a spec commit in repoB and push to origin/main
+  const gitB = (...args: string[]) =>
+    execFileSync("git", ["-C", repoB.repo, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  const baseSha = repoB.sha;
+  mkdirSync(join(repoB.repo, "docs", "specs"), { recursive: true });
+  writeFileSync(join(repoB.repo, "docs", "specs", "plug596-full.md"), "# Spec\n\nApproved.\n");
+  gitB("add", "docs/specs/plug596-full.md");
+  gitB("commit", "-m", "docs: add spec");
+  gitB("push", "origin", "main");
+  const specSha = gitB("rev-parse", "HEAD");
+
+  // Full round: B is shadow (spec-before-code active), A is off; both col and payload.project_id
+  for (const viaPayload of [false, true]) {
+    const key = viaPayload ? "ROUND-PL-1" : "ROUND-COL-1";
+    const h = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_B: "shadow", proj_A: "off" }),
+      approvalMode: "auto",
+      coordinatorProject: "proj_B",
+      trackerStatus: "in_progress",
+      projects: [
+        { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+        { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+      ],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: key,
+      projectId: viaPayload ? "" : "proj_B",
+      payload: viaPayload ? JSON.stringify({ project_id: "proj_B" }) : null,
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+
+    // Step 1: spec_review delegate
+    const revRes = await h.host.harness.runCli(
+      [
+        "delegate", key, "--level", "review", "--kind", "spec_review",
+        "--base-sha", baseSha, "--head-sha", specSha, "--json",
+      ],
+      { threadId: h.coordId },
+    );
+    assert.equal(revRes.exitCode, 0, revRes.stdout + revRes.stderr);
+    const revBody = JSON.parse(revRes.stdout);
+    const revRow = h.store.get(revBody.delegationId)!;
+    assert.equal(revRow.project_id, "proj_B");
+    assert.equal(h.spawnCalls[0]?.projectId, "proj_A");
+    assert.equal(
+      h.warnings.filter((w) => w.includes(key) && w.includes("proj_B") && w.includes("proj_A") && w.includes("public routes closed")).length,
+      1,
+    );
+
+    // Mark spec_review done with OK verdict
+    h.store.setStatusIf(revRow.id, "running", "done", {
+      reviewVerdict: { verdict: "OK", blockers: 0 },
+    });
+
+    // Step 2: executor delegate (NO --no-code -> real spec-before-code gate runs in B!)
+    const execRes = await h.host.harness.runCli(
+      ["delegate", key, "--level", "simple", "--json"],
+      { threadId: h.coordId },
+    );
+    assert.equal(execRes.exitCode, 0, execRes.stdout + execRes.stderr);
+    const execBody = JSON.parse(execRes.stdout);
+    const execRow = h.store.get(execBody.delegationId)!;
+    assert.equal(execRow.project_id, "proj_B");
+    assert.equal(execRow.status, "running");
+    assert.equal(h.spawnCalls[1]?.projectId, "proj_A");
+    assert.equal(h.store.getTask(key)?.project_id, viaPayload ? "" : "proj_B");
+    assert.equal(
+      h.warnings.filter((w) => w.includes(key) && w.includes("proj_B") && w.includes("proj_A") && w.includes("public routes closed")).length,
+      2,
+      "exactly 1 warning per delegate (2 total for review + executor)",
+    );
+  }
+
+  // Graph gate without --role: B strict / A off -> graph-managed (0 rows); B off / A strict -> passes
+  {
+    const hBlocked = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_B: "strict", proj_A: "off" }),
+      projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    hBlocked.store.insertTask({
+      taskKey: "GATE-B-STRICT",
+      projectId: "proj_B",
+      coordinatorThreadId: hBlocked.coordId,
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    const rBlocked = await hBlocked.host.harness.runCli(
+      ["delegate", "GATE-B-STRICT", "--level", "simple", "--no-code", "--json"],
+      { threadId: hBlocked.coordId },
+    );
+    assert.equal(rBlocked.exitCode, 1);
+    assert.equal(JSON.parse(rBlocked.stdout).error.code, "graph-managed");
+    assert.equal(hBlocked.store.delegationsByTask("GATE-B-STRICT").length, 0);
+
+    const hAllowed = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_B: "off", proj_A: "strict" }),
+      projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    hAllowed.store.insertTask({
+      taskKey: "GATE-B-OFF",
+      projectId: "proj_B",
+      coordinatorThreadId: hAllowed.coordId,
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    const rAllowed = await hAllowed.host.harness.runCli(
+      ["delegate", "GATE-B-OFF", "--level", "simple", "--no-code", "--json"],
+      { threadId: hAllowed.coordId },
+    );
+    assert.equal(rAllowed.exitCode, 0, rAllowed.stdout + rAllowed.stderr);
+    assert.equal(hAllowed.store.get(JSON.parse(rAllowed.stdout).delegationId)?.project_id, "proj_B");
+  }
+});
+
+// ── §49.4 п.7 Privacy (§49.3 п.1а (а)–(е)) under BOTH sandbox states ────
+
+test("§49.4 (7) privacy §49.3 п.1а (а)-(е): mismatch closes public routes in both sandbox states across delegate, reissue, queue retry, merge autofix, and tracker ID", async () => {
+  const repoA = makeGitRepo("plug596-priv-a");
+  const repoB = makeGitRepo("plug596-priv-b");
+
+  for (const sandboxOn of [false, true]) {
+    setSandboxImplementedOverrideForTests(sandboxOn);
+    const installProber = () => {
+      if (sandboxOn) {
+        registerSandboxProber(async () => ({ available: true }), { localHostId: "host_1" });
+      } else {
+        registerSandboxProber(null);
+      }
+    };
+
+    // (a) A in publicProjects (layer A has confidentialPaths, policy B has none); policy B chain [pub, trusted]
+    //     -> mixed spawns on trusted (0 on pub); pubonly / --route pub / --preset p_public refuse sandbox-not-implemented (private-project, projectId=A, 0 spawns)
+    {
+      const policy = basePolicy({ publicProjects: ["proj_A"] });
+      const projectConfigs = JSON.stringify({
+        version: 1,
+        projects: {
+          proj_A: { confidentialPaths: ["secrets/**"] },
+          proj_B: { levels: { mixed: { chain: ["pub", "trusted"], autoFallback: true } } },
+        },
+      });
+      const h = await createPluginHarness({
+        policy,
+        projectConfigs,
+        coordinatorProject: "proj_A",
+        projects: [
+          { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+          { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+        ],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+
+      h.store.insertTask({
+        taskKey: "PRIV-A-MIX",
+        projectId: "proj_B",
+        coordinatorThreadId: h.coordId,
+        route: "feature",
+        level: "simple",
+        confirmationMode: "auto",
+      });
+      const rMix = await h.host.harness.runCli(
+        ["delegate", "PRIV-A-MIX", "--level", "mixed", "--no-code", "--json"],
+        { threadId: h.coordId },
+      );
+      assert.equal(rMix.exitCode, 0, rMix.stdout + rMix.stderr);
+      const mixBody = JSON.parse(rMix.stdout);
+      assert.equal(mixBody.route, "trusted", `sandboxOn=${sandboxOn}: pub must be skipped on mismatch`);
+      assert.equal(h.spawnCalls.length, 1);
+      assert.equal(h.spawnCalls[0]?.projectId, "proj_A");
+
+      for (const [key, extraArgs] of [
+        ["PRIV-A-PUBONLY", ["--level", "pubonly"]],
+        ["PRIV-A-ROUTE", ["--level", "mixed", "--route", "pub"]],
+        ["PRIV-A-PRESET", ["--level", "mixed", "--preset", "p_public"]],
+      ] as const) {
+        h.store.insertTask({
+          taskKey: key,
+          projectId: "proj_B",
+          coordinatorThreadId: h.coordId,
+          route: "feature",
+          level: "simple",
+          confirmationMode: "auto",
+        });
+        const beforeSpawns: number = h.spawnCalls.length;
+        const r = await h.host.harness.runCli(
+          ["delegate", key, ...extraArgs, "--no-code", "--json"],
+          { threadId: h.coordId },
+        );
+        assert.equal(r.exitCode, 1, `${key} (sandboxOn=${sandboxOn}): must refuse`);
+        const err = JSON.parse(r.stdout).error;
+        assert.equal(err.code, "sandbox-not-implemented", JSON.stringify(err));
+        assert.ok(err.details?.reasons?.includes("private-project"), JSON.stringify(err));
+        assert.equal(err.details?.projectId, "proj_A", JSON.stringify(err));
+        assert.equal(h.spawnCalls.length, beforeSpawns, `${key}: 0 spawns on public`);
+      }
+    }
+
+    // (б) A NOT in publicProjects, B IN publicProjects, chain [pub] -> refused, 0 spawns
+    {
+      const h = await createPluginHarness({
+        policy: basePolicy({ publicProjects: ["proj_B"] }),
+        projects: [
+          { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+          { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+        ],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+      h.store.insertTask({
+        taskKey: "PRIV-B-1",
+        projectId: "proj_B",
+        coordinatorThreadId: h.coordId,
+        route: "feature",
+        level: "simple",
+        confirmationMode: "auto",
+      });
+      const r = await h.host.harness.runCli(
+        ["delegate", "PRIV-B-1", "--level", "pubonly", "--no-code", "--json"],
+        { threadId: h.coordId },
+      );
+      assert.equal(r.exitCode, 1);
+      assert.equal(JSON.parse(r.stdout).error.code, "sandbox-not-implemented");
+      assert.equal(h.spawnCalls.length, 0);
+    }
+
+    // (в) No mismatch, A in publicProjects, no confidentialPaths, sandboxOn=true -> pub IS allowed:
+    //     1) queue row in A; 2) no queue row + history in B; 3) watchdog reissue of completed row B without queue row
+    if (sandboxOn) {
+      const h = await createPluginHarness({
+        policy: basePolicy({ publicProjects: ["proj_A"] }),
+        coordinatorProject: "proj_A",
+        threads: {
+          thr_coord: {
+            id: "thr_coord",
+            projectId: "proj_A",
+            environmentId: "env_a",
+            parentThreadId: null,
+            environment: {
+              projectId: "proj_A",
+              hostId: "host_1",
+              path: repoA.repo,
+              isGitRepo: true,
+              status: "ready",
+            },
+          },
+        },
+        envs: { env_a: { id: "env_a", path: repoA.repo, mergeBaseBranch: "main" } },
+        projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+
+      // 1) queue row in A
+      h.store.insertTask({
+        taskKey: "PRIV-C-QUEUE-A",
+        projectId: "proj_A",
+        coordinatorThreadId: h.coordId,
+        route: "feature",
+        level: "simple",
+        confirmationMode: "auto",
+      });
+      const r1 = await h.host.harness.runCli(
+        ["delegate", "PRIV-C-QUEUE-A", "--level", "pubonly", "--no-code", "--json"],
+        { threadId: h.coordId },
+      );
+      assert.equal(r1.exitCode, 0, r1.stdout + r1.stderr);
+      assert.equal(JSON.parse(r1.stdout).route, "pub");
+
+      // 2) no queue row, history in B -> working project is A (no mismatch) -> pub allowed
+      const hist = h.store.insert({
+        taskKey: "PRIV-C-HIST-B",
+        projectId: "proj_B",
+        coordinatorThreadId: h.coordId,
+        level: "simple",
+        route: "trusted",
+        preset: "p_trusted",
+        provider: "claude-code",
+        round: 1,
+        noCode: true,
+      });
+      h.store.setStatus(hist.id, "done");
+      const r2 = await h.host.harness.runCli(
+        ["delegate", "PRIV-C-HIST-B", "--level", "pubonly", "--no-code", "--json"],
+        { threadId: h.coordId },
+      );
+      assert.equal(r2.exitCode, 0, r2.stdout + r2.stderr);
+      assert.equal(JSON.parse(r2.stdout).route, "pub");
+
+      // 3) watchdog reissue of completed row B without queue row -> future row is A -> pub allowed
+      const wdH = makeWatchdogHarness({
+        policyText: basePolicy({
+          publicProjects: ["proj_A"],
+          levels: { pubonly: { chain: ["r0", "pub"], autoFallback: true } },
+          routes: {
+            r0: { preset: "p_trusted", provider: "claude-code", trust: "trusted-cloud" },
+            pub: { preset: "p_public", provider: "acp-opencode" },
+          },
+        }),
+        coordinatorProject: "proj_A",
+        projects: [{ id: "proj_A", path: repoA.repo }],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+      const prev = wdH.store.insert({
+        taskKey: "PRIV-C-REISSUE",
+        projectId: "proj_B",
+        coordinatorThreadId: "thr_coord",
+        level: "pubonly",
+        route: "r0",
+        preset: "p_trusted",
+        provider: "claude-code",
+        round: 1,
+        noCode: true,
+      });
+      wdH.store.setThreadInfo(prev.id, "thr_prev");
+      wdH.store.setStatus(prev.id, "running");
+      await wdH.wd.onThreadFailed({ id: "thr_prev", status: "error" }, "boom");
+      const reissued = wdH.store.delegationsByTask("PRIV-C-REISSUE").find((d) => d.reissue_of === prev.id)!;
+      assert.equal(reissued.project_id, "proj_A");
+      assert.equal(reissued.route, "pub");
+      assert.equal(wdH.spawnCalls.length, 1);
+    }
+
+    // (г) Watchdog reissue (queue B, completed row separately B and A), busy-queue retry, queued public row, unspawned public row
+    for (const completedRowProj of ["proj_B", "proj_A"] as const) {
+      const wdPolicy = basePolicy({
+        publicProjects: ["proj_A"],
+        levels: { mixed: { chain: ["r0", "pub", "trusted"], autoFallback: true } },
+        routes: {
+          r0: { preset: "p_trusted", provider: "claude-code", trust: "trusted-cloud" },
+          pub: { preset: "p_public", provider: "acp-opencode" },
+          trusted: { preset: "p_trusted", provider: "claude-code", trust: "trusted-cloud" },
+        },
+      });
+      const wdH = makeWatchdogHarness({
+        policyText: wdPolicy,
+        policyByProject: { proj_A: wdPolicy, proj_B: wdPolicy },
+        coordinatorProject: "proj_A",
+        projects: [{ id: "proj_A", path: repoA.repo }],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+      wdH.store.insertTask({
+        taskKey: `PRIV-G-${completedRowProj}`,
+        projectId: "proj_B",
+        coordinatorThreadId: "thr_coord",
+        route: "feature",
+        level: "simple",
+        confirmationMode: "auto",
+      });
+      const r0 = wdH.store.insert({
+        taskKey: `PRIV-G-${completedRowProj}`,
+        projectId: completedRowProj,
+        coordinatorThreadId: "thr_coord",
+        level: "mixed",
+        route: "r0",
+        preset: "p_trusted",
+        provider: "claude-code",
+        round: 1,
+        noCode: true,
+      });
+      wdH.store.setThreadInfo(r0.id, "thr_r0");
+      wdH.store.setStatus(r0.id, "running");
+      await wdH.wd.onThreadFailed({ id: "thr_r0", status: "error" }, "boom");
+      const fresh = wdH.store.delegationsByTask(`PRIV-G-${completedRowProj}`).find((d) => d.reissue_of === r0.id)!;
+      assert.equal(fresh.project_id, "proj_B");
+      assert.equal(fresh.route, "trusted", `sandboxOn=${sandboxOn} completed=${completedRowProj}: pub must be skipped`);
+      assert.equal(wdH.spawnCalls.length, 1);
+      assert.equal(wdH.spawnCalls[0]?.projectId, "proj_A");
+    }
+
+    // Busy-route retry: row B parked on busy trusted route `busy_r`, wait expires, chain [busy_r, pub, trusted] -> pub skipped, spawns on trusted
+    {
+      const busyPolicy = basePolicy({
+        publicProjects: ["proj_A"],
+        levels: { mixed: { chain: ["busy_r", "pub", "trusted"], autoFallback: true } },
+        routes: {
+          busy_r: { preset: "p_trusted", provider: "claude-code", trust: "trusted-cloud", maxActive: 1, routeBusyWaitSeconds: 60 },
+          pub: { preset: "p_public", provider: "acp-opencode" },
+          trusted: { preset: "p_trusted", provider: "claude-code", trust: "trusted-cloud" },
+        },
+      });
+      const wdH = makeWatchdogHarness({
+        policyText: busyPolicy,
+        coordinatorProject: "proj_A",
+        projects: [{ id: "proj_A", path: repoA.repo }],
+        threadStatus: (id) => (id === "thr_occ" ? "running" : "error"),
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+      const occ = wdH.store.insert({
+        taskKey: "PRIV-G-OCC",
+        projectId: "proj_A",
+        coordinatorThreadId: "thr_coord",
+        level: "mixed",
+        route: "busy_r",
+        preset: "p_trusted",
+        provider: "claude-code",
+        round: 1,
+      });
+      wdH.store.setThreadInfo(occ.id, "thr_occ");
+      wdH.store.setStatus(occ.id, "running");
+
+      const parked = wdH.store.insert({
+        taskKey: "PRIV-G-PARKED",
+        projectId: "proj_B",
+        coordinatorThreadId: "thr_coord",
+        level: "mixed",
+        route: "busy_r",
+        preset: "p_trusted",
+        provider: "claude-code",
+        round: 1,
+        noCode: true,
+      });
+      const rPark = await dispatchToRoute(parked, {}, wdH.stepsDeps);
+      assert.equal(rPark.status, "queued");
+      wdH.clock.advance(120_000);
+      await wdH.wd.reconcile();
+      const updated = wdH.store.get(parked.id)!;
+      assert.equal(updated.route, "trusted", `sandboxOn=${sandboxOn}: advanceRoute must skip pub on mismatch`);
+      assert.equal(wdH.spawnCalls.length, 1);
+      assert.equal(wdH.spawnCalls[0]?.projectId, "proj_A");
+    }
+
+    // Already-queued row B on `pub` AND threadless reissue row B on `pub` -> sandbox-not-implemented, failed, 0 spawns, next tick does not retry
+    for (const kind of ["queued-pub", "unspawned-pub"] as const) {
+      const pubPolicy = basePolicy({
+        publicProjects: ["proj_A"],
+        levels: { pubonly: { chain: ["pub"], autoFallback: true } },
+        routes: {
+          pub: { preset: "p_public", provider: "acp-opencode", maxActive: 1, routeBusyWaitSeconds: 600 },
+        },
+      });
+      const wdH = makeWatchdogHarness({
+        policyText: pubPolicy,
+        coordinatorProject: "proj_A",
+        projects: [{ id: "proj_A", path: repoA.repo }],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+      let targetId: number;
+      if (kind === "queued-pub") {
+        const q = wdH.store.insert({
+          taskKey: "PRIV-G-QPUB",
+          projectId: "proj_B",
+          coordinatorThreadId: "thr_coord",
+          level: "pubonly",
+          route: "pub",
+          preset: "p_public",
+          provider: "acp-opencode",
+          round: 1,
+          noCode: true,
+        });
+        wdH.store.setQueuedAt(q.id, wdH.clock.now());
+        targetId = q.id;
+      } else {
+        const orig = wdH.store.insert({
+          taskKey: "PRIV-G-UPUB",
+          projectId: "proj_B",
+          coordinatorThreadId: "thr_coord",
+          level: "pubonly",
+          route: "pub",
+          preset: "p_public",
+          provider: "acp-opencode",
+          round: 1,
+          noCode: true,
+        });
+        wdH.store.setThreadInfo(orig.id, "thr_orig");
+        wdH.store.setStatus(orig.id, "stalled");
+        const re = wdH.store.reissue(orig.id, {
+          route: "pub",
+          preset: "p_public",
+          provider: "acp-opencode",
+          projectId: "proj_B",
+        })!;
+        targetId = re.id;
+        wdH.clock.advance(10 * 60_000);
+      }
+      await wdH.wd.reconcile();
+      assert.equal(wdH.store.get(targetId)?.status, "failed", `${kind} (sandboxOn=${sandboxOn}): must fail`);
+      assert.equal(wdH.spawnCalls.length, 0, `${kind}: 0 spawns`);
+      const sentAfterFirst = wdH.sent.length;
+      await wdH.wd.reconcile();
+      assert.equal(wdH.spawnCalls.length, 0, `${kind}: next tick 0 spawns`);
+      assert.equal(wdH.sent.length, sentAfterFirst, `${kind}: next tick no duplicate messages`);
+    }
+
+    // (д) Merge autofix: explicit repo project != A -> pub closed, spawns on trusted in A; repo project === A -> pub allowed (when sandboxOn)
+    {
+      const policyText = basePolicy({ publicProjects: ["proj_A"] });
+      const load = parsePolicy(policyText, new Set(["p_trusted", "p_public"]));
+      const makeDirect = (repoProjectId: string) => {
+        const store = makeMemStore();
+        const spawnCalls: Array<Record<string, unknown>> = [];
+        const bbCli: BbCli = {
+          run: async (args) => {
+            if (args[0] === "tasks" && args[1] === "show") return confirmedShow(args[2]!, "proj_A");
+            if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+              return ok({ preset: args[3] === "p_public" ? PUBLIC_PRESET : TRUSTED_PRESET });
+            }
+            if (args[0] === "project" && args[1] === "list") {
+              return ok([{ id: "proj_A", sources: [{ type: "local_path", path: repoA.repo, isDefault: true, hostId: "host_1" }] }]);
+            }
+            if (args[0] === "thread" && args[1] === "show") {
+              return ok({ thread: { parentThreadId: "thr_coord", parentNotifications: "auto", visibility: "hidden" } });
+            }
+            return ok({});
+          },
+        };
+        store.setThreadRole("thr_coord", "orchestrator", "owner");
+        const deps: DelegateDeps = {
+          store,
+          bbCli,
+          threads: {
+            spawn: async (a) => {
+              spawnCalls.push(a as unknown as Record<string, unknown>);
+              return { id: `thr_${spawnCalls.length}` };
+            },
+            get: async () => ({
+              id: "thr_coord",
+              projectId: "proj_A",
+              environment: { projectId: "proj_A", hostId: "host_1", path: repoA.repo, isGitRepo: true, status: "ready" },
+            }),
+            list: async () => [],
+            getPluginMetadata: async () => null,
+            update: async () => ({}),
+            stop: async () => ({}),
+          },
+          loadPolicy: async () => load,
+          policy: () => load.policy,
+          probes: {
+            delegationByThreadId: (id) => store.byThreadId(id),
+            hasFreshDispatching: () => false,
+            roleByThreadId: (id) => store.threadRole(id)?.role,
+          },
+          primaryHostId: async () => "host_1",
+          localHostId: async () => "host_1",
+        };
+        return { store, deps, spawnCalls, repoProjectId };
+      };
+
+      installProber();
+      const diff = makeDirect("proj_repo_other");
+      const rDiff = await runDelegate(
+        {
+          taskKey: "PRIV-D-DIFF",
+          level: "mixed",
+          noCode: true,
+          projectId: diff.repoProjectId,
+          caller: { threadId: "thr_coord", parentThreadId: null, title: "c", originPluginId: null, projectId: "proj_A" },
+        },
+        diff.deps,
+      );
+      assert.equal(rDiff.route, "trusted", `sandboxOn=${sandboxOn}: merge autofix with repo!=A must close pub`);
+      assert.equal(diff.spawnCalls[0]?.projectId, "proj_A");
+
+      if (sandboxOn) {
+        const same = makeDirect("proj_A");
+        const rSame = await runDelegate(
+          {
+            taskKey: "PRIV-D-SAME",
+            level: "mixed",
+            noCode: true,
+            projectId: same.repoProjectId,
+            caller: { threadId: "thr_coord", parentThreadId: null, title: "c", originPluginId: null, projectId: "proj_A" },
+          },
+          same.deps,
+        );
+        assert.equal(rSame.route, "pub", "merge autofix with repo===A allows pub");
+      }
+    }
+
+    // (е) Tracker project ID in task_queue.project_id, A in publicProjects -> pub closed, trusted passes
+    {
+      const h = await createPluginHarness({
+        policy: basePolicy({ publicProjects: ["proj_A"] }),
+        projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+        onTasksShow: (k) => confirmedShow(k, "proj_A"),
+      });
+      installProber();
+      h.store.insertTask({
+        taskKey: "PRIV-E-TRK",
+        projectId: "trk_proj_1",
+        coordinatorThreadId: h.coordId,
+        route: "feature",
+        level: "simple",
+        confirmationMode: "auto",
+      });
+      const rPub = await h.host.harness.runCli(
+        ["delegate", "PRIV-E-TRK", "--level", "pubonly", "--no-code", "--json"],
+        { threadId: h.coordId },
+      );
+      assert.equal(rPub.exitCode, 1);
+      assert.equal(JSON.parse(rPub.stdout).error.code, "sandbox-not-implemented");
+      assert.equal(h.spawnCalls.length, 0);
+
+      const rMix = await h.host.harness.runCli(
+        ["delegate", "PRIV-E-TRK", "--level", "mixed", "--no-code", "--json"],
+        { threadId: h.coordId },
+      );
+      assert.equal(rMix.exitCode, 0, rMix.stdout + rMix.stderr);
+      assert.equal(JSON.parse(rMix.stdout).route, "trusted");
+      assert.equal(h.spawnCalls.length, 1);
+      assert.equal(h.spawnCalls[0]?.projectId, "proj_A");
+    }
+  }
+  setSandboxImplementedOverrideForTests(undefined);
+  registerSandboxProber(null);
+});
+
+// ── §49.4 п.7 Shadow mirror: reopened row keeps B / fills empty / keeps tracker ID ──
+
+test("§49.4 (7) shadow mirror: reopened closed row preserves B, fills empty with A, preserves tracker ID through spec_review -> executor", async () => {
+  const repoB = makeGitRepo("plug596-sh-b");
+  const repoA = makeGitRepo("plug596-sh-a");
+  const gitB = (...args: string[]) =>
+    execFileSync("git", ["-C", repoB.repo, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  const baseSha = repoB.sha;
+  mkdirSync(join(repoB.repo, "docs", "specs"), { recursive: true });
+  writeFileSync(join(repoB.repo, "docs", "specs", "plug596-sh.md"), "# Shadow Spec\n");
+  gitB("add", "docs/specs/plug596-sh.md");
+  gitB("commit", "-m", "docs: shadow spec");
+  gitB("push", "origin", "main");
+  const specSha = gitB("rev-parse", "HEAD");
+
+  // 1. Mode B shadow, closed row B, task open in tracker (returns A) -> reopens in B, project_id stays B; executor finds review in B
+  {
+    const h = await createPluginHarness({
+      workGraph: "off",
+      workGraphProjects: JSON.stringify({ proj_B: "shadow", proj_A: "off" }),
+      approvalMode: "auto",
+      coordinatorProject: "proj_B",
+      trackerStatus: "in_progress",
+      projects: [
+        { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+        { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+      ],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: "SH-101",
+      projectId: "proj_B",
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    h.store.transitionTask({
+      taskKey: "SH-101",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "release",
+      toStatus: "done",
+      actor: "test",
+      reason: "done",
+    });
+
+    const revRes = await h.host.harness.runCli(
+      ["delegate", "SH-101", "--level", "review", "--kind", "spec_review", "--base-sha", baseSha, "--head-sha", specSha, "--json"],
+      { threadId: h.coordId },
+    );
+    assert.equal(revRes.exitCode, 0, revRes.stdout + revRes.stderr);
+    const revId = JSON.parse(revRes.stdout).delegationId;
+    assert.equal(h.store.get(revId)?.project_id, "proj_B");
+    const reopened = h.store.getTask("SH-101")!;
+    assert.notEqual(reopened.status, "done", "closed row must be reopened");
+    assert.equal(reopened.project_id, "proj_B", "reopened row must stay in proj_B");
+
+    h.store.setStatusIf(revId, "running", "done", { reviewVerdict: { verdict: "OK", blockers: 0 } });
+    const execRes = await h.host.harness.runCli(
+      ["delegate", "SH-101", "--level", "simple", "--json"],
+      { threadId: h.coordId },
+    );
+    assert.equal(execRes.exitCode, 0, execRes.stdout + execRes.stderr);
+    assert.equal(h.store.get(JSON.parse(execRes.stdout).delegationId)?.project_id, "proj_B");
+  }
+
+  // 2. Closed row with empty project -> delegate in A, reopened row gets A
+  {
+    const h = await createPluginHarness({
+      workGraph: "shadow",
+      trackerStatus: "in_progress",
+      projects: [{ id: "proj_A", path: repoA.repo, remote: repoA.remote }],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: "SH-102",
+      projectId: "",
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    h.store.transitionTask({
+      taskKey: "SH-102",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "release",
+      toStatus: "done",
+      actor: "test",
+      reason: "done",
+    });
+    const r = await h.host.harness.runCli(
+      ["delegate", "SH-102", "--level", "simple", "--no-code", "--json"],
+      { threadId: h.coordId },
+    );
+    assert.equal(r.exitCode, 0, r.stdout + r.stderr);
+    assert.equal(h.store.get(JSON.parse(r.stdout).delegationId)?.project_id, "proj_A");
+    assert.equal(h.store.getTask("SH-102")?.project_id, "proj_A");
+  }
+
+  // 3. Closed row with tracker project ID ("trk_proj_1") -> stays in delegation & reopened row, spec_review -> executor passes
+  {
+    const h = await createPluginHarness({
+      workGraph: "shadow",
+      approvalMode: "auto",
+      coordinatorProject: "proj_B",
+      trackerStatus: "in_progress",
+      threads: {
+        thr_coord: {
+          id: "thr_coord",
+          projectId: "proj_B",
+          environmentId: "env_b",
+          parentThreadId: null,
+        },
+      },
+      envs: { env_b: { id: "env_b", path: repoB.repo, mergeBaseBranch: "main" } },
+      projects: [
+        { id: "proj_A", path: repoA.repo, remote: repoA.remote },
+        { id: "proj_B", path: repoB.repo, remote: repoB.remote },
+        { id: "trk_proj_1", path: repoB.repo, remote: repoB.remote },
+      ],
+      onTasksShow: (k) => confirmedShow(k, "proj_A"),
+    });
+    h.store.insertTask({
+      taskKey: "SH-103",
+      projectId: "trk_proj_1",
+      coordinatorThreadId: h.coordId,
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    h.store.transitionTask({
+      taskKey: "SH-103",
+      expectedNode: "start",
+      expectedStatus: "queued",
+      toNode: "release",
+      toStatus: "done",
+      actor: "test",
+      reason: "done",
+    });
+    const revRes = await h.host.harness.runCli(
+      ["delegate", "SH-103", "--level", "review", "--kind", "spec_review", "--base-sha", baseSha, "--head-sha", specSha, "--json"],
+      { threadId: h.coordId },
+    );
+    assert.equal(revRes.exitCode, 0, revRes.stdout + revRes.stderr);
+    const revId = JSON.parse(revRes.stdout).delegationId;
+    assert.equal(h.store.get(revId)?.project_id, "trk_proj_1");
+    assert.equal(h.store.getTask("SH-103")?.project_id, "trk_proj_1");
+
+    h.store.setStatusIf(revId, "running", "done", { reviewVerdict: { verdict: "OK", blockers: 0 } });
+    const execRes = await h.host.harness.runCli(
+      ["delegate", "SH-103", "--level", "simple", "--json"],
+      { threadId: h.coordId },
+    );
+    assert.equal(execRes.exitCode, 0, execRes.stdout + execRes.stderr);
+    assert.equal(h.store.get(JSON.parse(execRes.stdout).delegationId)?.project_id, "trk_proj_1");
+    assert.equal(h.store.getTask("SH-103")?.project_id, "trk_proj_1");
+  }
+
+  // Direct unit check of workingTaskProject & isTaskProjectMismatch
+  {
+    const s = makeMemStore();
+    assert.equal(isTaskProjectMismatch("proj_B", "proj_A"), true);
+    assert.equal(isTaskProjectMismatch("", "proj_A"), false);
+    assert.equal(isTaskProjectMismatch(null, "proj_A"), false);
+    assert.equal(isTaskProjectMismatch("proj_A", "proj_A"), false);
+    s.insertTask({
+      taskKey: "UNIT-WTP",
+      projectId: "proj_B",
+      coordinatorThreadId: "thr_c",
+      route: "feature",
+      level: "simple",
+      confirmationMode: "auto",
+    });
+    const r = workingTaskProject(s, "UNIT-WTP", {
+      status: "confirmed",
+      taskKey: "UNIT-WTP",
+      projectId: "proj_A",
+      trackerProjectIds: ["trk_1"],
+      attempts: 1,
+      elapsedMs: 1,
+    });
+    assert.equal(r.projectId, "proj_B");
+    assert.equal(r.source, "queue");
+    assert.equal(r.mismatched, true);
+  }
 });

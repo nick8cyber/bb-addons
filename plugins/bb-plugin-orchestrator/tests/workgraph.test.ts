@@ -4376,7 +4376,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
 
 const POLICY_WITH_SPEC = JSON.stringify({
   version: 1,
-  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off", "proj_1"],
   limits: { maxActive: 5 },
   levels: {
     simple: { chain: ["simple"] },
@@ -4388,9 +4388,30 @@ const POLICY_WITH_SPEC = JSON.stringify({
   },
 });
 
+const proj1TasksShowCli = () =>
+  fakeCli((args) => {
+    if (args.join(" ").startsWith("tasks show")) {
+      return ok(
+        JSON.stringify({
+          task: {
+            id: "task-1",
+            key: args[2] ?? "PLUG-1",
+            title: "Test Task Slug Feature",
+            status: "in_progress",
+          },
+          project: { name: "p", linkedBbProjectId: "proj_1" },
+          subtasks: [],
+          attachments: [],
+          comments: [],
+        }),
+      );
+    }
+    return undefined;
+  }).cli;
+
 test("§31.9 п.5 PLUG-441: End-to-end recovery through CLI reject then delegate --level spec in strict", async () => {
   const key = "PLUG-RS4";
-  const host = await hostWith({ workGraph: "strict", policy: POLICY_WITH_SPEC });
+  const host = await hostWith({ workGraph: "strict", policy: POLICY_WITH_SPEC }, proj1TasksShowCli());
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
 
@@ -4451,7 +4472,7 @@ test("§31.9 п.5 PLUG-441: End-to-end recovery through CLI reject then delegate
 
 test("§31.9 п.5 PLUG-441: Tool orchestrator_delegate allows --level spec in strict when node=spec, status=running", async () => {
   const key = "PLUG-RS5";
-  const host = await hostWith({ workGraph: "strict", policy: POLICY_WITH_SPEC });
+  const host = await hostWith({ workGraph: "strict", policy: POLICY_WITH_SPEC }, proj1TasksShowCli());
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
 

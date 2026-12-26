@@ -5642,7 +5642,9 @@ test("§31.9 approvalMode forwarding via dispatchToRoute and runRunQueue", async
   const dir = makeTempDir("orch-dispatch-approval-mode-");
   const { cmd } = initGitRepo(dir);
 
-  const policy = parsePolicy(POLICY_TEXT).policy;
+  const policyObj = JSON.parse(POLICY_TEXT);
+  policyObj.publicProjects = [...(policyObj.publicProjects ?? []), "proj_gh"];
+  const policy = parsePolicy(JSON.stringify(policyObj)).policy;
   let spawnCount = 0;
   const mockThreads = {
     spawn: async () => {
@@ -5656,7 +5658,25 @@ test("§31.9 approvalMode forwarding via dispatchToRoute and runRunQueue", async
     list: async () => [],
   };
 
-  const fakeCliInstance = fakeCli().cli;
+  const fakeCliInstance = fakeCli((args) => {
+    if (args.join(" ").startsWith("tasks show")) {
+      return ok(
+        JSON.stringify({
+          task: {
+            id: "task-1",
+            key: args[2] ?? "FWD-1",
+            title: "Favorite Models Feature",
+            status: "in_progress",
+          },
+          project: { name: "p", linkedBbProjectId: "proj_gh" },
+          subtasks: [],
+          attachments: [],
+          comments: [],
+        }),
+      );
+    }
+    return undefined;
+  }).cli;
 
   // Dispatch a delegation row via dispatchToRoute with approvalMode: "auto"
   const row = store.insert({

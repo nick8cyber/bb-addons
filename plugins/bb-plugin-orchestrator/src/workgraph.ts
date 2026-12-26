@@ -65,8 +65,10 @@ import {
 import { readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
 import {
   canHealTaskProjectHistory,
+  formatProjectMismatchWarning,
   healTaskProjectSafe,
   taskQueueProjectId,
+  workingTaskProject,
   type ConfirmedTaskProject,
 } from "./task-project.js";
 import {
@@ -1108,12 +1110,19 @@ export async function runEnqueue(
   const taskKey = normalizeTaskKey(deps.confirmedProject.taskKey || rawInputKey);
   const existing = deps.store.getTask(taskKey);
 
-  // §49.2 п.6 + §41.4 п.3: derive the project strictly from `deps.confirmedProject`
-  // (never `resolveTaskProjectId` or `ctx.projectId`).
-  const knownProjectId: string | null =
-    deps.confirmedProject.status === "confirmed"
-      ? deps.confirmedProject.projectId
-      : taskQueueProjectId(existing, deps.confirmedProject.trackerProjectIds);
+  // §49.2 п.6–7 + §41.4 п.3: derive working project via `workingTaskProject`
+  // (never `resolveTaskProjectId` or `ctx.projectId`). `enqueue` skips tracker
+  // project IDs on `confirmed` only when choosing mode/policy/repo copy.
+  const working = workingTaskProject(deps.store, taskKey, deps.confirmedProject, {
+    taskRow: existing,
+    skipTrackerIdsOnConfirmed: true,
+  });
+  const knownProjectId: string | null = working.projectId;
+  if (deps.confirmedProject.status === "confirmed" && working.mismatched && knownProjectId) {
+    deps.log?.warn?.(
+      formatProjectMismatchWarning(taskKey, knownProjectId, deps.confirmedProject.projectId),
+    );
+  }
 
   if (deps.loadPolicyForProject) {
     const pLoad = await deps.loadPolicyForProject(knownProjectId);
@@ -1604,13 +1613,17 @@ export async function runEnqueue(
     deps.policy?.timing?.queueStallMinutes ?? 30;
   const initialNodeAlarmAt = now + queueStallMinutes * 60_000;
 
-  // §49.2 п.6: only confirmed projects are written to task_queue.
-  // `unlinked` leaves a new row empty and preserves an existing row's value.
+  // §49.2 п.6 (r34.76–r34.77): never overwrite an already recorded queue row
+  // project (including a legacy tracker project ID or `payload.project_id`).
+  // Confirmed project is written only when creating a new row or resetting a
+  // closed row whose project is empty.
   if (existing) {
+    const existingRowProject = taskQueueProjectId(existing);
     const projectIdToWrite =
-      deps.confirmedProject.status === "confirmed"
+      existingRowProject ??
+      (deps.confirmedProject.status === "confirmed"
         ? deps.confirmedProject.projectId
-        : existing.project_id;
+        : existing.project_id);
     const shouldHeal =
       deps.confirmedProject.status === "confirmed" &&
       projectIdToWrite === deps.confirmedProject.projectId &&

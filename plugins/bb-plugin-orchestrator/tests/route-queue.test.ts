@@ -84,7 +84,7 @@ const taskShowJson = (key: string) =>
       description: "the task body",
       status: "todo",
     },
-    project: { name: "main", linkedBbProjectId: "proj_bb" },
+    project: { name: "main", linkedBbProjectId: "proj_main" },
     subtasks: [],
     attachments: [],
     comments: [],
@@ -714,13 +714,13 @@ test("Б4 advanceRoute (snapshot-sandbox): an existing sandbox hold on the publi
       const { stepsDeps, store, spawnArgs, setNow } = makeDelegateDeps({
         policyText: JSON.stringify(policy),
         cli: (args) => args.join(" ") === "project list --json"
-          ? ok(JSON.stringify([{ id: "proj_bb", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]))
+          ? ok(JSON.stringify([{ id: "proj_main", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]))
           : defaultCli(args),
       });
       (stepsDeps.threads as { get?: unknown }).get = async () => ({
         id: "thr_coord",
-        projectId: "proj_bb",
-        environment: { projectId: "proj_bb", hostId: "host_1", path: source, isGitRepo: true, status: "ready" },
+        projectId: "proj_main",
+        environment: { projectId: "proj_main", hostId: "host_1", path: source, isGitRepo: true, status: "ready" },
       });
       stepsDeps.localHostId = async () => "host_1";
       const blocker = store.insert(row("PLUG-9", { level: "research", route: "web-research", preset: "w-r2" }));

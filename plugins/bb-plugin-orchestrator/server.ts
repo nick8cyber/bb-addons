@@ -158,8 +158,7 @@ import {
 } from "./src/delegate.js";
 import {
   confirmTaskProjectOrThrow,
-  storedTaskProjectId,
-  taskQueueProjectId,
+  workingTaskProject,
   type ConfirmedTaskProject,
 } from "./src/task-project.js";
 import {
@@ -5039,14 +5038,11 @@ export async function createPlugin(
           sleep,
           t,
         }));
-      const taskPid =
-        input.projectId ??
-        (confirmedProject.status === "confirmed"
-          ? confirmedProject.projectId
-          : storedTaskProjectId(store, confirmedProject.taskKey, {
-              skipIds: confirmedProject.trackerProjectIds,
-              includeDelegations: true,
-            }) ?? caller.projectId);
+      const taskPid = workingTaskProject(store, confirmedProject.taskKey, confirmedProject, {
+        explicitProjectId: input.projectId,
+        includeDelegations: true,
+        callerProjectId: caller.projectId,
+      }).projectId;
       const wtCtx = await resolveWorktreeContext(input.threadId, taskPid ?? undefined, undefined).catch(() => null);
       const result = await runDelegate(
         {
@@ -6926,13 +6922,12 @@ export async function createPlugin(
     try {
       const row = store.get(input.delegationId);
       const existing = store.getTask(input.taskKey);
-      // §49.2 п.6: shadow observer derives project from the confirmed outcome
-      // instead of calling `resolveTaskProjectId`. `unlinked` never opens a
-      // new row (the caller project from PLUG-540 stays only on `delegations`).
-      const projectId =
-        input.confirmedProject.status === "confirmed"
-          ? input.confirmedProject.projectId
-          : taskQueueProjectId(existing, input.confirmedProject.trackerProjectIds);
+      // §49.2 п.6–7: shadow observer derives working project via
+      // `workingTaskProject` (reopened closed row keeps its recorded project;
+      // `unlinked` never opens a new row).
+      const projectId = workingTaskProject(store, input.taskKey, input.confirmedProject, {
+        taskRow: existing,
+      }).projectId;
       if (!projectId) return;
       const mode = getWorkGraphMode(projectId);
       if (mode !== "shadow") return;
@@ -8855,13 +8850,12 @@ export async function createPlugin(
           });
           // §5.6 (r33.11) + §49.2 п.8: mark coordinator activity after confirmation.
           watchdog.markCoordinatorAction(ctx.threadId);
-          const graphProjectId =
-            confirmedProject.status === "confirmed"
-              ? confirmedProject.projectId
-              : storedTaskProjectId(store, confirmedProject.taskKey, {
-                  skipIds: confirmedProject.trackerProjectIds,
-                  includeDelegations: true,
-                });
+          const graphProjectId = workingTaskProject(
+            store,
+            confirmedProject.taskKey,
+            confirmedProject,
+            { includeDelegations: true },
+          ).projectId;
           await assertGraphAllowsDirectAction(store, confirmedProject.taskKey, getWorkGraphMode, {
             command: "delegate",
             level: params.level,
@@ -11338,13 +11332,12 @@ export async function createPlugin(
               t,
             });
             watchdog.markCoordinatorAction(ctx.threadId);
-            const graphProjectId =
-              confirmedProject.status === "confirmed"
-                ? confirmedProject.projectId
-                : storedTaskProjectId(store, confirmedProject.taskKey, {
-                    skipIds: confirmedProject.trackerProjectIds,
-                    includeDelegations: true,
-                  });
+            const graphProjectId = workingTaskProject(
+              store,
+              confirmedProject.taskKey,
+              confirmedProject,
+              { includeDelegations: true },
+            ).projectId;
             await assertGraphAllowsDirectAction(store, confirmedProject.taskKey, getWorkGraphMode, {
               command: "delegate",
               level,
@@ -12509,13 +12502,12 @@ abandoned: ${res.reported
           });
           watchdog.markCoordinatorAction(ctx.threadId);
           const canonicalKey = confirmedProject.taskKey;
-          const targetProjId =
-            confirmedProject.status === "confirmed"
-              ? confirmedProject.projectId
-              : taskQueueProjectId(
-                  store.getTask(canonicalKey),
-                  confirmedProject.trackerProjectIds,
-                );
+          const targetProjId = workingTaskProject(
+            store,
+            canonicalKey,
+            confirmedProject,
+            { skipTrackerIdsOnConfirmed: true },
+          ).projectId;
           if (getWorkGraphMode(targetProjId ?? undefined) === "off") {
             throw new OrchestratorError(
               "graph-disabled",
@@ -12600,6 +12592,7 @@ abandoned: ${res.reported
               loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
               resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
               resolveProjectForRepo,
+              log: bb.log,
             },
           );
           return json

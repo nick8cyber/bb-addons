@@ -33,6 +33,7 @@ export type ConfirmedTaskProject =
       status: "confirmed";
       taskKey: string;
       projectId: string;
+      trackerProjectIds?: readonly string[];
       attempts: number;
       elapsedMs: number;
     }
@@ -101,7 +102,7 @@ function nonEmptyTrimmed(v: unknown): string | null {
 }
 
 type SingleAttemptResult =
-  | { status: "confirmed"; taskKey: string; projectId: string }
+  | { status: "confirmed"; taskKey: string; projectId: string; trackerProjectIds: string[] }
   | { status: "unlinked"; taskKey: string; trackerProjectIds: string[] }
   | { status: "not-found" }
   | { status: "unavailable"; reason: TaskProjectUnavailableReason };
@@ -168,16 +169,17 @@ async function runConfirmAttempt(
     return { status: "unavailable", reason: "invalid-response" };
   }
 
-  const linked = nonEmptyTrimmed(parsed.project.linkedBbProjectId);
-  if (linked) {
-    return { status: "confirmed", taskKey, projectId: linked };
-  }
-
   const trackerIds: string[] = [];
   const taskPid = nonEmptyTrimmed(taskObj?.projectId);
   const projId = nonEmptyTrimmed(parsed.project.id);
   if (taskPid) trackerIds.push(taskPid);
   if (projId && !trackerIds.includes(projId)) trackerIds.push(projId);
+
+  const linked = nonEmptyTrimmed(parsed.project.linkedBbProjectId);
+  if (linked) {
+    return { status: "confirmed", taskKey, projectId: linked, trackerProjectIds: trackerIds };
+  }
+
   return { status: "unlinked", taskKey, trackerProjectIds: trackerIds };
 }
 
@@ -229,6 +231,7 @@ export async function confirmTaskProject(
         status: "confirmed",
         taskKey: single.taskKey,
         projectId: single.projectId,
+        trackerProjectIds: single.trackerProjectIds,
         attempts,
         elapsedMs,
       };
@@ -475,6 +478,145 @@ export function storedTaskProjectId(
   }
 
   return null;
+}
+
+export interface WorkingTaskProjectOptions {
+  /** §41.6 п.2: explicit repo projectId (merge autofix only). */
+  explicitProjectId?: string | null;
+  /** Pre-read queue row (avoids a second `store.getTask` when already loaded). */
+  taskRow?: TaskQueueRow | null;
+  /**
+   * §49.1 п.1: ONLY `enqueue` skips `trackerProjectIds` on `confirmed` when
+   * picking workGraph mode, policy, and worktree copy.
+   */
+  skipTrackerIdsOnConfirmed?: boolean;
+  /** Fallback sources for `unlinked` / `unavailable` when queue row has no project. */
+  includeDelegations?: boolean;
+  fallbackRow?: Pick<DelegationRow, "project_id"> | null;
+  callerProjectId?: string | null;
+}
+
+export interface WorkingTaskProjectResult {
+  projectId: string | null;
+  taskRow: TaskQueueRow | null;
+  source: "explicit" | "queue" | "tracker" | "fallback" | "none";
+  /** True when `outcome` is `confirmed` and resolved `projectId` differs from `outcome.projectId`. */
+  mismatched: boolean;
+}
+
+/**
+ * §49.3 п.1а (r34.77): single comparison function for project mismatch.
+ * True when a delegation/working project is non-empty and differs from the
+ * confirmed tracker project. Empty row project is NOT a mismatch.
+ */
+export function isTaskProjectMismatch(
+  rowProjectId: string | null | undefined,
+  confirmedProjectId: string | null | undefined,
+): boolean {
+  const rowPid = nonEmptyTrimmed(rowProjectId);
+  const trackerPid = nonEmptyTrimmed(confirmedProjectId);
+  return Boolean(rowPid && trackerPid && rowPid !== trackerPid);
+}
+
+/**
+ * §49.2 п.7 (r34.76–r34.77): single working-project rule for delegate,
+ * reissue, graph gate, enqueue, and shadow observer. Reads `task_queue` at
+ * most once:
+ *   1. explicit `projectId` (merge autofix only)
+ *   2. `task_queue` row (`project_id`, then `payload.project_id`, any status)
+ *   3. confirmed tracker `projectId` (or command-specific fallback on `unlinked`/`unavailable`)
+ */
+export function workingTaskProject(
+  store: Partial<Pick<DelegationStore, "getTask" | "activeByTaskKey" | "delegationsByTask">>,
+  taskKey: string,
+  outcome: ConfirmedTaskProject | TaskProjectUnavailableOutcome,
+  opts?: WorkingTaskProjectOptions,
+): WorkingTaskProjectResult {
+  const taskRow =
+    opts?.taskRow !== undefined ? opts.taskRow : (store.getTask?.(taskKey) ?? null);
+  const confirmedPid = outcome.status === "confirmed" ? outcome.projectId : null;
+
+  const explicit = nonEmptyTrimmed(opts?.explicitProjectId);
+  if (explicit) {
+    return {
+      projectId: explicit,
+      taskRow,
+      source: "explicit",
+      mismatched: isTaskProjectMismatch(explicit, confirmedPid),
+    };
+  }
+
+  const queueSkipIds =
+    outcome.status === "unlinked"
+      ? outcome.trackerProjectIds
+      : outcome.status === "confirmed" && opts?.skipTrackerIdsOnConfirmed
+        ? outcome.trackerProjectIds
+        : undefined;
+  const fromQueue = taskQueueProjectId(taskRow, queueSkipIds);
+  if (fromQueue) {
+    return {
+      projectId: fromQueue,
+      taskRow,
+      source: "queue",
+      mismatched: isTaskProjectMismatch(fromQueue, confirmedPid),
+    };
+  }
+
+  if (outcome.status === "confirmed") {
+    return {
+      projectId: outcome.projectId,
+      taskRow,
+      source: "tracker",
+      mismatched: false,
+    };
+  }
+
+  const fallbackSkip =
+    outcome.status === "unlinked" && outcome.trackerProjectIds.length > 0
+      ? new Set(outcome.trackerProjectIds)
+      : null;
+  const acceptFallback = (v: string | null | undefined): string | null => {
+    const trimmed = nonEmptyTrimmed(v);
+    if (!trimmed || fallbackSkip?.has(trimmed)) return null;
+    return trimmed;
+  };
+
+  if (opts?.includeDelegations) {
+    const fromActive = acceptFallback(store.activeByTaskKey?.(taskKey)?.project_id);
+    if (fromActive) {
+      return { projectId: fromActive, taskRow, source: "fallback", mismatched: false };
+    }
+    const rows = store.delegationsByTask?.(taskKey) ?? [];
+    for (const r of rows) {
+      const pid = acceptFallback(r.project_id);
+      if (pid) {
+        return { projectId: pid, taskRow, source: "fallback", mismatched: false };
+      }
+    }
+  }
+
+  if (opts?.fallbackRow) {
+    const fromRow = acceptFallback(opts.fallbackRow.project_id);
+    if (fromRow) {
+      return { projectId: fromRow, taskRow, source: "fallback", mismatched: false };
+    }
+  }
+
+  const fromCaller = nonEmptyTrimmed(opts?.callerProjectId);
+  if (fromCaller) {
+    return { projectId: fromCaller, taskRow, source: "fallback", mismatched: false };
+  }
+
+  return { projectId: null, taskRow, source: "none", mismatched: false };
+}
+
+/** §49.2 п.7 + §49.3 п.1а: single warning per operation when working project != tracker project. */
+export function formatProjectMismatchWarning(
+  taskKey: string,
+  workingProjectId: string,
+  trackerProjectId: string,
+): string {
+  return `orchestrator: task ${taskKey} project mismatch: working ${workingProjectId}, tracker ${trackerProjectId}; using working project ${workingProjectId}; public routes closed`;
 }
 
 /**

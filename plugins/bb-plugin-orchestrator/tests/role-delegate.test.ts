@@ -653,19 +653,23 @@ test("PLUG-540 (CR6) CLI and tool resolve policy packs and explicit defaults aft
   }
 });
 
-test("PLUG-540 (CR6) ULID canonicalization gives both entry points the tracker project's graph mode and pack", async () => {
+test("PLUG-540 (CR6) ULID canonicalization gives both entry points the queue project's graph mode and pack", async () => {
   const repo = roleTestRepo();
   for (const blocked of [true, false]) {
     const h = await roleDelegateHost({
       repo,
       trackerProject: projectA,
-      modes: { [projectA]: blocked ? "strict" : "off", [projectB]: blocked ? "off" : "strict" },
+      policy: roleTestPolicy({ routes: { r: { preset: "p", provider: "acp-opencode", trust: "trusted-local" } } }),
+      modes: { [projectA]: blocked ? "off" : "strict", [projectB]: blocked ? "strict" : "off" },
     });
     queueRoleTask(h.store, taskKey540, projectB);
-    const packA = installPack(h.store, "fixture-pack", { name: "Pack A" }, projectA);
-    installPack(h.store, "fixture-pack", { name: "Pack B" }, projectB);
+    installPack(h.store, "fixture-pack", { name: "Pack A" }, projectA);
+    const packB = installPack(h.store, "fixture-pack", { name: "Pack B" }, projectB);
     for (const surface of surfaces) {
       h.taskReads.length = 0;
+      const warnCountBefore = h.host.harness.logEntries.filter(
+        (e) => e.level === "warn" && e.message.includes(taskKey540) && e.message.includes("public routes closed"),
+      ).length;
       const result = await h.invoke(surface, taskUlid, { role: "fixture-pack" });
       if (blocked) {
         assert.deepEqual(h.taskReads, [taskUlid], "ULID confirmed once without re-reading by key");
@@ -682,8 +686,21 @@ test("PLUG-540 (CR6) ULID canonicalization gives both entry points the tracker p
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.equal(result.taskKey, taskKey540);
         const row = h.store.get(result.delegationId)!;
-        assert.deepEqual([row.task_key, row.project_id, row.role_pack_rev], [taskKey540, projectA, packA.revId]);
+        assert.deepEqual([row.task_key, row.project_id, row.role_pack_rev], [taskKey540, projectB, packB.revId]);
         assert.equal(h.store.getTask(taskKey540)?.project_id, projectB);
+        const warnCountAfter = h.host.harness.logEntries.filter(
+          (e) =>
+            e.level === "warn" &&
+            e.message.includes(taskKey540) &&
+            e.message.includes(projectB) &&
+            e.message.includes(projectA) &&
+            e.message.includes("public routes closed"),
+        ).length;
+        assert.equal(
+          warnCountAfter - warnCountBefore,
+          1,
+          `${surface}: mismatch must be recognized with exactly one warning noting closed public route`,
+        );
         h.store.setStatus(row.id, "done");
       }
     }
@@ -818,7 +835,7 @@ test("PLUG-540 (CR6) both handlers refuse unauthorized callers before planning, 
   for (const surface of surfaces) {
     order.length = 0;
     assertDelegateCode(await h.invoke(surface, taskKey540, { level: "high" }, "child-caller"), "graph-required");
-    assert.deepEqual(order, ["watchdog", "graph"], "watchdog mark precedes the strict gate (project already confirmed)");
+    assert.deepEqual(order, ["watchdog", "graph", "graph"], "legacy mark precedes project resolution and the strict gate");
   }
 });
 

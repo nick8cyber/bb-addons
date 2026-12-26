@@ -53,10 +53,11 @@ import {
 } from "./zero-leak-gate.js";
 import {
   canHealTaskProjectHistory,
+  formatProjectMismatchWarning,
   formatWatchdogTaskProjectLine,
   healTaskProjectSafe,
+  isTaskProjectMismatch,
   recordTaskProjectUnavailable,
-  storedTaskProjectId,
   taskNotFoundError,
   taskProjectUnavailableError,
   type ConfirmedTaskProject,
@@ -1689,15 +1690,21 @@ export function createWatchdog(deps: WatchdogDeps) {
       !hasSetupError(row, "audit-input-lost") &&
       !hasSetupError(row, "review-verdict-unreadable")
     ) {
-      context = await delegationAdmissionContext(row, {
-        store,
-        bbCli: deps.bbCli,
-        cmd: deps.cmd,
-        resolveRepoRoot: deps.resolveRepoRoot,
-        log,
-        now,
-        sleep: deps.sleep,
-      });
+      context = await delegationAdmissionContext(
+        row,
+        {
+          store,
+          bbCli: deps.bbCli,
+          cmd: deps.cmd,
+          resolveRepoRoot: deps.resolveRepoRoot,
+          log,
+          now,
+          sleep: deps.sleep,
+        },
+        undefined,
+        undefined,
+        { forReissue: true },
+      );
       // §49.3 п.2ж: `task_not_found` is a definitive answer — close the chain
       // immediately without trying any route, without commenting on the task,
       // and without recording `task-project.*` events.
@@ -1733,6 +1740,21 @@ export function createWatchdog(deps: WatchdogDeps) {
           await notifyCoordinator(row, formatWatchdogTaskProjectLine(notFoundErr));
         }
         return;
+      }
+      if (
+        row.level !== RELEASE_AUDIT_LEVEL &&
+        context.taskProject?.status === "confirmed" &&
+        isTaskProjectMismatch(context.reissueProjectId, context.taskProject.projectId)
+      ) {
+        // §49.2 п.7 + §49.3 п.1а: one warning per reissue route selection when
+        // future reissue row's working project differs from tracker.
+        log.warn?.(
+          formatProjectMismatchWarning(
+            row.task_key,
+            context.reissueProjectId!,
+            context.taskProject.projectId,
+          ),
+        );
       }
       // §5.4 rev 13 + §16.8/§2.3 (PLUG-182): for a natural chain route the
       // candidates are the routes AFTER the current one (only routes an
@@ -1831,31 +1853,27 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (nextName && nextRoute && context) {
       const role = levelRole(info.policy, row.level);
       const taskRow = store.getTask(row.task_key);
-      // §49.3 п.2з: derive reissue row project strictly from the selection
-      // outcome without calling `resolveTaskProjectId`.
+      // §49.3 п.2з: derive reissue row project via `workingTaskProject`
+      // (already computed once inside `delegationAdmissionContext({ forReissue: true })`).
       let effectivePid: string | null;
       let confirmedForDispatch: ConfirmedTaskProject | undefined;
       if (row.level === RELEASE_AUDIT_LEVEL) {
         effectivePid = context.projectId;
-      } else if (context.taskProject?.status === "confirmed") {
-        effectivePid = context.taskProject.projectId;
-        confirmedForDispatch = context.taskProject;
-      } else if (context.taskProject?.status === "unlinked") {
-        effectivePid = storedTaskProjectId(store, row.task_key, {
-          skipIds: context.taskProject.trackerProjectIds,
-          fallbackRow: row,
-        });
-        confirmedForDispatch = context.taskProject;
       } else {
-        if (context.taskProject?.status === "unavailable") {
-          log.warn?.(
-            `orchestrator: task ${row.task_key} project unavailable during reissue route selection (${context.taskProject.reason}, attempts=${context.taskProject.attempts}, elapsedMs=${context.taskProject.elapsedMs}); continuing to route ${nextName}`,
-          );
+        effectivePid = context.reissueProjectId ?? null;
+        if (
+          context.taskProject?.status === "confirmed" ||
+          context.taskProject?.status === "unlinked"
+        ) {
+          confirmedForDispatch = context.taskProject;
+        } else {
+          if (context.taskProject?.status === "unavailable") {
+            log.warn?.(
+              `orchestrator: task ${row.task_key} project unavailable during reissue route selection (${context.taskProject.reason}, attempts=${context.taskProject.attempts}, elapsedMs=${context.taskProject.elapsedMs}); continuing to route ${nextName}`,
+            );
+          }
+          confirmedForDispatch = undefined;
         }
-        effectivePid = storedTaskProjectId(store, row.task_key, {
-          fallbackRow: row,
-        });
-        confirmedForDispatch = undefined;
       }
       if (
         !isSpecGateExempt({

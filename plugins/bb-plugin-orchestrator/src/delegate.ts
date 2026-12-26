@@ -30,11 +30,14 @@ import {
   canHealTaskProjectHistory,
   confirmTaskProject,
   confirmTaskProjectOrThrow,
+  formatProjectMismatchWarning,
   healTaskProjectSafe,
+  isTaskProjectMismatch,
   recordTaskProjectUnavailable,
   storedTaskProjectId,
   taskNotFoundError,
   taskProjectUnavailableError,
+  workingTaskProject,
   type ConfirmedTaskProject,
   type TaskProjectCaller,
   type TaskProjectOutcome,
@@ -703,6 +706,7 @@ function throwIfZeroLeakDenied(args: {
   projectId: string | null | undefined;
   policy: Policy;
   hasUntrustedOperatorMetadata?: boolean;
+  unconfirmedRepository?: boolean;
   privacy?: ZeroLeakPrivacy;
   touchesConfidentialPaths?: boolean;
   sandboxAvailable?: boolean;
@@ -715,6 +719,7 @@ function throwIfZeroLeakDenied(args: {
       projectId: args.projectId,
       policy: args.policy,
       hasUntrustedOperatorMetadata: args.hasUntrustedOperatorMetadata,
+      unconfirmedRepository: args.unconfirmedRepository,
       privacy: args.privacy,
       touchesConfidentialPaths: args.touchesConfidentialPaths,
       sandboxAvailable: args.sandboxAvailable,
@@ -1140,28 +1145,29 @@ export async function resolveDelegatePlan(
     }));
   const taskKey = confirmedProject.taskKey;
 
-  let linkedTaskProjectId = "";
-  let projectId: string | null = null;
+  const working = workingTaskProject(store, taskKey, confirmedProject, {
+    explicitProjectId: params.projectId,
+    includeDelegations: true,
+    callerProjectId: params.caller.projectId,
+  });
+  const projectId: string | null = working.projectId;
+  const linkedTaskProjectId =
+    confirmedProject.status === "confirmed" ? confirmedProject.projectId : "";
   if (confirmedProject.status === "confirmed") {
-    linkedTaskProjectId = confirmedProject.projectId;
-    projectId = params.projectId ?? confirmedProject.projectId;
-    // §49.2 п.7: warn once when stored records disagree with the tracker.
-    const storedPid = storedTaskProjectId(store, taskKey, { includeDelegations: true });
-    if (storedPid && storedPid !== confirmedProject.projectId) {
+    if (working.mismatched && projectId) {
+      // §49.2 п.7 + §49.3 п.1а: one mismatch warning per operation, noting closed public routes.
       deps.log?.warn?.(
-        `orchestrator: task ${taskKey} project mismatch: stored ${storedPid}, tracker ${confirmedProject.projectId}; using tracker project ${confirmedProject.projectId}`,
+        formatProjectMismatchWarning(taskKey, projectId, confirmedProject.projectId),
       );
+    } else {
+      // §49.2 п.7: history-only mismatch (working project equals tracker) keeps the prior warning without public-route notice.
+      const storedPid = storedTaskProjectId(store, taskKey, { includeDelegations: true });
+      if (storedPid && storedPid !== confirmedProject.projectId) {
+        deps.log?.warn?.(
+          `orchestrator: task ${taskKey} project mismatch: stored ${storedPid}, tracker ${confirmedProject.projectId}; using tracker project ${confirmedProject.projectId}`,
+        );
+      }
     }
-  } else {
-    linkedTaskProjectId = "";
-    projectId =
-      params.projectId ??
-      storedTaskProjectId(store, taskKey, {
-        skipIds: confirmedProject.trackerProjectIds,
-        includeDelegations: true,
-      }) ??
-      params.caller.projectId ??
-      null;
   }
 
   const load = deps.loadPolicyForProject
@@ -1670,6 +1676,7 @@ export async function runDelegate(
       routeName,
       route: { preset: params.preset, provider },
       projectId: linkedTaskProjectId,
+      unconfirmedRepository: isTaskProjectMismatch(effectiveProjectId, linkedTaskProjectId),
       policy,
       privacy,
       touchesConfidentialPaths,
@@ -1751,6 +1758,7 @@ export async function runDelegate(
       lastExecutorModel: lastExecModel,
       zeroLeak: {
         projectId: linkedTaskProjectId,
+        unconfirmedRepository: isTaskProjectMismatch(effectiveProjectId, linkedTaskProjectId),
         privacy,
         touchesConfidentialPaths,
         sandboxAvailable: sandbox.available,
@@ -3151,6 +3159,8 @@ export type DelegationAdmissionContext = {
   projectId: string;
   /** §49.3: tracker confirmation outcome for non-release-audit rows. */
   taskProject?: TaskProjectOutcome;
+  /** §49.3 п.1а / п.2з: future reissue row project (populated when `forReissue` is set). */
+  reissueProjectId?: string | null;
 } & Partial<ReturnType<typeof releaseAuditAdmissionContext>> & {
     /** §33.0 п.3: `--privacy` stored with the delegation. */
     privacy?: ZeroLeakPrivacy;
@@ -3227,6 +3237,7 @@ export async function delegationAdmissionContext(
   deps: AdmissionDeps,
   auditRootId?: number,
   confirmedProject?: ConfirmedTaskProject,
+  opts?: { forReissue?: boolean },
 ): Promise<DelegationAdmissionContext> {
   if (row.level !== "release-audit") {
     const taskProject: TaskProjectOutcome =
@@ -3237,9 +3248,20 @@ export async function delegationAdmissionContext(
         now: deps.now,
         sleep: deps.sleep,
       }));
+    const confirmedPid = taskProject.status === "confirmed" ? taskProject.projectId : "";
+    const reissueProjectId =
+      opts?.forReissue && taskProject.status !== "not-found"
+        ? workingTaskProject(deps.store, row.task_key, taskProject, {
+            fallbackRow: row,
+          }).projectId
+        : undefined;
+    const rowProjectForAdmission = opts?.forReissue ? reissueProjectId : row.project_id;
+    const projectMismatch = isTaskProjectMismatch(rowProjectForAdmission, confirmedPid);
     return {
-      projectId: taskProject.status === "confirmed" ? taskProject.projectId : "",
+      projectId: confirmedPid,
       taskProject,
+      ...(opts?.forReissue ? { reissueProjectId: reissueProjectId ?? null } : {}),
+      ...(projectMismatch ? { unconfirmedRepository: true } : {}),
       ...storedLaunchContext(row),
       diffs: await taskBranchDiffSources(row, deps),
     };
@@ -4112,10 +4134,14 @@ async function dispatchViaSpawn(
   // Zero-Leak §3.2 п.3: the final gate never sees a truncated context —
   // the live row's privacy, stored paths and task diff, re-read policy,
   // operator-metadata/unconfirmed flags and (snapshot-sandbox) a live probe.
+  const liveLinkedProjectId = linkedProjectId(shown);
   const liveContext: DelegationAdmissionContext = isReleaseAudit
     ? releaseAuditAdmissionContext(store, liveRow, opts.auditRootDelegationId)
     : {
-        projectId: linkedProjectId(shown),
+        projectId: liveLinkedProjectId,
+        ...(isTaskProjectMismatch(liveRow.project_id, liveLinkedProjectId)
+          ? { unconfirmedRepository: true }
+          : {}),
         ...storedLaunchContext(liveRow),
         diffs: await taskBranchDiffSources(liveRow, deps),
       };
