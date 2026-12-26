@@ -7,10 +7,17 @@
  * Env:
  *   AGY_FAKE_TRANSCRIPT     append every inbound JSON-RPC line here (NDJSON)
  *   AGY_FAKE_RECORD_ENV     comma-separated env names recorded into transcript
+ *   AGY_FAKE_LAUNCHES       append one NDJSON line per process launch here
+ *                           ({home, pid, argv}), written first thing at startup,
+ *                           before any input is read
  *   AGY_FAKE_MODE_BY_LABEL  JSON {"<homeLabel>": "<mode>"} — the label is the
  *                           basename of the --gemini-dir's parent dir
  *   AGY_FAKE_ERROR_MODE     fallback mode: "ok" | "quota-once" | "quota-always" | "ineligible"
  *                           | "unknown-model" | "unknown-model-once" | "tos-disabled" | "tos-once"
+ *                           | "turn-cancelled" (agy ends the turn on its own with
+ *                             stopReason "cancelled": an ordinary, non-quota end
+ *                             that is neither a completed turn nor a pool failure;
+ *                             with [[hold]] it waits for AGY_FAKE_RELEASE first)
  *   AGY_FAKE_QUOTA_MSG      quota error text (must carry "Resets in …")
  *   AGY_FAKE_RELEASE        a [[hold]] prompt finishes when this file exists
  *   AGY_FAKE_COMPACT_MODE   "fail" makes a standalone "/compact" prompt error
@@ -43,6 +50,12 @@ const homeLabel = geminiDir
   : basename(dirname(process.env.HOME ?? "")) === "accounts"
     ? basename(process.env.HOME)
     : "direct";
+if (process.env.AGY_FAKE_LAUNCHES) {
+  appendFileSync(
+    process.env.AGY_FAKE_LAUNCHES,
+    `${JSON.stringify({ home: homeLabel, pid: process.pid, argv })}\n`,
+  );
+}
 const modesByLabel = JSON.parse(process.env.AGY_FAKE_MODE_BY_LABEL ?? "{}");
 const modeEnv = modesByLabel[homeLabel] ?? process.env.AGY_FAKE_ERROR_MODE ?? "ok";
 // Dynamic modes ride a control file (children keep their spawn env):
@@ -113,7 +126,7 @@ let sessionCounter = 0;
 let sessionId = null;
 let seq = 0;
 const record = (obj) => {
-  if (transcript) appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __env: envRecord, ...obj })}\n`);
+  if (transcript) appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __env: envRecord, __argv: argv, ...obj })}\n`);
 };
 
 // Per-account model catalogs (spec §2.3): a label with an explicit entry
@@ -334,6 +347,12 @@ async function runPrompt(id, text) {
     out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
     return;
   }
+  // agy 1.5.30 words the Claude/GPT 5-hour window differently again.
+  if (text.includes("[[quota-text-3p-5h]]") || mode === "quota-text-3p-5h") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h15m11s.\n" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
   // Same refusal for the Claude/GPT bucket ("3p"), different wording.
   if (text.includes("[[quota-text-3p]]") || mode === "quota-text-3p") {
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 148h27m11s.\n" } });
@@ -366,6 +385,16 @@ async function runPrompt(id, text) {
   }
   if (mode === "ineligible" && once("inel")) {
     out({ jsonrpc: "2.0", id, error: { code: 403, message: ineligibleMsg } });
+    return;
+  }
+  if (mode === "turn-cancelled") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "stopping here" } });
+    // [[hold]] keeps the turn open until AGY_FAKE_RELEASE exists.
+    const deadline = Date.now() + 30_000;
+    while (text.includes("[[hold]]") && !(releaseFile && existsSync(releaseFile)) && Date.now() < deadline) {
+      await sleep(20);
+    }
+    out({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", usage: usage() } });
     return;
   }
   if (mode === "auth-dead") {

@@ -4,6 +4,7 @@
   "type": "module",
   "description": "Run bb threads with agy, the Antigravity CLI.",
   "engines": {
+    "node": ">=22.18.0 <23 || >=23.6.0",
     "bb": ">=0.40",
     "bbPluginSdk": ">=0.4.21"
   },
