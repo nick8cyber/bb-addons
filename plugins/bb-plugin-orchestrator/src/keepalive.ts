@@ -514,6 +514,23 @@ export function commandWritesFile(command: string, basename: string = DEFAULT_HA
   return false;
 }
 
+const FILE_CHANGE_KINDS = new Set(["add", "update"]);
+
+/**
+ * §36.4а HANDOFF п.1 (б) (PLUG-580): does a completed `fileChange` item
+ * add or update a file whose last path segment (`/` or `\`) equals `basename`?
+ */
+function fileChangeWritesFile(item: Record<string, unknown>, basename: string): boolean {
+  if (item.type !== "fileChange" || item.status !== "completed") return false;
+  if (!basename || !Array.isArray(item.changes)) return false;
+  return item.changes.some((entry) => {
+    const change = asObj(entry);
+    if (!change) return false;
+    if (typeof change.kind !== "string" || !FILE_CHANGE_KINDS.has(change.kind)) return false;
+    return typeof change.path === "string" && (change.path.split(/[/\\]/).pop() ?? "") === basename;
+  });
+}
+
 export function selectProfile(
   profiles: CacheProfiles,
   providerId: string | null | undefined,
@@ -1643,8 +1660,9 @@ export class KeepAliveService {
 
   /**
    * §36.4а HANDOFF п.1: stamp `handoff_written_at` from successful
-   * `commandExecution` items writing the HANDOFF file. The first look starts
-   * at the last real request, then pages on by `handoff_scan_seq`.
+   * `commandExecution` and `fileChange` items writing the HANDOFF file. The
+   * first look starts at the last real request, then pages on by
+   * `handoff_scan_seq`.
    */
   private async scanHandoff(threadId: string, state: KeepAliveStateRow, nowMs: number): Promise<KeepAliveStateRow> {
     let afterSeq = Number(state.handoff_scan_seq ?? NaN);
@@ -1667,11 +1685,17 @@ export class KeepAliveService {
     let writtenAt = state.handoff_written_at;
     for (const e of items) {
       const item = asObj(asObj(e.data)?.item);
-      if (item?.type !== "commandExecution") continue;
-      if (item.status !== undefined && item.status !== "completed") continue;
-      if (typeof item.exitCode === "number" && item.exitCode !== 0) continue;
-      if (typeof item.command === "string" && commandWritesFile(item.command, basename)) {
-        writtenAt = Math.max(writtenAt ?? 0, e.createdAt);
+      if (!item) continue;
+      if (item.type === "commandExecution") {
+        if (item.status !== undefined && item.status !== "completed") continue;
+        if (typeof item.exitCode === "number" && item.exitCode !== 0) continue;
+        if (typeof item.command === "string" && commandWritesFile(item.command, basename)) {
+          writtenAt = Math.max(writtenAt ?? 0, e.createdAt);
+        }
+      } else if (item.type === "fileChange") {
+        if (fileChangeWritesFile(item, basename)) {
+          writtenAt = Math.max(writtenAt ?? 0, e.createdAt);
+        }
       }
     }
     const scanSeq = Math.max(afterSeq, maxSeq(items));

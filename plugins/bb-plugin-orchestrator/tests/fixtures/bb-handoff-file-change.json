@@ -1,0 +1,122 @@
+{
+  "bbVersion": "0.52.0",
+  "source": "docs/specs/orchestrator-keepalive.md §36.0 row 10 (redacted)",
+  "agy": {
+    "update": {
+      "type": "item/completed",
+      "data": {
+        "item": {
+          "type": "fileChange",
+          "id": "fc-agy-update",
+          "changes": [
+            {
+              "path": "<dir>/HANDOFF.md",
+              "kind": "update",
+              "diff": "--- a/HANDOFF.md\n+++ b/HANDOFF.md\n@@ -1 +1 @@\n-old\n+new"
+            }
+          ],
+          "status": "completed",
+          "approvalStatus": null,
+          "presentation": {}
+        }
+      }
+    },
+    "add": {
+      "type": "item/completed",
+      "data": {
+        "item": {
+          "type": "fileChange",
+          "id": "fc-agy-add",
+          "changes": [
+            {
+              "path": "<dir>/HANDOFF.md",
+              "kind": "add",
+              "diff": "--- /dev/null\n+++ b/HANDOFF.md\n@@ -0,0 +1 @@\n+# HANDOFF"
+            }
+          ],
+          "status": "completed",
+          "approvalStatus": null,
+          "presentation": {}
+        }
+      }
+    },
+    "failed": {
+      "type": "item/completed",
+      "data": {
+        "item": {
+          "type": "fileChange",
+          "id": "fc-agy-failed",
+          "changes": [
+            {
+              "path": "<dir>/HANDOFF.md",
+              "kind": "update"
+            }
+          ],
+          "status": "failed",
+          "error": "target content not found in the file...",
+          "approvalStatus": null,
+          "presentation": {}
+        }
+      }
+    }
+  },
+  "claude-code": {
+    "update": {
+      "type": "item/completed",
+      "data": {
+        "item": {
+          "type": "fileChange",
+          "id": "fc-cc-update",
+          "changes": [
+            {
+              "path": "<dir>/HANDOFF.md",
+              "kind": "update",
+              "diff": "--- a/HANDOFF.md\n+++ b/HANDOFF.md\n@@ -1 +1 @@\n-old\n+new"
+            }
+          ],
+          "status": "completed",
+          "approvalStatus": null,
+          "presentation": {}
+        }
+      }
+    },
+    "add": {
+      "type": "item/completed",
+      "data": {
+        "item": {
+          "type": "fileChange",
+          "id": "fc-cc-add",
+          "changes": [
+            {
+              "path": "<dir>/HANDOFF.md",
+              "kind": "add",
+              "diff": "--- /dev/null\n+++ b/HANDOFF.md\n@@ -0,0 +1 @@\n+# HANDOFF"
+            }
+          ],
+          "status": "completed",
+          "approvalStatus": null,
+          "presentation": {}
+        }
+      }
+    },
+    "failed": {
+      "type": "item/completed",
+      "data": {
+        "item": {
+          "type": "fileChange",
+          "id": "fc-cc-failed",
+          "changes": [
+            {
+              "path": "<dir>/HANDOFF.md",
+              "kind": "update"
+            }
+          ],
+          "status": "failed",
+          "error": "target content not found in the file...",
+          "approvalStatus": null,
+          "presentation": {}
+        }
+      }
+    }
+  }
+}
