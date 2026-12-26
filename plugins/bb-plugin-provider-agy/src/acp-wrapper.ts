@@ -60,18 +60,23 @@ import {
   conversationAccount,
   checkIneligibleBreaker,
   clearAccountGroupQuotaCooldown,
+  clearAccountProbeFailure,
   effectiveCooldownUntilMs,
   soonestCooldownEndMs,
   hasVerificationRequest,
   ineligibleCooldownMs,
+  ineligibleStderrBlock,
   isAccountIneligible,
   isAgentInterruptedMessage,
+  isAgentLicenseMessage,
   isAgentQuotaMessage,
   isAgentValidationMessage,
   isAgentMarkerCandidate,
   isAuthDead,
   isAuthRefreshNetworkError,
+  isLicenseRefusal,
   isModelRefusal,
+  isProbeParkingLimitReached,
   isQuotaCooldownOnly,
   isTosDisabled,
   isValidationRequired,
@@ -86,6 +91,7 @@ import {
   pickAccount,
   recentAgyAuthNetworkError,
   reconcileAccountQuotaCooldown,
+  recordAccountProbeFailure,
   rememberConversation,
   saveAccountModelRecord,
   saveLedger,
@@ -750,12 +756,13 @@ function settleEarlyExitAnswer(reqId: JsonRpcId): void {
     session.accountLabel !== null &&
     session.model !== undefined &&
     dataDir !== "" &&
+    !isLicenseRefusal(message) &&
     isModelRefusal(message)
   ) {
     retryDaemonSession(reqId, pending, {});
     return;
   }
-  if (isAuthDead(message)) {
+  if (!isLicenseRefusal(message) && isAuthDead(message)) {
     const netErr = sessionAuthRefreshNetworkError(session, message);
     if (netErr !== null) {
       settleOfflineSessionInit(reqId, pending, undefined, netErr);
@@ -771,7 +778,9 @@ function settleEarlyExitAnswer(reqId: JsonRpcId): void {
     return;
   }
   const finalEarlyMsg =
-    session.accountLabel === null && isAuthDead(message)
+    session.accountLabel === null &&
+    !isLicenseRefusal(message) &&
+    isAuthDead(message)
       ? formatHonestAuthDeadMessage(session, null)
       : message;
   log(
@@ -2518,13 +2527,14 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
   return new Promise((resolve) => {
     // §2.3 п.1 (ревизия 13.2): `agy models` takes no --gemini-dir — the
     // account is addressed through HOME, like the per-account probes.
-    const { env, home, bin, blockReason } = maintenanceEnvAndArgs();
+    const { env, home, label, bin, blockReason } = maintenanceEnvAndArgs();
     if (bin === null) {
       log(`models query skipped: ${blockReason ?? "install unavailable"}`);
       resolve([]);
       return;
     }
-    let child;
+    let settled = false;
+    let child: ChildProcess;
     try {
       child = spawn(
         bin,
@@ -2538,12 +2548,19 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
-    } catch {
+    } catch (err) {
+      settled = true;
+      handleFailedAgyModelsProbe({
+        label,
+        exitText: "spawn-error",
+        stderr: err instanceof Error ? err.message : String(err),
+        isSpawnError: true,
+      });
       resolve([]);
       return;
     }
     let stdout = "";
-    let stderr = "";
+    const stderrBuf = createProbeStderrBuffer();
     const timer = setTimeout(() => {
       killProcessTreeGracefully(child);
     }, 30_000);
@@ -2553,23 +2570,40 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
     });
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
-      if (stderr.length < 400) {
-        stderr += chunk;
-      }
+      stderrBuf.append(chunk);
     });
     child.on("error", (err: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       clearTimeout(timer);
-      log(`models query failed: ${err.message}`);
+      handleFailedAgyModelsProbe({
+        label,
+        exitText: "spawn-error",
+        stderr: err.message,
+        isSpawnError: true,
+      });
       resolve([]);
     });
     child.on("close", (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       clearTimeout(timer);
       const raw = parseAgyModelsOutput(stdout);
-      if (raw.length === 0) {
-        log(
-          `models query failed: exit ${code ?? "signal"}` +
-            (stderr.trim() !== "" ? ` — ${probeStderrTail(stderr)}` : ""),
-        );
+      if (raw.length > 0) {
+        if (label !== null && dataDir !== "" && accountsEnabled(process.env)) {
+          clearAccountProbeFailure(dataDir, label);
+        }
+      } else {
+        handleFailedAgyModelsProbe({
+          label,
+          exitText: code !== null ? String(code) : "signal",
+          stderr: stderrBuf.text,
+          isSpawnError: false,
+        });
       }
       resolve(raw);
     });
@@ -2762,9 +2796,22 @@ const MAX_MODEL_PROBES = 2;
  * poll must not respawn `agy models` on every catalog read.
  */
 const MODEL_PROBE_MIN_INTERVAL_MS = 30 * 60 * 1000;
+/**
+ * Out-of-band clarifying probe throttle after a `#3501` license refusal
+ * (§2.3 п.11, ревизия 35, PLUG-613): bypasses the 30m normal throttle, but
+ * limits parallel threads on the same account to at most one probe per 5m.
+ */
+const LICENSE_PROBE_MIN_INTERVAL_MS = 5 * 60 * 1000;
+/** Rolling stderr tail buffer kept for `agy models` failure diagnosis (§2.3 п.1). */
+const PROBE_STDERR_BUFFER_CHARS = 16_384;
+/** Redacted stderr tail length written to the probe failure log line (§2.3 п.1). */
+const PROBE_STDERR_LOG_CHARS = 400;
+
 const modelProbeLastAtMs = new Map<string, number>();
+const licenseProbeLastAtMs = new Map<string, number>();
 const modelProbes = {
   running: 0,
+  runningLabels: new Set<string>(),
   queued: new Set<string>(),
   waiters: [] as (() => void)[],
 };
@@ -2816,12 +2863,59 @@ function accountModelCatalog(): AccountModelCatalog {
   return catalog;
 }
 
-function queueModelProbe(account: AccountHome): void {
-  if (modelProbes.queued.has(account.label)) {
+function queueModelProbe(
+  account: AccountHome,
+  options: { front?: boolean } = {},
+): void {
+  if (
+    modelProbes.runningLabels.has(account.label) ||
+    modelProbes.queued.has(account.label)
+  ) {
     return;
   }
-  modelProbes.queued.add(account.label);
+  if (options.front === true) {
+    modelProbes.queued = new Set([account.label, ...modelProbes.queued]);
+  } else {
+    modelProbes.queued.add(account.label);
+  }
   pumpModelProbes();
+}
+
+/**
+ * Queue an immediate out-of-band `agy models` probe at the front of the queue
+ * after an account is cooled on a `#3501` license refusal (§2.3 п.11, рев. 35).
+ * Bypasses the 30-minute normal throttle, keeps the 5-minute license throttle
+ * and all §2.3 п.1 exclusions (priority 0, parkedReason, unavailable install,
+ * max 2 concurrent probes, no duplicate if already running/queued).
+ */
+function scheduleLicenseRefusalProbe(label: string): void {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return;
+  }
+  if (modelProbes.runningLabels.has(label) || modelProbes.queued.has(label)) {
+    return;
+  }
+  const now = Date.now();
+  if (
+    now - (licenseProbeLastAtMs.get(label) ?? 0) <
+    LICENSE_PROBE_MIN_INTERVAL_MS
+  ) {
+    return;
+  }
+  const ledger = loadLedger(dataDir);
+  const entry = ledger.accounts[label];
+  if (accountPriority(entry) <= 0 || entry?.parkedReason !== undefined) {
+    return;
+  }
+  if (!locallyAvailable(ledger, label)) {
+    return;
+  }
+  const account = accountByLabel(listAccounts(dataDir), label);
+  if (account === null) {
+    return;
+  }
+  licenseProbeLastAtMs.set(label, now);
+  queueModelProbe(account, { front: true });
 }
 
 function pumpModelProbes(): void {
@@ -2836,8 +2930,10 @@ function pumpModelProbes(): void {
       continue;
     }
     modelProbes.running += 1;
+    modelProbes.runningLabels.add(label);
     runModelProbe(account, () => {
       modelProbes.running -= 1;
+      modelProbes.runningLabels.delete(label);
       pumpModelProbes();
       if (modelProbes.running === 0 && modelProbes.queued.size === 0) {
         for (const waiter of modelProbes.waiters.splice(0)) {
@@ -2848,18 +2944,200 @@ function pumpModelProbes(): void {
   }
 }
 
-/** Strip token-looking runs from probe stderr before it hits the log. */
-function probeStderrTail(stderr: string): string {
-  return stderr
-    .slice(0, 200)
+/**
+ * Rolling stderr tail buffer for `agy models` probes (§2.3 п.1, ревизия 35):
+ * keeps at most the last `PROBE_STDERR_BUFFER_CHARS` (16 384) characters. When
+ * trimming cuts inside a non-whitespace run (`\S+` — never `\b`, which splits
+ * tokens on `.`, `-`, `+`, `~`), the entire remaining fragment up to the first
+ * whitespace character is dropped so a sliced token (<24 chars left) cannot
+ * survive unredacted.
+ */
+function createProbeStderrBuffer(): {
+  readonly text: string;
+  append(chunk: string): void;
+} {
+  let buf = "";
+  let droppingWord = false;
+  return {
+    get text() {
+      return buf;
+    },
+    append(chunk: string) {
+      if (chunk.length === 0) {
+        return;
+      }
+      let nextChunk = chunk;
+      if (droppingWord) {
+        const wsIdx = nextChunk.search(/\s/u);
+        if (wsIdx === -1) {
+          return;
+        }
+        droppingWord = false;
+        nextChunk = nextChunk.slice(wsIdx);
+      }
+      const combined = buf + nextChunk;
+      if (combined.length <= PROBE_STDERR_BUFFER_CHARS) {
+        buf = combined;
+        return;
+      }
+      const cutIndex = combined.length - PROBE_STDERR_BUFFER_CHARS;
+      const cutInsideWord =
+        cutIndex > 0 &&
+        !/\s/u.test(combined[cutIndex - 1]) &&
+        !/\s/u.test(combined[cutIndex]);
+      let tail = combined.slice(cutIndex);
+      if (cutInsideWord) {
+        const wsIdx = tail.search(/\s/u);
+        if (wsIdx === -1) {
+          buf = "";
+          droppingWord = true;
+          return;
+        }
+        tail = tail.slice(wsIdx);
+      }
+      buf = tail;
+    },
+  };
+}
+
+/**
+ * Mask token-looking runs across the WHOLE buffer first, flatten newlines to
+ * ` | `, then take the last `PROBE_STDERR_LOG_CHARS` (400) characters so
+ * truncation can never slice a token and leak its fragment (§2.3 п.1, рев. 35).
+ */
+function formatProbeStderrTail(rawBuffer: string): string {
+  const redacted = rawBuffer
     .replace(/[A-Za-z0-9_\-.+~]{24,}/gu, "<redacted>")
-    .trim();
+    .trim()
+    .replace(/\r?\n+/gu, " | ");
+  if (redacted.length <= PROBE_STDERR_LOG_CHARS) {
+    return redacted;
+  }
+  return redacted.slice(-PROBE_STDERR_LOG_CHARS).trim();
+}
+
+type ProbeFailureCause =
+  | "validation-required"
+  | "tos-disabled"
+  | "unrecognized";
+
+/**
+ * Classify failed `agy models` stderr before masking (§2.3 п.11, ревизия 35):
+ * only explicit verification or ToS refusal text yields a parking cause. A
+ * bare `accounts.google.com` sign-in prompt outside an eligibility block,
+ * location refusal, `#3501` without verification request, network error, or
+ * timeout all stay `unrecognized`.
+ */
+function classifyProbeStderr(rawBuffer: string): {
+  cause: ProbeFailureCause;
+  diagnostic: string;
+} {
+  if (isValidationRequired(rawBuffer)) {
+    return {
+      cause: "validation-required",
+      diagnostic: formatProbeStderrTail(rawBuffer).slice(-300).trim(),
+    };
+  }
+  const block = ineligibleStderrBlock(rawBuffer);
+  if (block !== null && hasVerificationRequest(block)) {
+    const redactedBlock = block
+      .replace(/[A-Za-z0-9_\-.+~]{24,}/gu, "<redacted>")
+      .trim()
+      .replace(/\r?\n+/gu, " | ");
+    return {
+      cause: "validation-required",
+      diagnostic: redactedBlock.slice(0, 300).trim(),
+    };
+  }
+  if (isTosDisabled(rawBuffer)) {
+    return {
+      cause: "tos-disabled",
+      diagnostic: formatProbeStderrTail(rawBuffer).slice(-300).trim(),
+    };
+  }
+  return { cause: "unrecognized", diagnostic: "" };
+}
+
+/**
+ * Shared failure handler for both `runModelProbe` and `queryAgyModels`
+ * (§2.3 пп. 1, 11, ревизия 35, PLUG-613). Fires at most once per probe and
+ * only on failure. When `label` is null (direct/relay `queryAgyModels`), logs
+ * only. When `cause` is explicit (`validation-required` / `tos-disabled`),
+ * checks synchronously on fresh `loadLedger`:
+ *   already parked -> breaker (excluding self) -> probe parking limit (2/6h) -> parkAccountPermanently.
+ * Unrecognized failures never park and increment `probeFailure` in
+ * `accounts-models.json`.
+ */
+function handleFailedAgyModelsProbe(args: {
+  label: string | null;
+  exitText: string;
+  stderr: string;
+  isSpawnError: boolean;
+}): void {
+  const { label, exitText, stderr, isSpawnError } = args;
+  const { cause, diagnostic } = isSpawnError
+    ? { cause: "unrecognized" as const, diagnostic: "" }
+    : classifyProbeStderr(stderr);
+  const tail = formatProbeStderrTail(stderr);
+  const labelTag = label ?? "default";
+  log(
+    `models probe for ${labelTag} failed: exit ${exitText} cause=${cause}` +
+      (tail !== "" ? ` — ${tail}` : ""),
+  );
+  if (label === null || dataDir === "" || !accountsEnabled(process.env)) {
+    return;
+  }
+  if (cause === "validation-required" || cause === "tos-disabled") {
+    const now = Date.now();
+    const ledger = loadLedger(dataDir);
+    if (ledger.accounts[label]?.parkedReason !== undefined) {
+      clearAccountProbeFailure(dataDir, label);
+      return;
+    }
+    if (checkIneligibleBreaker(ledger, now, label)) {
+      log(
+        `models probe: ineligible breaker open; not parking ${label} (${cause})`,
+      );
+      return;
+    }
+    if (isProbeParkingLimitReached(ledger, now)) {
+      log(
+        `models probe: parking limit reached; not parking ${label} (${cause})`,
+      );
+      return;
+    }
+    parkAccountPermanently(
+      label,
+      cause,
+      diagnostic || `agy models probe refused (${cause})`,
+    );
+    clearAccountProbeFailure(dataDir, label);
+    log(
+      `models probe: account ${label} parked (${cause}) on agy models refusal` +
+        (cause === "validation-required"
+          ? "; owner verifies the account in a browser: https://support.google.com/accounts/answer/185833"
+          : ""),
+    );
+    return;
+  }
+  const { failure, shouldAlert } = recordAccountProbeFailure(
+    dataDir,
+    label,
+    Date.now(),
+  );
+  if (shouldAlert) {
+    log(
+      `models probe for ${label} keeps failing without a recognized cause: ${failure.count} in a row since ${new Date(failure.sinceMs).toISOString()}` +
+        (tail !== "" ? ` — ${tail}` : ""),
+    );
+  }
 }
 
 function runModelProbe(account: AccountHome, done: () => void): void {
   modelProbeLastAtMs.set(account.label, Date.now());
   // §6 п.6: the probe runs the account's own install binary — never the
-  // default's — and an unavailable install does not spawn at all (§5 п.3).
+  // default's — and an unavailable install does not spawn at all (§5 п.3)
+  // and does not count as a probe failure (§2.3 п.1, ревизия 35).
   const resolution =
     dataDir !== ""
       ? resolveInstall(
@@ -2879,6 +3157,7 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     resolution.kind === "bin"
       ? resolution.bin
       : resolveAgyCommand(process.env);
+  let settled = false;
   let child: ChildProcess;
   try {
     // §2.3 п.1 (ревизия 13.2): --gemini-dir exists only on `agy acp`;
@@ -2907,13 +3186,19 @@ function runModelProbe(account: AccountHome, done: () => void): void {
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
-  } catch {
-    log(`models probe for ${account.label} failed: spawn error`);
+  } catch (err) {
+    settled = true;
+    handleFailedAgyModelsProbe({
+      label: account.label,
+      exitText: "spawn-error",
+      stderr: err instanceof Error ? err.message : String(err),
+      isSpawnError: true,
+    });
     done();
     return;
   }
   let stdout = "";
-  let stderr = "";
+  const stderrBuf = createProbeStderrBuffer();
   const timer = setTimeout(() => {
     killProcessTreeGracefully(child);
   }, 30_000);
@@ -2923,19 +3208,31 @@ function runModelProbe(account: AccountHome, done: () => void): void {
   });
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk: string) => {
-    if (stderr.length < 400) {
-      stderr += chunk;
-    }
+    stderrBuf.append(chunk);
   });
   child.on("error", (err: Error) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
     clearTimeout(timer);
-    log(`models probe for ${account.label} failed: ${err.message}`);
+    handleFailedAgyModelsProbe({
+      label: account.label,
+      exitText: "spawn-error",
+      stderr: err.message,
+      isSpawnError: true,
+    });
     done();
   });
   child.on("close", (code) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
     clearTimeout(timer);
     const raw = parseAgyModelsOutput(stdout);
     // An empty or failed answer never overwrites a previous valid record.
+    // A valid catalog never parks the account regardless of stderr (§2.3 п.1).
     if (raw.length > 0) {
       saveAccountModelRecord(dataDir, account.label, raw);
       if (
@@ -2949,10 +3246,12 @@ function runModelProbe(account: AccountHome, done: () => void): void {
       }
       log(`models catalog for ${account.label}: ${raw.length} entries`);
     } else {
-      log(
-        `models probe for ${account.label} failed: exit ${code ?? "signal"}` +
-          (stderr.trim() !== "" ? ` — ${probeStderrTail(stderr)}` : ""),
-      );
+      handleFailedAgyModelsProbe({
+        label: account.label,
+        exitText: code !== null ? String(code) : "signal",
+        stderr: stderrBuf.text,
+        isSpawnError: false,
+      });
     }
     done();
   });
@@ -3389,6 +3688,11 @@ function classifyRotationCause(
   if (isTosDisabled(errorText)) {
     return "tos-disabled";
   }
+  if (isLicenseRefusal(errorText)) {
+    return isValidationRequired(errorText)
+      ? "validation-required"
+      : "ineligible";
+  }
   if (category === "rate-limit") {
     return "quota";
   }
@@ -3419,7 +3723,13 @@ function handlePreOpenTurnError(
   if (!session.daemonTurnOpen) {
     session.bridgeTurnBusy = false;
   }
-  if (isAuthDead(errorText) && !session.stopped) {
+  if (
+    !isTosDisabled(errorText) &&
+    !isValidationRequired(errorText) &&
+    !isLicenseRefusal(errorText) &&
+    isAuthDead(errorText) &&
+    !session.stopped
+  ) {
     const netErr = sessionAuthRefreshNetworkError(session, errorText);
     if (netErr !== null) {
       const honestOffline = formatOfflineAuthMessage(netErr);
@@ -4013,7 +4323,7 @@ function coolSessionAccount(
   if (cause === "tos-disabled" || cause === "validation-required") {
     // Permanent parking: no retry timer, no breaker — only a manual
     // operator unpark brings this account back (§2.3 пп. 7, 11).
-    parkAccountPermanently(session.accountLabel, cause, message);
+    parkAccountPermanently(session.accountLabel, cause, message.slice(0, 300));
     log(
       cause === "validation-required"
         ? `thread ${session.threadId}: account ${session.accountLabel} parked (validation-required; manual unpark required); owner verifies the account in a browser: https://support.google.com/accounts/answer/185833`
@@ -4044,14 +4354,15 @@ function coolSessionAccount(
       );
       return "cooled";
     }
-    // Every other eligibility refusal (region or generic, no verification
-    // request/link) takes the short 2h cooldown; auth-dead keeps 24h.
+    // Every other eligibility refusal (region, generic, or #3501 license
+    // refusal without verification request/link) takes the short 2h cooldown;
+    // auth-dead keeps 24h.
     const location = cause === "ineligible";
     markAccountCooldown(
       ledger,
       session.accountLabel,
       now + ineligibleCooldownMs(location),
-      message,
+      message.slice(0, 300),
     );
     markAccountIneligible(ledger, session.accountLabel, {
       ...(cause === "auth-dead" ? { parkedReason: "auth-dead" } : {}),
@@ -4060,6 +4371,9 @@ function coolSessionAccount(
     log(
       `thread ${session.threadId}: account ${session.accountLabel} parked (${cause === "auth-dead" ? "auth-dead" : "location"})`,
     );
+    if (cause === "ineligible" && isLicenseRefusal(message)) {
+      scheduleLicenseRefusalProbe(session.accountLabel);
+    }
     return "cooled";
   }
   const resetAt = quotaResetAtMs(message) ?? now + DEFAULT_QUOTA_COOLDOWN_MS;
@@ -4396,6 +4710,7 @@ function startRotation(
     if (
       dataDir !== "" &&
       session.model !== undefined &&
+      !isLicenseRefusal(errorText) &&
       isModelRefusal(errorText)
     ) {
       markAccountModelUnsupported(dataDir, account.label, session.model);
@@ -4413,11 +4728,7 @@ function startRotation(
     // same split covers the eligibility family (ревизия 15).
     const parkedCause = internalRefusalCauseOf(errorText, session);
     if (dataDir !== "" && parkedCause !== null) {
-      const cooled = coolSessionAccount(
-        session,
-        parkedCause,
-        errorText.slice(0, 300),
-      );
+      const cooled = coolSessionAccount(session, parkedCause, errorText);
       if (cooled === "breaker") {
         failOut(session, errorText.slice(0, 300));
         return;
@@ -4975,7 +5286,7 @@ function runCompactSeed(session: WSession): void {
         dataDir !== "" ? internalRefusalCauseOf(errorText, session) : null;
       if (parkedCause !== null) {
         if (compact.seedAttempts >= COMPACT_SEED_MAX_ATTEMPTS) {
-          coolSessionAccount(session, parkedCause, errorText.slice(0, 300));
+          coolSessionAccount(session, parkedCause, errorText);
           session.compact = null;
           failOut(session, errorText.slice(0, 300));
           return;
@@ -5004,9 +5315,19 @@ function runCompactSeed(session: WSession): void {
         }
         const armed = s.armedError;
         const errText = armed !== null && !armed.handled ? armed.message : "";
-        const parkedCause = parkedCauseOf(errText);
-        if (parkedCause !== null) {
-          compactParked(s, parkedCause, errText);
+        const strictParked = parkedCauseOf(errText);
+        if (strictParked !== null) {
+          if (armed !== null) {
+            armed.handled = true;
+          }
+          compactParked(s, strictParked, errText);
+          return;
+        }
+        if (dataDir !== "" && isLicenseRefusal(errText)) {
+          if (armed !== null) {
+            armed.handled = true;
+          }
+          compactParked(s, "ineligible", errText);
           return;
         }
         if (
@@ -5014,6 +5335,15 @@ function runCompactSeed(session: WSession): void {
           isAgentQuotaMessage(s.agentMessageText)
         ) {
           handleCompactClassifiedError(s, "quota", errText);
+          return;
+        }
+        const otherParked =
+          dataDir !== "" ? internalRefusalCauseOf(errText, s) : null;
+        if (otherParked !== null) {
+          if (armed !== null) {
+            armed.handled = true;
+          }
+          compactParked(s, otherParked, errText);
           return;
         }
         if (
@@ -5099,7 +5429,7 @@ function compactParked(
   cause: "validation-required" | "tos-disabled" | "ineligible" | "auth-dead",
   errorText: string,
 ): void {
-  const cooled = coolSessionAccount(session, cause, errorText.slice(0, 300));
+  const cooled = coolSessionAccount(session, cause, errorText);
   if (cooled === "breaker") {
     session.compact = null;
     failOut(session, errorText.slice(0, 300));
@@ -5305,6 +5635,24 @@ function onQuotaRefusalBoundary(session: WSession, text: string): void {
   handleClassifiedError(session, "quota", text);
 }
 
+/**
+ * §2.3 п.13 (ревизия 35, PLUG-613): the swallowed
+ * "⚠ You do not have a valid license of this product … (#3501)" turn ends
+ * here — cool the account for 2h (ineligible), schedule the out-of-band
+ * `agy models` probe, and rotate to a free sibling (or fail honestly).
+ */
+function onLicenseRefusalBoundary(session: WSession, text: string): void {
+  session.bridgeTurnBusy = false;
+  session.suppressOpenNext = false;
+  session.suppressAcceptedNext = false;
+  session.settledInternal = null;
+  session.waitingSameSession = false;
+  log(
+    `thread ${session.threadId}: agent text carried a license refusal on ${session.accountLabel ?? "?"}; cooling and rotating`,
+  );
+  handleClassifiedError(session, "ineligible", text);
+}
+
 function onProviderErrorDelta(
   session: WSession | undefined,
   delta: Record<string, unknown>,
@@ -5356,6 +5704,7 @@ function onProviderErrorDelta(
     !isTosDisabled(text) &&
     category !== "rate-limit" &&
     !isValidationRequired(text) &&
+    !isLicenseRefusal(text) &&
     isAuthDead(text)
   ) {
     const netErr = sessionAuthRefreshNetworkError(session, text);
@@ -5377,15 +5726,19 @@ function onProviderErrorDelta(
   }
   const cause: RotationCause = isTosDisabled(text)
     ? "tos-disabled"
-    : category === "rate-limit"
-      ? "quota"
-      : isValidationRequired(text)
+    : isLicenseRefusal(text)
+      ? isValidationRequired(text)
         ? "validation-required"
-        : isAuthDead(text)
-          ? "auth-dead"
-          : isModelRefusal(text)
-            ? "model"
-            : "ineligible";
+        : "ineligible"
+      : category === "rate-limit"
+        ? "quota"
+        : isValidationRequired(text)
+          ? "validation-required"
+          : isAuthDead(text)
+            ? "auth-dead"
+            : isModelRefusal(text)
+              ? "model"
+              : "ineligible";
   if (
     cause === "model" &&
     dataDir !== "" &&
@@ -5479,7 +5832,7 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
           : armedText || deltaMsg;
       const rotCause = classifyRotationCause(message, session);
       if (rotCause !== null && rotCause !== "model") {
-        coolSessionAccount(session, rotCause, message.slice(0, 300));
+        coolSessionAccount(session, rotCause, message);
       }
       const category = classifyError(message);
       // Billing and auth are not "Google cannot compact"; quota rides rotation.
@@ -5582,10 +5935,12 @@ function processDeltaLine(
         if (session.interruptedPending) {
           resolveInterruptedPending(session, "no");
         }
-        // §2.3 п.11 & п.13 (ревизия 18): if candidate buffer or current text matched
-        // a full validation or quota refusal, the marker is confirmed at boundary
+        // §2.3 п.11 & п.13 (ревизия 18, ревизия 35): if candidate buffer or
+        // current text matched a full validation, quota, or license refusal,
+        // the marker is confirmed at boundary
         const isVal = isAgentValidationMessage(session.agentMessageText);
         const isQuota = isAgentQuotaMessage(session.agentMessageText);
+        const isLicense = isAgentLicenseMessage(session.agentMessageText);
         if (isVal) {
           session.candidateBuffer = [];
           session.heldTextClose = null;
@@ -5599,6 +5954,14 @@ function processDeltaLine(
           session.heldTextClose = null;
           session.agentMessageText = "";
           onQuotaRefusalBoundary(session, refusal);
+          continue;
+        }
+        if (isLicense) {
+          const refusal = session.agentMessageText.trim();
+          session.candidateBuffer = [];
+          session.heldTextClose = null;
+          session.agentMessageText = "";
+          onLicenseRefusalBoundary(session, refusal);
           continue;
         }
         session.streamedAgentMessage = false;
@@ -5757,7 +6120,8 @@ function processDeltaLine(
           }
           if (
             isAgentQuotaMessage(session.agentMessageText) ||
-            isAgentValidationMessage(session.agentMessageText)
+            isAgentValidationMessage(session.agentMessageText) ||
+            isAgentLicenseMessage(session.agentMessageText)
           ) {
             session.heldTextClose = delta;
             continue;
@@ -5787,7 +6151,8 @@ function processDeltaLine(
           }
           if (
             isAgentQuotaMessage(session.agentMessageText) ||
-            isAgentValidationMessage(session.agentMessageText)
+            isAgentValidationMessage(session.agentMessageText) ||
+            isAgentLicenseMessage(session.agentMessageText)
           ) {
             session.heldTextClose = delta;
             continue;
@@ -5982,6 +6347,7 @@ function interceptOutbound(line: string): void {
         : errorText;
     if (
       classifyText !== null &&
+      !isLicenseRefusal(classifyText) &&
       isModelRefusal(classifyText) &&
       pending.session.accountLabel !== null &&
       pending.session.model !== undefined &&
@@ -5993,7 +6359,11 @@ function interceptOutbound(line: string): void {
       retryDaemonSession(msg.id as JsonRpcId, pending, msg);
       return;
     }
-    if (classifyText !== null && isAuthDead(classifyText)) {
+    if (
+      classifyText !== null &&
+      !isLicenseRefusal(classifyText) &&
+      isAuthDead(classifyText)
+    ) {
       const netErr = sessionAuthRefreshNetworkError(
         pending.session,
         classifyText,
@@ -6030,6 +6400,7 @@ function interceptOutbound(line: string): void {
     if (
       classifyText !== null &&
       pending.session.accountLabel === null &&
+      !isLicenseRefusal(classifyText) &&
       isAuthDead(classifyText)
     ) {
       const honestDirectAuth = formatHonestAuthDeadMessage(
@@ -6153,6 +6524,7 @@ function interceptOutbound(line: string): void {
           !isTosDisabled(message) &&
           category !== "rate-limit" &&
           !isValidationRequired(message) &&
+          !isLicenseRefusal(message) &&
           isAuthDead(message)
         ) {
           const netErr = sessionAuthRefreshNetworkError(session, message);
@@ -6176,15 +6548,19 @@ function interceptOutbound(line: string): void {
         }
         const cause: RotationCause = isTosDisabled(message)
           ? "tos-disabled"
-          : category === "rate-limit"
-            ? "quota"
-            : isValidationRequired(message)
+          : isLicenseRefusal(message)
+            ? isValidationRequired(message)
               ? "validation-required"
-              : isAuthDead(message)
-                ? "auth-dead"
-                : isModelRefusal(message)
-                  ? "model"
-                  : "ineligible";
+              : "ineligible"
+            : category === "rate-limit"
+              ? "quota"
+              : isValidationRequired(message)
+                ? "validation-required"
+                : isAuthDead(message)
+                  ? "auth-dead"
+                  : isModelRefusal(message)
+                    ? "model"
+                    : "ineligible";
         if (
           cause === "model" &&
           dataDir !== "" &&
@@ -6382,6 +6758,7 @@ function resumeOnSibling(
       if (
         dataDir !== "" &&
         session.model !== undefined &&
+        !isLicenseRefusal(errorText) &&
         isModelRefusal(errorText)
       ) {
         markAccountModelUnsupported(dataDir, account.label, session.model);
@@ -6402,11 +6779,7 @@ function resumeOnSibling(
       // free account instead of a bare error.
       const parkedCause = internalRefusalCauseOf(errorText, session);
       if (dataDir !== "" && parkedCause !== null) {
-        const cooled = coolSessionAccount(
-          session,
-          parkedCause,
-          errorText.slice(0, 300),
-        );
+        const cooled = coolSessionAccount(session, parkedCause, errorText);
         if (cooled === "breaker") {
           const honest =
             parkedCause === "auth-dead"
@@ -6513,6 +6886,9 @@ function internalRefusalCauseOf(
   const strict = parkedCauseOf(errorText);
   if (strict !== null) {
     return strict;
+  }
+  if (isLicenseRefusal(errorText)) {
+    return "ineligible";
   }
   if (isAuthDead(errorText)) {
     if (sessionAuthRefreshNetworkError(session, errorText) !== null) {
@@ -6720,7 +7096,11 @@ function retryDaemonSession(
           return;
         }
         const errorText = errorMessageOf(error);
-        if (isModelRefusal(errorText) && session.model !== undefined) {
+        if (
+          !isLicenseRefusal(errorText) &&
+          isModelRefusal(errorText) &&
+          session.model !== undefined
+        ) {
           markAccountModelUnsupported(dataDir, account.label, session.model);
           maybeProbeCatalog(account.label);
           honestUnoffered();
@@ -6775,13 +7155,10 @@ function retryDaemonSessionParked(
         : cause === "auth-dead"
           ? formatHonestAuthDeadMessage(session, owner)
           : `account ${owner ?? "?"} failed Google's Antigravity eligibility check`;
-  // The ledger mark wants the refusal text (it feeds the verify-request
-  // split and lastError); the caller-facing answer stays honest-only.
-  const cooled = coolSessionAccount(
-    session,
-    cause,
-    (errorText ?? honest).slice(0, 300),
-  );
+  // The ledger mark wants the full refusal text (it feeds the verify-request
+  // split, license-refusal probe trigger, and truncated lastError); the
+  // caller-facing answer stays honest-only.
+  const cooled = coolSessionAccount(session, cause, errorText ?? honest);
   if (cooled === "breaker") {
     log(
       `thread ${session.threadId}: ${pending.kind === "resume" ? "thread/resume" : "thread/start"} refused (model ${session.model ?? "default"}): ${honest} (breaker open)`,
@@ -6863,7 +7240,11 @@ function retryDaemonSessionParked(
     // the same way — park it too and drive the request on the next free
     // account; only a non-parking error reaches the caller verbatim.
     const errorText = errorMessageOf(error);
-    if (isModelRefusal(errorText) && session.model !== undefined) {
+    if (
+      !isLicenseRefusal(errorText) &&
+      isModelRefusal(errorText) &&
+      session.model !== undefined
+    ) {
       retryDaemonSession(id, pending, {});
       return;
     }
@@ -7278,6 +7659,7 @@ function finishThreadResume(
     ownerParkedReason === undefined &&
     ownerInstallReason === null &&
     session.accountLabel !== null &&
+    isQuotaCooldownOnly(ledger.accounts[session.accountLabel]) &&
     (() => {
       const capMs = sessionPreserveContextMaxWaitMs(session);
       return (

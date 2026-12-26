@@ -1295,9 +1295,27 @@ export function accountByLabel(
 // egress, not the accounts.
 // ---------------------------------------------------------------------------
 
+/**
+ * Signatures of Google's Antigravity license/subscription refusal
+ * (`SUBSCRIPTION_REQUIRED`, `valid license of this product`, or `#3501` not
+ * followed by another digit — e.g. not `#35012`). Classified as an eligibility
+ * refusal without a verification request: 2h cooldown (`AGY_LOCATION_COOLDOWN_MS`),
+ * counted by the mass-parking breaker, and followed by an out-of-band
+ * `agy models` probe in the ACP wrapper (§2.3 п.11, ревизия 35, PLUG-613).
+ */
+const LICENSE_REFUSAL_PATTERN =
+  /subscription_required|valid license of this product|#3501(?!\d)/iu;
+
+export function isLicenseRefusal(message: string): boolean {
+  return LICENSE_REFUSAL_PATTERN.test(message);
+}
+
 /** A network failure during the eligibility check alone is not an auth failure. */
 export function isAccountIneligible(message: string): boolean {
-  return /not eligible for Antigravity|verify your account/iu.test(message);
+  return (
+    /not eligible for Antigravity|verify your account/iu.test(message) ||
+    isLicenseRefusal(message)
+  );
 }
 
 /**
@@ -1545,15 +1563,47 @@ export function writeAccountHome(
   return home;
 }
 
+/**
+ * Probe parking cap (§2.3 п.11, ревизия 35, PLUG-613): `agy models` probes
+ * may not create a new permanent mark (`validation-required` / `tos-disabled`)
+ * once this many permanent marks already fall inside `PROBE_PARK_WINDOW_MS`
+ * in the merged `loadLedger` view (regardless of whether they were stamped by
+ * a probe or a hot turn). Hot turns are not subject to this limit.
+ */
+export const PROBE_PARK_LIMIT = 2;
+export const PROBE_PARK_WINDOW_MS = 6 * 60 * 60 * 1000;
+
+export function isProbeParkingLimitReached(
+  ledger: AccountsLedger,
+  nowMs = Date.now(),
+): boolean {
+  const recentPermanentCount = Object.values(ledger.accounts).filter(
+    (entry) =>
+      (entry.parkedReason === "validation-required" ||
+        entry.parkedReason === "tos-disabled") &&
+      typeof entry.ineligibleAtMs === "number" &&
+      entry.ineligibleAtMs > nowMs - PROBE_PARK_WINDOW_MS &&
+      entry.ineligibleAtMs <= nowMs,
+  ).length;
+  return recentPermanentCount >= PROBE_PARK_LIMIT;
+}
+
 /** True when too many accounts were parked inside the breaker window — the
  * egress looks guilty, not the accounts, so no more parking. tos-disabled
  * and validation-required parkings are the account's own ban/verification
  * (§2.3 пп. 7, 11): they neither feed the count nor are held back by an
- * open breaker. */
-export function checkIneligibleBreaker(ledger: AccountsLedger, nowMs = Date.now()): boolean {
+ * open breaker. `excludeLabel` is passed solely by the failed `agy models`
+ * probe handler so an account's own fresh `#3501` stamp cannot self-block
+ * its out-of-band clarifying probe. */
+export function checkIneligibleBreaker(
+  ledger: AccountsLedger,
+  nowMs = Date.now(),
+  excludeLabel?: string,
+): boolean {
   const windowMs = ineligibleBreakerWindowMs();
-  const parkedCount = Object.values(ledger.accounts).filter(
-    (entry) =>
+  const parkedCount = Object.entries(ledger.accounts).filter(
+    ([label, entry]) =>
+      (excludeLabel === undefined || label !== excludeLabel) &&
       entry.parkedReason !== "tos-disabled" &&
       entry.parkedReason !== "validation-required" &&
       typeof entry.ineligibleAtMs === "number" &&
@@ -1634,6 +1684,59 @@ export function isAgentQuotaMessage(text: string): boolean {
 }
 
 /**
+ * §2.3 п.13 (ревизия 35 — PLUG-613): agy also reports license refusal `#3501`
+ * as ordinary agent text with a clean turn boundary. Only the exact agy form
+ * counts: after trimming whitespace, a single line <= 600 chars starting with
+ * `⚠ You do not have a valid license of this product` and ending with
+ * `(#3501)`. Prose quoting or discussing the error never matches.
+ */
+const AGENT_LICENSE_HEAD = "you do not have a valid license of this product";
+export const AGENT_LICENSE_MAX_LEN = 600;
+const AGENT_LICENSE_MESSAGE_PATTERN =
+  /^⚠\uFE0F?\s*You do not have a valid license of this product\b[^\r\n]*\(#3501\)$/iu;
+
+export function isAgentLicenseMessage(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.length <= AGENT_LICENSE_MAX_LEN &&
+    AGENT_LICENSE_MESSAGE_PATTERN.test(trimmed)
+  );
+}
+
+function isAgentLicenseCandidate(text: string): boolean {
+  const trimmedLeading = text.trimStart();
+  if (trimmedLeading === "") {
+    return true;
+  }
+  const singleLine = trimmedLeading.trimEnd();
+  if (
+    singleLine.includes("\n") ||
+    singleLine.includes("\r") ||
+    singleLine.length > AGENT_LICENSE_MAX_LEN
+  ) {
+    return false;
+  }
+  const m = /^⚠\uFE0F?\s*(.*)$/u.exec(singleLine);
+  if (m === null) {
+    return false;
+  }
+  const body = m[1].toLowerCase().replace(/\s+/gu, " ");
+  if (AGENT_LICENSE_HEAD.startsWith(body)) {
+    const rawAfterMarker = /^⚠\uFE0F?\s*(.*)$/su.exec(trimmedLeading)?.[1] ?? "";
+    const rawNorm = rawAfterMarker.toLowerCase().replace(/[ \t]+/gu, " ");
+    if (!rawNorm.includes("\n") && !rawNorm.includes("\r")) {
+      return AGENT_LICENSE_HEAD.startsWith(rawNorm);
+    }
+    return body === AGENT_LICENSE_HEAD;
+  }
+  return (
+    body.startsWith(AGENT_LICENSE_HEAD) &&
+    (body.length === AGENT_LICENSE_HEAD.length ||
+      !/[a-z0-9_]/u.test(body[AGENT_LICENSE_HEAD.length]))
+  );
+}
+
+/**
  * §2.3 п.15 (ревизия 19 — PLUG-354): agy interrupted stream service message.
  * Emitted by agy on turn/steer when active stream was interrupted.
  * Only the exact single-line form counts.
@@ -1680,7 +1783,8 @@ export function isAgentMarkerCandidate(text: string): boolean {
   if (
     AGENT_QUOTA_PREFIX_PATTERN.test(text) ||
     AGENT_VALIDATION_PREFIX_PATTERN.test(text) ||
-    AGENT_INTERRUPTED_PREFIX_PATTERN.test(text)
+    AGENT_INTERRUPTED_PREFIX_PATTERN.test(text) ||
+    isAgentLicenseCandidate(text)
   ) {
     return true;
   }
@@ -1728,6 +1832,21 @@ const ACCOUNTS_MODELS_FILE = "accounts-models.json";
 /** Same lifetime as the merged provider model cache: six hours. */
 export const ACCOUNT_MODELS_TTL_MS = 6 * 60 * 60 * 1000;
 
+/**
+ * Consecutive unrecognized `agy models` probe failure thresholds
+ * (§2.3 п.1, ревизия 35, PLUG-613): alert once per 24h when at least 3
+ * consecutive failures span at least 30 minutes — never parks the account.
+ */
+export const PROBE_FAILURE_ALERT_COUNT = 3;
+export const PROBE_FAILURE_ALERT_MIN_MS = 30 * 60 * 1000;
+export const PROBE_FAILURE_ALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+export interface AccountProbeFailure {
+  count: number;
+  sinceMs: number;
+  loggedAtMs?: number;
+}
+
 export interface AccountModelRecord {
   /** What `agy models` printed for this account. */
   raw: { id: string; displayName: string }[];
@@ -1737,6 +1856,36 @@ export interface AccountModelRecord {
   unsupported: Record<string, number>;
   /** When the record was last (re)written. */
   atMs: number;
+  /** Consecutive unrecognized `agy models` probe failure streak (§2.3 п.1). */
+  probeFailure?: AccountProbeFailure;
+}
+
+function parseProbeFailure(raw: unknown): AccountProbeFailure | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.count !== "number" ||
+    !Number.isInteger(rec.count) ||
+    rec.count < 1 ||
+    typeof rec.sinceMs !== "number" ||
+    !Number.isFinite(rec.sinceMs) ||
+    rec.sinceMs <= 0
+  ) {
+    return undefined;
+  }
+  if (rec.loggedAtMs !== undefined) {
+    if (
+      typeof rec.loggedAtMs !== "number" ||
+      !Number.isFinite(rec.loggedAtMs) ||
+      rec.loggedAtMs <= 0
+    ) {
+      return undefined;
+    }
+    return { count: rec.count, sinceMs: rec.sinceMs, loggedAtMs: rec.loggedAtMs };
+  }
+  return { count: rec.count, sinceMs: rec.sinceMs };
 }
 
 export type AccountModelCatalog = Record<string, AccountModelRecord>;
@@ -1782,6 +1931,7 @@ export function loadAccountModels(dataDir: string): AccountModelCatalog {
         setOwn(unsupported, family, atMs);
       }
     }
+    const probeFailure = parseProbeFailure(rec.probeFailure);
     setOwn(out, label, {
       raw: rec.raw.filter(
         (e): e is { id: string; displayName: string } =>
@@ -1794,6 +1944,7 @@ export function loadAccountModels(dataDir: string): AccountModelCatalog {
       families: rec.families.filter((f): f is string => typeof f === "string"),
       unsupported,
       atMs: rec.atMs,
+      ...(probeFailure !== undefined ? { probeFailure } : {}),
     });
   }
   return out;
@@ -1852,6 +2003,7 @@ export function markAccountModelUnsupported(
     const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
     const unsupported = { ...(previous?.unsupported ?? {}) };
     setOwn(unsupported, family, Date.now());
+    const probeFailure = parseProbeFailure(previous?.probeFailure);
     setOwn(accounts, label, {
       raw: previous?.raw ?? [],
       families: previous?.families ?? [],
@@ -1861,7 +2013,78 @@ export function markAccountModelUnsupported(
       // silence the refresh queue. A never-polled account gets atMs 0 —
       // stale on arrival, so the lazy probe still runs (§2.3 п.1).
       atMs: previous?.atMs ?? 0,
+      ...(probeFailure !== undefined ? { probeFailure } : {}),
     });
+  });
+}
+
+/**
+ * Record one unrecognized `agy models` probe failure in the instance-local
+ * `accounts-models.json` (§2.3 п.1, ревизия 35, PLUG-613). Never parks the
+ * account. Returns the updated streak and whether a once-per-24h alert line
+ * should be emitted (`count >= 3` and `nowMs - sinceMs >= 30m`).
+ */
+export function recordAccountProbeFailure(
+  dataDir: string,
+  label: string,
+  nowMs = Date.now(),
+): { failure: AccountProbeFailure; shouldAlert: boolean } {
+  let result: { failure: AccountProbeFailure; shouldAlert: boolean } = {
+    failure: { count: 1, sinceMs: nowMs },
+    shouldAlert: false,
+  };
+  writeAccountModels(dataDir, (accounts) => {
+    const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
+    const prevFailure = parseProbeFailure(previous?.probeFailure);
+    const count = (prevFailure?.count ?? 0) + 1;
+    const sinceMs = prevFailure?.sinceMs ?? nowMs;
+    let loggedAtMs = prevFailure?.loggedAtMs;
+    const shouldAlert =
+      count >= PROBE_FAILURE_ALERT_COUNT &&
+      nowMs - sinceMs >= PROBE_FAILURE_ALERT_MIN_MS &&
+      (loggedAtMs === undefined ||
+        nowMs - loggedAtMs >= PROBE_FAILURE_ALERT_INTERVAL_MS);
+    if (shouldAlert) {
+      loggedAtMs = nowMs;
+    }
+    const nextFailure: AccountProbeFailure = {
+      count,
+      sinceMs,
+      ...(loggedAtMs !== undefined ? { loggedAtMs } : {}),
+    };
+    setOwn(accounts, label, {
+      raw: previous?.raw ?? [],
+      families: previous?.families ?? [],
+      unsupported: { ...(previous?.unsupported ?? {}) },
+      atMs: previous?.atMs ?? 0,
+      probeFailure: nextFailure,
+    });
+    result = { failure: nextFailure, shouldAlert };
+  });
+  return result;
+}
+
+/**
+ * Clear any recorded `probeFailure` streak for `label` (after a successful
+ * probe or a probe-driven permanent parking). Preserves catalog entries.
+ */
+export function clearAccountProbeFailure(
+  dataDir: string,
+  label: string,
+): void {
+  const path = join(dataDir, ACCOUNTS_MODELS_FILE);
+  const existing = readJsonFile<{ accounts?: AccountModelCatalog }>(path)?.accounts;
+  const prev = existing && Object.hasOwn(existing, label) ? existing[label] : undefined;
+  if (prev === undefined || !Object.hasOwn(prev, "probeFailure")) {
+    return;
+  }
+  writeAccountModels(dataDir, (accounts) => {
+    const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
+    if (previous === undefined || !Object.hasOwn(previous, "probeFailure")) {
+      return;
+    }
+    const { probeFailure: _removed, ...rest } = previous;
+    setOwn(accounts, label, rest);
   });
 }
 

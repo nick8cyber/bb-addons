@@ -473,16 +473,34 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   home (at most two probe children at a time, each bounded and reaped like a
   session child) and writes `accounts-models.json` next to
   `accounts-state.json`:
-  `accounts[label] = { raw, families, unsupported, atMs }`. Records are
-  refreshed lazily — when a pick or `model/list` sees an entry older than six
-  hours — but a stale record stays valid for selection until a successful
-  poll replaces it; a failed or empty poll never erases it and re-polls a
-  label at most once every 30 minutes (`agy models` does not respawn on
-  every turn). Never polled: `priority: 0` accounts, parked accounts (any
-  `parkedReason`), and accounts cooling down past the record's TTL. The
-  cooldown counted here is the soonest end across quota groups, so an
+  `accounts[label] = { raw, families, unsupported, atMs, probeFailure? }`.
+  Records are refreshed lazily — when a pick or `model/list` sees an entry
+  older than six hours — but a stale record stays valid for selection until a
+  successful poll replaces it; a failed or empty poll never erases it and
+  re-polls a label at most once every 30 minutes (`agy models` does not
+  respawn on every turn). Never polled: `priority: 0` accounts, parked
+  accounts (any `parkedReason`), and accounts cooling down past the record's
+  TTL. The cooldown counted here is the soonest end across quota groups, so an
   account blocked only on its Claude (`3p`) quota while Gemini stays open is
   still re-polled (spec revision 34).
+- **Probe journal and parking**: a failed `agy models` probe buffers the last
+  16 384 characters of stderr (dropping any incomplete non-whitespace token at
+  the left cut boundary), masks token-like runs across the whole buffer,
+  flattens newlines to ` | `, and logs one line naming the exit code (or
+  `spawn-error`), the recognized `cause=<validation-required|tos-disabled|unrecognized>`,
+  and the last 400 characters of redacted stderr. Only explicit verification
+  text (`VALIDATION_REQUIRED` / `Verify your account to continue` / eligibility
+  block with a verification request or link) or Terms-of-Service text parks the
+  account permanently (`parkAccountPermanently`, `cooldownUntilMs` in the far
+  future) — and only when both the eligibility breaker (excluding the probed
+  account itself) and the per-instance probe parking cap (at most 2 permanent
+  marks per 6 hours in the merged `loadLedger` view) allow it. Network errors,
+  timeouts, `exit 1` without a recognized cause, bare `accounts.google.com`
+  sign-in prompts, location refusals, and `#3501` without a verification
+  request never park the account; consecutive unrecognized failures are tracked
+  in `accounts-models.json` (`probeFailure`) and emit at most one
+  `keeps failing without a recognized cause` line per 24 hours once at least 3
+  failures span at least 30 minutes (reset on success or parking).
 - **Selection rule**: for a specialized family the pick is restricted to
   accounts whose catalog advertises it. Common models take the ordinary
   §2.2 order (priority tier → LRU) — so an expensive senior-tier account
@@ -575,7 +593,7 @@ which always read the session's pinned account.
 If Google refuses an account during eligibility checks, behavior depends on the refusal type:
 - A refusal requiring manual verification (`VALIDATION_REQUIRED` / `verify your account to continue` / agent text `⚠ Verification Required`) triggers permanent parking (`validation-required`, `cooldownUntilMs` in the far future, no automatic unpark or expiry, manual unpark only — see `validation-required` above).
 - An eligibility refusal that carries a verification request or link — `verify your account` (even without `to continue`) or an `accounts.google.com` URL — is treated the same way: it needs the owner in a browser, so the account parks permanently as `validation-required` (`parkedReason` + `ineligibleAtMs` + `lastError`, **no `cooldownUntilMs`** — the parked mark alone removes it from selection), the verification link is journaled for the owner without tokens, and only a manual unpark after browser verification brings the account back. The eligibility breaker is still checked before the mark — a mass refusal must not park the pool for good.
-- Any other eligibility refusal — a location refusal (`not currently available in your location`) or a generic `not eligible for Antigravity` / `Eligibility check failed` with no verification request and no verification URL — uses a 2-hour cooldown (`AGY_LOCATION_COOLDOWN_MS`) and is logged with reason `location`.
+- Any other eligibility refusal — a location refusal (`not currently available in your location`), a generic `not eligible for Antigravity` / `Eligibility check failed` with no verification request and no verification URL, or a license refusal (`SUBSCRIPTION_REQUIRED`, `valid license of this product`, `#3501` not followed by another digit — either as an error or as the exact single-line agent text `⚠ You do not have a valid license of this product … (#3501)` up to 600 chars) — uses a 2-hour cooldown (`AGY_LOCATION_COOLDOWN_MS`), counts toward the eligibility breaker, and is logged with reason `location`. On the ACP transport, cooling an account for a `#3501` license refusal also queues an out-of-band `agy models` probe (at the front of the queue, bypassing the 30-minute normal throttle, rate-limited to once per 5 minutes per account) so an underlying `validation-required` or `tos-disabled` state is promoted to permanent parking while any other outcome preserves the 2-hour cooldown and `#3501` `lastError`. Ordinary model prose quoting or discussing `#3501` never triggers cooldown, parking, probing, or rotation.
 
 The failed turn re-runs on a free sibling after about one second. The daily eligibility cooldown is gone: what used to be a 24-hour `AGY_INELIGIBLE_COOLDOWN_MS` park now becomes permanent `validation-required` parking (older 24-hour marks are not migrated — they expire on their own and re-park permanently on the next refusal). Refusals without a verification request never take the old 24-hour cooldown either — they cool for 2 hours and still count toward the ineligible breaker.
 

@@ -353,6 +353,27 @@ rlFake.on(
       setTimeout(() => process.exit(1), 50);
       return;
     }
+    if (mode === "tool-license") {
+      const message = "run_command failed: SUBSCRIPTION_REQUIRED (#3501)";
+      out({
+        event: "step_update",
+        step_update: {
+          ...scope, step_index: step++, state: "ERROR", step_type: "tool",
+          tool_name: "run_command", tool_info: { error: { message } },
+        },
+      });
+      out({ event: "result", result: { ...scope, status: "ERROR", response: "", error: message, num_turns: turns, usage } });
+      setTimeout(() => process.exit(1), 100);
+      return;
+    }
+    if (mode === "license-result" && ineligibleHome) {
+      const message =
+        process.env.FAKE_LICENSE_MSG ??
+        "You do not have a valid license of this product (#3501)";
+      out({ event: "result", result: { ...scope, status: "ERROR", response: "", error: message, num_turns: turns, usage } });
+      setTimeout(() => process.exit(1), 100);
+      return;
+    }
     if (mode === "tool-ineligible") {
       const message = "npm: verify your account to publish this package";
       out({

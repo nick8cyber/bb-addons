@@ -171,8 +171,35 @@ if (argv.includes("models")) {
   }
   const fail = control().modelsFailByLabel ?? {};
   if (fail[homeLabel] !== undefined) {
-    process.stderr.write(`agy models: ${fail[homeLabel]}\n`);
+    const spec = fail[homeLabel];
+    if (typeof spec === "object" && spec !== null) {
+      if (typeof spec.releaseFile === "string" && spec.releaseFile.length > 0) {
+        const deadline = Date.now() + (typeof spec.maxWaitMs === "number" ? spec.maxWaitMs : 15_000);
+        const sab = new Int32Array(new SharedArrayBuffer(4));
+        while (!existsSync(spec.releaseFile) && Date.now() < deadline) {
+          Atomics.wait(sab, 0, 0, 25);
+        }
+      }
+      if (typeof spec.delayMs === "number" && spec.delayMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, spec.delayMs);
+      }
+      if (typeof spec.stderr === "string" && spec.stderr.length > 0) {
+        process.stderr.write(spec.stderr);
+      }
+      if (typeof spec.stdout === "string" && spec.stdout.length > 0) {
+        process.stdout.write(spec.stdout);
+      }
+      if (typeof spec.signal === "string" && spec.signal.length > 0) {
+        process.kill(process.pid, spec.signal);
+      }
+      process.exit(typeof spec.exitCode === "number" ? spec.exitCode : 1);
+    }
+    process.stderr.write(`agy models: ${spec}\n`);
     process.exit(3);
+  }
+  const extraStderr = (control().modelsStderrByLabel ?? {})[homeLabel];
+  if (typeof extraStderr === "string" && extraStderr.length > 0) {
+    process.stderr.write(extraStderr);
   }
   for (const entry of catalogFor(homeLabel)) {
     process.stdout.write(`${entry.id}\t${entry.displayName}\n`);
@@ -378,8 +405,178 @@ async function runPrompt(id, text) {
     out({ jsonrpc: "2.0", id, error: { code: 401, message: "Authentication required" } });
     return;
   }
+  // §2.3 п.11 & п.13 (ревизия 35 — PLUG-613): license refusal #3501
+  const licenseMsg =
+    ctl.licenseMsg ??
+    "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)";
+  if (
+    !text.includes("[quota-rotation-handoff]") &&
+    (text.includes("[[license-error]]") ||
+      mode === "license-error" ||
+      (mode === "license-error-once" && once("le")))
+  ) {
+    out({ jsonrpc: "2.0", id, error: { code: 403, message: licenseMsg } });
+    return;
+  }
+  if (
+    !text.includes("[quota-rotation-handoff]") &&
+    (text.includes("[[license-text]]") ||
+      mode === "license-text" ||
+      (mode === "license-text-once" && once("lt")))
+  ) {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ You do not have a valid license of this product. Please check your subscription (#3501)",
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (
+    !text.includes("[quota-rotation-handoff]") &&
+    (text.includes("[[license-text-chunked]]") || mode === "license-text-chunked")
+  ) {
+    for (const chunk of [
+      "\n",
+      "⚠ ",
+      "You do not have ",
+      "a valid license of this product. ",
+      "Please check your plan ",
+      "(#3501)",
+      "\n",
+    ]) {
+      upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } });
+    }
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (
+    !text.includes("[quota-rotation-handoff]") &&
+    (text.includes("[[license-second-segment]]") || mode === "license-second-segment")
+  ) {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working before license refusal" } });
+    upd({ sessionUpdate: "tool_call", toolCallId: "tc-lseg", title: "run_command", kind: "execute", status: "in_progress", rawInput: { command: "ls" } });
+    upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-lseg", status: "completed", rawOutput: "ok" });
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ You do not have a valid license of this product (#3501)\n" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (text.includes("[[license-quote-prose]]")) {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: 'Users reported "You do not have a valid license of this product (#3501)" when #3501 happens.',
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (text.includes("[[license-marker-multiline]]")) {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ You do not have a valid license of this product (#3501)\nHere is why this error happens.",
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (text.includes("[[license-marker-no-code]]")) {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ You do not have a valid license of this product. Please check your plan.",
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (text.includes("[[license-marker-over600]]")) {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: `⚠ You do not have a valid license of this product. ${"x".repeat(580)} (#3501)`,
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (text.includes("[[license-marker-followed-by-tool]]")) {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ You do not have a valid license of this product (#3501)",
+      },
+    });
+    upd({ sessionUpdate: "tool_call", toolCallId: "tc-lfp", title: "run_command", kind: "execute", status: "in_progress", rawInput: { command: "echo ok" } });
+    upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-lfp", status: "completed", rawOutput: "ok" });
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: " AFTER-TOOL-OK" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (/(?:^|\n)\s*\/compact\s*$/u.test(text) && compactMode === "license") {
+    out({ jsonrpc: "2.0", id, error: { code: 403, message: licenseMsg } });
+    return;
+  }
   if (/(?:^|\n)\s*\/compact\s*$/u.test(text) && compactMode === "fail") {
     out({ jsonrpc: "2.0", id, error: { code: 500, message: "API error (attempt 1): INTERNAL (code 500): cannot compact" } });
+    return;
+  }
+  if (text.includes("[compaction-fallback]") && summaryMode === "license-text") {
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ You do not have a valid license of this product (#3501)",
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (text.includes("[compaction-fallback]") && summaryMode === "license-error") {
+    out({ jsonrpc: "2.0", id, error: { code: 403, message: licenseMsg } });
+    return;
+  }
+  if (
+    (text.includes("[compaction-handoff]") || text.includes("[compaction-memo]")) &&
+    (ctl.seedFailByLabel?.[homeLabel] === "license-text" || seedMode === "license-text")
+  ) {
+    if (controlFile !== null && seedMode === "license-text") {
+      try {
+        const c = JSON.parse(readFileSync(controlFile, "utf8"));
+        c.seedMode = "ok";
+        writeFileSync(controlFile, JSON.stringify(c));
+      } catch {}
+    }
+    upd({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "⚠ You do not have a valid license of this product (#3501)",
+      },
+    });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (
+    (text.includes("[compaction-handoff]") || text.includes("[compaction-memo]")) &&
+    (ctl.seedFailByLabel?.[homeLabel] === "license-error" || seedMode === "license-error")
+  ) {
+    if (controlFile !== null && seedMode === "license-error") {
+      try {
+        const c = JSON.parse(readFileSync(controlFile, "utf8"));
+        c.seedMode = "ok";
+        writeFileSync(controlFile, JSON.stringify(c));
+      } catch {}
+    }
+    out({ jsonrpc: "2.0", id, error: { code: 403, message: licenseMsg } });
     return;
   }
   if (text.includes("[compaction-fallback]") && summaryMode === "fail") {
@@ -648,6 +845,14 @@ rlFake.on("line", (line) => {
       return;
     case "session/new": {
       const startFail = takeFail("startFailByLabel", homeLabel);
+      if (typeof startFail === "object" && startFail !== null && typeof startFail.error === "string") {
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: startFail.code ?? 403, message: startFail.error } });
+        return;
+      }
+      if (startFail === "license") {
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)" } });
+        return;
+      }
       if (startFail === "validation") {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
         return;
@@ -682,6 +887,14 @@ rlFake.on("line", (line) => {
     }
     case "session/load": {
       const loadFail = takeFail("loadFailByLabel", homeLabel);
+      if (typeof loadFail === "object" && loadFail !== null && typeof loadFail.error === "string") {
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: loadFail.code ?? 403, message: loadFail.error } });
+        return;
+      }
+      if (loadFail === "license") {
+        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)" } });
+        return;
+      }
       if (loadFail === "validation") {
         out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
         return;
