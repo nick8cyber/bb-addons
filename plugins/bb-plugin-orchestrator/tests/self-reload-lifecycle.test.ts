@@ -36,6 +36,7 @@ import {
 import {
   MERGE_LOCK_NAME,
   acquireCopyLock,
+  copyHeldByGit,
   parseLock,
   type MergeGit,
 } from "../src/merge.js";
@@ -1843,8 +1844,17 @@ exit 0
     assert.equal(isLiveInstance(inst1.instanceId), false);
     assert.equal(isLiveInstance(inst2.instanceId), true);
 
-    // Отпускаем git push и запускаем службу нового экземпляра
+    // Отпускаем git push и ждём его конца (накладывающиеся отправки — отдельная задача PLUG-609),
+    // только потом запускаем службу нового экземпляра
     writeFileSync(pushRelease, "go\n");
+    const pushDoneDeadline = Date.now() + 30_000;
+    for (;;) {
+      const remoteMain = gitSync(remote, ["rev-parse", "refs/heads/main"]);
+      const held = await copyHeldByGit(repo);
+      if (remoteMain === sha1 && held.held === false) break;
+      assert.ok(Date.now() < pushDoneDeadline, "старая отправка не завершилась за 30 с");
+      await sleep(100);
+    }
     replacement.harness.runService("orchestrator-watchdog");
 
     // Насос нового экземпляра доводит publishing → published и шлёт ровно одну строку
