@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -985,6 +986,14 @@ test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real
   }
 
   // 3. Real recovery timeout during ask clicks Stop on page and creates NO second evidence file
+  const studioTabConvIds = async (browser) => {
+    const ids = [];
+    for (const page of browser.contexts()[0].pages()) {
+      const name = await page.evaluate(() => window.name).catch(() => "");
+      if (name.startsWith("bb-aistudio:")) ids.push(name.slice("bb-aistudio:".length));
+    }
+    return ids;
+  };
   const b = await ctx.connect();
   try {
     const seed = await ctx.run({ prompt: "follow up seed" });
@@ -992,11 +1001,12 @@ test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real
     await seedTab.evaluate(() => localStorage.removeItem("emptied_once"));
     const turnDir2 = join(stateDir, "inner-agent", "turns", "sess2", "turn-0001");
     mkdirSync(turnDir2, { recursive: true, mode: 0o700 });
+    const beforeConvIds = new Set(await studioTabConvIds(b));
     const events = [];
     const timeoutErr = await ctx.runWithCookie("thinkthenhang", {
       prompt: "trigger ask then hang",
       emptyAnswerMs: 250,
-      emptyRecoveryMs: 700,
+      emptyRecoveryMs: 6000,
       stateDir,
       screenshotDir: turnDir2,
       attempt: 1,
@@ -1011,15 +1021,36 @@ test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real
     assert.equal(timeoutErr.emptyAnswer.last, "timeout");
     assert.equal(timeoutErr.stallEvidence, undefined, "timeout creates no new evidence file");
     assert.match(timeoutErr.emptyEvidence?.path ?? "", /a1-s1-empty-1\.json$/);
+    assert.deepEqual(
+      readdirSync(join(turnDir2, "evidence")).filter((f) => f.endsWith(".json")),
+      ["a1-s1-empty-1.json"],
+      "timeout creates no second evidence file on disk"
+    );
     assert.equal(events.find((e) => e.phase === "resolved")?.result, "timeout");
-    const hungTab = await findStudioTab(b, events[0].evidence ? timeoutErr.emptyEvidence.record && (await (async () => {
-      for (const page of b.contexts()[0].pages()) {
-        const stopped = await page.evaluate(() => document.body?.dataset?.stopped).catch(() => null);
-        if (stopped === "yes") return (await page.evaluate(() => window.name)).slice("bb-aistudio:".length);
-      }
-      return null;
-    })()) : "");
-    assert.equal(await hungTab.evaluate(() => document.body.dataset.stopped), "yes", "Stop button was clicked on recovery timeout");
+    const afterConvIds = await studioTabConvIds(b);
+    const newConvIds = afterConvIds.filter((id) => !beforeConvIds.has(id));
+    assert.equal(
+      newConvIds.length,
+      1,
+      `expected exactly one new chat tab for recovery timeout (before=${JSON.stringify([...beforeConvIds])}, after=${JSON.stringify(afterConvIds)})`
+    );
+    const hungTab = await findStudioTab(b, newConvIds[0]);
+    const askState = await hungTab.evaluate(() => ({
+      presses: Number(document.body?.dataset?.presses || 0),
+      promptValue: document.getElementById("tb")?.value ?? "",
+      stopped: document.body?.dataset?.stopped ?? "",
+    }));
+    assert.equal(
+      askState.presses,
+      2,
+      `follow-up ask was not submitted before recovery timeout (expected 2 Run presses, got ${askState.presses})`
+    );
+    assert.equal(
+      askState.promptValue,
+      "",
+      `follow-up ask prompt box must be empty after submit, got ${JSON.stringify(askState.promptValue)}`
+    );
+    assert.equal(askState.stopped, "yes", "Stop button was clicked on recovery timeout");
 
     // 4. closeOldConvId closes old tab after submitting in new tab
     const oldRes = await ctx.run({ prompt: "follow up old tab" });
@@ -1028,6 +1059,65 @@ test("39(k) & real driver: empty-answer evidence fields, unrecognized text, real
     const newRes = await ctx.run({ prompt: "follow up new tab", closeOldConvId: oldRes.convId });
     assert.notEqual(newRes.convId, oldRes.convId);
     assert.equal(oldTab.isClosed(), true, "old tab closed after sending to new tab");
+  } finally {
+    await b.close();
+  }
+});
+
+test("39(f) real driver: recovery timeout before follow-up ask is sent (1ms window) leaves presses=1, no Stop click, no new evidence", { timeout: 120_000 }, async (t) => {
+  const ctx = await makeStudioPage();
+  t.after(() => ctx.close());
+  const stateDir = mkdtempSync(join(tmpdir(), "plug598-driver-pre-submit-"));
+  const turnDir = join(stateDir, "inner-agent", "turns", "sess1", "turn-0001");
+  mkdirSync(turnDir, { recursive: true, mode: 0o700 });
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+
+  const events = [];
+  const timeoutErr = await ctx.runWithCookie("thinkthenhang", {
+    prompt: "trigger ask timeout before submit",
+    emptyAnswerMs: 250,
+    emptyRecoveryMs: 1,
+    stateDir,
+    screenshotDir: turnDir,
+    attempt: 1,
+    sendNo: 1,
+    accountId: "a",
+    maskText: (s) => String(s),
+    onEmptyAnswer: (ev) => events.push(ev),
+  }).then(() => null, (e) => e);
+
+  assert.ok(timeoutErr, "must reject when emptyRecoveryMs expires before ask submit");
+  assert.equal(timeoutErr.code, "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER");
+  assert.equal(timeoutErr.emptyRecoveryTimeout, true);
+  assert.equal(timeoutErr.emptyAnswer.last, "timeout");
+  assert.equal(timeoutErr.stallEvidence, undefined, "timeout creates no new evidence file");
+  assert.match(timeoutErr.emptyEvidence?.path ?? "", /a1-s1-empty-1\.json$/);
+  assert.deepEqual(
+    readdirSync(join(turnDir, "evidence")).filter((f) => f.endsWith(".json")),
+    ["a1-s1-empty-1.json"],
+    "timeout before submit creates no second evidence file on disk"
+  );
+  assert.equal(events.find((e) => e.phase === "resolved")?.result, "timeout");
+
+  const b = await ctx.connect();
+  try {
+    const convIds = [];
+    for (const page of b.contexts()[0].pages()) {
+      const name = await page.evaluate(() => window.name).catch(() => "");
+      if (name.startsWith("bb-aistudio:")) convIds.push(name.slice("bb-aistudio:".length));
+    }
+    assert.equal(
+      convIds.length,
+      1,
+      `expected exactly one chat tab for pre-submit recovery timeout, got ${JSON.stringify(convIds)}`
+    );
+    const chatTab = await findStudioTab(b, convIds[0]);
+    const tabState = await chatTab.evaluate(() => ({
+      presses: Number(document.body?.dataset?.presses || 0),
+      stopped: document.body?.dataset?.stopped ?? "",
+    }));
+    assert.equal(tabState.presses, 1, `expected no second Run press before timeout, got ${tabState.presses}`);
+    assert.notEqual(tabState.stopped, "yes", "Stop must not be clicked when follow-up ask was not submitted");
   } finally {
     await b.close();
   }
