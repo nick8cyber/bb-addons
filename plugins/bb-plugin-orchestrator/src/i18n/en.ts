@@ -796,6 +796,16 @@ export const EN: Record<string, string> = {
   "cli.roleInvalidPreset": "corrupt preset",
   "del.rolePackNoGit": "Role without git: do not commit, merge or move the branch, including `git merge --ff-only` and `git pull`; any branch movement rejects the round",
   "del.rolePackLine": "role pack: `{id}`@`{rev}` (`{extends}`)",
+  "tp.unavailableCommand":
+    "tracker did not respond, project for task {task} could not be determined (attempts: {attempts}, {seconds} s); command was not executed",
+  "tp.unavailableCommandHint": "retry the same command in a minute",
+  "tp.unavailableWatchdog":
+    "tracker did not respond, project for task {task} could not be determined (attempts: {attempts}, {seconds} s); delegation closed, no automatic retry will run",
+  "tp.unavailableWatchdogHint": "retry `delegate`",
+  "tp.notFoundWatchdog":
+    "task {task} was not found in the tracker; delegation closed, no automatic retry will run",
+  "tp.notFoundWatchdogHint":
+    "check the key; if the task was deleted, no need to retry `delegate`",
   "tool.delRole": "role pack (`pack:<id>` or `<id>`); built-in roles are selected by level",
   "tool.delRoleAdvert": "Role pack. Available:\n{list}",
   "tool.delRoleAdvertMore": "{count} more — `bb orchestrator role list`",

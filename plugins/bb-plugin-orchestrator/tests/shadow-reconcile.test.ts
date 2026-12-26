@@ -138,7 +138,9 @@ function fakeCli(
                 status: t.status ?? "in_progress",
                 ...(t.route ? { payload: { route: t.route } } : {}),
               },
-              project: project ? { name: "p", linkedBbProjectId: project } : null,
+              project: project
+                ? { name: "p", linkedBbProjectId: project }
+                : { name: "p", linkedBbProjectId: null },
               subtasks: [],
               attachments: [],
               comments: [],

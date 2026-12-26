@@ -145,6 +145,12 @@ import {
   type DelegateThreads,
 } from "./src/delegate.js";
 import {
+  confirmTaskProjectOrThrow,
+  storedTaskProjectId,
+  taskQueueProjectId,
+  type ConfirmedTaskProject,
+} from "./src/task-project.js";
+import {
   cancelProviderRetries,
   createWatchdog,
   noteCoordinatorFailoverPolicy,
@@ -2142,6 +2148,8 @@ export interface OrchestratorDeps {
   cmd?: ReturnType<typeof createCmd>;
   /** Clock for the §2 preset-check throttle; tests inject a fake. */
   now?: () => number;
+  /** §49.1: retry-delay sleep override for tests. */
+  sleep?: (ms: number) => Promise<void>;
   handoffRoleSleep?: (ms: number) => Promise<void>;
   /** PR provider stub/counter for tests (§29.9 п.6) */
   prProvider?: any;
@@ -2227,6 +2235,7 @@ export async function createPlugin(
       }
     });
   const now = deps.now ?? Date.now;
+  const sleep = deps.sleep;
 
   const settings = bb.settings.define({
     // §18.1 (PLUG-247a): UI/log language — catalog `src/i18n/<lang>.ts`.
@@ -4878,6 +4887,7 @@ export async function createPlugin(
     leaksSnapshot,
     t,
     now: stepsDeps.now,
+    sleep,
     policy: stepsDeps.policy,
     unavailableRoutes: stepsDeps.unavailableRoutes,
     log: bb.log,
@@ -4892,7 +4902,7 @@ export async function createPlugin(
     },
   });
 
-  const delegate = (input: {
+  const delegateCore = (input: {
     taskKey: string;
     level?: string;
     role?: string;
@@ -4910,6 +4920,7 @@ export async function createPlugin(
     privacy?: string;
     projectId?: string | null;
     plan?: DelegatePlan;
+    confirmedProject?: ConfirmedTaskProject;
   }) =>
     enqueue(async () => {
       // §33.0 п.3: an invalid `--privacy` fails before any read or write.
@@ -4931,19 +4942,28 @@ export async function createPlugin(
         );
       }
       if (input.role !== undefined) {
-        // custom-roles §12.1 п.4: authority first, without lazy role writes;
-        // only then one canonical plan, the graph gate and runDelegate.
+        // custom-roles §12.1 п.4 + §49.2: authority first (pure, no writes),
+        // then confirmTaskProject, then watchdog action mark, then one plan,
+        // the graph gate, and runDelegate with confirmedProject propagated.
         assertCallerMayDelegate(caller, probes, t);
+        const confirmedProject =
+          input.confirmedProject ??
+          (await confirmTaskProjectOrThrow(bbCli, input.taskKey, {
+            store,
+            caller: "delegate",
+            log: bb.log,
+            now,
+            sleep,
+            t,
+          }));
         watchdog.markCoordinatorAction(input.threadId);
         const baseDeps = makeDelegateDeps(caller.projectId, null);
-        const plan = input.plan ?? await resolveDelegatePlan(
-          { ...input, privacy, caller },
-          {
-            ...baseDeps,
-            taskProjectOf: (key) =>
-              resolveTaskProjectId(store, key, { bbCli, heal: true, log: bb.log }),
-          },
-        );
+        const plan =
+          input.plan ??
+          (await resolveDelegatePlan(
+            { ...input, privacy, caller, confirmedProject },
+            baseDeps,
+          ));
         const taskPid = plan.projectId;
         const wtCtx = await resolveWorktreeContext(input.threadId, taskPid ?? undefined, undefined).catch(() => null);
         await assertGraphAllowsDirectAction(store, plan.taskKey, getWorkGraphMode, {
@@ -4956,21 +4976,46 @@ export async function createPlugin(
           bbCli,
           resolvedProjectId: plan.projectId,
         });
-        return runDelegate(
-          { ...input, privacy, caller, projectId: plan.projectId, plan },
+        const result = await runDelegate(
+          { ...input, privacy, caller, projectId: plan.projectId, plan, confirmedProject },
           makeDelegateDeps(taskPid, wtCtx),
         );
+        return { result, confirmedProject };
       }
+      const confirmedProject =
+        input.confirmedProject ??
+        (await confirmTaskProjectOrThrow(bbCli, input.taskKey, {
+          store,
+          caller: "delegate",
+          log: bb.log,
+          now,
+          sleep,
+          t,
+        }));
       const taskPid =
         input.projectId ??
-        (await resolveTaskProjectId(store, input.taskKey, { bbCli, heal: true, log: bb.log })) ??
-        caller.projectId;
+        (confirmedProject.status === "confirmed"
+          ? confirmedProject.projectId
+          : storedTaskProjectId(store, confirmedProject.taskKey, {
+              skipIds: confirmedProject.trackerProjectIds,
+              includeDelegations: true,
+            }) ?? caller.projectId);
       const wtCtx = await resolveWorktreeContext(input.threadId, taskPid ?? undefined, undefined).catch(() => null);
-      return runDelegate(
-        { ...input, privacy, caller, projectId: taskPid },
+      const result = await runDelegate(
+        {
+          ...input,
+          privacy,
+          caller,
+          confirmedProject,
+          ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        },
         makeDelegateDeps(taskPid, wtCtx),
       );
+      return { result, confirmedProject };
     });
+
+  const delegate = async (input: Parameters<typeof delegateCore>[0]) =>
+    (await delegateCore(input)).result;
 
   const findDelegation = (ref: string): DelegationRow | undefined =>
     /^\d+$/.test(ref) ? store.get(Number(ref)) : store.byThreadId(ref);
@@ -6490,7 +6535,8 @@ export async function createPlugin(
       loadPolicyForProject(pid, false),
     policyForProject: strictPolicyForProject,
     t,
-    now: () => Date.now(),
+    now,
+    sleep,
     unavailableRoutes: () => new Set(policyLoad.unavailableRoutes),
     workGraphMode: (pid?: string) => getWorkGraphMode(pid),
     approvalMode: getApprovalMode,
@@ -6832,7 +6878,7 @@ export async function createPlugin(
       now,
     });
 
-  /** §32.5.1–§32.5.2: приём или следование после успешной ручной раздачи. */
+  /** §32.5.1–§32.5.2 + §49.2 п.6: приём или следование после успешной ручной раздачи. */
   const observeShadowDelegate = async (input: {
     taskKey: string;
     level: string;
@@ -6840,22 +6886,25 @@ export async function createPlugin(
     noCode?: boolean;
     delegationId: number;
     coordinatorThreadId?: string;
+    confirmedProject: ConfirmedTaskProject;
   }): Promise<void> => {
     try {
       const row = store.get(input.delegationId);
-      // §32.2 п. 2: очередь → делегирования → трекер
+      const existing = store.getTask(input.taskKey);
+      // §49.2 п.6: shadow observer derives project from the confirmed outcome
+      // instead of calling `resolveTaskProjectId`. `unlinked` never opens a
+      // new row (the caller project from PLUG-540 stays only on `delegations`).
       const projectId =
-        (await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log })) ??
-        row?.project_id ??
-        null;
-      if (!projectId) return; // task-not-enqueued записан до действия
+        input.confirmedProject.status === "confirmed"
+          ? input.confirmedProject.projectId
+          : taskQueueProjectId(existing, input.confirmedProject.trackerProjectIds);
+      if (!projectId) return;
       const mode = getWorkGraphMode(projectId);
       if (mode !== "shadow") return;
       let attach: { kind?: string; specPaths?: string[] } = {};
       try {
         attach = row?.attach ? JSON.parse(row.attach) : {};
       } catch {}
-      const existing = store.getTask(input.taskKey);
       const reviewKind =
         input.kind === "review"
           ? ("review" as const)
@@ -7495,6 +7544,7 @@ export async function createPlugin(
   const watchdog = createWatchdog({
     t,
     now,
+    sleep,
     coordinatorWorktreeStore: worktreeStore,
     afterRoleWrite,
     markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
@@ -8596,10 +8646,26 @@ export async function createPlugin(
         if (!params.level && !params.role) {
           throw new OrchestratorError("invalid-arguments", t("cli.delegateUsage"));
         }
+        let confirmedProject: ConfirmedTaskProject | undefined;
         if (!params.role) {
-          // §5.6 (r33.11): a productive call resets the idle nudge schedule.
+          confirmedProject = await confirmTaskProjectOrThrow(bbCli, params.taskKey, {
+            store,
+            caller: "delegate",
+            log: bb.log,
+            now,
+            sleep,
+            t,
+          });
+          // §5.6 (r33.11) + §49.2 п.8: mark coordinator activity after confirmation.
           watchdog.markCoordinatorAction(ctx.threadId);
-          await assertGraphAllowsDirectAction(store, params.taskKey, getWorkGraphMode, {
+          const graphProjectId =
+            confirmedProject.status === "confirmed"
+              ? confirmedProject.projectId
+              : storedTaskProjectId(store, confirmedProject.taskKey, {
+                  skipIds: confirmedProject.trackerProjectIds,
+                  includeDelegations: true,
+                });
+          await assertGraphAllowsDirectAction(store, confirmedProject.taskKey, getWorkGraphMode, {
             command: "delegate",
             level: params.level,
             route: params.route,
@@ -8607,10 +8673,15 @@ export async function createPlugin(
             policyForProject,
             log: bb.log,
             bbCli,
+            resolvedProjectId: graphProjectId,
           });
         }
-        const res = await delegate({ ...params, threadId: ctx.threadId });
-        // §32.5.1–§32.5.2 (PLUG-398): приём/следование зеркала после раздачи
+        const { result: res, confirmedProject: finalConfirmed } = await delegateCore({
+          ...params,
+          confirmedProject,
+          threadId: ctx.threadId,
+        });
+        // §32.5.1–§32.5.2 (PLUG-398) + §49.2 п.6: приём/следование зеркала после раздачи
         await observeShadowDelegate({
           taskKey: res.taskKey,
           level: res.level,
@@ -8618,6 +8689,7 @@ export async function createPlugin(
           noCode: params.noCode,
           delegationId: res.delegationId,
           coordinatorThreadId: ctx.threadId,
+          confirmedProject: finalConfirmed,
         });
         return JSON.stringify({
           ...res,
@@ -9707,13 +9779,11 @@ export async function createPlugin(
         if (
           cmd !== undefined &&
           [
-            "delegate",
             "cancel",
             "merge",
             "release",
             "helper",
             "kb",
-            "enqueue",
             "dequeue",
             "reroute",
             "recover-spec-amend",
@@ -9723,8 +9793,7 @@ export async function createPlugin(
             "approve",
             "release-note",
             "run-queue",
-          ].includes(cmd) &&
-          !(cmd === "delegate" && argv.includes("--role"))
+          ].includes(cmd)
         ) {
           watchdog.markCoordinatorAction(ctx.threadId);
         }
@@ -11055,8 +11124,25 @@ export async function createPlugin(
               t("cli.delegateUsage"),
             );
           }
+          let confirmedProject: ConfirmedTaskProject | undefined;
           if (!roleArg) {
-            await assertGraphAllowsDirectAction(store, taskKey, getWorkGraphMode, {
+            confirmedProject = await confirmTaskProjectOrThrow(bbCli, taskKey, {
+              store,
+              caller: "delegate",
+              log: bb.log,
+              now,
+              sleep,
+              t,
+            });
+            watchdog.markCoordinatorAction(ctx.threadId);
+            const graphProjectId =
+              confirmedProject.status === "confirmed"
+                ? confirmedProject.projectId
+                : storedTaskProjectId(store, confirmedProject.taskKey, {
+                    skipIds: confirmedProject.trackerProjectIds,
+                    includeDelegations: true,
+                  });
+            await assertGraphAllowsDirectAction(store, confirmedProject.taskKey, getWorkGraphMode, {
               command: "delegate",
               level,
               route: flag("--route"),
@@ -11064,11 +11150,12 @@ export async function createPlugin(
               policyForProject,
               log: bb.log,
               bbCli,
+              resolvedProjectId: graphProjectId,
             });
           }
           const attach = flags("--attach");
           const privacy = privacyFlag();
-          const res = await delegate({
+          const { result: res, confirmedProject: finalConfirmed } = await delegateCore({
             taskKey,
             level,
             role: roleArg,
@@ -11083,9 +11170,10 @@ export async function createPlugin(
             baseSha: flag("--base-sha"),
             headSha: flag("--head-sha"),
             ...(privacy !== undefined ? { privacy } : {}),
+            confirmedProject,
             threadId: ctx.threadId,
           });
-          // §32.5.1–§32.5.2 (PLUG-398): приём/следование зеркала после раздачи
+          // §32.5.1–§32.5.2 (PLUG-398) + §49.2 п.6: приём/следование зеркала после раздачи
           await observeShadowDelegate({
             taskKey: res.taskKey,
             level: res.level,
@@ -11093,6 +11181,7 @@ export async function createPlugin(
             noCode: argv.includes("--no-code") ? true : undefined,
             delegationId: res.delegationId,
             coordinatorThreadId: ctx.threadId,
+            confirmedProject: finalConfirmed,
           });
           return json
             ? jsonOk(res)
@@ -12203,8 +12292,26 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator enqueue <KEY> ...",
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, heal: true, log: bb.log })) ?? ctx.projectId;
-          if (getWorkGraphMode(taskProjId) === "off") {
+          // §49.2 п.6 + п.8: confirm project once before graph mode, worktree,
+          // and coordinator action mark; never fall back to `ctx.projectId`.
+          const confirmedProject = await confirmTaskProjectOrThrow(bbCli, taskKey, {
+            store,
+            caller: "enqueue",
+            log: bb.log,
+            now,
+            sleep,
+            t,
+          });
+          watchdog.markCoordinatorAction(ctx.threadId);
+          const canonicalKey = confirmedProject.taskKey;
+          const targetProjId =
+            confirmedProject.status === "confirmed"
+              ? confirmedProject.projectId
+              : taskQueueProjectId(
+                  store.getTask(canonicalKey),
+                  confirmedProject.trackerProjectIds,
+                );
+          if (getWorkGraphMode(targetProjId ?? undefined) === "off") {
             throw new OrchestratorError(
               "graph-disabled",
               "управление графом отключено (настройка workGraph: off); установи orchestrator.workGraph в shadow или strict",
@@ -12233,11 +12340,13 @@ abandoned: ${res.reported
           if (!isOwner && flag("--acceptance") !== undefined) {
             throw new OrchestratorError("permission-denied", "owner-only");
           }
-          const targetProjId = taskProjId ?? ctx.projectId;
+          // §49.2 п.6: known project must resolve only its own repo copy
+          // (without `ctx.cwd` fallback); `unlinked` without a prior row
+          // project keeps thread/cwd fallback.
           const wtCtx = await resolveWorktreeContext(
             ctx.threadId,
-            targetProjId,
-            ctx.cwd,
+            targetProjId ?? undefined,
+            targetProjId ? undefined : ctx.cwd,
           );
           const hasChecks = Boolean(
             (releaseConfig.config?.defaults?.checks &&
@@ -12255,7 +12364,7 @@ abandoned: ${res.reported
           );
           const res = await runEnqueue(
             {
-              taskKey,
+              taskKey: canonicalKey,
               priority:
                 flag("--priority") !== undefined
                   ? Number(flag("--priority"))
@@ -12275,14 +12384,14 @@ abandoned: ${res.reported
               cmd: cmdRunner,
               bbCli,
               ctx,
-              projectId: taskProjId,
-              workGraphMode: getWorkGraphMode(taskProjId),
+              confirmedProject,
+              workGraphMode: getWorkGraphMode(targetProjId ?? undefined),
               repoRoot: wtCtx.repoRoot,
               mergeBaseBranch: wtCtx.mergeBaseBranch,
               now,
               hasChecksCommands: hasChecks,
-              approvalMode: getApprovalMode(taskProjId),
-              policy: policyForProject(taskProjId) ?? undefined,
+              approvalMode: getApprovalMode(targetProjId ?? undefined),
+              policy: policyForProject(targetProjId ?? undefined) ?? undefined,
               loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
               resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
               resolveProjectForRepo,

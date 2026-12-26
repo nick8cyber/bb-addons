@@ -27,6 +27,19 @@ import {
 } from "./project-config.js";
 import { OrchestratorError } from "./errors.js";
 import {
+  canHealTaskProjectHistory,
+  confirmTaskProject,
+  confirmTaskProjectOrThrow,
+  healTaskProjectSafe,
+  recordTaskProjectUnavailable,
+  storedTaskProjectId,
+  taskNotFoundError,
+  taskProjectUnavailableError,
+  type ConfirmedTaskProject,
+  type TaskProjectCaller,
+  type TaskProjectOutcome,
+} from "./task-project.js";
+import {
   requireServerMetadataContracts,
   type ServerCapabilitiesProbe,
 } from "./server-capabilities.js";
@@ -257,6 +270,8 @@ export interface DelegateParams {
   role?: string;
   /** custom-roles §12.1 п.4: a plan computed once by the server handler. */
   plan?: DelegatePlan;
+  /** §49.2 п.1: pre-confirmed tracker project outcome (`confirmed` or `unlinked`). */
+  confirmedProject?: ConfirmedTaskProject;
   route?: string;
   /** §2.3: a one-off existing preset, dispatched outside the policy
    * routes. Mutually exclusive with `route`. */
@@ -437,9 +452,6 @@ export interface DelegateDeps {
   loadPolicyForProject?(
     projectId: string | null | undefined,
   ): Promise<ProjectPolicyLoad>;
-  /** custom-roles §12.1: canonical task project lookup (server passes it
-   * only for calls with an explicit role pack). */
-  taskProjectOf?(taskKey: string): Promise<string | null | undefined>;
   /** §41.7: optional sync per-project policy lookup for cross-project quota accounting. */
   policyForProject?(projectId: string | null | undefined): Policy | null;
   probes: ExecutorProbes;
@@ -463,6 +475,8 @@ export interface DelegateDeps {
   gitInstructions?: (projectId?: string | null) => string | undefined;
   /** §20.2 (r33): clock override for tests. */
   now?: () => number;
+  /** §49.1: retry-delay sleep override for tests. */
+  sleep?: (ms: number) => Promise<void>;
   /** §2.3 r24: parsed policy for the level→role map; absent = name rule. */
   policy?: () => Policy | null;
   /** routes the policy load marked unavailable. */
@@ -519,6 +533,7 @@ export interface DispatchStepsDeps {
   leaksSnapshot?: DelegateDeps["leaksSnapshot"];
   gitInstructions?: DelegateDeps["gitInstructions"];
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   /** §2.3 r24: parsed policy for the level→role map; absent = name rule. */
   policy?: () => Policy | null;
   loadCurrentPolicy?: () => Promise<Policy | null>;
@@ -954,6 +969,7 @@ export interface DelegatePlan {
   taskKey: string;
   projectId: string | null;
   linkedTaskProjectId: string;
+  confirmedProject: ConfirmedTaskProject;
   load: PolicyLoad & Partial<ProjectPolicyLoad>;
   policy: Policy;
   level: string;
@@ -1099,60 +1115,60 @@ export function resolveDelegateRolePack(input: {
   return { level: finalLevel, levelNote: mapped.note, pack, packSource };
 }
 
-/** custom-roles §12.1 п.3: canonical task → project → policy → pack/level. */
+/** custom-roles §12.1 п.3 + §49.2: canonical task → project → policy → pack/level. */
 export async function resolveDelegatePlan(
   params: DelegateParams,
-  deps: Pick<DelegateDeps, "store" | "bbCli" | "loadPolicy" | "loadPolicyForProject" | "taskProjectOf" | "t">,
+  deps: Pick<
+    DelegateDeps,
+    "store" | "bbCli" | "loadPolicy" | "loadPolicyForProject" | "t" | "log" | "now" | "sleep"
+  >,
 ): Promise<DelegatePlan> {
   const t = deps.t ?? T_RU;
   const { store, bbCli } = deps;
   if (!params.level && !params.role) {
     throw new OrchestratorError("invalid-arguments", t("cli.delegateUsage"));
   }
-  let taskKey = params.taskKey.trim();
-  if (!TASK_KEY_RE.test(taskKey)) {
-    const shown = await runJson<{ task?: { key?: string; id?: string } }>(
-      bbCli,
-      ["tasks", "show", taskKey, "--json"],
-    ).catch((e) => {
-      throw new OrchestratorError(
-        "task-not-found",
-        t("del.taskNotFound", { input: params.taskKey, error: message(e) }),
-      );
-    });
-    if (!shown.task?.key) {
-      throw new OrchestratorError(
-        "task-not-found",
-        t("del.taskNoKey", { input: params.taskKey }),
+  const confirmedProject =
+    params.confirmedProject ??
+    (await confirmTaskProjectOrThrow(bbCli, params.taskKey, {
+      store,
+      caller: "delegate",
+      log: deps.log,
+      now: deps.now,
+      sleep: deps.sleep,
+      t,
+    }));
+  const taskKey = confirmedProject.taskKey;
+
+  let linkedTaskProjectId = "";
+  let projectId: string | null = null;
+  if (confirmedProject.status === "confirmed") {
+    linkedTaskProjectId = confirmedProject.projectId;
+    projectId = params.projectId ?? confirmedProject.projectId;
+    // §49.2 п.7: warn once when stored records disagree with the tracker.
+    const storedPid = storedTaskProjectId(store, taskKey, { includeDelegations: true });
+    if (storedPid && storedPid !== confirmedProject.projectId) {
+      deps.log?.warn?.(
+        `orchestrator: task ${taskKey} project mismatch: stored ${storedPid}, tracker ${confirmedProject.projectId}; using tracker project ${confirmedProject.projectId}`,
       );
     }
-    taskKey = shown.task.key;
-  }
-  taskKey = taskKey.toUpperCase();
-
-  const roleOrder = params.role !== undefined;
-  const taskProject = roleOrder ? await deps.taskProjectOf?.(taskKey) : undefined;
-  const resolveProjectBeforePolicy = roleOrder || deps.loadPolicyForProject !== undefined;
-  let linkedTaskProjectId = resolveProjectBeforePolicy ? await readLinkedTaskProjectId(bbCli, taskKey) : "";
-  const projectId = resolveProjectBeforePolicy
-    ? params.projectId ??
-      taskProject ??
-      store.getTask(taskKey)?.project_id ??
-      store.activeByTaskKey(taskKey)?.project_id ??
-      (linkedTaskProjectId || null) ??
-      store.delegationsByTask(taskKey).find((r) => r.project_id)?.project_id ??
+  } else {
+    linkedTaskProjectId = "";
+    projectId =
+      params.projectId ??
+      storedTaskProjectId(store, taskKey, {
+        skipIds: confirmedProject.trackerProjectIds,
+        includeDelegations: true,
+      }) ??
       params.caller.projectId ??
-      null
-    : params.projectId ?? params.caller.projectId ?? null;
+      null;
+  }
+
   const load = deps.loadPolicyForProject
     ? await deps.loadPolicyForProject(projectId)
     : await deps.loadPolicy();
   const policy = load.policy;
   if (!policy) throw policyLoadRefusalError(load, t);
-  if (!resolveProjectBeforePolicy) {
-    // The global-policy path still reads the task link for route admission.
-    linkedTaskProjectId = await readLinkedTaskProjectId(bbCli, taskKey);
-  }
   if (params.route && params.preset) {
     throw new OrchestratorError(
       "incompatible-flags",
@@ -1189,6 +1205,7 @@ export async function resolveDelegatePlan(
     taskKey,
     projectId,
     linkedTaskProjectId,
+    confirmedProject,
     load,
     policy,
     level: rp.level,
@@ -1279,6 +1296,7 @@ export async function runDelegate(
   // plan they already authorized and graph-checked; direct/legacy callers
   // compute it here in exactly the same order as r1.0.
   const delegatePlan = params.plan ?? (await resolveDelegatePlan(params, deps));
+  const confirmedProject = params.confirmedProject ?? delegatePlan.confirmedProject;
   const taskKey = delegatePlan.taskKey;
   const linkedTaskProjectId = delegatePlan.linkedTaskProjectId;
   const effectiveProjectId: string | null = delegatePlan.projectId;
@@ -1381,7 +1399,7 @@ export async function runDelegate(
   // Only `--level spec`, explicit `--kind spec_review`, and auto-detected
   // `spec_review` trigger auto-recovery; ordinary code reviews never do.
   // Refusal happens before store.insert/spawn below.
-  const delegateProjectId = params.projectId ?? taskRow?.project_id ?? params.caller.projectId;
+  const delegateProjectId = effectiveProjectId ?? undefined;
   const delegateGraphMode = typeof deps.workGraphMode === "function"
     ? deps.workGraphMode(delegateProjectId)
     : deps.workGraphMode;
@@ -1595,12 +1613,7 @@ export async function runDelegate(
     continueFrom = taskPayload.spec_amend_aborted_base_sha;
   }
 
-  const taskProjectId = params.plan
-    ? effectiveProjectId ?? undefined
-    : params.projectId ??
-      taskRow?.project_id ??
-      (deps.loadPolicyForProject ? effectiveProjectId : undefined) ??
-      params.caller.projectId;
+  const taskProjectId = effectiveProjectId ?? undefined;
   let routeName: string;
   let route: PolicyRoute;
   let presetSnapshot: PresetSnapshot;
@@ -2325,6 +2338,13 @@ export async function runDelegate(
     ? dispatchInstructionParts.join("\n\n")
     : undefined;
 
+  // §49.2 п.7: snapshot pre-write healing conditions BEFORE `store.insert`
+  // so history is healed only after a successful non-cancelled dispatch.
+  const shouldHealHistory =
+    confirmedProject.status === "confirmed" &&
+    taskProjectId === confirmedProject.projectId &&
+    canHealTaskProjectHistory(store, taskKey, confirmedProject.projectId);
+
   try {
     row = store.insert({
       taskKey,
@@ -2389,6 +2409,7 @@ export async function runDelegate(
         specBeforeCode: params.specBeforeCode,
         immutableBaseSha: rolePackPin?.baseSha ?? executorBaseSha,
         coordinatorProjectId: params.caller.projectId ?? null,
+        confirmedProject,
       },
       {
         ...deps,
@@ -2433,6 +2454,16 @@ export async function runDelegate(
       }
     }
     throw e;
+  }
+
+  // §49.2 п.7: heal completed historical rows only after dispatch succeeded
+  // (`running` or `queued`, never on `cancelled` or refusal).
+  if (
+    shouldHealHistory &&
+    confirmedProject.status === "confirmed" &&
+    res.status !== "cancelled"
+  ) {
+    healTaskProjectSafe(store, taskKey, confirmedProject.projectId, deps.log);
   }
 
   return {
@@ -2488,7 +2519,7 @@ function launchedMode(
  * answer leaves it `dispatching` without `thread_id` for the §7 reconcile
  * and throws `dispatch-unknown`.
  */
-interface DispatchOpts {
+export interface DispatchOpts {
   /** §5.4 (r34.75): route-selection warning (`reviewer-same-model`,
    * skipped `public` routes) for the first launch only — never stored
    * in `attach` and dropped when `advanceRoute` moves to another route. */
@@ -2527,6 +2558,8 @@ interface DispatchOpts {
   coordinatorProjectId?: string | null;
   /** ADR-0049: root delegation ID of the release-audit chain. */
   auditRootDelegationId?: number;
+  /** §49.2 п.1 & §49.3 п.2з: pre-confirmed tracker project outcome (`confirmed` or `unlinked`). */
+  confirmedProject?: ConfirmedTaskProject;
 }
 
 /**
@@ -2742,7 +2775,50 @@ export async function dispatchToRoute(
       namesOf(name).some((n) => skipped.has(n));
     const isUnavailable = (name: string) =>
       namesOf(name).some((n) => unavailable.has(n));
-    const context = await delegationAdmissionContext(row, deps, opts.auditRootDelegationId);
+    const context = await delegationAdmissionContext(
+      row,
+      deps,
+      opts.auditRootDelegationId,
+      opts.confirmedProject,
+    );
+    if (context.taskProject?.status === "unavailable") {
+      const caller: TaskProjectCaller =
+        opts.onDispatchFailure === "fail" ? "watchdog" : "delegate";
+      recordTaskProjectUnavailable(
+        store,
+        {
+          taskKey: row.task_key,
+          reason: context.taskProject.reason,
+          attempts: context.taskProject.attempts,
+          elapsedMs: context.taskProject.elapsedMs,
+          caller,
+        },
+        now(),
+      );
+      return refuseDispatch(
+        row,
+        opts,
+        deps,
+        taskProjectUnavailableError(row.task_key, context.taskProject, caller, t),
+      );
+    }
+    if (context.taskProject?.status === "not-found") {
+      const caller: TaskProjectCaller =
+        opts.onDispatchFailure === "fail" ? "watchdog" : "delegate";
+      return refuseDispatch(
+        row,
+        opts,
+        deps,
+        taskNotFoundError(row.task_key, caller, t),
+      );
+    }
+    const nextConfirmedProject =
+      opts.confirmedProject ??
+      (context.taskProject &&
+      (context.taskProject.status === "confirmed" ||
+        context.taskProject.status === "unlinked")
+        ? context.taskProject
+        : undefined);
     let sandboxError: OrchestratorError | undefined;
     const deniedRoutes: string[] = [];
     const candidates =
@@ -2798,6 +2874,7 @@ export async function dispatchToRoute(
         ...opts,
         routeWarning: undefined,
         immutableBaseSha: undefined,
+        confirmedProject: nextConfirmedProject,
       };
       return dispatchToRoute(store.get(row.id) ?? row, nextOpts, deps);
     }
@@ -3070,8 +3147,11 @@ function linkedProjectId(shown: TaskShowResponse | null | undefined): string {
     : "";
 }
 
-type DelegationAdmissionContext = { projectId: string } &
-  Partial<ReturnType<typeof releaseAuditAdmissionContext>> & {
+export type DelegationAdmissionContext = {
+  projectId: string;
+  /** §49.3: tracker confirmation outcome for non-release-audit rows. */
+  taskProject?: TaskProjectOutcome;
+} & Partial<ReturnType<typeof releaseAuditAdmissionContext>> & {
     /** §33.0 п.3: `--privacy` stored with the delegation. */
     privacy?: ZeroLeakPrivacy;
     /** Stored confidential touch (re-matched with `attachPaths`). */
@@ -3083,7 +3163,9 @@ type DelegationAdmissionContext = { projectId: string } &
 
 type TouchDeps = Pick<DispatchStepsDeps, "store"> &
   Partial<Pick<DispatchStepsDeps, "cmd" | "repoRoot" | "resolveRepoRoot">>;
-type AdmissionDeps = TouchDeps & Pick<DispatchStepsDeps, "bbCli">;
+type AdmissionDeps = TouchDeps &
+  Pick<DispatchStepsDeps, "bbCli"> &
+  Partial<Pick<DispatchStepsDeps, "log" | "now" | "sleep">>;
 
 /** The task's own diff: the stored exact range (`baseSha`/`headSha` of a
  * spec_review or of an explicit `--base-sha/--head-sha`) diffed as
@@ -3144,10 +3226,20 @@ export async function delegationAdmissionContext(
   row: DelegationRow,
   deps: AdmissionDeps,
   auditRootId?: number,
+  confirmedProject?: ConfirmedTaskProject,
 ): Promise<DelegationAdmissionContext> {
   if (row.level !== "release-audit") {
+    const taskProject: TaskProjectOutcome =
+      confirmedProject ??
+      (await confirmTaskProject(deps.bbCli, row.task_key, {
+        store: deps.store,
+        log: deps.log,
+        now: deps.now,
+        sleep: deps.sleep,
+      }));
     return {
-      projectId: await readLinkedTaskProjectId(deps.bbCli, row.task_key),
+      projectId: taskProject.status === "confirmed" ? taskProject.projectId : "",
+      taskProject,
       ...storedLaunchContext(row),
       diffs: await taskBranchDiffSources(row, deps),
     };
@@ -3626,7 +3718,7 @@ async function refuseDispatch(
   // level, removed model) leaves its reason as a task comment — once.
   // The watchdog reissue path skips this (its `report` comments the
   // task itself); only caller-initiated dispatches opt in.
-  if (opts.commentOnRefusal) {
+  if (opts.commentOnRefusal && code !== "task-not-found") {
     try {
       await runChecked(deps.bbCli, [
         "tasks",
@@ -3659,7 +3751,10 @@ async function refuseDispatch(
       // written atomically above
     } else {
       deps.store.inTransaction(() => {
-        deps.store.markFailedFinal(row.id, "not-reissuable", Date.now());
+        if (deps.store.hasQueueClaim(row)) {
+          deps.store.setQueuedAt(row.id, null);
+        }
+        deps.store.markFailedFinal(row.id, "not-reissuable", (deps.now ?? Date.now)());
         if (row.level === "release-audit") {
           deps.store.addSetupError(row.id, machineCode, detail);
         }
@@ -3782,7 +3877,43 @@ async function dispatchViaSpawn(
     }
     return { policy, route: policyRoute ?? { provider: current.providerId } };
   };
-  const context = await delegationAdmissionContext(row, deps, opts.auditRootDelegationId);
+  const context = await delegationAdmissionContext(
+    row,
+    deps,
+    opts.auditRootDelegationId,
+    opts.confirmedProject,
+  );
+  if (context.taskProject?.status === "unavailable") {
+    const caller: TaskProjectCaller =
+      opts.onDispatchFailure === "fail" ? "watchdog" : "delegate";
+    recordTaskProjectUnavailable(
+      store,
+      {
+        taskKey: row.task_key,
+        reason: context.taskProject.reason,
+        attempts: context.taskProject.attempts,
+        elapsedMs: context.taskProject.elapsedMs,
+        caller,
+      },
+      (deps.now ?? Date.now)(),
+    );
+    return refuseDispatch(
+      row,
+      opts,
+      deps,
+      taskProjectUnavailableError(row.task_key, context.taskProject, caller, t),
+    );
+  }
+  if (context.taskProject?.status === "not-found") {
+    const caller: TaskProjectCaller =
+      opts.onDispatchFailure === "fail" ? "watchdog" : "delegate";
+    return refuseDispatch(
+      row,
+      opts,
+      deps,
+      taskNotFoundError(row.task_key, caller, t),
+    );
+  }
   const dispatchRowProjectId = delegationEffectiveProjectId(
     store,
     row,
@@ -3821,9 +3952,25 @@ async function dispatchViaSpawn(
     releaseBinding = await recoverLegacyReleaseBinding(context, deps);
   }
   // An unlinked task remains private for route admission. Once a trusted
-  // route is admitted, its pinned worktree can use the project of the plan.
-  const pinnedProjectFallback = !context.projectId && row.role_pack_rev != null && trust !== "public"
-    ? row.project_id : null;
+  // route is admitted, its pinned worktree can use the project of the plan
+  // (only on confirmed `unlinked`, and never a tracker project ID, §49.3 п.2а).
+  const unlinkedTrackerIds =
+    context.taskProject?.status === "unlinked"
+      ? new Set(context.taskProject.trackerProjectIds)
+      : null;
+  const fallbackRowProjectId =
+    row.project_id &&
+    row.project_id.trim().length > 0 &&
+    (!unlinkedTrackerIds || !unlinkedTrackerIds.has(row.project_id.trim()))
+      ? row.project_id.trim()
+      : null;
+  const pinnedProjectFallback =
+    !context.projectId &&
+    context.taskProject?.status === "unlinked" &&
+    row.role_pack_rev != null &&
+    trust !== "public"
+      ? fallbackRowProjectId
+      : null;
   const spawnProjectId = context.projectId || pinnedProjectFallback;
   if (!spawnProjectId) {
     await refuse(`bb tasks show ${row.task_key}: project is not linked to a bb project`);

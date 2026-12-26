@@ -472,7 +472,7 @@ test("§31.5: enqueue --acceptance rejected with acceptance-contract-immutable o
     async () => {
       await runEnqueue(
         { taskKey: "ARCH-IMM-1", acceptance: "updated contract" },
-        { store, ctx: {} as any, workGraphMode: "strict", cmd, repoRoot: "/tmp/fake-repo", mergeBaseBranch: "main" },
+        { store, ctx: {} as any, workGraphMode: "strict", confirmedProject: { status: "confirmed", taskKey: "ARCH-IMM-1", projectId: "proj_test", attempts: 1, elapsedMs: 1 }, cmd, repoRoot: "/tmp/fake-repo", mergeBaseBranch: "main" },
       );
     },
     (err: any) => {
@@ -508,7 +508,7 @@ test("§31.5: enqueue --acceptance rejected with acceptance-contract-immutable o
     async () => {
       await runEnqueue(
         { taskKey: "ARCH-IMM-2", acceptance: "updated contract" },
-        { store, ctx: {} as any, workGraphMode: "strict", cmd, repoRoot: "/tmp/fake-repo", mergeBaseBranch: "main" },
+        { store, ctx: {} as any, workGraphMode: "strict", confirmedProject: { status: "confirmed", taskKey: "ARCH-IMM-2", projectId: "proj_test", attempts: 1, elapsedMs: 1 }, cmd, repoRoot: "/tmp/fake-repo", mergeBaseBranch: "main" },
       );
     },
     (err: any) => {
@@ -524,7 +524,7 @@ test("§31.5: enqueue --acceptance rejected with acceptance-contract-immutable o
   });
   const res = await runEnqueue(
     { taskKey: "ARCH-IMM-2", acceptance: "owner updated contract" },
-    { store, ctx: {} as any, workGraphMode: "strict", cmd, repoRoot: "/tmp/fake-repo", mergeBaseBranch: "main" },
+    { store, ctx: {} as any, workGraphMode: "strict", confirmedProject: { status: "confirmed", taskKey: "ARCH-IMM-2", projectId: "proj_test", attempts: 1, elapsedMs: 1 }, cmd, repoRoot: "/tmp/fake-repo", mergeBaseBranch: "main" },
   );
   assert.equal(res.ok, true);
 

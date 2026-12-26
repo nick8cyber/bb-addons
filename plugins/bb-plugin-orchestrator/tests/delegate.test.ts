@@ -622,12 +622,13 @@ test("all routes held → route-unavailable, nothing dispatched", async () => {
 });
 
 test("invalid policy refuses before touching the store", async () => {
-  const { deps, calls } = makeDeps({ policyText: "{bad" });
+  const { deps, calls, store } = makeDeps({ policyText: "{bad" });
   await assert.rejects(
     runDelegate({ taskKey: "PLUG-1", level: "simple", caller: COORDINATOR }, deps),
     (e: unknown) => (e as OrchestratorError).code === "policy-invalid",
   );
-  assert.equal(calls.length, 0);
+  assert.deepEqual(calls.map((c) => c.args), [["tasks", "show", "PLUG-1", "--json"]]);
+  assert.equal(store.list().length, 0);
 });
 
 test("non-full presets skip the bypass attempt entirely", async () => {
@@ -824,7 +825,11 @@ test("unresolvable task input is refused before any dispatch", async () => {
   const { deps, calls, store, spawnArgs } = makeDeps({
     cli: (args) =>
       args.join(" ").startsWith("tasks show")
-        ? { exitCode: 1, stdout: "", stderr: "task not found" }
+        ? {
+            exitCode: 1,
+            stdout: JSON.stringify({ error: { code: "task_not_found", message: "task not found" } }),
+            stderr: "task not found",
+          }
         : ok(),
   });
   await assert.rejects(
@@ -847,7 +852,7 @@ test("configure during the dispatch window: unlinked executor gets nothing", asy
   const executorCtx = makePluginAgentConfigurationContext({
     thread: { id: "thr_exec", title: null, parentThreadId: null },
     origin: { pluginId: null },
-    project: { id: "proj_main" },
+    project: { id: "proj_bb" },
   });
   let seenInWindow: string[] = [];
   const prevSpawn = deps.threads.spawn.bind(deps.threads);
@@ -1106,6 +1111,8 @@ test("§2.3 --preset: unknown preset refused before any dispatch", async () => {
     cli: (args) => {
       if (args.join(" ").startsWith("tasks preset show"))
         return { exitCode: 1, stdout: "", stderr: "preset not found" };
+      if (args.join(" ").startsWith("tasks show"))
+        return defaultCli(args);
       return ok();
     },
   });
@@ -1150,6 +1157,7 @@ test("§2.3 --preset: held group of a same-provider+model route refuses it", asy
             ],
           }),
         );
+      if (key.startsWith("tasks show")) return defaultCli(args);
       return ok();
     },
   });

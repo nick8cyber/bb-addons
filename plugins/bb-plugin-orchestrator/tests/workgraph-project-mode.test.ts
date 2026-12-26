@@ -356,21 +356,22 @@ test("5) Тест на асинхронный resolveTaskProjectId с bbCli/trac
 
 test("6) Тест на enqueue задачи без ctx.projectId (проект берётся из трекера и сохраняется в task_queue.project_id)", async () => {
   const store = createTestStore();
-  const tracker = {
-    getTask: (k: string) => ({
-      task: { projectId: "01JTRACKERTASKULID123456" },
-      project: { linkedBbProjectId: "proj_tracker_target", id: "01JTRACKERPROJULID12345" },
-    }),
-  };
 
-  // Enqueue without ctx.projectId -> must resolve project from tracker and save it
+  // Enqueue without ctx.projectId -> project arrives in confirmedProject and is saved
   const res = await runEnqueue(
     { taskKey: "NO-CTX-1" },
     {
       store,
       ctx: {} as any, // NO ctx.projectId
       workGraphMode: "strict",
-      tracker,
+      confirmedProject: {
+        status: "confirmed",
+        taskKey: "NO-CTX-1",
+        projectId: "proj_tracker_target",
+        attempts: 1,
+        elapsedMs: 1,
+      },
+      repoRoot: process.cwd(),
     },
   );
 
@@ -405,7 +406,14 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
       store,
       ctx: {} as any,
       workGraphMode: "strict",
-      projectId: "proj_updated",
+      confirmedProject: {
+        status: "confirmed",
+        taskKey: "NO-CTX-1",
+        projectId: "proj_updated",
+        attempts: 1,
+        elapsedMs: 1,
+      },
+      repoRoot: process.cwd(),
     },
   );
 

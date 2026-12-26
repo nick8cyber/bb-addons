@@ -1138,9 +1138,33 @@ test("CLI run-queue in strict mode advances queue automatically", async () => {
       workGraph: "strict",
       maxActiveTasks: 1,
     },
+    sdk: {
+      projects: {
+        list: async () => [
+          {
+            id: "proj_e2e",
+            name: "e2e",
+            sources: [{ type: "local_path", path: "/tmp/fake-repo", hostId: "local", isDefault: true }],
+          },
+        ],
+      },
+      system: {
+        config: async () => ({ primaryHostId: "local" }),
+      },
+    } as any,
   });
   await createPlugin(host.bb, {
-    bbCli: fakeCli().cli,
+    bbCli: fakeCli((args) => {
+      if (args[0] === "tasks" && args[1] === "show") {
+        return ok(
+          JSON.stringify({
+            task: { id: "t-auto", key: args[2] ?? "AUTO-CLI", title: "auto cli", status: "in_progress" },
+            project: { name: "e2e", linkedBbProjectId: "proj_e2e" },
+          }),
+        );
+      }
+      return undefined;
+    }).cli,
     cmd: fakeCmd().cmd,
   });
 

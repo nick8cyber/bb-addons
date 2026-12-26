@@ -482,7 +482,13 @@ async function roleDelegateHost(options: {
       const [group, cmd, arg] = args;
       if (group === "tasks" && cmd === "show") {
         taskReads.push(arg!);
-        if (arg === "unknown-task") return { exitCode: 1, stdout: "", stderr: "missing task" };
+        if (arg === "unknown-task") {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({ error: { code: "task_not_found", message: "missing task" } }),
+            stderr: "missing task",
+          };
+        }
         return ok({
           task: { id: taskUlid, key: arg === taskUlid ? taskKey540 : arg, title: "Work item", status: "in_progress" },
           project: { linkedBbProjectId: arg === taskUlid ? projectA : trackedProject },
@@ -647,30 +653,37 @@ test("PLUG-540 (CR6) CLI and tool resolve policy packs and explicit defaults aft
   }
 });
 
-test("PLUG-540 (CR6) ULID canonicalization gives both entry points the queue project's graph mode and pack", async () => {
+test("PLUG-540 (CR6) ULID canonicalization gives both entry points the tracker project's graph mode and pack", async () => {
   const repo = roleTestRepo();
   for (const blocked of [true, false]) {
     const h = await roleDelegateHost({
       repo,
-      modes: { [projectA]: blocked ? "off" : "strict", [projectB]: blocked ? "strict" : "off" },
+      trackerProject: projectA,
+      modes: { [projectA]: blocked ? "strict" : "off", [projectB]: blocked ? "off" : "strict" },
     });
     queueRoleTask(h.store, taskKey540, projectB);
-    installPack(h.store, "fixture-pack", { name: "Pack A" }, projectA);
-    const packB = installPack(h.store, "fixture-pack", { name: "Pack B" }, projectB);
+    const packA = installPack(h.store, "fixture-pack", { name: "Pack A" }, projectA);
+    installPack(h.store, "fixture-pack", { name: "Pack B" }, projectB);
     for (const surface of surfaces) {
       h.taskReads.length = 0;
       const result = await h.invoke(surface, taskUlid, { role: "fixture-pack" });
-      assert.equal(h.taskReads.filter((arg) => arg === taskUlid).length, 1, "only canonicalization reads the ULID");
       if (blocked) {
+        assert.deepEqual(h.taskReads, [taskUlid], "ULID confirmed once without re-reading by key");
+        h.taskReads.length = 0;
         const byKey = await h.invoke(surface, taskKey540, { role: "fixture-pack" });
+        assert.deepEqual(h.taskReads, [taskKey540], "key confirmed once");
         assertDelegateCode(result, "graph-managed");
         assert.deepEqual(result, byKey);
         assert.equal(h.store.delegationsByTask(taskKey540).length, 0);
+        assert.equal(h.store.getTask(taskKey540)?.project_id, projectB);
       } else {
+        // 1 confirmation read by ULID + 1 final pre-spawn card read by canonical key (§33.0)
+        assert.deepEqual(h.taskReads, [taskUlid, taskKey540]);
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.equal(result.taskKey, taskKey540);
         const row = h.store.get(result.delegationId)!;
-        assert.deepEqual([row.task_key, row.project_id, row.role_pack_rev], [taskKey540, projectB, packB.revId]);
+        assert.deepEqual([row.task_key, row.project_id, row.role_pack_rev], [taskKey540, projectA, packA.revId]);
+        assert.equal(h.store.getTask(taskKey540)?.project_id, projectB);
         h.store.setStatus(row.id, "done");
       }
     }
@@ -805,7 +818,7 @@ test("PLUG-540 (CR6) both handlers refuse unauthorized callers before planning, 
   for (const surface of surfaces) {
     order.length = 0;
     assertDelegateCode(await h.invoke(surface, taskKey540, { level: "high" }, "child-caller"), "graph-required");
-    assert.deepEqual(order, ["watchdog", "graph", "graph"], "legacy mark precedes project resolution and the strict gate");
+    assert.deepEqual(order, ["watchdog", "graph"], "watchdog mark precedes the strict gate (project already confirmed)");
   }
 });
 
@@ -919,7 +932,7 @@ test("PLUG-540 (CR6) a ready plan controls the row and does not reload the plan"
   const caller = { threadId: coordinator, projectId: projectA, parentThreadId: null, title: null, originPluginId: null };
   const plan = await resolveDelegatePlan(
     { taskKey: taskKey540, role: "fixture-pack", caller },
-    { store: h.store, bbCli: h.bbCli, loadPolicy: async () => load, taskProjectOf: async () => projectB },
+    { store: h.store, bbCli: h.bbCli, loadPolicy: async () => load },
   );
   const result = await runDelegate({
     taskKey: "unknown-task", role: "missing-pack", level: "high", caller, plan,
@@ -928,7 +941,6 @@ test("PLUG-540 (CR6) a ready plan controls the row and does not reload the plan"
     bbCli: h.bbCli,
     threads: h.host.bb.sdk.threads as unknown as DelegateThreads,
     loadPolicy: async () => assert.fail("the ready plan supplies the policy"),
-    taskProjectOf: async () => assert.fail("the ready plan supplies the project"),
     policyForProject: () => load.policy,
     probes: { delegationByThreadId: () => undefined, hasFreshDispatching: () => false },
     primaryHostId: async () => "fixture-host",

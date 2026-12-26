@@ -684,7 +684,7 @@ test("§33.0 п.3а: the checked project is the task link, never the coordinator
   assert.equal(reverse.spawnArgs.length, 1);
 });
 
-test("§33.0 п.3а: a missing task link or failed tasks show is private-project", async () => {
+test("§33.0 п.3а: a missing task link is private-project; failed tasks show is task-project-unavailable", async () => {
   for (const fail of [false, true]) {
     const cli = cliWithPreset("acp-opencode", false);
     if (fail) {
@@ -697,12 +697,17 @@ test("§33.0 п.3а: a missing task link or failed tasks show is private-project
       policyText({ publicProjects: ["proj_m"] }),
       cli,
     );
+    (deps as { sleep?: (ms: number) => Promise<void> }).sleep = async () => {};
     await assert.rejects(
       runDelegate({ taskKey: "PLUG-1", level: "simple", route: "pub", caller }, deps),
       (e: unknown) => {
         const err = e as OrchestratorError;
-        assert.equal(err.code, "sandbox-not-implemented");
-        assert.deepEqual(err.details?.reasons, ["private-project"]);
+        if (fail) {
+          assert.equal(err.code, "task-project-unavailable");
+        } else {
+          assert.equal(err.code, "sandbox-not-implemented");
+          assert.deepEqual(err.details?.reasons, ["private-project"]);
+        }
         return true;
       },
     );

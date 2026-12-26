@@ -794,6 +794,16 @@ export const RU: Record<string, string> = {
   "cli.roleInvalidPreset": "повреждённый пресет",
   "del.rolePackNoGit": "Роль без git: не коммить, не сливать и не перематывать ветку, включая `git merge --ff-only` и `git pull`; любое движение ветки отклоняет раунд",
   "del.rolePackLine": "пакет роли: `{id}`@`{rev}` (`{extends}`)",
+  "tp.unavailableCommand":
+    "трекер не ответил, проект задачи {task} не определён (попыток: {attempts}, {seconds} с); команда не выполнена",
+  "tp.unavailableCommandHint": "повтори ту же команду через минуту",
+  "tp.unavailableWatchdog":
+    "трекер не ответил, проект задачи {task} не определён (попыток: {attempts}, {seconds} с); раздача закрыта, автоматического повтора не будет",
+  "tp.unavailableWatchdogHint": "повтори `delegate`",
+  "tp.notFoundWatchdog":
+    "задачи {task} нет в трекере; раздача закрыта, автоматического повтора не будет",
+  "tp.notFoundWatchdogHint":
+    "проверь ключ; если задачу удалили, повторять `delegate` не нужно",
   "tool.delRole": "пакет роли (`pack:<id>` или `<id>`); встроенную роль задаёт уровень",
   "tool.delRoleAdvert": "Пакет роли. Доступно:\n{list}",
   "tool.delRoleAdvertMore": "ещё {count} — `bb orchestrator role list`",
