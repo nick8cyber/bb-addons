@@ -454,6 +454,23 @@ async function runPrompt(id, text) {
   }
   if (
     !text.includes("[quota-rotation-handoff]") &&
+    (text.includes("[[license-text-chunked-space]]") || mode === "license-text-chunked-space")
+  ) {
+    for (const chunk of [
+      "\n",
+      "⚠ ",
+      "You do not have ",
+      "a valid license of this product ",
+      "(#3501)",
+      "\n",
+    ]) {
+      upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } });
+    }
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (
+    !text.includes("[quota-rotation-handoff]") &&
     (text.includes("[[license-second-segment]]") || mode === "license-second-segment")
   ) {
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working before license refusal" } });

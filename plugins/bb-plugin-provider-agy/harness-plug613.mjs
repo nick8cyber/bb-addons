@@ -317,13 +317,38 @@ async function createAcpEnv(name, labels = ["a1", "a2"], opts = {}) {
       !isAgentMarkerCandidate("⚠ You do not have a valid license of this product (#3501)\nLine 2") &&
       !isAgentMarkerCandidate(`⚠ You do not have a valid license of this product. ${"a".repeat(580)} (#3501)`),
   );
-  check(
-    "L3/unit/isAgentMarkerCandidate-prefixes",
-    isAgentMarkerCandidate("\n") &&
-      isAgentMarkerCandidate("⚠") &&
-      isAgentMarkerCandidate("⚠ You do not have ") &&
-      isAgentMarkerCandidate("⚠ You do not have a valid license of this product. Please check"),
-  );
+  {
+    const samples = [
+      "\n⚠ You do not have a valid license of this product. Please check your plan (#3501)\n",
+      "\n⚠ You do not have a valid license of this product (#3501)\n",
+    ];
+    const failedPrefixes = [];
+    for (const sample of samples) {
+      for (let i = 1; i <= sample.length; i++) {
+        const prefix = sample.slice(0, i);
+        if (!isAgentMarkerCandidate(prefix)) {
+          failedPrefixes.push(JSON.stringify(prefix));
+        }
+      }
+    }
+    check(
+      "L3/unit/isAgentMarkerCandidate-prefixes",
+      isAgentMarkerCandidate("\n") &&
+        isAgentMarkerCandidate("⚠") &&
+        isAgentMarkerCandidate("⚠ You do not have ") &&
+        isAgentMarkerCandidate("⚠ You do not have a valid license of this product. Please check") &&
+        isAgentMarkerCandidate("⚠ You do not have a valid license of this product ") &&
+        failedPrefixes.length === 0,
+      failedPrefixes.length > 0 ? `failed=${failedPrefixes.slice(0, 5).join(", ")}` : "",
+    );
+    check(
+      "L3/unit/isAgentMarkerCandidate-rejects-edge-cases",
+      !isAgentMarkerCandidate("⚠ You do not have a valid license of this product\n") &&
+        !isAgentMarkerCandidate("⚠ You do not have a valid license of this product\r") &&
+        !isAgentMarkerCandidate(`⚠ You do not have a valid license of this product${" ".repeat(600)}`) &&
+        isAgentMarkerCandidate(`⚠ You do not have a valid license of this product (#3501)${" ".repeat(600)}`),
+    );
+  }
 }
 
 // ============================================================================
@@ -945,6 +970,7 @@ async function createAcpEnv(name, labels = ["a1", "a2"], opts = {}) {
 for (const variant of [
   { name: "single", mode: "license-text" },
   { name: "chunked", mode: "license-text-chunked" },
+  { name: "chunked-space", mode: "license-text-chunked-space" },
   { name: "second-segment", mode: "license-second-segment" },
 ]) {
   const env = await createAcpEnv(`l3-${variant.name}`, ["a1", "a2"]);

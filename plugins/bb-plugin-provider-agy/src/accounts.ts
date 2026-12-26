@@ -1704,35 +1704,32 @@ export function isAgentLicenseMessage(text: string): boolean {
 }
 
 function isAgentLicenseCandidate(text: string): boolean {
-  const trimmedLeading = text.trimStart();
+  const trimmedLeading = text.replace(/^[ \t\r\n]+/u, "");
   if (trimmedLeading === "") {
     return true;
   }
-  const singleLine = trimmedLeading.trimEnd();
-  if (
-    singleLine.includes("\n") ||
-    singleLine.includes("\r") ||
-    singleLine.length > AGENT_LICENSE_MAX_LEN
-  ) {
+  if (trimmedLeading.trimEnd().length > AGENT_LICENSE_MAX_LEN) {
     return false;
   }
-  const m = /^⚠\uFE0F?\s*(.*)$/u.exec(singleLine);
+  if (
+    trimmedLeading.includes("\n") ||
+    trimmedLeading.includes("\r") ||
+    trimmedLeading.length > AGENT_LICENSE_MAX_LEN
+  ) {
+    return isAgentLicenseMessage(trimmedLeading);
+  }
+  const m = /^⚠\uFE0F?\s*(.*)$/u.exec(trimmedLeading);
   if (m === null) {
     return false;
   }
-  const body = m[1].toLowerCase().replace(/\s+/gu, " ");
-  if (AGENT_LICENSE_HEAD.startsWith(body)) {
-    const rawAfterMarker = /^⚠\uFE0F?\s*(.*)$/su.exec(trimmedLeading)?.[1] ?? "";
-    const rawNorm = rawAfterMarker.toLowerCase().replace(/[ \t]+/gu, " ");
-    if (!rawNorm.includes("\n") && !rawNorm.includes("\r")) {
-      return AGENT_LICENSE_HEAD.startsWith(rawNorm);
-    }
-    return body === AGENT_LICENSE_HEAD;
+  const rawAfter = m[1].toLowerCase().replace(/[ \t]+/gu, " ");
+  if (rawAfter.length < AGENT_LICENSE_HEAD.length) {
+    return AGENT_LICENSE_HEAD.startsWith(rawAfter);
   }
   return (
-    body.startsWith(AGENT_LICENSE_HEAD) &&
-    (body.length === AGENT_LICENSE_HEAD.length ||
-      !/[a-z0-9_]/u.test(body[AGENT_LICENSE_HEAD.length]))
+    rawAfter.startsWith(AGENT_LICENSE_HEAD) &&
+    (rawAfter.length === AGENT_LICENSE_HEAD.length ||
+      !/[a-z0-9_]/u.test(rawAfter[AGENT_LICENSE_HEAD.length]))
   );
 }
 
