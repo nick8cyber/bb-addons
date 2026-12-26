@@ -71,6 +71,7 @@ const SESSION_ACCESS = process.argv.find((arg) => arg.startsWith("--session-acce
 export const SITE = process.env.WEB_GEMINI_SITE?.toLowerCase() === "aistudio" ? "aistudio" : "gemini";
 const STUDIO = SITE === "aistudio";
 const STUDIO_STOP_WAIT_MS = studioMs("STOP_WAIT_MS", 30_000);
+const studioEmptyRecoveryMs = () => studioMs("EMPTY_RECOVERY_MS", 1_200_000);
 const studioTaskBudget = () => Math.max(0, studioMs("MAX_INLINE_CHARS", 1_200_000) - 100_000);
 const DEFAULT_STUDIO_FILES = process.env.WEB_GEMINI_AISTUDIO_FILES?.toLowerCase() === "upload" ? "upload" : "inline";
 function studioMs(key, fallback, min = 1) {
@@ -116,13 +117,15 @@ const LEASE_TTL_MS = 10 * 60_000;
 
 let clockNow = () => Date.now();
 let clockWaitSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let clockLeaseRenewMs = 60_000;
 let collectHook = null;
 const nowMs = () => clockNow();
 const waitSleep = (ms) => clockWaitSleep(ms);
 
-export function _setClockHooks({ now, sleep: sleepFn } = {}) {
+export function _setClockHooks({ now, sleep: sleepFn, leaseRenewMs } = {}) {
   clockNow = typeof now === "function" ? now : () => Date.now();
   clockWaitSleep = typeof sleepFn === "function" ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
+  clockLeaseRenewMs = Number.isFinite(leaseRenewMs) && leaseRenewMs > 0 ? leaseRenewMs : 60_000;
 }
 
 export function _setCollectHook(fn) {
@@ -2697,6 +2700,23 @@ async function stopStudioAttempt(attempt, ms, closePage = () => activeClosePage)
 }
 let activePromptSessionId = null;
 
+function measureInlineStudioChars(message, files = []) {
+  let chars = String(message ?? "").replace(/\r\n?/g, "\n").length;
+  let fileBytes = 0;
+  for (const raw of files || []) {
+    const filePath = typeof raw === "string" ? raw : raw?.path;
+    if (!filePath) continue;
+    const name = basename(filePath);
+    const buf = readFileSync(filePath);
+    fileBytes += buf.length;
+    const body = buf.toString("utf8").replace(/\r\n?/g, "\n");
+    const headerLen = `\n\n<<<BB_FILE id=${"0".repeat(24)} name=${JSON.stringify(name)}>>>\n`.length;
+    const footerLen = `\n<<<BB_END_FILE id=${"0".repeat(24)}>>>`.length;
+    chars += headerLen + body.length + footerLen;
+  }
+  return { inlineChars: chars, deliveryBytes: Buffer.byteLength(String(message ?? ""), "utf8") + fileBytes };
+}
+
 export async function runPrompt(id, sessionId, text, attachments = {}) {
   const s = sessions.get(sessionId) ?? {
     model: "neon",
@@ -2733,6 +2753,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const excludedAccounts = new Set(Array.isArray(tj?.turn?.excludedAccounts) ? tj.turn.excludedAccounts : []);
   const usedStudioBackends = new Set(excludedAccounts);
   let studioAlternate = false;
+  let studioEmptyNewChatStarted = false;
   const maxToolRounds = budgets?.maxToolRounds ?? webTools.MAX_TOOL_ROUNDS;
   const maxRepairRounds = budgets?.maxRepairRounds ?? context?.settings.maxRepairRounds;
   const write = context?.write;
@@ -2885,10 +2906,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
 
       const maxAttempts = Math.min(BACKENDS.length, 3);
       const turnStarted = task?.started ?? nowMs();
-      const turnDeadline = task?.deadline ?? (turnStarted + SEND_DEADLINE_MS);
+      const initialTurnDeadline = task?.deadline ?? (turnStarted + SEND_DEADLINE_MS);
+      const currentTurnDeadline = () => (task ? task.deadline : initialTurnDeadline);
       const sessionCapAt = task?.sessionCapAt ?? (turnStarted + SESSION_CAP_MS);
       const dequeueAt = nowMs();
-      let defaultWaitDeadline = Math.min(dequeueAt + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+      let defaultWaitDeadline = Math.min(dequeueAt + DEFAULT_WAIT_BUSY_MS, currentTurnDeadline());
       let waitState = null;
       let attempts = 0;
       let triedCount = 0;
@@ -3025,7 +3047,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                     applyBusyWait: true,
                     explicitAccount: true,
                     waitDeadline: null,
-                    turnDeadline,
+                    turnDeadline: currentTurnDeadline(),
                     leaseTtlMs: LEASE_TTL_MS,
                   });
                   if (verdict.kind === "busy") {
@@ -3049,14 +3071,14 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 poolSettings: POOL_SETTINGS,
                 applyBusyWait: true,
                 waitDeadline: null,
-                turnDeadline,
+                turnDeadline: currentTurnDeadline(),
                 triedAny: excludedAccounts.size > 0,
               },
             );
           }
           if (checkRes?.busyUntil && (checkRes.noWait || checkRes.alreadyWaited)) {
             const rule = checkRes.noWait ? "no-wait" : "already-waited";
-            const limitMs = checkRes.noWait ? 0 : Math.max(0, Math.min(busyWaitSetting, turnDeadline - checkNow));
+            const limitMs = checkRes.noWait ? 0 : Math.max(0, Math.min(busyWaitSetting, currentTurnDeadline() - checkNow));
             const waitObj = { waitedMs: 0, limitMs, outcome: "refused", rule, holders: checkRes.holders };
             recordRefusal({ order: checkRes.order ?? null, beforeCollect: true, wait: waitObj, accounts: null, skipped: checkRes.skipped ?? [] });
             const busyReason = formatBusyRefusalReason({ waitable: checkRes.waitable, now: checkNow, waitedMs: 0, rule });
@@ -3095,7 +3117,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         });
       };
       const recordStallEvidence = (stallEvidence, explicitSendNo = null) => {
-        if (!stallEvidence || !stallEvidence.record) return;
+        if (!stallEvidence || !stallEvidence.record || stallEvidence.record.branch === "empty-answer") return;
         const rec = stallEvidence.record;
         const relPath = stallEvidence.path;
         const effectiveSendNo = explicitSendNo ?? activeSendNo ?? tj?.turn?.sendCount ?? null;
@@ -3388,6 +3410,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const hasFilesNow = Boolean(
           task ? (!resumedConv && packed?.files?.length) : (uploadFiles.length > 0),
         );
+        const curTurnDeadline = currentTurnDeadline();
         const bound = await bindBackend(s, sessionId, profile, {
           allowSameBackend: Boolean(softRetryBackendId),
           excludeId: effectiveExclude,
@@ -3395,8 +3418,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           sameAccountHint,
           hasFiles: hasFilesNow,
           applyBusyWait: applyBusyWaitNow,
-          waitDeadline: waitState?.deadline ?? (applyBusyWaitNow ? null : defaultWaitDeadline),
-          turnDeadline,
+          waitDeadline: waitState?.deadline ?? (applyBusyWaitNow ? null : Math.min(defaultWaitDeadline, curTurnDeadline)),
+          turnDeadline: curTurnDeadline,
           triedAny: triedCount > 0 || excludedAccounts.size > 0 || usedStudioBackends.size > 0,
         });
         if (bound.error) {
@@ -3435,10 +3458,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           task?.ping("queue");
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
           const now = nowMs();
+          const curBusyTurnDeadline = currentTurnDeadline();
           if (!waitState) {
             const deadline = applyBusyWaitNow
-              ? (busyWaitSetting === 0 ? now : Math.min(now + busyWaitSetting, turnDeadline))
-              : defaultWaitDeadline;
+              ? (busyWaitSetting === 0 ? now : Math.min(now + busyWaitSetting, curBusyTurnDeadline))
+              : Math.min(defaultWaitDeadline, curBusyTurnDeadline);
             const limitMs = applyBusyWaitNow
               ? (busyWaitSetting === 0 ? 0 : Math.max(0, deadline - now))
               : Math.max(0, deadline - now);
@@ -3505,7 +3529,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
           continue;
         }
-        if (s.cancelled || task?.signal.aborted || nowMs() >= turnDeadline) {
+        if (s.cancelled || task?.signal.aborted || nowMs() >= currentTurnDeadline()) {
           if (bound.backend) await releaseLease(bound.backend.id);
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
           throw new TaskTurnError("deadline exceeded");
@@ -3543,7 +3567,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const abortCtrl = new AbortController();
         activeAbort = { abort: (reason = "deadline") => abortCtrl.abort(reason || "deadline") };
 
-        const renew = setInterval(() => {
+        const renewLease = () => {
           try {
             withStateLock((state) => {
               if (state.leases && state.leases[backend.id] && state.leases[backend.id].pid === process.pid) {
@@ -3551,7 +3575,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               }
             });
           } catch {}
-        }, 60_000);
+        };
+        const renew = setInterval(renewLease, clockLeaseRenewMs);
         renew.unref?.();
 
         const mappedThinking = normalizeThinking(profile.thinking);
@@ -3657,6 +3682,54 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               };
               let sendStartedAt = Date.now();
               let submittedAt = null;
+              let currentSendNo = null;
+              const emitStudioNotice = (title, body = title) => {
+                if (abortCtrl.signal.aborted || s.activeGen !== gen) return;
+                const toolCallId = `aistudio-${gen}-${randomUUID()}`;
+                upd({ sessionUpdate: "tool_call", toolCallId, kind: "other", title, status: "in_progress" });
+                upd({ sessionUpdate: "tool_call_update", toolCallId, status: "completed",
+                  content: [{ type: "content", content: { type: "text", text: body } }] });
+              };
+              const recordEmptyAnswer = ({ n, sendNo, action, generationMs, evidence, contextBytesOverride = null }) => {
+                const relPath = evidence?.path ?? null;
+                const at = evidence?.record?.at ?? new Date(nowMs()).toISOString();
+                const genMs = Number.isFinite(generationMs) && generationMs >= 0 ? generationMs : 0;
+                const rounds = budgets?.toolRounds ?? 0;
+                const ctxBytes = contextBytesOverride ?? (budgets?.contextBytes ?? 0);
+                if (tj?.turn) {
+                  if (!Array.isArray(tj.turn.emptyAnswers)) tj.turn.emptyAnswers = [];
+                  tj.turn.emptyAnswers.push({ n, sendNo, at, action, result: null, generationMs: genMs, evidence: relPath });
+                  persistJournal();
+                }
+                slog("aistudio:empty-answer", {
+                  sessionId,
+                  account: backend.id,
+                  sendNo,
+                  n,
+                  action,
+                  rounds,
+                  contextBytes: ctxBytes,
+                  generationMs: genMs,
+                  evidence: relPath,
+                });
+              };
+              const resolveEmptyRecovery = ({ n, action, result, generationMs }) => {
+                const genMs = Number.isFinite(generationMs) && generationMs >= 0 ? generationMs : 0;
+                if (tj?.turn && Array.isArray(tj.turn.emptyAnswers)) {
+                  const item = [...tj.turn.emptyAnswers].reverse().find((e) => e.n === n && e.action === action);
+                  if (item) {
+                    item.result = result;
+                    persistJournal();
+                  }
+                }
+                slog("aistudio:empty-recovery", {
+                  sessionId,
+                  n,
+                  action,
+                  result,
+                  generationMs: genMs,
+                });
+              };
               const request = {
                 prompt: message,
                 model: profile.model,
@@ -3674,6 +3747,32 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   fileMode: task ? "inline" : s.aistudioFiles ?? DEFAULT_STUDIO_FILES,
                   unavailableBudgetMs: Math.max(0, studioMs("UNAVAILABLE_BUDGET_MS", 360_000, 0) - studioStats.waitedMs),
                   ...(studioAlternate ? { unavailableRetries: 0 } : {}),
+                  askForText: task ? (budgets?.emptyAsks ?? 0) < 1 : true,
+                  emptyRecoveryMs: studioEmptyRecoveryMs(),
+                  emptyIndexBase: Array.isArray(tj?.turn?.emptyAnswers) ? tj.turn.emptyAnswers.length : 0,
+                  onEmptyAnswer: (ev) => {
+                    if (!ev) return;
+                    if (ev.phase === "detected" && ev.action === "ask") {
+                      if (task && budgets) {
+                        budgets.emptyAsks = (budgets.emptyAsks ?? 0) + 1;
+                      }
+                      recordEmptyAnswer({
+                        n: ev.n,
+                        sendNo: currentSendNo,
+                        action: "ask",
+                        generationMs: ev.generationMs,
+                        evidence: ev.evidence,
+                      });
+                      emitStudioNotice("AI Studio: пришёл пустой ответ, прошу прислать текст");
+                    } else if (ev.phase === "resolved" && ev.action === "ask") {
+                      resolveEmptyRecovery({
+                        n: ev.n,
+                        action: "ask",
+                        result: ev.result,
+                        generationMs: ev.generationMs,
+                      });
+                    }
+                  },
                   onRetry: (waitedMs) => {
                     studioStats.retries++;
                     studioStats.waitedMs += waitedMs;
@@ -3683,11 +3782,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                     const message = typeof event?.msg === "string" ? event.msg : "";
                     if (abortCtrl.signal.aborted || s.activeGen !== gen ||
                         (event?.kind !== "capacity-retry" && !message.startsWith("AI Studio: файлы "))) return;
-                    const toolCallId = `aistudio-${gen}-${randomUUID()}`;
-                    upd({ sessionUpdate: "tool_call", toolCallId, kind: "other",
-                      title: message.split(". Они")[0], status: "in_progress" });
-                    upd({ sessionUpdate: "tool_call_update", toolCallId, status: "completed",
-                      content: [{ type: "content", content: { type: "text", text: message } }] });
+                    emitStudioNotice(message.split(". Они")[0], message);
                     slog(event.kind === "capacity-retry" ? "aistudio:retry" : "aistudio:drive-warning", { sessionId, account: backend.id });
                   },
                 } : {}),
@@ -3759,7 +3854,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               };
               const openSearchToolCalls = [];
               let res;
-              let currentSendNo = null;
               try {
                 s.geminiTurnCount = (s.geminiTurnCount ?? 0) + 1;
                 if (tj?.turn) {
@@ -3769,8 +3863,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 }
                 activeSendNo = currentSendNo;
                 lastSendNo = currentSendNo;
+                if (currentSendNo != null) request.sendNo = currentSendNo;
                 if (!STUDIO) {
-                  if (currentSendNo != null) request.sendNo = currentSendNo;
                   if (task) {
                     request.nonAnswerProbe = (result) => classifyTaskNonAnswer(result, { context, write })?.kind ?? null;
                   }
@@ -3876,52 +3970,265 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                   });
                 }
                 openSearchToolCalls.length = 0;
-                if (task && (error.code === "WEB_GEMINI_STALLED" || error.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(error?.message || ""))) {
-                  budgets.contextBytes = Math.max(0, budgets.contextBytes - outboundBytes);
-                  persistJournal();
-                }
-                // §7.3: сохранённый разговор недоступен (редирект на новый
-                // чат) — одноразовая конвертация в повторную доставку
-                // сохранённого пакета с обменами хода.
-                if (task && resumedConv && error.code === "WEB_GEMINI_CONVERSATION_LOST" && !resumeFallbackDone) {
-                  budgets.contextBytes -= outboundBytes;
-                  switchToRedelivery("conversation-lost");
-                  delivered = false;
-                  filesPending = [...packed.files];
-                  task.ping("delivery");
-                  return sendOnce(packed.message, false);
-                }
-                if (task && error.code === "WEB_GEMINI_PROMPT_TOO_LARGE") {
-                  // The driver reports maxlength before uploading anything.
-                  budgets.contextBytes -= outboundBytes;
-                  persistJournal();
-                }
-                const smallerLimit = error?.maxPromptBytes - (write ? FILE_CAPTURE_MARKER_BYTES : 0);
-                if (!task || !canRepack || error.code !== "WEB_GEMINI_PROMPT_TOO_LARGE" ||
-                    !Number.isSafeInteger(smallerLimit) || smallerLimit <= 0 ||
-                    smallerLimit >= messageLimit) throw error;
-                messageLimit = smallerLimit;
-                if (!delivered) {
-                  try {
-                    if (task.resume) {
-                      // Повторная доставка собирается из сохранённого пакета —
-                      // перепаковывается под новый лимит только её обёртка.
-                      packed = redeliveryPackage();
-                    } else {
-                      packed = packTask(context, collected, { ...packageOptions, limit: messageLimit });
-                      if (packed.agentDeliveryLimited) task.ping("fast_agent_delivery_limit");
-                      if (task.journal) {
-                        journal.stageTurnPackage(STATE_DIR, task.journal.sessKey, task.journal.turn, packed);
-                      }
-                    }
-                    task.packageSha256 = packed.packageSha256;
-                    slog("task:package", { sessionId, packageSha256: packed.packageSha256, totalBytes: packed.totalBytes });
-                  } catch {
-                    throw new TaskTurnError("mandatory task context could not be delivered within the web textbox limit");
+                if (STUDIO && task && error?.code === "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER" &&
+                    (error.emptyAnswerConvId || error.emptyRecoveryTimeout)) {
+                  const isCancelledNow = s.cancelled || abortCtrl.signal.aborted || task.signal.aborted;
+                  const errGenMs = Number.isFinite(error.generationMs) && error.generationMs >= 0 ? error.generationMs : 0;
+                  const rounds = budgets?.toolRounds ?? 0;
+                  const askedAlready = (budgets?.emptyAsks ?? 0) > 0;
+                  if (error.emptyRecoveryTimeout) {
+                    error.emptyAnswer = {
+                      asked: askedAlready,
+                      newChat: (budgets?.emptyRestarts ?? 0) > 0 ? "yes" : "no",
+                      last: "timeout",
+                      generationMs: errGenMs,
+                      rounds,
+                    };
+                    throw error;
                   }
+                  const nextN = (Array.isArray(tj?.turn?.emptyAnswers) ? tj.turn.emptyAnswers.length : 0) + 1;
+                  const canNewChat = !isCancelledNow && (budgets?.emptyRestarts ?? 0) < 1;
+                  const recoveryDeadline = Number.isFinite(error.emptyRecoveryDeadline)
+                    ? error.emptyRecoveryDeadline
+                    : nowMs() + studioEmptyRecoveryMs();
+                  const failEmpty = (newChatStatus, lastStatus = "empty") => {
+                    recordEmptyAnswer({
+                      n: nextN,
+                      sendNo: currentSendNo,
+                      action: "fail",
+                      generationMs: errGenMs,
+                      evidence: error.stallEvidence ?? null,
+                    });
+                    error.emptyAnswer = {
+                      asked: askedAlready,
+                      newChat: newChatStatus,
+                      last: lastStatus,
+                      generationMs: errGenMs,
+                      rounds,
+                    };
+                    throw error;
+                  };
+                  if (!canNewChat) {
+                    failEmpty((budgets?.emptyRestarts ?? 0) > 0 ? "yes" : "no", "empty");
+                  }
+                  if (nowMs() >= recoveryDeadline) {
+                    failEmpty("no", "timeout");
+                  }
+                  const pkg = tj ? journal.loadTurnPackage(STATE_DIR, tj.sessKey, tj.turn) : null;
+                  let exchanges = null;
+                  if (pkg?.ok) {
+                    try {
+                      exchanges = journal.readExchanges(STATE_DIR, tj.sessKey, tj.turn.turnNo);
+                    } catch {
+                      exchanges = null;
+                    }
+                  }
+                  if (!pkg?.ok || !exchanges) {
+                    failEmpty("no", "empty");
+                  }
+                  const restartAt = exchanges.findLastIndex((entry) => entry.kind === "restart");
+                  const prior = exchanges.slice(restartAt + 1)
+                    .filter((entry) => typeof entry.text === "string")
+                    .map((entry) => context.settings.mask(entry.text))
+                    .filter(Boolean)
+                    .join("\n");
+                  const isBudgetExhausted = typeof originalMessage === "string" && originalMessage.includes(webTools.BUDGET_FINAL_MESSAGE);
+                  const remainingRounds = Math.max(0, maxToolRounds - (budgets?.toolRounds ?? 0));
+                  const roundsLine = isBudgetExhausted
+                    ? webTools.BUDGET_FINAL_MESSAGE
+                    : remainingRounds > 0
+                      ? `Осталось раундов инструментов: ${remainingRounds}.`
+                      : webTools.forceFinalMessage(maxToolRounds);
+                  const instruction = [
+                    "Прежний разговор прервался: на последнее сообщение пришёл пустой ответ. Выше — исходная задача, твои запросы инструментов и их результаты. Продолжай с этого места.",
+                    roundsLine,
+                    contract,
+                  ].filter(Boolean).join("\n\n");
+                  const deliveryMessage = prior
+                    ? `${pkg.message}\n\n=== Продолжение прерванного хода / Resumed turn ===\n${prior}\n\n=== Поручение / Instruction ===\n${instruction}`
+                    : pkg.message;
+                  const deliveryFiles = [...pkg.files];
+                  let measured = null;
+                  try {
+                    measured = measureInlineStudioChars(deliveryMessage, deliveryFiles);
+                  } catch {
+                    measured = null;
+                  }
+                  if (!measured) {
+                    failEmpty("no", "empty");
+                  }
+                  const maxInlineChars = studioMs("MAX_INLINE_CHARS", 1_200_000);
+                  const explicitPromptLimit = Boolean(process.env.WEB_GEMINI_MAX_PROMPT_BYTES || process.env.ARGON_MAX_PROMPT_BYTES);
+                  const tooLarge = measured.inlineChars > maxInlineChars ||
+                    measured.deliveryBytes > maxContextBytes ||
+                    (explicitPromptLimit && Boolean(promptTooLargeError(deliveryMessage)));
+                  if (tooLarge) {
+                    failEmpty("too-large", "empty");
+                  }
+                  const prevContextBytes = budgets.contextBytes ?? 0;
+                  const oldConvId = error.emptyAnswerConvId || s.convId || null;
+                  budgets.emptyRestarts = (budgets.emptyRestarts ?? 0) + 1;
+                  budgets.contextBytes = measured.deliveryBytes;
+                  packageCharge = measured.deliveryBytes;
+                  recordEmptyAnswer({
+                    n: nextN,
+                    sendNo: currentSendNo,
+                    action: "new-chat",
+                    generationMs: errGenMs,
+                    evidence: error.stallEvidence ?? null,
+                    contextBytesOverride: prevContextBytes,
+                  });
+                  emitStudioNotice("AI Studio: снова пустой ответ, продолжаю в новом чате");
+                  studioEmptyNewChatStarted = true;
+                  renewLease();
+                  task.ping("delivery");
+                  slog("driver:send", {
+                    sessionId,
+                    account: backend.id,
+                    model: profile.model,
+                    thinking: mappedThinking,
+                    chars: deliveryMessage.length,
+                    convId: null,
+                  });
+                  let step2SubmittedAt = null;
+                  const step2StartedAt = Date.now();
+                  const step2Request = {
+                    ...request,
+                    prompt: deliveryMessage,
+                    files: deliveryFiles,
+                    convId: null,
+                    isNewChat: true,
+                    verifyConversation: false,
+                    askForText: false,
+                    closeOldConvId: oldConvId,
+                    emptyRecoveryDeadline: recoveryDeadline,
+                    emptyIndexBase: Array.isArray(tj?.turn?.emptyAnswers) ? tj.turn.emptyAnswers.length : nextN,
+                    unavailableBudgetMs: Math.max(0, studioMs("UNAVAILABLE_BUDGET_MS", 360_000, 0) - studioStats.waitedMs),
+                    onEmptyAnswer: null,
+                    onSubmitted: () => {
+                      step2SubmittedAt = Date.now();
+                      submittedAt = step2SubmittedAt;
+                      s.convId = null;
+                      task.ping("generation");
+                    },
+                  };
+                  try {
+                    res = await sendWebPrompt(step2Request);
+                    const step2GenMs = Number.isFinite(res?.generationMs) && res.generationMs >= 0
+                      ? res.generationMs
+                      : Math.max(0, Date.now() - (step2SubmittedAt ?? step2StartedAt));
+                    resolveEmptyRecovery({
+                      n: nextN,
+                      action: "new-chat",
+                      result: "answered",
+                      generationMs: step2GenMs,
+                    });
+                    activeSendNo = null;
+                    flushThoughts();
+                  } catch (step2Err) {
+                    const step2Cancelled = step2Err?.code === "ARGON_CANCELLED" || s.cancelled || abortCtrl.signal.aborted || task.signal.aborted;
+                    const step2GenMs = Number.isFinite(step2Err?.generationMs) && step2Err.generationMs >= 0
+                      ? step2Err.generationMs
+                      : (step2SubmittedAt ? Math.max(0, Date.now() - step2SubmittedAt) : 0);
+                    if (step2Cancelled) {
+                      throw step2Err;
+                    }
+                    if (step2Err?.code === "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER" && step2Err.emptyRecoveryTimeout) {
+                      resolveEmptyRecovery({
+                        n: nextN,
+                        action: "new-chat",
+                        result: "timeout",
+                        generationMs: step2GenMs,
+                      });
+                      step2Err.emptyAnswer = {
+                        asked: (budgets?.emptyAsks ?? 0) > 0,
+                        newChat: "yes",
+                        last: "timeout",
+                        generationMs: step2GenMs,
+                        rounds: budgets?.toolRounds ?? 0,
+                      };
+                      throw step2Err;
+                    }
+                    if (step2Err?.code === "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER") {
+                      resolveEmptyRecovery({
+                        n: nextN,
+                        action: "new-chat",
+                        result: "empty",
+                        generationMs: step2GenMs,
+                      });
+                      const n3 = (Array.isArray(tj?.turn?.emptyAnswers) ? tj.turn.emptyAnswers.length : nextN) + 1;
+                      recordEmptyAnswer({
+                        n: n3,
+                        sendNo: currentSendNo,
+                        action: "fail",
+                        generationMs: step2GenMs,
+                        evidence: step2Err.stallEvidence ?? null,
+                      });
+                      step2Err.emptyAnswer = {
+                        asked: (budgets?.emptyAsks ?? 0) > 0,
+                        newChat: "yes",
+                        last: "empty",
+                        generationMs: step2GenMs,
+                        rounds: budgets?.toolRounds ?? 0,
+                      };
+                      throw step2Err;
+                    }
+                    resolveEmptyRecovery({
+                      n: nextN,
+                      action: "new-chat",
+                      result: "error",
+                      generationMs: step2GenMs,
+                    });
+                    throw step2Err;
+                  }
+                } else {
+                  if (task && (error.code === "WEB_GEMINI_STALLED" || error.code === "ARGON_STALLED" || /generation stalled|stalled generation/i.test(error?.message || ""))) {
+                    budgets.contextBytes = Math.max(0, budgets.contextBytes - outboundBytes);
+                    persistJournal();
+                  }
+                  // §7.3: сохранённый разговор недоступен (редирект на новый
+                  // чат) — одноразовая конвертация в повторную доставку
+                  // сохранённого пакета с обменами хода.
+                  if (task && resumedConv && error.code === "WEB_GEMINI_CONVERSATION_LOST" && !resumeFallbackDone) {
+                    budgets.contextBytes -= outboundBytes;
+                    switchToRedelivery("conversation-lost");
+                    delivered = false;
+                    filesPending = [...packed.files];
+                    task.ping("delivery");
+                    return sendOnce(packed.message, false);
+                  }
+                  if (task && error.code === "WEB_GEMINI_PROMPT_TOO_LARGE") {
+                    // The driver reports maxlength before uploading anything.
+                    budgets.contextBytes -= outboundBytes;
+                    persistJournal();
+                  }
+                  const smallerLimit = error?.maxPromptBytes - (write ? FILE_CAPTURE_MARKER_BYTES : 0);
+                  if (!task || !canRepack || error.code !== "WEB_GEMINI_PROMPT_TOO_LARGE" ||
+                      !Number.isSafeInteger(smallerLimit) || smallerLimit <= 0 ||
+                      smallerLimit >= messageLimit) throw error;
+                  messageLimit = smallerLimit;
+                  if (!delivered) {
+                    try {
+                      if (task.resume) {
+                        // Повторная доставка собирается из сохранённого пакета —
+                        // перепаковывается под новый лимит только её обёртка.
+                        packed = redeliveryPackage();
+                      } else {
+                        packed = packTask(context, collected, { ...packageOptions, limit: messageLimit });
+                        if (packed.agentDeliveryLimited) task.ping("fast_agent_delivery_limit");
+                        if (task.journal) {
+                          journal.stageTurnPackage(STATE_DIR, task.journal.sessKey, task.journal.turn, packed);
+                        }
+                      }
+                      task.packageSha256 = packed.packageSha256;
+                      slog("task:package", { sessionId, packageSha256: packed.packageSha256, totalBytes: packed.totalBytes });
+                    } catch {
+                      throw new TaskTurnError("mandatory task context could not be delivered within the web textbox limit");
+                    }
+                  }
+                  filesPending = delivered ? null : [...packed.files];
+                  return sendOnce(delivered ? originalMessage : packed.message, false);
                 }
-                filesPending = delivered ? null : [...packed.files];
-                return sendOnce(delivered ? originalMessage : packed.message, false);
               }
               if (STUDIO && (abortCtrl.signal.aborted || s.activeGen !== gen)) {
                 throw Object.assign(new Error("prompt cancelled"), { code: "ARGON_CANCELLED" });
@@ -3970,6 +4277,9 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                 generationMs,
                 firstTextMs,
                 maxQuietMs,
+                ...(!STUDIO && mappedThinking === "high"
+                  ? { maxStopGapMs: Number.isFinite(res?.maxStopGapMs) && res.maxStopGapMs >= 0 ? res.maxStopGapMs : null }
+                  : {}),
               });
               lastSendGenerationMs = generationMs;
               // inner-agent §6 r22/r24, §7.6.3 п. 1: не-ответ модели по фразе ловится
@@ -4171,7 +4481,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         let deadlineTimer;
         const armAttemptDeadline = () => {
           clearTimeout(deadlineTimer);
-          const limit = task ? task.deadline : turnDeadline;
+          const limit = task ? task.deadline : initialTurnDeadline;
           attemptDeadlineIsCap = limit >= sessionCapAt;
           const rem = limit - nowMs();
           if (rem <= 0) {
@@ -4246,7 +4556,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           activePromptSessionId = null;
           return r;
         } catch (err) {
-          if (err?.stallEvidence) {
+          if (err?.stallEvidence && err.stallEvidence.record?.branch !== "empty-answer") {
             recordStallEvidence(err.stallEvidence, activeSendNo);
           }
           const hadConversation = Boolean(s.convId);
@@ -4278,16 +4588,19 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             const isStrictAuto = Boolean(orderRule?.strict && (!profile.account || profile.account === "auto"));
             const retried = (budgets?.refusalRetries ?? 0) >= 1;
             const pkg = !retried && tj ? journal.loadTurnPackage(STATE_DIR, tj.sessKey, tj.turn) : null;
-            let canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted;
+            const restartNow = nowMs();
+            const restartTurnDeadline = task.stage === "generation"
+              ? Math.min(restartNow + SEND_DEADLINE_MS, sessionCapAt)
+              : currentTurnDeadline();
+            let canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted && restartNow < restartTurnDeadline;
             let accountsLeftFalse = false;
             if (canRestart && isStrictAuto) {
               const nextExclude = STUDIO
                 ? new Set([...usedStudioBackends, backend.id])
                 : new Set([...excludedAccounts, backend.id]);
-              const restartNow = nowMs();
               const restartDeadline = busyWaitSetting !== null
-                ? Math.min(restartNow + busyWaitSetting, turnDeadline)
-                : Math.min(restartNow + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+                ? Math.min(restartNow + busyWaitSetting, restartTurnDeadline)
+                : Math.min(restartNow + DEFAULT_WAIT_BUSY_MS, restartTurnDeadline);
               let hasSuitable = false;
               try {
                 const nextPick = pickBackendFromState(
@@ -4303,7 +4616,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
                     poolSettings: POOL_SETTINGS,
                     applyBusyWait: busyWaitSetting !== null,
                     waitDeadline: restartDeadline,
-                    turnDeadline,
+                    turnDeadline: restartTurnDeadline,
                     triedAny: true,
                   },
                 );
@@ -4355,8 +4668,6 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               addExcludedAccount(backend.id);
               softExcludeId = null;
               sameAccountHint = null;
-              defaultWaitDeadline = Math.min(nowMs() + DEFAULT_WAIT_BUSY_MS, turnDeadline);
-              waitState = null;
               refusalRestarted = true;
               slog("task:restart", { sessionId, reason: err.kind, match: err.match, excludedAccount: backend.id });
             } else {
@@ -4391,6 +4702,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               slog("task:restart", { sessionId, reason: err.kind, match: err.match, excludedAccount: otherFree ? backend.id : null });
             }
             task.ping("delivery");
+            defaultWaitDeadline = Math.min(nowMs() + DEFAULT_WAIT_BUSY_MS, currentTurnDeadline());
+            waitState = null;
             continue;
           }
           lastErr = err;
@@ -4535,7 +4848,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (STUDIO && cls.category === "model-missing") {
             modelMisses += 1;
             // The wait for a busy account starts after the accounts without the model, not before them.
-            defaultWaitDeadline = Math.min(nowMs() + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+            defaultWaitDeadline = Math.min(nowMs() + DEFAULT_WAIT_BUSY_MS, currentTurnDeadline());
             waitState = null;
           }
 
@@ -4548,7 +4861,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           }
 
           if (STUDIO) {
-            const canRotate = cls.rotatable && !studioAlternate && !s.convId && !streamedAny &&
+            const canRotate = cls.rotatable && !studioAlternate && !studioEmptyNewChatStarted && !s.convId && !streamedAny &&
               err?.code !== "WEB_GEMINI_CONVERSATION_LOST" && profile.account === "auto" &&
               attempts - modelMisses < maxAttempts && cooled !== "breaker";
             if (!canRotate) throw err;
@@ -4678,7 +4991,12 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
 
         let stallRecord = null;
         if (STUDIO) {
-          stallRecord = findTurnEvidenceRecord(null, currentAttempt, activeSendNo);
+          if (err?.code === "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER") {
+            const lastEmpty = Array.isArray(tj?.turn?.emptyAnswers) ? tj.turn.emptyAnswers.at(-1) : null;
+            stallRecord = lastEmpty?.evidence ? { evidence: lastEmpty.evidence } : null;
+          } else {
+            stallRecord = findTurnEvidenceRecord(null, currentAttempt, activeSendNo);
+          }
         } else {
           let expectedBranches = null;
           if (isModelNotSelected) {
@@ -4739,8 +5057,11 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         await task.finish("failed", reason);
         turnError(id, "failed", reason, task.stage, driverCode);
       } else if (STUDIO) {
+        const studioEv = err?.code === "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER"
+          ? (err.emptyEvidence || err.stallEvidence)
+          : err.stallEvidence;
         const reason = studioRefusalReason(err) ||
-          studioOutcomeReason(err, err.stallEvidence && { ...err.stallEvidence.record, evidence: err.stallEvidence.path }, studioStats);
+          studioOutcomeReason(err, studioEv && { ...studioEv.record, evidence: studioEv.path }, studioStats);
         const detail = webTools.maskForWeb(err.message ?? "");
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: detail ? reason + "\n" + detail : reason,
           data: { outcome: "failed", reason, stage: "generation", ...(err.code && !err.serverRefusal ? { driverCode: err.code } : {}) } } });

@@ -1592,3 +1592,249 @@ test("(o) poolModelKey: case-insensitive alias and full model id map to pool key
   assert.equal(driver.poolModelKey("fast"), "fast");
   assert.equal(driver.poolModelKey("gemini-9-unknown"), null);
 });
+
+// ---------------------------------------------------------------------------
+// PLUG-598 (provider-argon.md §6 п. 39 (л), §2.3, §3.5.2; tools §3 r16):
+// Non-answer restart on a turn older than SEND_DEADLINE_MS (20 min) under a
+// larger WEB_GEMINI_SESSION_CAP_MS follows the current stage deadline, and
+// busy wait restarts freshly (busyWaitMs or 130s on any list, both sites).
+// ---------------------------------------------------------------------------
+test("39(l): non-answer after >20 min restarts under current stage deadline and waits freshly for busy accounts across all 4 variants", async (t) => {
+  const CAP_2H = { WEB_GEMINI_SESSION_CAP_MS: String(2 * 3600_000) };
+
+  // 0. Plain restart >20 min (25 min) on both Gemini Web and AI Studio -> second send goes out, no deadline exceeded
+  for (const site of ["gemini", "aistudio"]) {
+    const ws = makeWorkspace(t, { accounts: DEFAULT_ACCOUNTS });
+    const p = launchProvider(ws, {
+      site,
+      env: CAP_2H,
+      modelFn: `(options, count, { advance }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.equal(res.result?.stopReason, "end_turn", `${site}: ${JSON.stringify(res)}`);
+    assert.equal(p.requests().length, 2, `${site}: second send must go out`);
+  }
+
+  // Variant 1: busyWaitMs=60000 set, acc2 occupied until +40s after >20m restart -> acquired & passed
+  {
+    const T_RESTART = T0 + 25 * 60_000;
+    const ws = makeWorkspace(t, {
+      accounts: DEFAULT_ACCOUNTS,
+      accountOrder: { neon: ["acc1", "acc2"] },
+      busyWaitMs: { neon: 60_000 },
+    });
+    ws.writeState({
+      accounts: {},
+      leases: { acc2: foreignLease("acc2", { startedMs: T_RESTART - 10_000, acquiredMs: T_RESTART, model: "carbon", site: "gemini", cdp: "33102" }) },
+    });
+    const p = launchProvider(ws, {
+      site: "gemini",
+      env: CAP_2H,
+      onTickFn: `(now, { stateFile, readFileSync, writeFileSync }) => {
+        if (now >= ${T_RESTART + 40_000}) {
+          const st = JSON.parse(readFileSync(stateFile, "utf8"));
+          if (st.leases?.acc2?.pid === ${process.pid}) {
+            delete st.leases.acc2;
+            writeFileSync(stateFile, JSON.stringify(st));
+          }
+        }
+      }`,
+      modelFn: `(options, count, { advance }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.equal(res.result?.stopReason, "end_turn", `variant 1: ${JSON.stringify(res)}`);
+    assert.deepEqual(p.requests().map((r) => r.accountId), ["acc1", "acc2"]);
+    const pick2 = ws.readLog("bind:pick").at(-1).data;
+    assert.equal(pick2.wait.outcome, "acquired");
+    assert.equal(pick2.wait.limitMs, 60_000);
+    assert.ok(pick2.wait.waitedMs >= 40_000 && pick2.wait.waitedMs < 60_000, JSON.stringify(pick2.wait));
+  }
+
+  // Variant 2: busyWaitMs NOT set, non-strict list (single account in pool occupied by another turn
+  // right after Send 1 returns on >20m turn, freed at +60s) -> acquired & passed on both sites!
+  for (const site of ["gemini", "aistudio"]) {
+    const T_RESTART = T0 + 25 * 60_000;
+    const ws = makeWorkspace(t, {
+      accounts: [{ id: "acc1", cdpPort: 33101, priority: 10, tier: "pro" }],
+    });
+    const p = launchProvider(ws, {
+      site,
+      env: CAP_2H,
+      onTickFn: `(now, { stateFile, readFileSync, writeFileSync }) => {
+        if (now >= ${T_RESTART + 60_000}) {
+          const st = JSON.parse(readFileSync(stateFile, "utf8"));
+          if (st.leases?.acc1?.pid === ${process.pid}) {
+            delete st.leases.acc1;
+            writeFileSync(stateFile, JSON.stringify(st));
+          }
+        }
+      }`,
+      modelFn: `(options, count, { advance, stateFile, readFileSync, writeFileSync }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          // Another turn takes acc1 as soon as server releases it (replace lease pid -> foreign pid
+          // so releaseLease leaves the foreign lease intact, simulating an immediate takeover).
+          const st = JSON.parse(readFileSync(stateFile, "utf8"));
+          st.leases.acc1 = { pid: ${process.pid}, acquiredMs: ${T_RESTART}, startedMs: ${T_RESTART}, cdp: "33101", model: "carbon", site: ${JSON.stringify(site)} };
+          writeFileSync(stateFile, JSON.stringify(st));
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.equal(res.result?.stopReason, "end_turn", `variant 2 (${site}): ${JSON.stringify(res)}`);
+    assert.deepEqual(p.requests().map((r) => r.accountId), ["acc1", "acc1"]);
+    const pick2 = ws.readLog("bind:pick").at(-1).data;
+    assert.equal(pick2.wait.outcome, "acquired");
+    assert.equal(pick2.wait.limitMs, 130_000);
+    assert.ok(pick2.wait.waitedMs >= 60_000 && pick2.wait.waitedMs <= 80_000, JSON.stringify(pick2.wait));
+  }
+
+  // Variant 3: busyWaitMs NOT set, strict list ["acc1", "acc2"], acc2 occupied until +60s -> acquired & passed
+  {
+    const T_RESTART = T0 + 25 * 60_000;
+    const ws = makeWorkspace(t, {
+      accounts: DEFAULT_ACCOUNTS,
+      accountOrder: { neon: ["acc1", "acc2"] },
+    });
+    ws.writeState({
+      accounts: {},
+      leases: { acc2: foreignLease("acc2", { startedMs: T_RESTART - 10_000, acquiredMs: T_RESTART, model: "carbon", site: "gemini", cdp: "33102" }) },
+    });
+    const p = launchProvider(ws, {
+      site: "gemini",
+      env: CAP_2H,
+      onTickFn: `(now, { stateFile, readFileSync, writeFileSync }) => {
+        if (now >= ${T_RESTART + 60_000}) {
+          const st = JSON.parse(readFileSync(stateFile, "utf8"));
+          if (st.leases?.acc2?.pid === ${process.pid}) {
+            delete st.leases.acc2;
+            writeFileSync(stateFile, JSON.stringify(st));
+          }
+        }
+      }`,
+      modelFn: `(options, count, { advance }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.equal(res.result?.stopReason, "end_turn", `variant 3: ${JSON.stringify(res)}`);
+    assert.deepEqual(p.requests().map((r) => r.accountId), ["acc1", "acc2"]);
+    const pick2 = ws.readLog("bind:pick").at(-1).data;
+    assert.equal(pick2.wait.outcome, "acquired");
+    assert.equal(pick2.wait.limitMs, 130_000);
+    assert.ok(pick2.wait.waitedMs >= 60_000 && pick2.wait.waitedMs <= 80_000, JSON.stringify(pick2.wait));
+  }
+
+  // Variant 4: account never frees after >20m restart -> rule=timeout after N (60s) or 130s (+<=15s poll step), NOT instant
+  // 4a: busyWaitMs=60000
+  {
+    const T_RESTART = T0 + 25 * 60_000;
+    const ws = makeWorkspace(t, {
+      accounts: DEFAULT_ACCOUNTS,
+      accountOrder: { neon: ["acc1", "acc2"] },
+      busyWaitMs: { neon: 60_000 },
+    });
+    ws.writeState({
+      accounts: {},
+      leases: { acc2: foreignLease("acc2", { startedMs: T_RESTART - 10_000, acquiredMs: T_RESTART, model: "carbon", site: "gemini", cdp: "33102" }) },
+    });
+    const p = launchProvider(ws, {
+      site: "gemini",
+      env: CAP_2H,
+      modelFn: `(options, count, { advance }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.ok(res.error);
+    assert.match(res.error.message, /reason=busy .* waited=1m0s rule=timeout/);
+    const refused = ws.readLog("bind:refused").at(-1).data;
+    assert.equal(refused.wait.rule, "timeout");
+    assert.equal(refused.wait.waitedMs, 60_000);
+    assert.equal(refused.wait.limitMs, 60_000);
+  }
+
+  // 4b: busyWaitMs NOT set, non-strict single account -> waits 130s (+<=15s poll), NOT instant
+  {
+    const T_RESTART = T0 + 25 * 60_000;
+    const ws = makeWorkspace(t, {
+      accounts: [{ id: "acc1", cdpPort: 33101, priority: 10, tier: "pro" }],
+    });
+    const p = launchProvider(ws, {
+      site: "gemini",
+      env: CAP_2H,
+      modelFn: `(options, count, { advance, stateFile, readFileSync, writeFileSync }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          const st = JSON.parse(readFileSync(stateFile, "utf8"));
+          st.leases.acc1 = { pid: ${process.pid}, acquiredMs: ${T_RESTART}, startedMs: ${T_RESTART}, cdp: "33101", model: "carbon", site: "gemini" };
+          writeFileSync(stateFile, JSON.stringify(st));
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.ok(res.error);
+    assert.match(res.error.message, /reason=busy .* rule=timeout/);
+    assert.doesNotMatch(res.error.message, /waited=0m0s/);
+    const refused = ws.readLog("bind:refused").at(-1).data;
+    assert.equal(refused.wait.rule, "timeout");
+    assert.equal(refused.wait.limitMs, 130_000);
+    assert.ok(refused.wait.waitedMs >= 130_000 && refused.wait.waitedMs <= 145_000, JSON.stringify(refused.wait));
+  }
+
+  // 4c: busyWaitMs NOT set, strict list ["acc1", "acc2"] -> waits 130s (+<=15s poll), NOT instant
+  {
+    const T_RESTART = T0 + 25 * 60_000;
+    const ws = makeWorkspace(t, {
+      accounts: DEFAULT_ACCOUNTS,
+      accountOrder: { neon: ["acc1", "acc2"] },
+    });
+    ws.writeState({
+      accounts: {},
+      leases: { acc2: foreignLease("acc2", { startedMs: T_RESTART - 10_000, acquiredMs: T_RESTART, model: "carbon", site: "gemini", cdp: "33102" }) },
+    });
+    const p = launchProvider(ws, {
+      site: "gemini",
+      env: CAP_2H,
+      modelFn: `(options, count, { advance }) => {
+        if (count === 1) {
+          advance(25 * 60_000);
+          return { text: ${JSON.stringify(REFUSAL_TEXT)} };
+        }
+        return { text: ${JSON.stringify(OK_ANSWER)} };
+      }`,
+    });
+    const res = await p.prompt(await p.newSession());
+    assert.ok(res.error);
+    assert.match(res.error.message, /reason=busy .* rule=timeout/);
+    assert.doesNotMatch(res.error.message, /waited=0m0s/);
+    const refused = ws.readLog("bind:refused").at(-1).data;
+    assert.equal(refused.wait.rule, "timeout");
+    assert.equal(refused.wait.limitMs, 130_000);
+    assert.ok(refused.wait.waitedMs >= 130_000 && refused.wait.waitedMs <= 145_000, JSON.stringify(refused.wait));
+  }
+});

@@ -2541,6 +2541,7 @@ async function sendPrompt({
   let lastDomChangeAt = null;
   let lastThoughtTime = null;
   let highWindowStart = null;
+  let maxStopGapMs = null;
   let STALL_MS_RECORD = null;
   let GENERATING_STALL_MS_RECORD = null;
   let GENERATING_FLIP_CAP_MS_RECORD = null;
@@ -3222,6 +3223,9 @@ async function sendPrompt({
       resObj.generationMs = elapsedGenerationMs;
       resObj.firstTextMs = overrideTiming ? (overrideTiming.firstTextMs ?? null) : firstTextMs;
       resObj.maxQuietMs = overrideTiming ? (overrideTiming.maxQuietMs ?? null) : maxQuietMs;
+      resObj.maxStopGapMs = overrideTiming
+        ? (overrideTiming.maxStopGapMs ?? null)
+        : (isHighThinkingRecord ? maxStopGapMs : null);
 
       if (typeof nonAnswerProbe === 'function') {
         let nonAnswerKind = null;
@@ -3269,6 +3273,7 @@ async function sendPrompt({
       await buildResultAndProbeNonAnswer(turnRes.search || null, turnRes.generationMs, {
         firstTextMs: turnRes.firstTextMs ?? null,
         maxQuietMs: turnRes.maxQuietMs ?? null,
+        maxStopGapMs: turnRes.maxStopGapMs ?? null,
       });
     } else {
     const atSavedConversation = () => new URL(page.url()).pathname === '/app/' + convId;
@@ -3565,6 +3570,7 @@ async function sendPrompt({
     // button is visible (the turn then waits for the stop press, the session cap or
     // a finished answer instead of declaring a stall).
     highWindowStart = null;
+    maxStopGapMs = null;
     // PLUG-413: whether the last poll that found the target reported finished
     // content (text / image / generated file, §4.2). Used after the target is lost:
     // the answer counts as captured only from real content, never from raw
@@ -3860,13 +3866,24 @@ async function sendPrompt({
             ? status.hasFinishedContent
             : hasCapturedContent()
         );
+      const closeHighWindow = (atMs) => {
+        if (isHighThinking && highWindowStart !== null) {
+          const gap = Math.max(0, atMs - highWindowStart);
+          maxStopGapMs = maxStopGapMs === null ? gap : Math.max(maxStopGapMs, gap);
+          highWindowStart = null;
+        }
+      };
       const highStalled = () => {
-        if (!stopProbeSucceeded || hasStopButton) {
+        if (hasStopButton) {
+          closeHighWindow(now);
+          return false;
+        }
+        if (!stopProbeSucceeded) {
           highWindowStart = null;
           return false;
         }
         if (answered()) {
-          highWindowStart = null;
+          closeHighWindow(now);
           return false;
         }
         if (highWindowStart === null) highWindowStart = now;
@@ -4880,6 +4897,12 @@ async function sendPrompt({
       }
     }
 
+    if (isHighThinkingRecord && highWindowStart !== null) {
+      const gap = Math.max(0, (answerFinishedAt || Date.now()) - highWindowStart);
+      maxStopGapMs = maxStopGapMs === null ? gap : Math.max(maxStopGapMs, gap);
+      highWindowStart = null;
+    }
+
     await buildResultAndProbeNonAnswer();
 
     if (fileCapture && !isFileToolReply(rawText || lastText)) {
@@ -5054,6 +5077,7 @@ async function sendPrompt({
         : 0;
       resObj.firstTextMs = firstTextMs;
       resObj.maxQuietMs = maxQuietMs;
+      resObj.maxStopGapMs = isHighThinkingRecord ? maxStopGapMs : null;
     }
     if (fileResponse) resObj.fileResponse = fileResponse;
     resObj.convId = returnedConvId;

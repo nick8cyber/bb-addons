@@ -7332,6 +7332,52 @@ test("35. PLUG-407: thinking/search progress extends stall, pending-response tar
       assert.ok(span < 1000, `image-only answer must complete before the stall window, got ${span}ms`);
     }
 
+    // (39м, PLUG-598): maxStopGapMs in thinking: high — gap length when Stop
+    // disappears and returns; null when Stop never disappeared.
+    {
+      // Stop disappears before poll 3 (window opens at poll 3) and returns before poll 5 (closes at poll 5 -> 400ms gap).
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = streamDoc("", { stop: true });
+      h.state.stopVisible = true;
+      let firstAbsentAt = null;
+      let backAt = null;
+      h.state.onPoll = (p) => {
+        if (p === 2) {
+          h.state.doc = streamDoc("", { stop: false });
+          h.state.stopVisible = false;
+        } else if (p === 3) {
+          firstAbsentAt = h.state.now;
+        } else if (p === 5) {
+          h.state.doc = streamDoc("", { stop: true });
+          h.state.stopVisible = true;
+          backAt = h.state.now;
+        } else if (p === 6) {
+          h.state.doc = streamDoc("Done after stop returned.", { stop: false, actions: true });
+          h.state.stopVisible = false;
+        }
+      };
+      const res = await h.drive({ prompt: PROMPT, isNewChat: false, thinking: "high", stallMs: 5000 });
+      assert.equal(String(res), "Done after stop returned.");
+      const expectedGap = backAt - firstAbsentAt;
+      assert.equal(expectedGap, 400);
+      assert.equal(res.maxStopGapMs, expectedGap, `maxStopGapMs must equal stop-off gap (${expectedGap}ms), got ${res.maxStopGapMs}`);
+    }
+    {
+      // Stop never disappears before finished answer -> maxStopGapMs is null.
+      const h = harness({ advanceMs: 200 });
+      h.state.doc = streamDoc("", { stop: true });
+      h.state.stopVisible = true;
+      h.state.onPoll = (p) => {
+        if (p === 3) {
+          h.state.doc = streamDoc("Direct answer without stop gap.", { stop: false, actions: true });
+          h.state.stopVisible = false;
+        }
+      };
+      const res = await h.drive({ prompt: PROMPT, isNewChat: false, thinking: "high", stallMs: 5000 });
+      assert.equal(String(res), "Direct answer without stop gap.");
+      assert.equal(res.maxStopGapMs, null, `maxStopGapMs must be null when stop never vanished without answer, got ${res.maxStopGapMs}`);
+    }
+
     // (е-chat) Answer is only an image (no text) with downloadsDir set (standard ACP chat) —
     // completes with empty text and does not repeatedly re-scan until cap.
     {

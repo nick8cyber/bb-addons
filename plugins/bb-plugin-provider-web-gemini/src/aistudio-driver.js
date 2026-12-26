@@ -63,6 +63,7 @@ const CODE = {
   login: 'WEB_GEMINI_AISTUDIO_AUTH',
   layout: 'WEB_GEMINI_AISTUDIO_LAYOUT',
   failed: 'WEB_GEMINI_AISTUDIO_PAGE_ERROR',
+  empty: 'WEB_GEMINI_AISTUDIO_EMPTY_ANSWER',
   truncated: 'WEB_GEMINI_AISTUDIO_LAYOUT',
   unsupported: 'WEB_GEMINI_AISTUDIO_PAGE_ERROR',
   blocked: 'WEB_GEMINI_UNKNOWN_DIALOG',
@@ -350,13 +351,14 @@ async function pageMarker(page) {
   })).catch(() => ({ name: '', lastUsedAt: 0 }));
 }
 
-async function cleanupTabs(ctx, activeId, idleMs) {
+async function cleanupTabs(ctx, activeIds, idleMs) {
+  const keep = new Set(Array.isArray(activeIds) ? activeIds.filter(Boolean) : activeIds ? [activeIds] : []);
   const now = Date.now();
   const candidates = [];
   for (const p of ctx.pages()) {
     if (!sameOrigin(p)) continue;
     const m = await pageMarker(p);
-    if (m.name && m.name !== activeId) candidates.push({ p, ...m });
+    if (m.name && !keep.has(m.name)) candidates.push({ p, ...m });
   }
   for (const x of candidates.filter((v) => v.lastUsedAt && now - v.lastUsedAt > idleMs)) {
     await x.p.close().catch(() => {});
@@ -365,6 +367,68 @@ async function cleanupTabs(ctx, activeId, idleMs) {
   if (left.length > 3) {
     left.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
     for (const x of left.slice(0, left.length - 3)) await x.p.close().catch(() => {});
+  }
+}
+
+async function closeTabByConvId(ctx, convId, excludePage = null) {
+  if (!convId) return;
+  for (const p of ctx.pages()) {
+    if (p === excludePage || !sameOrigin(p)) continue;
+    const m = await pageMarker(p);
+    if (m.name === convId) {
+      await p.close().catch(() => {});
+    }
+  }
+}
+
+async function probeCopyChars(page, turnId, timeoutMs = 5_000) {
+  if (!page || !turnId || !/^[\w-]+$/.test(turnId)) return null;
+  const deadline = Date.now() + timeoutMs;
+  const rem = () => Math.max(1, deadline - Date.now());
+  let timer;
+  try {
+    const result = await Promise.race([
+      (async () => {
+        const turn = turnById(page, turnId);
+        const btn = turn.locator('button[aria-label="Open options"]');
+        if (!(await btn.count())) return null;
+        await turn.scrollIntoViewIfNeeded({ timeout: Math.min(1000, rem()) }).catch(() => {});
+        await turn.hover({ timeout: Math.min(1000, rem()) }).catch(() => {});
+        await btn.first().click({ force: true, timeout: rem() });
+        const item = page.locator('[role=menuitem]', { hasText: /Copy as markdown/i }).first();
+        await item.waitFor({ timeout: rem() });
+        await page.evaluate(() => {
+          window.__aistudioCopiedText = '';
+          if (window.__bbStudioCopyArmed) return;
+          window.__bbStudioCopyArmed = true;
+          window.addEventListener('copy', (event) => {
+            event.preventDefault();
+            const el = document.activeElement;
+            if (el && typeof el.value === 'string') {
+              const start = Number.isFinite(el.selectionStart) ? el.selectionStart : 0;
+              const end = Number.isFinite(el.selectionEnd) ? el.selectionEnd : el.value.length;
+              window.__aistudioCopiedText = el.value.slice(start, end);
+            } else {
+              window.__aistudioCopiedText = getSelection()?.toString() || '';
+            }
+          }, true);
+        });
+        await item.click({ timeout: rem() });
+        await uiSleep(Math.min(700, rem()));
+        const copied = await page.evaluate(() => window.__aistudioCopiedText || '');
+        return typeof copied === 'string' ? copied.length : null;
+      })(),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+    return result;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    await Promise.race([
+      page.keyboard.press('Escape').catch(() => {}),
+      sleep(500),
+    ]);
   }
 }
 
@@ -380,7 +444,9 @@ async function closeAttemptPage(cdpUrl, targetId) {
 async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, maskText, timing) {
   if (!screenshotDir || !page || (error.code === 'ARGON_CANCELLED' &&
       (error.cancelReason !== 'deadline' || !timing.submittedAt))) return null;
+  const isEmptyAnswer = error.failureType === 'empty' || error.code === 'WEB_GEMINI_AISTUDIO_EMPTY_ANSWER';
   const branch = error.cancelReason === 'deadline' ? 'deadline'
+    : isEmptyAnswer ? 'empty-answer'
     : ({ timeout: 'cap', blocked: 'dialog' }[error.failureType] ?? error.failureType);
   const dir = path.join(screenshotDir, 'evidence');
   const at = new Date();
@@ -388,7 +454,9 @@ async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, 
   const stem = chat
     ? crypto.createHash('sha256').update(timing.sessionId || 'aistudio').digest('hex').slice(0, 16) +
       '-' + at.toISOString().replaceAll(':', '-') + '-' + branch
-    : `a${timing.attempt}-${branch}`;
+    : isEmptyAnswer
+      ? `a${timing.attempt}-s${timing.sendNo ?? 1}-empty-${timing.emptyIndex ?? 1}`
+      : `a${timing.attempt}-${branch}`;
   const relativeTo = stateDir || screenshotDir;
   const { attempt, thinking, stallLimit, submittedAt, lastProgress } = timing;
   const record = {
@@ -406,45 +474,127 @@ async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, 
       targetFound: null, hasStopButton: null, isGenerating: null, isBusyOrThinking: null,
       hasFinishedContent: null, hasActiveThinkingOrTool: null, statusText: null, targetTextLength: null,
       targetOutline: null,
+      ...(isEmptyAnswer ? { turnChars: null, copyChars: null } : {}),
       lastDomChangeAt: lastProgress ? new Date(lastProgress).toISOString() : null,
       domIdleMs: lastProgress ? +at - lastProgress : null, visibleTextTail: null, dialogs: null,
     },
   };
-  const mask = (value) => String(maskText(value));
+  const mask = (value) => (typeof maskText === 'function' ? String(maskText(value)) : String(value ?? ''));
   let timer;
+  let capturedTurnId = error.emptyTurnId || null;
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const limit = 5 * 1024 * 1024;
+    const shotTimeout = isEmptyAnswer ? 10_000 : 2_500;
+    const jpegTimeout = isEmptyAnswer ? 2_000 : 500;
     try {
-      let pixels = await page.screenshot({ type: 'png', fullPage: false, timeout: 2500 });
+      let pixels = await page.screenshot({ type: 'png', fullPage: false, timeout: shotTimeout });
       let ext = 'png';
       if (pixels.length > limit) {
         ext = 'jpeg';
-        pixels = await page.screenshot({ type: 'jpeg', quality: 70, fullPage: false, timeout: 500 });
+        pixels = await page.screenshot({ type: 'jpeg', quality: 70, fullPage: false, timeout: jpegTimeout });
       }
       if (pixels.length > limit) throw new Error('snapshot too large');
       const shot = path.join(dir, stem + '.' + ext);
       fs.writeFileSync(shot, pixels, { mode: 0o600 });
       record.snapshot = path.relative(relativeTo, shot);
-    } catch (e) { record.errors.push(e.message === 'snapshot too large' ? e.message : 'snapshot unavailable'); }
+    } catch (e) {
+      if (e?.message === 'snapshot too large') {
+        record.errors.push('snapshot too large');
+      } else {
+        const raw = String(e?.message || e || 'snapshot failed').replace(/\s+/g, ' ').trim();
+        let maskedErr;
+        try { maskedErr = mask(raw); } catch { maskedErr = 'snapshot failed'; }
+        record.errors.push((maskedErr || 'snapshot failed').slice(0, 120));
+      }
+    }
     try {
       const current = await Promise.race([
-        page.evaluate(() => ({
-          stop: /stop/i.test(document.querySelector('button.ctrl-enter-submits')?.innerText || ''),
-          busy: Boolean(document.querySelector('ms-chat-loading-indicator')),
-          text: document.body.innerText,
-          dialogs: Array.from(document.querySelectorAll('mat-dialog-container,[role="dialog"],[role="alertdialog"],.cdk-overlay-pane'))
+        page.evaluate(({ isEmptyAnswer, turnId }) => {
+          const stop = /stop/i.test(document.querySelector('button.ctrl-enter-submits')?.innerText || '');
+          const busy = Boolean(document.querySelector('ms-chat-loading-indicator'));
+          const dialogs = Array.from(document.querySelectorAll('mat-dialog-container,[role="dialog"],[role="alertdialog"],.cdk-overlay-pane'))
             .filter((el) => el.getClientRects().length && el.innerText.trim())
-            .slice(0, 5).map((el) => ({ role: el.getAttribute('role') || el.tagName.toLowerCase(), ariaLabel: el.getAttribute('aria-label'), text: el.innerText })),
-        })),
+            .slice(0, 5).map((el) => ({ role: el.getAttribute('role') || el.tagName.toLowerCase(), ariaLabel: el.getAttribute('aria-label'), text: el.innerText }));
+          if (!isEmptyAnswer) {
+            return { stop, busy, text: document.body.innerText, dialogs };
+          }
+          const turns = [...document.querySelectorAll('ms-chat-turn')];
+          const modelTurns = turns.filter((t) => t.querySelector('.chat-turn-container.model'));
+          let last = turnId ? turns.find((t) => t.id === turnId) : null;
+          if (!last) last = modelTurns[modelTurns.length - 1] || null;
+          if (!last) {
+            return { stop, busy, text: null, dialogs, hasModelTurn: false, turnId: null, turnChars: null, targetOutline: null };
+          }
+          const total = (last.innerText || '').trim().length;
+          const answer = [...last.querySelectorAll('ms-text-chunk')]
+            .filter((x) => !x.closest('ms-thought-chunk'))
+            .reduce((n, x) => n + (x.innerText || '').trim().length, 0);
+          let thoughtNodes = [...last.querySelectorAll('.thought-activity-host .thought-detail-text')];
+          if (!thoughtNodes.length) thoughtNodes = [...last.querySelectorAll('ms-thought-chunk')];
+          const thought = thoughtNodes.map((x) => x.innerText || '').join('\n').trim().length;
+
+          const MAX_ELEMENTS = 40;
+          const MAX_CHARS = 3000;
+          const lines = [];
+          let count = 0;
+          let truncated = false;
+          const walk = (el, depth) => {
+            if (!el || el.nodeType !== 1) return;
+            if (count >= MAX_ELEMENTS) { truncated = true; return; }
+            count += 1;
+            const tag = String(el.tagName || '').toLowerCase();
+            const rawCls = el.getAttribute ? (el.getAttribute('class') || '') : '';
+            const classes = String(rawCls).trim().split(/\s+/).filter(Boolean);
+            lines.push(`${depth}:${tag}${classes.length ? '.' + classes.join('.') : ''}`);
+            const kids = el.children || [];
+            for (let i = 0; i < kids.length; i++) walk(kids[i], depth + 1);
+          };
+          walk(last, 0);
+          const kept = [];
+          let totalLen = 0;
+          let charTruncated = false;
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const sep = kept.length > 0 ? 1 : 0;
+            const isLast = i === lines.length - 1 && !truncated;
+            const reserve = isLast ? 0 : (kept.length > 0 || line.length > 0 ? 2 : 1);
+            if (totalLen + sep + line.length + reserve > MAX_CHARS) {
+              charTruncated = true;
+              break;
+            }
+            kept.push(line);
+            totalLen += sep + line.length;
+          }
+          if (truncated || charTruncated) kept.push('…');
+          return {
+            stop,
+            busy,
+            text: last.innerText || '',
+            dialogs,
+            hasModelTurn: true,
+            turnId: last.id || null,
+            turnChars: { total, answer, thought },
+            targetOutline: kept.join('\n'),
+          };
+        }, { isEmptyAnswer, turnId: capturedTurnId }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('page read timed out')), 1500); }),
       ]);
       record.page.hasStopButton = current.stop;
       record.page.isGenerating = current.stop || current.busy;
       record.page.isBusyOrThinking = current.busy;
+      if (isEmptyAnswer) {
+        record.page.targetFound = Boolean(current.hasModelTurn);
+        record.page.targetTextLength = current.turnChars ? current.turnChars.answer : null;
+        record.page.turnChars = current.turnChars;
+        record.page.targetOutline = current.targetOutline;
+        if (!capturedTurnId && current.turnId) capturedTurnId = current.turnId;
+      }
       try {
         record.message = mask(error.message).slice(0, 500);
-        record.page.visibleTextTail = mask(current.text.replace(/\s+/g, ' ')).slice(-500);
+        record.page.visibleTextTail = current.text != null
+          ? mask(current.text.replace(/\s+/g, ' ').trim()).slice(-500)
+          : null;
         record.page.dialogs = current.dialogs.map((dialog) => ({
           role: dialog.role, ariaLabel: dialog.ariaLabel === null ? null : mask(dialog.ariaLabel),
           text: mask(dialog.text).slice(0, 120),
@@ -452,6 +602,9 @@ async function collectStallEvidence(page, screenshotDir, stateDir, error, meta, 
       } catch { record.errors.push('mask unavailable'); }
     } catch { record.errors.push('page state unavailable'); }
     finally { clearTimeout(timer); }
+    if (isEmptyAnswer) {
+      record.page.copyChars = await probeCopyChars(page, capturedTurnId, 5_000);
+    }
     const json = path.join(dir, stem + '.json');
     const temp = json + '.' + crypto.randomUUID() + '.tmp';
     fs.writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
@@ -621,6 +774,10 @@ async function sendAttempt({
   sessionId = null,
   allowExplicitModelId = false,
   attempt = 1,
+  sendNo = null,
+  emptyIndex = 1,
+  emptyRecoveryDeadline = null,
+  closeOldConvId = null,
 } = {}) {
   const requestedFiles = [...(Array.isArray(files) ? files : []), ...(file ? [file] : [])].filter(Boolean);
   const selectedFileMode = String(fileMode || process.env.WEB_GEMINI_AISTUDIO_FILES || 'inline').toLowerCase();
@@ -643,7 +800,17 @@ async function sendAttempt({
   const port = cdpPort != null ? String(cdpPort) : undefined;
 
   // The shared launcher checks profile and mode under the caller’s account lease.
-  const check = () => checkCancelled(signal, shouldCancel);
+  let submittedAt = null;
+  let submitClockAt = null;
+  const check = () => {
+    checkCancelled(signal, shouldCancel);
+    if (emptyRecoveryDeadline && Date.now() >= emptyRecoveryDeadline) {
+      throw new AiStudioError('empty', 'empty answer recovery timed out', {
+        emptyRecoveryTimeout: true,
+        generationMs: submittedAt ? Math.max(0, Date.now() - (submitClockAt ?? submittedAt)) : 0,
+      });
+    }
+  };
   check();
   try { await hooks.ensureChrome({ headless: 'xvfb', port, profile, stateDir, restart }); }
   catch (error) { throw new AiStudioError('layout', 'AI Studio requires windowed Chrome (Xvfb): ' + error.message); }
@@ -657,13 +824,12 @@ async function sendAttempt({
   let preservePage = Boolean(convId && !isNewChat);
   const meta = { site: 'aistudio', model: modelId, thinking, grounding: Boolean(grounding), temporary: useTemporary, promptChars: prompt.length, account: accountId, resumed: Boolean(convId && !isNewChat), fileMode: selectedFileMode };
   if (inlineFiles.length) meta.files = inlineFiles;
-  let submittedAt = null;
   let lastProgress = null;
   try {
     check();
     const ctx = browser.contexts()[0];
     const idleMs = Number(process.env.WEB_GEMINI_AISTUDIO_TAB_IDLE_MS) > 0 ? Number(process.env.WEB_GEMINI_AISTUDIO_TAB_IDLE_MS) : 2 * 60 * 60_000;
-    await cleanupTabs(ctx, convId, idleMs);
+    await cleanupTabs(ctx, [convId, closeOldConvId], idleMs);
     if (convId && !isNewChat) {
       for (const candidate of ctx.pages()) {
         if (!sameOrigin(candidate)) continue;
@@ -731,7 +897,7 @@ async function sendAttempt({
     meta.beforeModelTurns = before.modelTurns;
     const tSend = Date.now();
     submittedAt = tSend;
-    let submitClockAt = tSend;
+    submitClockAt = tSend;
     const reran = retryTurn && await rerunFailedTurn(page, retryTurn, check);
     if (reran) {
       before.modelTurns = retryTurn.baseline;
@@ -786,13 +952,15 @@ async function sendAttempt({
     }
     draft.pending = false;
     log('submitted');
+    if (closeOldConvId) await closeTabByConvId(ctx, closeOldConvId, page);
     if (typeof onSubmitted === 'function') { try { onSubmitted(); } catch {} }
 
     let stableSignature = null;
     lastProgress = Date.now();
     let lastSig = '', lastLog = 0, doneStreak = 0, errStreak = 0, resetStreak = 0, st = null, sentThought = '';
     for (;;) {
-      await sleep(pollMs);
+      const waitStep = emptyRecoveryDeadline ? Math.min(pollMs, Math.max(1, emptyRecoveryDeadline - Date.now())) : pollMs;
+      await sleep(waitStep);
       check();
       try { st = await readState(page, { afterModelTurns: before.modelTurns, baselineAlerts: before.alerts }); errStreak = 0; } catch (e) {
         if (++errStreak >= 8) throw new AiStudioError('failed', `AI Studio page unreadable: ${String(e.message).slice(0, 160)}`);
@@ -840,7 +1008,10 @@ async function sendAttempt({
       if (!working && st.modelTurns > before.modelTurns && st.answerLen === 0 && Date.now() - lastProgress > emptyAnswerMs) {
         // The conversation is intact: keep the tab, sendPrompt asks for the text there.
         preservePage = true;
-        throw new AiStudioError('failed', 'model turn finished with an empty answer', { emptyAnswerConvId: activeConvId });
+        throw new AiStudioError('empty', 'model turn finished with an empty answer', {
+          emptyAnswerConvId: activeConvId,
+          emptyTurnId: st.turnId,
+        });
       }
       // while the Run button shows Stop the model is working: wait, do not cut on short silence
       if (working && Date.now() - lastProgress > stallLimit) throw new AiStudioError('stalled', `generation stalled: still working but nothing changed for ${Math.round((Date.now() - lastProgress) / 1000)}s`);
@@ -902,7 +1073,7 @@ async function sendAttempt({
     if (signal?.aborted || shouldCancel?.()) {
       try { check(); } catch (cancelled) { e = cancelled; }
     }
-    if (e.code === 'ARGON_CANCELLED' && submittedAt && page) {
+    if ((e.code === 'ARGON_CANCELLED' || e.emptyRecoveryTimeout) && submittedAt && page) {
       await page.evaluate(() => {
         const button = document.querySelector('button.ctrl-enter-submits');
         if (button && /stop/i.test(button.innerText)) button.click();
@@ -912,8 +1083,13 @@ async function sendAttempt({
       e = new AiStudioError('layout', e.message, { pageTimeout: true });
     }
     if (e.name === 'AiStudioError') {
-      e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e, meta, maskText,
-        { attempt, thinking, stallLimit, submittedAt, lastProgress, sessionId });
+      if (!Number.isFinite(e.generationMs)) {
+        e.generationMs = submittedAt ? Math.max(0, Date.now() - (submitClockAt ?? submittedAt)) : 0;
+      }
+      if (!e.emptyRecoveryTimeout) {
+        e.stallEvidence = await collectStallEvidence(page, screenshotDir, stateDir, e, meta, maskText,
+          { attempt, thinking, stallLimit, submittedAt, lastProgress, sessionId, sendNo, emptyIndex });
+      }
       e.aistudioMeta = meta;
     }
     if (draft.pending && page && preservePage) {
@@ -1009,29 +1185,103 @@ async function sendPrompt(options = {}) {
   let remainingBudget = options.unavailableBudgetMs ??
     (Number.isFinite(configuredBudget) && configuredBudget >= 0 ? configuredBudget : 360_000);
   const delays = (process.env.WEB_GEMINI_AISTUDIO_UNAVAILABLE_DELAYS_MS || '60000,120000').split(',').map(Number);
+  const envRecovery = Number(process.env.WEB_GEMINI_AISTUDIO_EMPTY_RECOVERY_MS);
+  const recoveryMs = Number(options.emptyRecoveryMs) > 0
+    ? Number(options.emptyRecoveryMs)
+    : (Number.isFinite(envRecovery) && envRecovery > 0 ? envRecovery : 1_200_000);
+  let recoveryDeadline = Number.isFinite(options.emptyRecoveryDeadline) ? options.emptyRecoveryDeadline : null;
+  const emptyIndexBase = Number.isSafeInteger(options.emptyIndexBase) && options.emptyIndexBase >= 0 ? options.emptyIndexBase : 0;
+  let emptyCount = 0;
+  let askEmptyN = null;
+  let lastEmptyEvidence = null;
   const check = () => checkCancelled(options.signal, options.shouldCancel);
   let retryTurn = null;
   let duplicated = false;
   let slowRetried = false;
   let askedForText = null;
   let waitedMs = 0;
+  const resolveAsk = (result, generationMs = 0) => {
+    if (askedForText && askEmptyN !== null) {
+      const n = askEmptyN;
+      askEmptyN = null;
+      options.onEmptyAnswer?.({ phase: 'resolved', n, action: 'ask', result, generationMs });
+    }
+  };
   for (let n = 0; ; n++) {
     check();
     try {
-      const result = await sendAttempt({ ...options, ...askedForText, retryTurn });
+      const result = await sendAttempt({
+        ...options,
+        ...askedForText,
+        retryTurn,
+        emptyIndex: emptyIndexBase + emptyCount + 1,
+        emptyRecoveryDeadline: recoveryDeadline,
+      });
+      resolveAsk('answered', result.generationMs ?? 0);
       if (askedForText) result.meta.askedForText = true;
       result.meta.retries = n;
       result.meta.waitedMs = waitedMs;
       if (duplicated) result.meta.duplicatedUserMessage = true;
       return result;
     } catch (error) {
-      if (error.emptyAnswerConvId && !askedForText) {
-        // The model thought and wrote nothing. Everything it has read is in this chat, so ask there once.
-        askedForText = { prompt: EMPTY_ANSWER_PROMPT, files: null, file: null, convId: error.emptyAnswerConvId, isNewChat: false };
-        retryTurn = null;
-        n--;
-        options.onEvent?.({ kind: 'empty-answer', msg: 'the answer was empty, asking for the text' });
-        continue;
+      if (error.emptyAnswerConvId && !error.emptyRecoveryTimeout) {
+        emptyCount += 1;
+        const thisEmptyN = emptyIndexBase + emptyCount;
+        lastEmptyEvidence = error.stallEvidence ?? lastEmptyEvidence;
+        if (!recoveryDeadline) recoveryDeadline = Date.now() + recoveryMs;
+        error.emptyIndex = thisEmptyN;
+        error.emptyRecoveryDeadline = recoveryDeadline;
+        error.emptyEvidence = lastEmptyEvidence;
+        if (options.askForText !== false && !askedForText) {
+          // The model thought and wrote nothing. Everything it has read is in this chat, so ask there once.
+          askEmptyN = thisEmptyN;
+          options.onEmptyAnswer?.({
+            phase: 'detected',
+            n: thisEmptyN,
+            action: 'ask',
+            generationMs: error.generationMs ?? 0,
+            evidence: error.stallEvidence ?? null,
+          });
+          askedForText = {
+            prompt: EMPTY_ANSWER_PROMPT,
+            files: null,
+            file: null,
+            convId: error.emptyAnswerConvId,
+            isNewChat: false,
+            closeOldConvId: null,
+          };
+          retryTurn = null;
+          n--;
+          options.onEvent?.({ kind: 'empty-answer', msg: 'AI Studio: пришёл пустой ответ, прошу прислать текст' });
+          continue;
+        }
+        resolveAsk('empty', error.generationMs ?? 0);
+        error.askedForText = Boolean(askedForText);
+        error.emptyAnswer = {
+          asked: Boolean(askedForText),
+          newChat: 'no',
+          last: 'empty',
+          generationMs: error.generationMs ?? 0,
+          rounds: 0,
+        };
+        error.retries = n;
+        error.waitedMs = waitedMs;
+        throw error;
+      }
+      if (error.emptyRecoveryTimeout) {
+        resolveAsk('timeout', error.generationMs ?? 0);
+        error.askedForText = Boolean(askedForText);
+        error.emptyEvidence = lastEmptyEvidence;
+        error.emptyAnswer = {
+          asked: Boolean(askedForText),
+          newChat: 'no',
+          last: 'timeout',
+          generationMs: error.generationMs ?? 0,
+          rounds: 0,
+        };
+        error.retries = n;
+        error.waitedMs = waitedMs;
+        throw error;
       }
       if (error.pageTimeout && !slowRetried) {
         // The page was not ready in time and nothing was sent: prepare it once more.
@@ -1042,12 +1292,18 @@ async function sendPrompt(options = {}) {
       }
       error.retries = n;
       error.waitedMs = waitedMs;
-      if (!error.retryTurn || n >= retries) throw error;
+      if (!error.retryTurn || n >= retries) {
+        if (error.code !== 'ARGON_CANCELLED') resolveAsk('error', error.generationMs ?? 0);
+        throw error;
+      }
       duplicated ||= Boolean(error.aistudioMeta?.duplicatedUserMessage);
       retryTurn = askedForText || (options.convId && options.isNewChat === false) ? error.retryTurn : null;
       const configuredDelay = delays[Math.min(n, delays.length - 1)];
       const delay = (Number.isFinite(configuredDelay) && configuredDelay >= 0 ? configuredDelay : 60_000) * (error.kind === 'throttled' ? 3 : 1);
-      if (delay > remainingBudget) throw error;
+      if (delay > remainingBudget) {
+        if (error.code !== 'ARGON_CANCELLED') resolveAsk('error', error.generationMs ?? 0);
+        throw error;
+      }
       remainingBudget -= delay;
       waitedMs += delay;
       options.onRetry?.(delay);
@@ -1056,6 +1312,24 @@ async function sendPrompt(options = {}) {
       const until = Date.now() + delay;
       while (Date.now() < until) {
         check();
+        if (recoveryDeadline && Date.now() >= recoveryDeadline) {
+          resolveAsk('timeout', 0);
+          throw new AiStudioError('empty', 'empty answer recovery timed out', {
+            emptyRecoveryTimeout: true,
+            askedForText: Boolean(askedForText),
+            emptyEvidence: lastEmptyEvidence,
+            generationMs: 0,
+            emptyAnswer: {
+              asked: Boolean(askedForText),
+              newChat: 'no',
+              last: 'timeout',
+              generationMs: 0,
+              rounds: 0,
+            },
+            retries: n,
+            waitedMs,
+          });
+        }
         await sleep(Math.min(200, until - Date.now()));
       }
     }

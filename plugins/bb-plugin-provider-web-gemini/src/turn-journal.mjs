@@ -262,7 +262,7 @@ export function createTurn(stateDir, entry, fields) {
     delivered: false,
     convId: null,
     backendId: null,
-    budgets: { contextBytes: 0, toolRounds: 0, repairRounds: 0, ...fields.budgetLimits },
+    budgets: { contextBytes: 0, toolRounds: 0, repairRounds: 0, emptyAsks: 0, emptyRestarts: 0, ...fields.budgetLimits },
     outcome: null,
     reason: null,
   };

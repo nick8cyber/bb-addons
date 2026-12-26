@@ -107,7 +107,7 @@ test("an empty answer is asked for once in the same chat", { timeout: 90000 }, a
   const next = await run({ prompt: "follow up after empty", convId: res.convId, isNewChat: false });
   assert.equal(next.text, "follow up after empty");
   await assert.rejects(() => runWithCookie("thinkalways", { prompt: "anything", emptyAnswerMs: 300 }),
-    (e) => e.code === "WEB_GEMINI_AISTUDIO_PAGE_ERROR" && /empty answer/.test(e.message));
+    (e) => e.code === "WEB_GEMINI_AISTUDIO_EMPTY_ANSWER" && /empty answer/.test(e.message));
 });
 
 // The three wordings seen on live accounts, and one not seen yet: the window's title is enough.
