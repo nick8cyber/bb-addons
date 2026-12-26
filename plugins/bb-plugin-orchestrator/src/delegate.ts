@@ -106,11 +106,13 @@ import {
 import { recoverSpecAmendState, specAmendNextStep } from "./spec-amend-recovery.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
+  attachDispatchInstructions,
   attachPresetSnapshot,
   attachReleaseRepoBinding,
   parseDelegateAttach,
   presetSnapshotFrom,
   samePresetSnapshot,
+  withDispatchInstructions,
   withPresetSnapshot,
   normalizeGitOrigin,
   attachZeroLeakLaunch,
@@ -2302,6 +2304,27 @@ export async function runDelegate(
         deps,
       )
     : null;
+  // §5.4 (r34.71, PLUG-594): assemble call instructions + optional
+  // `design_check_packet` BEFORE `store.insert` so the same row insert
+  // persists `attach.dispatch_instructions` for every reissue and retry.
+  let designCheckPacket: string | undefined;
+  // §34.6: Attach standardized design_check packet if present in task payload
+  if (taskRow?.node === "design_check" && taskRow?.payload) {
+    try {
+      const pl = JSON.parse(taskRow.payload);
+      if (typeof pl.design_check_packet === "string" && pl.design_check_packet.trim().length > 0) {
+        designCheckPacket = pl.design_check_packet;
+      }
+    } catch {}
+  }
+  const dispatchInstructionParts = [
+    params.instructions,
+    designCheckPacket,
+  ].filter((part): part is string => typeof part === "string" && part.trim().length > 0);
+  const dispatchInstructions = dispatchInstructionParts.length > 0
+    ? dispatchInstructionParts.join("\n\n")
+    : undefined;
+
   try {
     row = store.insert({
       taskKey,
@@ -2319,12 +2342,17 @@ export async function runDelegate(
       // §20.1 п.4: the attach spec survives onto the row — a reissue
       // lists the same `--attach` paths in the seed prompt. §33.0/§7:
       // the verified preset snapshot rides beside it for the deferred
-      // queue and the final pre-spawn comparison.
-      attach: withZeroLeakLaunch(
-        withPresetSnapshot(
-          JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+      // queue and the final pre-spawn comparison. §5.4 (r34.71): the
+      // call's instructions (plus `design_check_packet`) ride in
+      // `attach.dispatch_instructions`.
+      attach: withDispatchInstructions(
+        withZeroLeakLaunch(
+          withPresetSnapshot(
+            JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+          ),
+          { privacy, touchesConfidentialPaths },
         ),
-        { privacy, touchesConfidentialPaths },
+        dispatchInstructions,
       ),
     });
   } catch (e) {
@@ -2346,23 +2374,6 @@ export async function runDelegate(
     );
   }
 
-  let instructions = reviewerWarning
-    ? (params.instructions
-        ? `${reviewerWarning}\n\n${params.instructions}`
-        : reviewerWarning)
-    : params.instructions;
-  // §34.6: Attach standardized design_check packet if present in task payload
-  if (taskRow?.node === "design_check" && taskRow?.payload) {
-    try {
-      const pl = JSON.parse(taskRow.payload);
-      if (typeof pl.design_check_packet === "string" && pl.design_check_packet) {
-        instructions = instructions
-          ? `${instructions}\n\n${pl.design_check_packet}`
-          : pl.design_check_packet;
-      }
-    } catch {}
-  }
-
   // Steps 3–7 — shared with the watchdog's reissue (§5.4): the same
   // function dispatches, attaches, finalizes and reports.
   let res: DispatchStepsResult;
@@ -2370,7 +2381,7 @@ export async function runDelegate(
     res = await dispatchToRoute(
       row,
       {
-        instructions,
+        routeWarning: reviewerWarning,
         levelNote,
         // §17.2 (PLUG-211 С4): a manual delegate owns the refusal comment.
         commentOnRefusal: true,
@@ -2478,7 +2489,10 @@ function launchedMode(
  * and throws `dispatch-unknown`.
  */
 interface DispatchOpts {
-  instructions?: string;
+  /** §5.4 (r34.71): route-selection warning (`reviewer-same-model`,
+   * skipped `public` routes) for the first launch only — never stored
+   * in `attach` and dropped when `advanceRoute` moves to another route. */
+  routeWarning?: string;
   /** §2.3 reviewByLevel: replaces «уровень X» in the «Раздано» comment. */
   levelNote?: string;
   /**
@@ -2780,7 +2794,11 @@ export async function dispatchToRoute(
       }
       (opts._skipped ??= []).push({ route: row.route, reason });
       opts._skipped.push(...deniedRoutes.map((route) => ({ route, reason: sandboxError?.code ?? "sandbox-not-implemented" })));
-      const nextOpts: DispatchOpts = { ...opts, immutableBaseSha: undefined };
+      const nextOpts: DispatchOpts = {
+        ...opts,
+        routeWarning: undefined,
+        immutableBaseSha: undefined,
+      };
       return dispatchToRoute(store.get(row.id) ?? row, nextOpts, deps);
     }
     if (sandboxError) {
@@ -2936,9 +2954,11 @@ export async function dispatchToRoute(
       contractForTask.mechanicalBasis
         ? `Внимание: задача заявлена как механическая работа без изменения поведения (§31.9).\nЗаявленное основание: "${contractForTask.mechanicalBasis}".\nПроверь по фактическому диффу, что изменения действительно носят исключительно механический характер и не изменяют поведение системы.`
         : undefined;
+    const dispatchInstructions = attachDispatchInstructions(row.attach);
     const extra =
       [
-        opts.instructions?.trim(),
+        opts.routeWarning?.trim(),
+        dispatchInstructions?.trim(),
         attachLine?.trim(),
         specReviewPrompt?.trim(),
         mechanicalPrompt?.trim(),

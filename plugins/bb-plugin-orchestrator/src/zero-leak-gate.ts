@@ -500,6 +500,31 @@ export function withExecutionMode(
   return serializeDelegateAttach(obj);
 }
 
+/** §5.4 (r34.71, PLUG-594): persisted call instructions (plus any
+ * `design_check_packet`) stored in `delegations.attach.dispatch_instructions`. */
+export function attachDispatchInstructions(
+  attach: string | null | undefined,
+): string | undefined {
+  const raw = parseDelegateAttach(attach).dispatch_instructions;
+  if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
+  return raw;
+}
+
+/** §5.4 (r34.71, PLUG-594): write `dispatch_instructions` into `attach`;
+ * empty or whitespace-only text creates no key. */
+export function withDispatchInstructions(
+  attach: string | null | undefined,
+  instructions: string | null | undefined,
+): string | null {
+  const obj = parseDelegateAttach(attach);
+  if (typeof instructions === "string" && instructions.trim().length > 0) {
+    obj.dispatch_instructions = instructions;
+  } else {
+    delete obj.dispatch_instructions;
+  }
+  return serializeDelegateAttach(obj);
+}
+
 /** `--privacy` values (§33.0 п.3, Zero-Leak §3.2 п.3). */
 export const ZERO_LEAK_PRIVACY_VALUES: readonly ZeroLeakPrivacy[] = ["normal", "strict"];
 

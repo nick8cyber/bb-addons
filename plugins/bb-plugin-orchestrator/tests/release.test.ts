@@ -75,6 +75,7 @@ import { createT, type T } from "../src/i18n/index.js";
 import { renderPrePush } from "../src/release.js";
 import { OrchestratorError } from "../src/errors.js";
 import { dispatchToRoute } from "../src/delegate.js";
+import { withDispatchInstructions } from "../src/zero-leak-gate.js";
 import {
   isPluginUiFile,
   pluginNameForPaths,
@@ -9701,10 +9702,13 @@ test("PLUG-448 race matrix: terminal release between queue-waiting exit and thre
   store.updateRelease(res.releaseId, { status: "failed", error: "aborted by coordinator" });
 
   // Now run dispatchToRoute on the successor delegation
+  store.setAttach(
+    successor.id,
+    withDispatchInstructions(store.get(successor.id)!.attach, "test instructions"),
+  );
   const dispatchRes = await dispatchToRoute(
     store.get(successor.id)!,
     {
-      instructions: "test instructions",
       onDispatchFailure: "fail",
       auditRootDelegationId: audit.id,
     },
