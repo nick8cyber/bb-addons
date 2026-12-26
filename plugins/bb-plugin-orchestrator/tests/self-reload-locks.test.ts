@@ -451,8 +451,123 @@ test("§48.6 п.3: закрытие базы во время игнорирую�
     await assert.rejects(jRun, (e: unknown) => isPluginDisposedError(e));
     assert.equal(uncaught.length, 0);
 
+    // 3 (конвейер runProjectChecks просыпается после закрытия базы — trap '' TERM):
+    {
+      const { repo } = makeGitFixture("orch-3a-pipe-");
+      gitSync(repo, ["checkout", "-q", "-b", "feat-3a"]);
+      writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+      gitSync(repo, ["add", "a.ts"]);
+      gitSync(repo, ["commit", "-q", "-m", "feat 3a"]);
+      const sha3a = gitSync(repo, ["rev-parse", "HEAD"]);
+      const lock3a = join(
+        gitSync(repo, ["rev-parse", "--absolute-git-dir"]),
+        MERGE_LOCK_NAME,
+      );
+      const { db: db3, store: store3 } = openMigratedDb();
+      const inst3 = createInstanceState(`orch-${process.pid}-3a`, Date.now() - 5000);
+      registerLiveInstance(inst3.instanceId);
+      try {
+        const del3 = store3.insert({
+          taskKey: "PLUG-301",
+          projectId: "proj_main",
+          coordinatorThreadId: "thr_coord",
+          level: "medium",
+          route: "r1",
+          preset: "p1",
+          provider: "codex",
+        });
+        store3.setThreadInfo(del3.id, "thr_exec");
+        store3.setRoundResult(del3.id, { branch: "feat-3a", sha: sha3a, commits: 1, dirty: false, envId: "env_1" });
+        store3.setStatus(del3.id, "done");
+        const rev3 = store3.insert({
+          taskKey: "PLUG-301",
+          projectId: "proj_main",
+          coordinatorThreadId: "thr_coord",
+          level: "review",
+          route: "r1",
+          preset: "p1",
+          provider: "codex",
+          continueFrom: sha3a,
+        });
+        store3.setThreadInfo(rev3.id, "thr_rev");
+        store3.setStatus(rev3.id, "done");
+
+        const { deps: deps3, warns: warns3 } = makeMinimalReleaseDeps(repo, store3, {
+          instanceState: inst3,
+          checks: ["trap '' TERM; sleep 30"],
+          killGraceMs: 150,
+        });
+        const runner3 = createCommandRunner({
+          store: store3,
+          maxConcurrent: () => 2,
+          killGraceMs: 150,
+          warn: (m) => warns3.push(m),
+        });
+        deps3.commandRunner = runner3;
+        const p3 = runRelease(
+          {
+            taskKey: "PLUG-301",
+            caller: {
+              threadId: "thr_coord",
+              projectId: "proj_main",
+              parentThreadId: null,
+              title: "Coord",
+              originPluginId: null,
+            },
+          },
+          deps3,
+        ).then(
+          (v) => ({ ok: v }),
+          (e) => ({ err: e }),
+        );
+        let runningCheck: { id: number; pgid: number | null } | undefined;
+        for (let i = 0; i < 200 && !runningCheck; i += 1) {
+          await new Promise((r) => setTimeout(r, 30));
+          const r = store3.runningCommandRuns().find((x) => x.source === "check");
+          if (r) runningCheck = { id: r.id, pgid: r.pgid };
+        }
+        assert.ok(runningCheck && runningCheck.pgid, "runProjectChecks check started");
+        // Даём sh успеть поставить trap '' TERM
+        await new Promise((r) => setTimeout(r, 150));
+
+        // Имитируем выгрузку: stopAll() + abortActiveReleaseChecks() и закрытие базы ДО истечения killGraceMs (150 мс)
+        abortActiveReleaseChecks(inst3);
+        const stop3 = runner3.stopAll();
+        unregisterLiveInstance(inst3.instanceId);
+        db3.close();
+
+        const [settled3] = await Promise.all([
+          Promise.race([
+            p3,
+            new Promise<{ timeout: true }>((r) => setTimeout(() => r({ timeout: true }), 15_000)),
+          ]),
+          stop3,
+        ]);
+        assert.ok(!("timeout" in settled3), "runRelease/runProjectChecks must settle after DB close");
+        assert.ok(
+          "err" in settled3 && isPluginDisposedError(settled3.err),
+          `expected plugin-disposed from pipeline, got ${JSON.stringify(settled3)}`,
+        );
+        assert.ok(
+          !warns3.some((w) => /database connection is not open/i.test(w)),
+          `closed db error leaked to warn: ${warns3.join("; ")}`,
+        );
+        let checkAlive = false;
+        try {
+          process.kill(-runningCheck.pgid!, 0);
+          checkAlive = true;
+        } catch {}
+        assert.equal(checkAlive, false, "check process group must be killed by SIGKILL after DB close");
+        assert.equal(existsSync(lock3a), false, "finally must still release non-reserved copy lock");
+      } finally {
+        unregisterLiveInstance(inst3.instanceId);
+        try { db3.close(); } catch {}
+      }
+    }
+
     // 3 (экземпляры изолированы): остановка старого экземпляра не прерывает удалённую проверку нового,
-    // а перезагрузка посреди восстановления копии координатора позволяет новому экземпляру начать своё.
+    // а перезагрузка посреди восстановления копии координатора позволяет новому экземпляру начать своё,
+    // не дожидаясь зависшего восстановления прежнего.
     const stateOld = createInstanceState("inst-old");
     const stateNew = createInstanceState("inst-new");
     const acOld = new AbortController();
@@ -462,6 +577,104 @@ test("§48.6 п.3: закрытие базы во время игнорирую�
     abortActiveReleaseChecks(stateOld);
     assert.equal(acOld.signal.aborted, true, "old instance remote check aborted");
     assert.equal(acNew.signal.aborted, false, "new instance remote check untouched");
+
+    {
+      const { repo: coordRepo, seedSha } = makeGitFixture("orch-3-coord-restore-");
+      gitSync(coordRepo, ["checkout", "-q", "-b", "feat-coord-3"]);
+      const coordLock = join(
+        gitSync(coordRepo, ["rev-parse", "--absolute-git-dir"]),
+        MERGE_LOCK_NAME,
+      );
+      const { db: dbR, store: storeR } = openMigratedDb();
+      const instOldR = createInstanceState(`orch-${process.pid}-3r-old`, Date.now() - 5000);
+      const instNewR = createInstanceState(`orch-${process.pid}-3r-new`, Date.now());
+      registerLiveInstance(instOldR.instanceId);
+      const restoreOwner = `release:${instOldR.instanceId}:coord3`;
+      writeFileSync(
+        coordLock,
+        `${process.pid}\n${new Date(Date.now() - 5000).toISOString()}\nmain\n${seedSha}\n${restoreOwner}\nreserved\n`,
+      );
+      const relR = storeR.insertRelease({
+        taskKey: "PLUG-3R",
+        projectId: "proj_main",
+        coordinatorThreadId: "thr_coord",
+        repoPath: coordRepo,
+        branch: "feat-coord-3",
+        targetAction: "push",
+        targetBranch: "main",
+        worktreePath: coordRepo,
+        repoRoot: coordRepo,
+        copyRestore: {
+          branch: "main",
+          head: seedSha,
+          lockPath: coordLock,
+          owner: restoreOwner,
+        },
+      });
+      storeR.updateRelease(relR.id, {
+        status: "failed",
+        error: "прервана перезапуском плагина",
+      });
+
+      let releaseOldGit!: () => void;
+      let oldGitEntered!: () => void;
+      const oldGitGate = new Promise<void>((r) => {
+        releaseOldGit = r;
+      });
+      const oldEnteredPromise = new Promise<void>((r) => {
+        oldGitEntered = r;
+      });
+      let oldGitBlockedOnce = false;
+      const hangingCmd = {
+        run: async (file: string, args: string[], opts?: any) => {
+          if (file === "git" && !oldGitBlockedOnce) {
+            oldGitBlockedOnce = true;
+            oldGitEntered();
+            await oldGitGate;
+            return { exitCode: 1, stdout: "", stderr: "aborted old restore", timedOut: false };
+          }
+          return REAL_CMD.run(file, args, opts);
+        },
+      };
+      const { deps: depsOldR } = makeMinimalReleaseDeps(coordRepo, storeR, {
+        instanceState: instOldR,
+        cmd: hangingCmd as typeof REAL_CMD,
+      });
+      const { deps: depsNewR } = makeMinimalReleaseDeps(coordRepo, storeR, {
+        instanceState: instNewR,
+      });
+
+      try {
+        // Старый экземпляр начинает восстановление и застревает посреди git
+        const oldPump = pumpReleases(depsOldR);
+        await oldEnteredPromise;
+        assert.equal(instOldR.restoringReleaseCopies.has(restoreOwner), true);
+
+        // Перезагрузка: старый экземпляр уходит из реестра, новый поднимается
+        unregisterLiveInstance(instOldR.instanceId);
+        registerLiveInstance(instNewR.instanceId);
+        assert.equal(instNewR.restoringReleaseCopies.has(restoreOwner), false);
+
+        // Новый экземпляр НЕ ждёт зависший промис старого — сразу сам восстанавливает копию!
+        await pumpReleases(depsNewR);
+        assert.equal(existsSync(coordLock), false, "новый экземпляр снял reserved-замок без ожидания старого");
+        assert.equal(gitSync(coordRepo, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert.equal(gitSync(coordRepo, ["rev-parse", "HEAD"]), seedSha);
+        assert.equal(storeR.getRelease(relR.id)!.restore_owner, null);
+
+        // Отпускаем зависшее восстановление старого экземпляра — оно не ломает копию и не даёт uncaught
+        releaseOldGit();
+        await oldPump;
+        assert.equal(gitSync(coordRepo, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert.equal(gitSync(coordRepo, ["rev-parse", "HEAD"]), seedSha);
+        assert.equal(uncaught.length, 0);
+      } finally {
+        releaseOldGit();
+        unregisterLiveInstance(instOldR.instanceId);
+        unregisterLiveInstance(instNewR.instanceId);
+        dbR.close();
+      }
+    }
   } finally {
     process.off("uncaughtException", onUncaught);
     process.off("unhandledRejection", onRejection);

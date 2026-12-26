@@ -31,6 +31,7 @@ import {
   isLiveInstance,
   registerLiveInstance,
   unregisterLiveInstance,
+  type OrchestratorInstanceState,
 } from "../src/instance-state.js";
 import {
   MERGE_LOCK_NAME,
@@ -38,6 +39,7 @@ import {
   parseLock,
   type MergeGit,
 } from "../src/merge.js";
+import { installHooks } from "../src/hooks.js";
 import { createCmd } from "../src/cmd.js";
 import { createCommandRunner } from "../src/commands.js";
 import { parsePolicy } from "../src/policy.js";
@@ -59,6 +61,256 @@ import {
 import { T_RU } from "../src/i18n/index.js";
 
 const REAL_CMD = createCmd();
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function withIsolatedHooksEnv(prefix: string): Promise<{
+  hooksDir: string;
+  gcfg: string;
+  restore: () => void;
+}> {
+  const tmp = makeTempDir(prefix);
+  const hooksDir = join(tmp, "git-hooks");
+  const gcfg = join(tmp, "gitconfig");
+  writeFileSync(gcfg, "");
+  const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+  const prevHooks = process.env.ORCHESTRATOR_HOOKS_DIR;
+  process.env.GIT_CONFIG_GLOBAL = gcfg;
+  process.env.ORCHESTRATOR_HOOKS_DIR = hooksDir;
+  try {
+    await installHooks({ hooksDir });
+    if (!existsSync(join(hooksDir, "projects.json"))) {
+      writeFileSync(join(hooksDir, "projects.json"), "[]");
+    }
+  } catch (e) {
+    if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+    if (prevHooks === undefined) delete process.env.ORCHESTRATOR_HOOKS_DIR;
+    else process.env.ORCHESTRATOR_HOOKS_DIR = prevHooks;
+    throw e;
+  }
+  return {
+    hooksDir,
+    gcfg,
+    restore: () => {
+      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+      if (prevHooks === undefined) delete process.env.ORCHESTRATOR_HOOKS_DIR;
+      else process.env.ORCHESTRATOR_HOOKS_DIR = prevHooks;
+    },
+  };
+}
+
+function seedExecutorAndReview(
+  store: DelegationStore,
+  taskKey: string,
+  projectId: string,
+  coordinatorThreadId: string,
+  sha: string,
+  branch: string,
+  opts: { execThreadId?: string; revThreadId?: string; envId?: string } = {},
+) {
+  const del = store.insert({
+    taskKey,
+    projectId,
+    coordinatorThreadId,
+    level: "medium",
+    route: "r1",
+    preset: "p1",
+    provider: "codex",
+  });
+  store.setThreadInfo(del.id, opts.execThreadId ?? `thr_exec_${taskKey}`);
+  store.setRoundResult(del.id, {
+    branch,
+    sha,
+    commits: 1,
+    dirty: false,
+    envId: opts.envId ?? "env_1",
+  });
+  store.setStatus(del.id, "done");
+  const rev = store.insert({
+    taskKey,
+    projectId,
+    coordinatorThreadId,
+    level: "review",
+    route: "r1",
+    preset: "p1",
+    provider: "codex",
+    continueFrom: sha,
+  });
+  store.setThreadInfo(rev.id, opts.revThreadId ?? `thr_rev_${taskKey}`);
+  store.setStatus(rev.id, "done");
+  return del;
+}
+
+function makeRealReleaseDeps(
+  repo: string,
+  store: DelegationStore,
+  inst: OrchestratorInstanceState,
+  checks: string[],
+  sent: string[],
+  warns: string[],
+  opts: {
+    projectId?: string;
+    revThreadId?: string;
+    killGraceMs?: number;
+  } = {},
+): ReleaseDeps {
+  const projectId = opts.projectId ?? "proj_main";
+  const revThreadId = opts.revThreadId ?? "thr_rev";
+  const hooksDir = makeTempDir("orch-real-hooks-");
+  const packetDir = makeTempDir("orch-real-packet-");
+  const releaseText = JSON.stringify({
+    commitIdentity: "Test <test@example.com>",
+    defaults: {
+      target: { action: "push", branch: "main" },
+      sync: "merge",
+      checks,
+      leaks: { public: false },
+    },
+    projects: {
+      [projectId]: {
+        target: { action: "push", branch: "main" },
+        sync: "merge",
+        checks,
+      },
+    },
+  });
+  const bbCli = {
+    run: async (args: string[]) => {
+      if (args[0] === "project" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              id: projectId,
+              name: "Main",
+              sources: [
+                {
+                  type: "local_path",
+                  hostId: "h1",
+                  path: realpathSync(repo),
+                  isDefault: true,
+                },
+              ],
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            presets: [
+              {
+                id: "p1",
+                name: "p1",
+                providerId: "codex",
+                permissionMode: "full_access",
+                environmentKind: "worktree",
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+        const pname = args[3] ?? "p1";
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            preset: {
+              id: pname,
+              name: pname,
+              providerId: "codex",
+              permissionMode: "full_access",
+              environmentKind: "worktree",
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "show") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            task: { key: args[2], title: "Task", status: "in_review" },
+            comments: [
+              {
+                id: "c1",
+                kind: "agent",
+                threadId: revThreadId,
+                body: '{"verdict":"OK","blockers":0}',
+                createdAt: new Date(Date.now() + 1000).toISOString(),
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  return {
+    store,
+    bbCli,
+    cmd: REAL_CMD,
+    localHostId: () => "h1",
+    instanceId: inst.instanceId,
+    instanceState: inst,
+    now: Date.now,
+    killGraceMs: opts.killGraceMs ?? 300,
+    threads: {
+      get: async ({ threadId }: { threadId: string }) => ({
+        id: threadId,
+        status: "idle",
+        environmentPath: repo,
+        environmentBranchName: gitSync(repo, ["rev-parse", "--abbrev-ref", "HEAD"]),
+        projectId,
+      }),
+      send: async ({ input }: { input: Array<{ text?: string }> }) => {
+        sent.push(input[0]?.text ?? "");
+      },
+      output: async () => ({ output: '{"verdict":"OK","blockers":0}' }),
+      events: { list: async () => [] },
+    },
+    stepsDeps: {
+      store,
+      bbCli,
+      cmd: REAL_CMD,
+      primaryHostId: async () => "h1",
+      localHostId: async () => "h1",
+      serverCapabilities: async () => ({
+        atomicThreadSpawnMetadata: true,
+        immutablePluginMetadata: true,
+        version: "0.52.0",
+      }),
+      policy: () => parsePolicy(BASE_POLICY).policy!,
+      threads: {
+        spawn: async () => ({ id: "thr_audit" }),
+        stop: async () => {},
+        get: async ({ threadId }: { threadId: string }) => ({ id: threadId, status: "idle" }),
+        send: async () => {},
+        list: async () => [],
+        getPluginMetadata: async () => ({}),
+        updatePluginMetadata: async () => {},
+      },
+      log: { warn: (m: string) => warns.push(m) },
+    } as never,
+    loadPolicy: async () => parsePolicy(BASE_POLICY),
+    loadReleaseConfig: () => parseReleaseConfig(releaseText),
+    probes: {
+      delegationByThreadId: () => undefined,
+      hasFreshDispatching: () => false,
+      roleByThreadId: () => "orchestrator",
+    } as never,
+    hooksDir: () => hooksDir,
+    packetDir: () => packetDir,
+    enqueue: (fn: () => unknown) => fn(),
+    log: { warn: (m: string) => warns.push(m), info: () => {}, error: (m: string) => warns.push(m) },
+    t: T_RU,
+  } as unknown as ReleaseDeps;
+}
 
 function gitSync(cwd: string, args: string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], {
@@ -262,12 +514,23 @@ function makeSelfReloadDeps(
     stepsDeps: {
       store,
       bbCli,
+      cmd: REAL_CMD,
+      primaryHostId: async () => "h1",
+      localHostId: async () => "h1",
+      serverCapabilities: async () => ({
+        atomicThreadSpawnMetadata: true,
+        immutablePluginMetadata: true,
+        version: "0.52.0",
+      }),
       policy: () => parsePolicy(BASE_POLICY).policy!,
       threads: {
         spawn: async () => ({ id: "thr_audit" }),
         stop: async () => {},
         get: async ({ threadId }: { threadId: string }) => ({ id: threadId, status: "idle" }),
         send: async () => {},
+        list: async () => [],
+        getPluginMetadata: async () => ({}),
+        updatePluginMetadata: async () => {},
       },
       log: { warn: (m: string) => warns.push(m) },
     } as never,
@@ -324,162 +587,452 @@ function seedOrchestratorCommitAndPublishedRelease(
 // Тест 1 + Тест 14: Приёмка исходного инцидента дословно (SDK reload) + SQL-числа
 // ────────────────────────────────────────────────────────────────────────
 
-test("§48.6 п.1 & п.14: исходный инцидент дословно (перезагрузка отложена до конца выкладки Б, затем выполнена сама) + SQL §48.7 п.3", async () => {
-  const { root, repo, seed } = makeRepoWithSeed("orch-inc-1-");
-  const dbFile = join(root, "orch.db");
-  const { db, store } = openMigratedDb(dbFile);
-  let at = Date.now();
-  const instA = createInstanceState(`orch-${process.pid}-A`, at - 10_000);
-  registerLiveInstance(instA.instanceId);
+test("§48.6 п.1 & п.14: исходный инцидент дословно (createPlugin + настоящий runRelease Б + SDK reload + CLI claim/finish) + SQL §48.7 п.3", async () => {
+  const uncaught: unknown[] = [];
+  const onU = (e: unknown) => uncaught.push(e);
+  process.on("uncaughtException", onU);
+  process.on("unhandledRejection", onU);
 
-  const { deps, sent, automationCreates } = makeSelfReloadDeps(repo, seed, store, {
-    instanceState: instA,
-    now: () => at,
+  const { root, repo: repoA, seed: seedA } = makeRepoWithSeed("orch-inc-1-a-");
+  const { repo: repoB } = makeRepoWithSeed("orch-inc-1-b-");
+  // Коммит А в плагине уже выложен в remoteA (до установки pre-push хука)
+  gitSync(repoA, ["checkout", "-q", "-B", "feat-a"]);
+  writeFileSync(
+    join(repoA, "plugins", "bb-plugin-orchestrator", "src", "PLUG-101.ts"),
+    'export const k = "PLUG-101";\n',
+  );
+  gitSync(repoA, ["add", "."]);
+  gitSync(repoA, ["commit", "-q", "-m", "feat: PLUG-101"]);
+  gitSync(repoA, ["push", "-q", "origin", "feat-a:refs/heads/main"]);
+  const shaA = gitSync(repoA, ["rev-parse", "HEAD"]);
+
+  gitSync(repoB, ["checkout", "-q", "-b", "feat-b"]);
+  writeFileSync(join(repoB, "b.ts"), "export const b = 1;\n");
+  gitSync(repoB, ["add", "b.ts"]);
+  gitSync(repoB, ["commit", "-q", "-m", "feat: PLUG-102"]);
+  const featBSha = gitSync(repoB, ["rev-parse", "HEAD"]);
+
+  const hooksEnv = await withIsolatedHooksEnv("orch-inc-1-hooks-");
+
+  const checkStarted = join(root, "b-check-started");
+  const checkRelease = join(root, "b-check-release");
+  const bCheckCmd = `touch "${checkStarted}"; while [ ! -f "${checkRelease}" ]; do sleep 0.05; done; exit 0`;
+
+  const hostSends: Array<{ threadId: string; text: string }> = [];
+  const automationCreates: string[][] = [];
+  const releaseCfg = {
+    commitIdentity: "Test <test@example.com>",
+    defaults: {
+      target: { action: "push", branch: "main" },
+      checks: [],
+      leaks: { public: false },
+    },
+    projects: {
+      proj_main: {
+        target: { action: "push", branch: "main" },
+        postPublish: {
+          checkout: seedA,
+          branch: "main",
+          reloadPlugins: true,
+        },
+      },
+      proj_other: {
+        target: { action: "push", branch: "main" },
+        checks: [bCheckCmd],
+      },
+    },
+  };
+
+  const sdk = {
+    system: {
+      version: async () => ({ currentVersion: "0.52.0" }),
+      config: async () => ({
+        hostId: "h1",
+        primaryHostId: "h1",
+        serverCapabilities: {
+          atomicThreadSpawnMetadata: true,
+          immutablePluginMetadata: true,
+        },
+      }),
+    },
+    threads: {
+      send: async (a: { threadId: string; input: Array<{ text?: string }> }) => {
+        hostSends.push({ threadId: a.threadId, text: a.input?.[0]?.text ?? "" });
+        return {} as never;
+      },
+      spawn: async () => ({ id: "thr_audit_B" }) as never,
+      stop: async () => ({}) as never,
+      update: async () => ({}) as never,
+      updatePluginMetadata: async () => ({}) as never,
+      getPluginMetadata: async () => ({}) as never,
+      get: async ({ threadId }: { threadId: string }) => {
+        if (threadId === "thr_exec_PLUG-102" || threadId === "thr_coord_B") {
+          return { id: threadId, status: "idle", environmentId: "env_b", projectId: "proj_other" } as never;
+        }
+        if (threadId === "thr_audit_B") {
+          return { id: threadId, status: "idle", projectId: "proj_other" } as never;
+        }
+        return { id: threadId, status: "idle", projectId: "proj_main" } as never;
+      },
+      output: async ({ threadId }: { threadId: string }) => {
+        if (threadId === "thr_audit_B") {
+          return { output: '{"verdict":"APPROVE","findings":[]}' } as never;
+        }
+        return { output: '{"verdict":"OK","blockers":0}' } as never;
+      },
+      events: {
+        list: async (a: { threadId: string; afterSeq?: string; order?: string }) => {
+          if (a.threadId === "thr_audit_B") {
+            const nowIso = new Date().toISOString();
+            const all = [
+              { seq: 1, type: "turn/started", createdAt: nowIso },
+              { seq: 2, type: "turn/completed", createdAt: nowIso },
+            ];
+            const after = a.afterSeq ? Number(a.afterSeq) : 0;
+            const filtered = all.filter((e) => e.seq > after);
+            return (a.order === "desc" ? [...filtered].reverse() : filtered) as never;
+          }
+          return [] as never;
+        },
+      },
+      list: async () => [] as never,
+      queuedMessages: { list: async () => [] as never, delete: async () => ({}) as never },
+    },
+  };
+
+  const bbCli = {
+    run: async (args: string[]) => {
+      if (args[0] === "automation" && args[1] === "create") {
+        automationCreates.push([...args]);
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      }
+      if (args[0] === "plugin" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              id: "orchestrator",
+              rootDir: join(seedA, "plugins", "bb-plugin-orchestrator"),
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "provider" && args[1] === "list") {
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      }
+      if (args[0] === "project" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              id: "proj_main",
+              name: "Main",
+              sources: [{ type: "local_path", hostId: "h1", path: realpathSync(repoA), isDefault: true }],
+            },
+            {
+              id: "proj_other",
+              name: "Other",
+              sources: [{ type: "local_path", hostId: "h1", path: realpathSync(repoB), isDefault: true }],
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "environment" && args[1] === "show" && args[2] === "env_b") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: "env_b",
+            path: repoB,
+            branchName: gitSync(repoB, ["rev-parse", "--abbrev-ref", "HEAD"]),
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            presets: [
+              {
+                id: "p1",
+                name: "p1",
+                providerId: "codex",
+                permissionMode: "full_access",
+                environmentKind: "worktree",
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show") {
+        const pname = args[3] ?? "p1";
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            preset: {
+              id: pname,
+              name: pname,
+              providerId: "codex",
+              permissionMode: "full_access",
+              environmentKind: "worktree",
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "show") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            task: { key: args[2], title: "Task", status: "in_review" },
+            comments: [
+              {
+                id: "c1",
+                kind: "agent",
+                threadId: "thr_rev_PLUG-102",
+                body: '{"verdict":"OK","blockers":0}',
+                createdAt: new Date(Date.now() + 1000).toISOString(),
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+
+  const dataDir = makeTempDir("orch-inc-1-host-");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir,
+    settings: {
+      language: "ru",
+      policy: BASE_POLICY,
+      release: JSON.stringify(releaseCfg),
+      kb: JSON.stringify({ enabled: false, requireCleanOnRelease: false }),
+    },
+    sdk: sdk as never,
   });
+  let active = harness;
 
   try {
-    // Выкладка А (сам плагин) опубликована; выкладка Б (другой координатор) в auditing со своей running проверкой
-    const { releaseId: relAId } = seedOrchestratorCommitAndPublishedRelease(
-      repo,
-      store,
-      "PLUG-A",
-      "thr_coord_A",
-      "feat-a",
-    );
-    const relB = store.insertRelease({
-      taskKey: "PLUG-B",
+    const tStart = Date.now();
+    const inst1 = await createPlugin(bb, { bbCli });
+    harness.runService("orchestrator-watchdog");
+    await sleep(60);
+
+    // Координатор Б и задача Б с принятым коммитом
+    inst1.store.setThreadRole("thr_coord_B", "orchestrator", "owner");
+    seedExecutorAndReview(inst1.store, "PLUG-102", "proj_other", "thr_coord_B", featBSha, "feat-b", {
+      envId: "env_b",
+    });
+
+    // Запускаем НАСТОЯЩИЙ runRelease для Б (через CLI плагина, с живым процессом проверки)
+    const relBPromise = harness.runCli(["release", "PLUG-102"], {
+      threadId: "thr_coord_B",
       projectId: "proj_other",
-      coordinatorThreadId: "thr_coord_B",
-      repoPath: join(root, "other-repo"),
-      branch: "feat-b",
+    });
+
+    // Ждём старта живого процесса проверки Б
+    let checkRow: { id: number; pid: number | null; pgid: number | null; run_key: string } | undefined;
+    let relBEarly: { exitCode: number; stdout: string; stderr: string } | undefined;
+    void relBPromise.then((r) => {
+      relBEarly = r;
+    });
+    for (let i = 0; i < 300 && !checkRow && !relBEarly; i += 1) {
+      await sleep(50);
+      if (existsSync(checkStarted)) {
+        const r = inst1.store.runningCommandRuns().find((x) => x.source === "check");
+        if (r && r.pid) checkRow = { id: r.id, pid: r.pid, pgid: r.pgid, run_key: r.run_key };
+      }
+    }
+    assert.ok(
+      checkRow && checkRow.pid,
+      `живой процесс проверки Б должен стартовать; early=${JSON.stringify(relBEarly)}`,
+    );
+
+    // Выкладка А (сам плагин) опубликована и доходит до postPublish → ждёт окончания проверок Б
+    const relA = inst1.store.insertRelease({
+      taskKey: "PLUG-101",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord_A",
+      repoPath: repoA,
+      branch: "feat-a",
       targetAction: "push",
       targetBranch: "main",
-      repoRoot: join(root, "other-repo"),
+      settingsProjectId: "proj_main",
+      repoRoot: realpathSync(repoA),
     });
-    const checkRun = store.enqueueCommandRun(
-      {
-        source: "check",
-        runKey: `${relB.id}:check:1`,
-        groupKey: `check:${relB.id}`,
-        name: "npm test",
-        argv: ["true"],
-        cwd: repo,
-      },
-      at,
+    inst1.store.updateRelease(relA.id, { status: "published", headSha: shaA, publishedSha: shaA });
+    const relAId = relA.id;
+
+    // Ждём, пока насос inst1 доведёт А до объявления rel.selfReloadDeferred (такты по 5 с)
+    for (let i = 0; i < 120; i += 1) {
+      if (hostSends.some((m) => m.threadId === "thr_coord_A" && /перезагрузится сам/.test(m.text))) {
+        break;
+      }
+      await sleep(200);
+    }
+    const deferredMsg = hostSends.find(
+      (m) => m.threadId === "thr_coord_A" && /перезагрузится сам/.test(m.text),
     );
-    store.claimCommandRun(checkRun.id, at);
-
-    // Такт 1: А доходит до postPublish → ставит selfreload_pending
-    await pumpReleases(deps);
-    assert.equal(automationCreates.length, 0, "автоматизация ещё не создана");
-
-    // Такт 2: насос видит проверку Б → автоматизации нет, перезагрузка отложена, А получает объявление с rel.selfReloadDeferred
-    at += 5_000;
-    await pumpReleases(deps);
+    assert.ok(deferredMsg, `А должна получить объявление ожидания: ${JSON.stringify(hostSends)}`);
+    assert.match(deferredMsg!.text, /PLUG-102/);
     assert.equal(automationCreates.length, 0, "при идущих проверках Б автоматизация не создаётся");
-    const deferredMsg = sent.find((m) => m.threadId === "thr_coord_A" && /перезагрузится сам/.test(m.text));
-    assert.ok(deferredMsg, `А должна получить объявление ожидания: ${JSON.stringify(sent)}`);
-    assert.match(deferredMsg!.text, /PLUG-B/);
-    assert.equal(store.commandRunByKey(`${relB.id}:check:1`)!.status, "running", "проверка Б не прервана");
 
-    // status показывает ожидание (§48.3 п.10)
-    const statusLine = selfReloadStatusLine(deps);
-    assert.ok(statusLine && /ждёт перезагрузки/.test(statusLine) && /PLUG-B/.test(statusLine));
+    // Пока перезагрузка отложена — процесс проверки Б жив!
+    let checkAlive = false;
+    try {
+      process.kill(checkRow!.pid!, 0);
+      checkAlive = true;
+    } catch {}
+    assert.equal(checkAlive, true, "процесс проверки Б должен оставаться живым при отложенной перезагрузке");
+    assert.equal(inst1.store.commandRunByKey(checkRow!.run_key)?.status, "running");
 
-    // Б завершает проверку, проходит аудит и доходит до своего итога
-    at += 120_000;
-    store.finishCommandRun(checkRun.id, "ok", 0, "ok", at);
-    store.updateRelease(relB.id, { status: "published", publishedSha: "b".repeat(40) });
-    store.setReleaseNotice(relB.id, "published", "выложено PLUG-B: bbbbbbb в main; задача done");
-    await pumpReleases(deps);
-    assert.ok(sent.some((m) => m.threadId === "thr_coord_B" && /выложено PLUG-B/.test(m.text)));
+    // CLI status показывает ожидание перезагрузки с PLUG-102
+    const statusRes = await harness.runCli(["status"], {});
+    assert.equal(statusRes.exitCode, 0);
+    assert.match(statusRes.stdout, /ждёт перезагрузки/);
+    assert.match(statusRes.stdout, /PLUG-102/);
+
+    // Отпускаем проверку Б → Б проходит аудит и доходит до итога КОДОМ ПЛАГИНА (без ручных записей в БД)
+    writeFileSync(checkRelease, "go\n");
+    const relBRes = await relBPromise;
+    assert.equal(relBRes.exitCode, 0, `release Б должен пройти: ${relBRes.stderr}`);
+
+    // Аудитор Б стартует и завершает ход штатными событиями thread.active → thread.idle → сторож и насос публикуют PLUG-102
+    await harness.emitThreadEvent("thread.active", {
+      thread: { id: "thr_audit_B", status: "active", projectId: "proj_other" } as never,
+    });
+    await harness.emitThreadEvent("thread.idle", {
+      thread: { id: "thr_audit_B", status: "idle", projectId: "proj_other" } as never,
+      lastAssistantText: '{"verdict":"APPROVE","findings":[]}',
+    });
+    for (let i = 0; i < 120; i += 1) {
+      if (hostSends.some((m) => m.threadId === "thr_coord_B" && /выложено PLUG-102/.test(m.text))) {
+        break;
+      }
+      await sleep(200);
+    }
+    assert.equal(inst1.store.latestReleaseByTask("PLUG-102")?.status, "published");
+    assert.ok(
+      hostSends.some((m) => m.threadId === "thr_coord_B" && /выложено PLUG-102/.test(m.text)),
+      `Б должна получить итог от насоса: ${JSON.stringify(hostSends)}`,
+    );
 
     // На следующем такте создаётся ровно одна автоматизация
-    at += 5_000;
-    await pumpReleases(deps);
+    for (let i = 0; i < 80 && automationCreates.length === 0; i += 1) {
+      await sleep(200);
+    }
     assert.equal(automationCreates.length, 1, "создана ровно одна автоматизация");
-    const run = JSON.parse(store.metaGet(SELF_RELOAD_RUN_KEY)!);
+    const run = JSON.parse(inst1.store.metaGet(SELF_RELOAD_RUN_KEY)!);
     assert.ok(typeof run.runId === "string" && run.runId.length >= 16);
 
-    // Сценарий берёт claim → получает claimed + координаторов
-    const claim = handleSelfReloadClaim(deps, run.runId);
-    assert.equal(claim.status, "claimed");
-    assert.deepEqual(claim.coordinators, ["thr_coord_A"]);
+    // claim — через CLI экземпляра
+    const claimRes = await harness.runCli(["self-reload", "claim", run.runId], {});
+    assert.equal(claimRes.exitCode, 0, `claim failed: ${claimRes.stderr}`);
+    assert.deepEqual(claimRes.stdout.trim().split("\n"), ["claimed", "thr_coord_A"]);
 
-    // Перезагрузка: уходит instA, поднимается instNew
-    at += 10_000;
-    unregisterLiveInstance(instA.instanceId);
-    const instNew = createInstanceState(`orch-${process.pid}-New`, at);
-    registerLiveInstance(instNew.instanceId);
-    try {
-      const { deps: depsNew, sent: sentNew } = makeSelfReloadDeps(repo, seed, store, {
-        instanceState: instNew,
-        now: () => at,
-      });
-      // finish на новом экземпляре отвечает done
-      assert.equal(handleSelfReloadFinish(depsNew, run.runId, 0).status, "done");
-      // Такт нового экземпляра разбирает метку и шлёт rel.selfReloadLate + rel.selfReloadOk
-      await pumpReleases(depsNew);
-      const late = sentNew.find((m) => m.threadId === "thr_coord_A");
-      assert.ok(late, "А получила итоговую строку после отложенной перезагрузки");
-      assert.match(late!.text, /PLUG-A: отложенная перезагрузка orchestrator; перезагружено: orchestrator/);
-      assert.equal(store.metaGet(SELF_RELOAD_PENDING_PREFIX + relAId), undefined);
-      assert.equal(store.metaGet(SELF_RELOAD_RUN_KEY), undefined);
+    // Настоящая перезагрузка через SDK harness.lifecycle.reload!
+    let inst2!: Awaited<ReturnType<typeof createPlugin>>;
+    const replacement = await harness.lifecycle.reload(async (api) => {
+      inst2 = await createPlugin(api, { bbCli });
+    });
+    active = replacement.harness;
+    assert.equal(isLiveInstance(inst1.instanceId), false);
+    assert.equal(isLiveInstance(inst2.instanceId), true);
+    replacement.harness.runService("orchestrator-watchdog");
 
-      // §48.6 п.14: имитируем также 1 прерванную принудительной выгрузкой выкладку и прогоняем точные SQL из §48.7 п.3 на read-only БД
-      const relInt = store.insertRelease({
-        taskKey: "PLUG-INT",
-        projectId: "proj_other",
-        coordinatorThreadId: "thr_coord_C",
-        repoPath: repo,
-        branch: "feat-int",
-        targetAction: "push",
-        targetBranch: "main",
-        repoRoot: join(root, "int-repo"),
-        now: at,
-      });
-      store.updateRelease(relInt.id, {
-        status: "failed",
-        error: "выкладка остановлена до аудита: прервана перезапуском плагина",
-      });
+    // finish — через CLI нового экземпляра → done
+    const finishRes = await replacement.harness.runCli(["self-reload", "finish", run.runId, "0"], {});
+    assert.equal(finishRes.exitCode, 0, `finish failed: ${finishRes.stderr}`);
+    assert.equal(finishRes.stdout.trim(), "done");
 
-      const roDb = new Database(dbFile, { readonly: true });
-      try {
-        const since = at - 600_000;
-        const reloadStats = roDb
-          .prepare(
-            `SELECT json_extract(payload, '$.outcome') AS outcome,
-                    COUNT(DISTINCT json_extract(payload, '$.instance')) AS reloads,
-                    COUNT(*) AS releases,
-                    MAX(json_extract(payload, '$.waitedMs')) / 60000.0 AS max_wait_min
-               FROM events
-              WHERE kind = 'plugin.self_reload' AND created_at >= ?
-                AND json_extract(payload, '$.deferred') = 1
-              GROUP BY outcome`,
-          )
-          .all(since) as Array<{ outcome: string; reloads: number; releases: number; max_wait_min: number }>;
-        assert.equal(reloadStats.length, 1);
-        assert.equal(reloadStats[0]!.outcome, "reloaded");
-        assert.equal(reloadStats[0]!.reloads, 1);
-        assert.ok(reloadStats[0]!.max_wait_min > 0);
-
-        const interrupted = roDb
-          .prepare(
-            `SELECT COUNT(*) AS interrupted
-               FROM releases
-              WHERE created_at >= ? AND error LIKE '%прервана перезапуском плагина%'`,
-          )
-          .get(since) as { interrupted: number };
-        assert.equal(interrupted.interrupted, 1);
-      } finally {
-        roDb.close();
+    // Ждём, пока насос нового экземпляра отправит А rel.selfReloadLate + rel.selfReloadOk
+    for (let i = 0; i < 80; i += 1) {
+      if (
+        hostSends.some(
+          (m) =>
+            m.threadId === "thr_coord_A" &&
+            /PLUG-101: отложенная перезагрузка orchestrator; перезагружено: orchestrator/.test(m.text),
+        )
+      ) {
+        break;
       }
-    } finally {
-      unregisterLiveInstance(instNew.instanceId);
+      await sleep(200);
     }
+    const aFinal = hostSends.filter(
+      (m) => m.threadId === "thr_coord_A" && /перезагружено: orchestrator/.test(m.text),
+    );
+    const bFinal = hostSends.filter(
+      (m) => m.threadId === "thr_coord_B" && /PLUG-102/.test(m.text),
+    );
+    assert.equal(aFinal.length, 1, `у А должна быть ровно одна итоговая строка: ${JSON.stringify(aFinal)}`);
+    assert.match(aFinal[0]!.text, /PLUG-101: отложенная перезагрузка orchestrator; перезагружено: orchestrator/);
+    assert.equal(bFinal.length, 1, `у Б должна быть ровно одна итоговая строка: ${JSON.stringify(bFinal)}`);
+    assert.equal(inst2.store.metaGet(SELF_RELOAD_PENDING_PREFIX + relAId), undefined);
+    assert.equal(inst2.store.metaGet(SELF_RELOAD_RUN_KEY), undefined);
+
+    // §48.6 п.14: прогоняем точные SQL-запросы §48.7 п.3 на read-only БД плагина
+    const relInt = inst2.store.insertRelease({
+      taskKey: "PLUG-INT",
+      projectId: "proj_other",
+      coordinatorThreadId: "thr_coord_C",
+      repoPath: repoB,
+      branch: "feat-int",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: join(root, "int-repo"),
+      now: Date.now(),
+    });
+    inst2.store.updateRelease(relInt.id, {
+      status: "failed",
+      error: "выкладка остановлена до аудита: прервана перезапуском плагина",
+    });
+
+    const dbFile = (inst2.store as unknown as { db: { name: string } }).db.name;
+    const roDb = new Database(dbFile, { readonly: true });
+    try {
+      const since = tStart - 5_000;
+      const reloadStats = roDb
+        .prepare(
+          `SELECT json_extract(payload, '$.outcome') AS outcome,
+                  COUNT(DISTINCT json_extract(payload, '$.instance')) AS reloads,
+                  COUNT(*) AS releases,
+                  MAX(json_extract(payload, '$.waitedMs')) / 60000.0 AS max_wait_min
+             FROM events
+            WHERE kind = 'plugin.self_reload' AND created_at >= ?
+              AND json_extract(payload, '$.deferred') = 1
+            GROUP BY outcome`,
+        )
+        .all(since) as Array<{ outcome: string; reloads: number; releases: number; max_wait_min: number }>;
+      assert.equal(reloadStats.length, 1);
+      assert.equal(reloadStats[0]!.outcome, "reloaded");
+      assert.equal(reloadStats[0]!.reloads, 1);
+      assert.ok(reloadStats[0]!.max_wait_min > 0);
+
+      const interrupted = roDb
+        .prepare(
+          `SELECT COUNT(*) AS interrupted
+             FROM releases
+            WHERE created_at >= ? AND error LIKE '%прервана перезапуском плагина%'`,
+        )
+        .get(since) as { interrupted: number };
+      assert.equal(interrupted.interrupted, 1);
+    } finally {
+      roDb.close();
+    }
+    assert.equal(uncaught.length, 0, `unexpected uncaught: ${uncaught.map(String).join("; ")}`);
   } finally {
-    unregisterLiveInstance(instA.instanceId);
-    db.close();
+    writeFileSync(checkRelease, "cleanup\n");
+    await active.lifecycle.dispose().catch(() => {});
+    hooksEnv.restore();
+    process.off("uncaughtException", onU);
+    process.off("unhandledRejection", onU);
   }
 });
 
@@ -974,216 +1527,554 @@ test("§48.6 п.1а: чужое завершение выкладки — (а) �
 // Тест 2: Приёмка принудительной перезагрузки через SDK `harness.lifecycle.reload` (3 прогона)
 // ────────────────────────────────────────────────────────────────────────
 
-test("§48.6 п.2: принудительная перезагрузка через SDK reload — (а) check (исполнитель + координатор reserved), (б) publishing, (в) postPublish", async () => {
-  const uncaught: unknown[] = [];
-  const onUncaught = (e: unknown) => uncaught.push(e);
-  const onRejection = (e: unknown) => uncaught.push(e);
-  process.on("uncaughtException", onUncaught);
-  process.on("unhandledRejection", onRejection);
+const CALLER_MAIN = {
+  threadId: "thr_coord",
+  projectId: "proj_main",
+  parentThreadId: null,
+  title: "Coord",
+  originPluginId: null,
+};
 
-  try {
-    // Прогон 2(а): принудительная перезагрузка во время идущей проверки (копия исполнителя И копия координатора с reserved)
-    const { root, repo } = makeRepoWithSeed("orch-force-2a-");
-    gitSync(repo, ["checkout", "-q", "-b", "feat-2a"]);
-    writeFileSync(join(repo, "f.txt"), "x\n");
-    gitSync(repo, ["add", "f.txt"]);
-    gitSync(repo, ["commit", "-q", "-m", "feat 2a"]);
-    const gitDir = gitSync(repo, ["rev-parse", "--absolute-git-dir"]);
-    const lockPath = join(gitDir, MERGE_LOCK_NAME);
+for (const variant of ["plain", "trap-term", "coord"] as const) {
+  test(`§48.6 п.2(а): принудительная SDK reload во время настоящей проверки [${variant}]`, async () => {
+    const uncaught: unknown[] = [];
+    const onU = (e: unknown) => uncaught.push(e);
+    process.on("uncaughtException", onU);
+    process.on("unhandledRejection", onU);
 
+    const hostSends: string[] = [];
+    const sdk = {
+      threads: {
+        send: async (a: { threadId: string; input: Array<{ text?: string }> }) => {
+          hostSends.push(`${a.threadId}: ${a.input?.[0]?.text ?? ""}`);
+          return {} as never;
+        },
+        get: async ({ threadId }: { threadId: string }) =>
+          ({ id: threadId, status: "idle", projectId: "proj_main" }) as never,
+        list: async () => [] as never,
+      },
+    };
+    const { repo } = makeRepoWithSeed(`orch-2a-${variant}-`);
+    gitSync(repo, ["checkout", "-q", "-b", "feat"]);
+    writeFileSync(join(repo, "feat.ts"), "export const x = 1;\n");
+    gitSync(repo, ["add", "feat.ts"]);
+    gitSync(repo, ["commit", "-q", "-m", "feat"]);
+    const featSha = gitSync(repo, ["rev-parse", "HEAD"]);
+    let mergedSha = "";
+    let workSha = "";
+    if (variant === "coord") {
+      gitSync(repo, ["checkout", "-q", "-b", "integ", "main"]);
+      gitSync(repo, ["merge", "-q", "--no-ff", "-m", "merge PLUG-702 r1", "feat"]);
+      mergedSha = gitSync(repo, ["rev-parse", "HEAD"]);
+      gitSync(repo, ["checkout", "-q", "-b", "work", "main"]);
+      workSha = gitSync(repo, ["rev-parse", "HEAD"]);
+    }
+    const lockPath = join(gitSync(repo, ["rev-parse", "--absolute-git-dir"]), MERGE_LOCK_NAME);
+
+    const dataDir = makeTempDir(`orch-host-2a-${variant}-`);
     const { bb, harness } = createFakePluginHost({
       pluginId: "orchestrator",
-      dataDir: makeTempDir("orch-host-2a-"),
+      dataDir,
       settings: { language: "ru" },
+      sdk: sdk as never,
     });
-    let activeHarness = harness;
+    let active = harness;
+    const fakeBbCli = { run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }) };
+
     try {
-    let inst1Ret!: Awaited<ReturnType<typeof createPlugin>>;
-    const factory = async (api: any) => {
-      inst1Ret = await createPlugin(api, {
-        bbCli: { run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }) },
+      const inst1 = await createPlugin(bb, { bbCli: fakeBbCli });
+      harness.runService("orchestrator-watchdog");
+      await sleep(50);
+
+      const delRow = seedExecutorAndReview(inst1.store, "PLUG-702", "proj_main", "thr_coord", featSha, "feat", {
+        execThreadId: "thr_exec",
+        revThreadId: "thr_rev",
       });
-    };
-    await factory(bb);
-    harness.runService("orchestrator-watchdog");
-    await new Promise((r) => setTimeout(r, 40));
+      if (variant === "coord") {
+        inst1.store.setMerged(delRow.id, { into: "integ", sha: mergedSha });
+        const rev2 = inst1.store.insert({
+          taskKey: "PLUG-702",
+          projectId: "proj_main",
+          coordinatorThreadId: "thr_coord",
+          level: "review",
+          route: "r1",
+          preset: "p1",
+          provider: "codex",
+          continueFrom: mergedSha,
+        });
+        inst1.store.setThreadInfo(rev2.id, "thr_rev2");
+        inst1.store.setStatus(rev2.id, "done");
+      }
 
-    // Симулируем идущую проверку и захваченный замок копии исполнителя в первом экземпляре
-    const rel = inst1Ret.store.insertRelease({
-      taskKey: "PLUG-2A",
-      projectId: "proj_main",
-      coordinatorThreadId: "thr_coord",
-      repoPath: repo,
-      branch: "feat-2a",
-      targetAction: "push",
-      targetBranch: "main",
-      worktreePath: repo,
-      repoRoot: repo,
-    });
-    const cr = inst1Ret.store.enqueueCommandRun(
-      {
-        source: "check",
-        runKey: `${rel.id}:check:1`,
-        groupKey: `check:${rel.id}`,
-        name: "sleep",
-        argv: ["/bin/sh", "-c", "sleep 30"],
-        cwd: repo,
-      },
-      Date.now(),
-    );
-    inst1Ret.store.claimCommandRun(cr.id, Date.now());
-    const oldInstId = inst1Ret.instanceId;
-    writeFileSync(
-      lockPath,
-      `${process.pid}\n${new Date().toISOString()}\n\n\nrelease-exec:${oldInstId}:abc\n`,
-    );
-
-    // Настоящая перезагрузка через SDK harness.lifecycle.reload!
-    let inst2Ret!: Awaited<ReturnType<typeof createPlugin>>;
-    const replacement = await harness.lifecycle.reload(async (api) => {
-      inst2Ret = await createPlugin(api, {
-        bbCli: { run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }) },
+      const sent1: string[] = [];
+      const warns1: string[] = [];
+      const check = variant === "trap-term" ? "trap '' TERM; sleep 30" : "sleep 30";
+      const deps1 = makeRealReleaseDeps(repo, inst1.store, inst1.instanceState, [check], sent1, warns1, {
+        revThreadId: variant === "coord" ? "thr_rev2" : "thr_rev",
       });
-    });
-    activeHarness = replacement.harness;
-    assert.equal(isLiveInstance(oldInstId), false, "старый экземпляр убран из реестра при выгрузке");
-    assert.equal(isLiveInstance(inst2Ret.instanceId), true, "новый экземпляр в реестре");
+      const inFlight = runRelease({ taskKey: "PLUG-702", caller: CALLER_MAIN } as never, deps1).then(
+        (v) => ({ ok: v as unknown }),
+        (e) => ({ err: e as unknown }),
+      );
 
-    replacement.harness.runService("orchestrator-watchdog");
-    // Даём короткому восстановлению в start() отработать
-    await new Promise((r) => setTimeout(r, 100));
+      let running: { id: number; pgid: number | null } | undefined;
+      for (let i = 0; i < 400 && !running; i += 1) {
+        await sleep(50);
+        const r = inst1.store.runningCommandRuns().find((x) => x.source === "check");
+        if (r) running = { id: r.id, pgid: r.pgid };
+      }
+      assert.ok(running, `проверка должна стартовать (${variant}); warns=${warns1.join(" | ")}`);
+      await sleep(250);
 
-    const updatedRel = inst2Ret.store.getRelease(rel.id)!;
-    assert.equal(updatedRel.status, "failed");
-    assert.match(updatedRel.error ?? "", /прервана перезапуском плагина/);
+      const lockBefore = parseLock(readFileSync(lockPath, "utf8"));
+      assert.ok(lockBefore?.owner?.includes(inst1.instanceId), "замок принадлежит inst1");
+      const relBefore = inst1.store.latestReleaseByTask("PLUG-702")!;
+      assert.equal(relBefore.status, "auditing");
 
-    // Следующий захват той же копии новым экземпляром проходит БЕЗ ручного rm!
-    const mgit: MergeGit = (a) => REAL_CMD.run("git", ["-C", repo, ...a]);
-    const releaseNew = await acquireCopyLock(mgit, repo, lockPath, {
-      owner: `release-exec:${inst2Ret.instanceId}:next`,
-      instanceState: inst2Ret.instanceState,
-      store: inst2Ret.store,
-    });
-    assert.equal(
-      parseLock(readFileSync(lockPath, "utf8"))?.owner,
-      `release-exec:${inst2Ret.instanceId}:next`,
-    );
-    releaseNew();
-    assert.equal(existsSync(lockPath), false);
+      // Настоящая перезагрузка через SDK во время идущей проверки!
+      let inst2!: Awaited<ReturnType<typeof createPlugin>>;
+      const tReload = Date.now();
+      const replacement = await harness.lifecycle.reload(async (api) => {
+        inst2 = await createPlugin(api, { bbCli: fakeBbCli });
+      });
+      active = replacement.harness;
+      assert.equal(isLiveInstance(inst1.instanceId), false);
+      assert.equal(isLiveInstance(inst2.instanceId), true);
+      replacement.harness.runService("orchestrator-watchdog");
 
-    // Прогон 2(а) для копии координатора (`reserved`): копия возвращается на исходную ветку и HEAD
-    const coordCopy = join(root, "coord-copy");
-    gitSync(root, ["clone", "-q", join(root, "remote.git"), coordCopy]);
-    gitSync(coordCopy, ["config", "user.name", "Test"]);
-    gitSync(coordCopy, ["config", "user.email", "test@example.com"]);
-    const origMainSha = gitSync(coordCopy, ["rev-parse", "HEAD"]);
-    gitSync(coordCopy, ["checkout", "-q", "-b", "feat-coord"]);
-    const coordGitDir = gitSync(coordCopy, ["rev-parse", "--absolute-git-dir"]);
-    const coordLock = join(coordGitDir, MERGE_LOCK_NAME);
-    const deadCoordOwner = `release:${oldInstId}:coord99`;
-    writeFileSync(
-      coordLock,
-      `${process.pid}\n${new Date().toISOString()}\nmain\n${origMainSha}\n${deadCoordOwner}\nreserved\n`,
-    );
-    const relCoord = inst2Ret.store.insertRelease({
-      taskKey: "PLUG-2A-COORD",
-      projectId: "proj_main",
-      coordinatorThreadId: "thr_coord",
-      repoPath: coordCopy,
-      branch: "feat-coord",
-      targetAction: "push",
-      targetBranch: "main",
-      worktreePath: coordCopy,
-      repoRoot: coordCopy,
-      copyRestore: {
-        branch: "main",
-        head: origMainSha,
-        lockPath: coordLock,
-        owner: deadCoordOwner,
+      const settled = await Promise.race([
+        inFlight,
+        sleep(25_000).then(() => ({ timeout: true })),
+      ]);
+      assert.ok(!("timeout" in settled), "прерванный runRelease обязан завершиться без зависания");
+
+      // Насос нового экземпляра доводит итог failed и отправляет ровно одну строку
+      let rel = inst2.store.getRelease(relBefore.id)!;
+      for (let i = 0; i < 80; i += 1) {
+        rel = inst2.store.getRelease(relBefore.id)!;
+        if (rel.status === "failed" && rel.notified_at !== null && rel.notified_at > 0) break;
+        await sleep(250);
+      }
+      assert.equal(rel.status, "failed");
+      assert.match(rel.error ?? "", /прервана перезапуском плагина/);
+      assert.ok(rel.notified_at !== null && rel.notified_at > 0);
+
+      const lines = [...sent1, ...hostSends].filter((x) => /PLUG-702/.test(x));
+      assert.equal(lines.length, 1, `ровно одна строка координатору, получили: ${JSON.stringify(lines)}`);
+      assert.match(lines[0]!, /прервана перезапуском плагина/);
+
+      for (let i = 0; i < 60; i += 1) {
+        if (!inst2.store.runningCommandRuns().some((x) => x.id === running!.id)) break;
+        await sleep(250);
+      }
+      let groupAlive = false;
+      try {
+        process.kill(-(running!.pgid ?? 0), 0);
+        groupAlive = true;
+      } catch {}
+      assert.equal(groupAlive, false, "группа процессов проверки должна быть завершена");
+      assert.equal(
+        inst2.store.runningCommandRuns().some((x) => x.id === running!.id),
+        false,
+      );
+
+      if (variant === "coord") {
+        for (let i = 0; i < 120; i += 1) {
+          if (!existsSync(lockPath) && gitSync(repo, ["rev-parse", "--abbrev-ref", "HEAD"]) === "work") {
+            break;
+          }
+          await sleep(250);
+        }
+        assert.equal(existsSync(lockPath), false, "reserved-замок снят после восстановления");
+        assert.equal(gitSync(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "work");
+        assert.equal(gitSync(repo, ["rev-parse", "HEAD"]), workSha);
+        assert.equal(gitSync(repo, ["status", "--porcelain"]), "");
+        assert.equal(inst2.store.getRelease(relBefore.id)!.restore_owner, null);
+      } else {
+        assert.equal(gitSync(repo, ["rev-parse", "HEAD"]), featSha);
+        assert.equal(gitSync(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "feat");
+      }
+
+      // Следующий НАСТОЯЩИЙ runRelease той же копии проходит гейт замка <= 30 с от старта inst2
+      const sent2: string[] = [];
+      const warns2: string[] = [];
+      const deps2 = makeRealReleaseDeps(repo, inst2.store, inst2.instanceState, ["true"], sent2, warns2, {
+        revThreadId: variant === "coord" ? "thr_rev2" : "thr_rev",
+      });
+      const second = await runRelease({ taskKey: "PLUG-702", caller: CALLER_MAIN } as never, deps2);
+      const elapsedFromReloadMs = Date.now() - tReload;
+      assert.equal(second.status, "auditing", "повторный release прошёл гейт замка и ушёл в аудит");
+      assert.ok(elapsedFromReloadMs <= 30_000, `повторный release занял ${elapsedFromReloadMs} мс (>30 с)`);
+
+      if (existsSync(lockPath)) {
+        const afterLock = parseLock(readFileSync(lockPath, "utf8"));
+        assert.ok(
+          afterLock?.owner?.includes(inst2.instanceId),
+          `не должно остаться замка с протухшим владельцем: ${afterLock?.owner}`,
+        );
+      }
+      assert.equal(uncaught.length, 0, `unexpected uncaught: ${uncaught.map(String).join("; ")}`);
+      assert.equal(
+        [...warns1, ...warns2].filter((w) => /database connection is not open/i.test(w)).length,
+        0,
+      );
+    } finally {
+      await active.lifecycle.dispose().catch(() => {});
+      process.off("uncaughtException", onU);
+      process.off("unhandledRejection", onU);
+    }
+  });
+}
+
+test("§48.6 п.2(б): принудительная SDK reload во время реального git push в publishing", async () => {
+  const uncaught: unknown[] = [];
+  const onU = (e: unknown) => uncaught.push(e);
+  process.on("uncaughtException", onU);
+  process.on("unhandledRejection", onU);
+
+  const { root, remote, repo } = makeRepoWithSeed("orch-2b-");
+  gitSync(repo, ["checkout", "-q", "-b", "feat-2b"]);
+  writeFileSync(join(repo, "f2b.ts"), "export const v = 1;\n");
+  gitSync(repo, ["add", "f2b.ts"]);
+  gitSync(repo, ["commit", "-q", "-m", "feat: PLUG-2B"]);
+  const sha1 = gitSync(repo, ["rev-parse", "HEAD"]);
+  const lockPath = join(gitSync(repo, ["rev-parse", "--absolute-git-dir"]), MERGE_LOCK_NAME);
+  const hooksEnv = await withIsolatedHooksEnv("orch-2b-hooks-");
+
+  // Реальный pre-receive хук в bare remote задерживает первый git push до сигнала
+  const pushStarted = join(root, "push-started");
+  const pushRelease = join(root, "push-release");
+  const preReceive = join(remote, "hooks", "pre-receive");
+  writeFileSync(
+    preReceive,
+    `#!/bin/sh
+touch "${pushStarted}"
+while [ ! -f "${pushRelease}" ]; do sleep 0.05; done
+exit 0
+`,
+  );
+  chmodSync(preReceive, 0o755);
+
+  const hostSends: string[] = [];
+  const releaseCfg = {
+    commitIdentity: "Test <test@example.com>",
+    defaults: { target: { action: "push", branch: "main" }, checks: [], leaks: { public: false } },
+    projects: { proj_main: { target: { action: "push", branch: "main" }, checks: [] } },
+  };
+  const sdk = {
+    system: {
+      version: async () => ({ currentVersion: "0.52.0" }),
+      config: async () => ({
+        hostId: "h1",
+        primaryHostId: "h1",
+        serverCapabilities: {
+          atomicThreadSpawnMetadata: true,
+          immutablePluginMetadata: true,
+        },
+      }),
+    },
+    threads: {
+      send: async (a: { threadId: string; input: Array<{ text?: string }> }) => {
+        hostSends.push(`${a.threadId}: ${a.input?.[0]?.text ?? ""}`);
+        return {} as never;
       },
-    });
-    inst2Ret.store.updateRelease(relCoord.id, {
-      status: "failed",
-      error: "прервана перезапуском плагина",
-    });
+      get: async ({ threadId }: { threadId: string }) =>
+        ({ id: threadId, status: "idle", projectId: "proj_main" }) as never,
+      list: async () => [] as never,
+    },
+  };
+  const bbCli = {
+    run: async (args: string[]) => {
+      if (args[0] === "project" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              id: "proj_main",
+              name: "Main",
+              sources: [{ type: "local_path", hostId: "h1", path: realpathSync(repo), isDefault: true }],
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
 
-    const { deps: coordDeps } = makeSelfReloadDeps(coordCopy, coordCopy, inst2Ret.store, {
-      instanceState: inst2Ret.instanceState,
-    });
-    await pumpReleases(coordDeps);
-    assert.equal(existsSync(coordLock), false, "reserved-замок снят насосом нового экземпляра");
-    assert.equal(gitSync(coordCopy, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
-    assert.equal(gitSync(coordCopy, ["rev-parse", "HEAD"]), origMainSha);
-    assert.equal(inst2Ret.store.getRelease(relCoord.id)!.restore_owner, null);
+  const dataDir = makeTempDir("orch-host-2b-");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir,
+    settings: { language: "ru", policy: BASE_POLICY, release: JSON.stringify(releaseCfg) },
+    sdk: sdk as never,
+  });
+  let active = harness;
 
-    // Прогоны 2(б) publishing и 2(в) postPublish: после перезагрузки доводит насос нового экземпляра, одна строка
-    const relPub = inst2Ret.store.insertRelease({
+  try {
+    const inst1 = await createPlugin(bb, { bbCli });
+    const rel = inst1.store.insertRelease({
       taskKey: "PLUG-2B",
       projectId: "proj_main",
-      coordinatorThreadId: "thr_coord_2b",
+      coordinatorThreadId: "thr_coord",
       repoPath: repo,
-      branch: "feat-2a",
+      branch: "feat-2b",
       targetAction: "push",
       targetBranch: "main",
-      repoRoot: repo,
+      settingsProjectId: "proj_main",
+      repoRoot: realpathSync(repo),
     });
-    inst2Ret.store.updateRelease(relPub.id, {
-      status: "publishing",
-      headSha: gitSync(repo, ["rev-parse", "HEAD"]),
-    });
+    inst1.store.updateRelease(rel.id, { status: "publishing", headSha: sha1 });
+    harness.runService("orchestrator-watchdog");
 
-    const relPp = inst2Ret.store.insertRelease({
+    // Ждём, пока реальный git push войдёт в pre-receive
+    for (let i = 0; i < 300 && !existsSync(pushStarted); i += 1) {
+      await sleep(50);
+    }
+    assert.ok(existsSync(pushStarted), "реальный git push в publishing должен стартовать");
+
+    // Настоящая перезагрузка через SDK во время идущего git push!
+    let inst2!: Awaited<ReturnType<typeof createPlugin>>;
+    const tReload = Date.now();
+    const replacement = await harness.lifecycle.reload(async (api) => {
+      inst2 = await createPlugin(api, { bbCli });
+    });
+    active = replacement.harness;
+    assert.equal(isLiveInstance(inst1.instanceId), false);
+    assert.equal(isLiveInstance(inst2.instanceId), true);
+
+    // Отпускаем git push и запускаем службу нового экземпляра
+    writeFileSync(pushRelease, "go\n");
+    replacement.harness.runService("orchestrator-watchdog");
+
+    // Насос нового экземпляра доводит publishing → published и шлёт ровно одну строку
+    let finalRel = inst2.store.getRelease(rel.id)!;
+    for (let i = 0; i < 80; i += 1) {
+      finalRel = inst2.store.getRelease(rel.id)!;
+      if (finalRel.status === "published" && finalRel.notified_at !== null && finalRel.notified_at > 0) {
+        break;
+      }
+      await sleep(250);
+    }
+    assert.equal(finalRel.status, "published");
+    assert.equal(gitSync(remote, ["rev-parse", "refs/heads/main"]), sha1);
+    const lines = hostSends.filter((x) => /PLUG-2B/.test(x));
+    assert.equal(lines.length, 1, `ровно одна строка координатору: ${JSON.stringify(lines)}`);
+    assert.match(lines[0]!, /выложено PLUG-2B/);
+
+    // Следующий принятый коммит в той же копии → настоящий runRelease проходит <= 30 с от старта inst2
+    writeFileSync(join(repo, "f2b-next.ts"), "export const v = 2;\n");
+    gitSync(repo, ["add", "f2b-next.ts"]);
+    gitSync(repo, ["commit", "-q", "-m", "feat: PLUG-202"]);
+    const sha2 = gitSync(repo, ["rev-parse", "HEAD"]);
+    seedExecutorAndReview(inst2.store, "PLUG-202", "proj_main", "thr_coord", sha2, "feat-2b", {
+      execThreadId: "thr_exec_next",
+      revThreadId: "thr_rev_next",
+    });
+    const sent2: string[] = [];
+    const warns2: string[] = [];
+    const deps2 = makeRealReleaseDeps(repo, inst2.store, inst2.instanceState, ["true"], sent2, warns2, {
+      revThreadId: "thr_rev_next",
+    });
+    const nextRes = await runRelease({ taskKey: "PLUG-202", caller: CALLER_MAIN } as never, deps2);
+    const elapsedMs = Date.now() - tReload;
+    assert.equal(nextRes.status, "auditing");
+    assert.ok(elapsedMs <= 30_000, `следующий release занял ${elapsedMs} мс (>30 с)`);
+    assert.ok(
+      !existsSync(lockPath) || parseLock(readFileSync(lockPath, "utf8"))?.owner?.includes(inst2.instanceId),
+      "не осталось замка с протухшим владельцем",
+    );
+    assert.equal(uncaught.length, 0, `unexpected uncaught: ${uncaught.map(String).join("; ")}`);
+    assert.equal(warns2.filter((w) => /database connection is not open/i.test(w)).length, 0);
+  } finally {
+    writeFileSync(pushRelease, "cleanup\n");
+    await active.lifecycle.dispose().catch(() => {});
+    hooksEnv.restore();
+    process.off("uncaughtException", onU);
+    process.off("unhandledRejection", onU);
+  }
+});
+
+test("§48.6 п.2(в): принудительная SDK reload во время реальной команды postPublish", async () => {
+  const uncaught: unknown[] = [];
+  const onU = (e: unknown) => uncaught.push(e);
+  process.on("uncaughtException", onU);
+  process.on("unhandledRejection", onU);
+
+  const { root, repo, seed } = makeRepoWithSeed("orch-2c-");
+  gitSync(repo, ["checkout", "-q", "-b", "feat-2c"]);
+  writeFileSync(join(repo, "f2c.ts"), "export const c = 1;\n");
+  gitSync(repo, ["add", "f2c.ts"]);
+  gitSync(repo, ["commit", "-q", "-m", "feat: PLUG-2C"]);
+  gitSync(repo, ["push", "-q", "origin", "feat-2c:refs/heads/main"]);
+  const sha1 = gitSync(repo, ["rev-parse", "HEAD"]);
+  const seedLockPath = join(gitSync(seed, ["rev-parse", "--absolute-git-dir"]), MERGE_LOCK_NAME);
+  const repoLockPath = join(gitSync(repo, ["rev-parse", "--absolute-git-dir"]), MERGE_LOCK_NAME);
+  const ppStarted = join(root, "pp-started");
+  const hooksEnv = await withIsolatedHooksEnv("orch-2c-hooks-");
+
+  const hostSends: string[] = [];
+  const releaseCfg = {
+    commitIdentity: "Test <test@example.com>",
+    defaults: { target: { action: "push", branch: "main" }, checks: [], leaks: { public: false } },
+    projects: {
+      proj_main: {
+        target: { action: "push", branch: "main" },
+        checks: [],
+        postPublish: {
+          checkout: seed,
+          branch: "main",
+          commands: [
+            { name: "slow-pp", run: ["/bin/sh", "-c", `touch "${ppStarted}"; sleep 30`] },
+          ],
+        },
+      },
+    },
+  };
+  const sdk = {
+    system: {
+      version: async () => ({ currentVersion: "0.52.0" }),
+      config: async () => ({
+        hostId: "h1",
+        primaryHostId: "h1",
+        serverCapabilities: {
+          atomicThreadSpawnMetadata: true,
+          immutablePluginMetadata: true,
+        },
+      }),
+    },
+    threads: {
+      send: async (a: { threadId: string; input: Array<{ text?: string }> }) => {
+        hostSends.push(`${a.threadId}: ${a.input?.[0]?.text ?? ""}`);
+        return {} as never;
+      },
+      get: async ({ threadId }: { threadId: string }) =>
+        ({ id: threadId, status: "idle", projectId: "proj_main" }) as never,
+      list: async () => [] as never,
+    },
+  };
+  const bbCli = {
+    run: async (args: string[]) => {
+      if (args[0] === "project" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              id: "proj_main",
+              name: "Main",
+              sources: [{ type: "local_path", hostId: "h1", path: realpathSync(repo), isDefault: true }],
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+
+  const dataDir = makeTempDir("orch-host-2c-");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir,
+    settings: { language: "ru", policy: BASE_POLICY, release: JSON.stringify(releaseCfg) },
+    sdk: sdk as never,
+  });
+  let active = harness;
+
+  try {
+    const inst1 = await createPlugin(bb, { bbCli });
+    const rel = inst1.store.insertRelease({
       taskKey: "PLUG-2C",
       projectId: "proj_main",
-      coordinatorThreadId: "thr_coord_2c",
+      coordinatorThreadId: "thr_coord",
       repoPath: repo,
-      branch: "feat-2a",
+      branch: "feat-2c",
       targetAction: "push",
       targetBranch: "main",
-      repoRoot: join(root, "pp-repo"),
+      settingsProjectId: "proj_main",
+      repoRoot: realpathSync(repo),
     });
-    inst2Ret.store.updateRelease(relPp.id, {
-      status: "published",
-      headSha: gitSync(repo, ["rev-parse", "HEAD"]),
-      publishedSha: gitSync(repo, ["rev-parse", "HEAD"]),
-    });
-    const ppCmd = inst2Ret.store.enqueueCommandRun(
-      {
-        source: "postPublish",
-        runKey: `pp:${relPp.id}:build`,
-        groupKey: `pp:${relPp.id}`,
-        name: "build",
-        argv: ["true"],
-        cwd: repo,
-      },
-      Date.now(),
-    );
-    inst2Ret.store.claimCommandRun(ppCmd.id, Date.now());
+    inst1.store.updateRelease(rel.id, { status: "published", headSha: sha1, publishedSha: sha1 });
+    harness.runService("orchestrator-watchdog");
 
-    let inst3Ret!: Awaited<ReturnType<typeof createPlugin>>;
-    const rep3 = await replacement.harness.lifecycle.reload(async (api) => {
-      inst3Ret = await createPlugin(api, {
-        bbCli: { run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }) },
-      });
-    });
-    activeHarness = rep3.harness;
-    rep3.harness.runService("orchestrator-watchdog");
-    await new Promise((r) => setTimeout(r, 120));
-    assert.equal(
-      inst3Ret.store.commandRunByKey(`pp:${relPp.id}:build`)?.status,
-      "interrupted",
-      "команда postPublish после перезагрузки — interrupted",
-    );
-    // publishing осталась в publishing для доведения насосом нового экземпляра
-    assert.equal(inst3Ret.store.getRelease(relPub.id)!.status, "publishing");
-
-    assert.equal(uncaught.length, 0, `unexpected uncaught: ${uncaught.map(String).join("; ")}`);
-    } finally {
-      await activeHarness.lifecycle.dispose();
+    // Ждём запуска реальной команды postPublish
+    let ppRow: { id: number; pgid: number | null; run_key: string } | undefined;
+    for (let i = 0; i < 300 && !ppRow; i += 1) {
+      await sleep(50);
+      if (existsSync(ppStarted)) {
+        const r = inst1.store.runningCommandRuns().find((x) => x.source === "postPublish");
+        if (r) ppRow = { id: r.id, pgid: r.pgid, run_key: r.run_key };
+      }
     }
+    assert.ok(ppRow, "команда postPublish должна стартовать");
+    assert.ok(
+      existsSync(seedLockPath) && parseLock(readFileSync(seedLockPath, "utf8"))?.owner?.includes(inst1.instanceId),
+      "замок копии postPublish принадлежит inst1",
+    );
+
+    // Настоящая перезагрузка через SDK во время идущей команды postPublish!
+    let inst2!: Awaited<ReturnType<typeof createPlugin>>;
+    const tReload = Date.now();
+    const replacement = await harness.lifecycle.reload(async (api) => {
+      inst2 = await createPlugin(api, { bbCli });
+    });
+    active = replacement.harness;
+    assert.equal(isLiveInstance(inst1.instanceId), false);
+    assert.equal(isLiveInstance(inst2.instanceId), true);
+    replacement.harness.runService("orchestrator-watchdog");
+
+    // Насос нового экземпляра доводит postPublish и доставляет ровно одну строку
+    let finalRel = inst2.store.getRelease(rel.id)!;
+    for (let i = 0; i < 80; i += 1) {
+      finalRel = inst2.store.getRelease(rel.id)!;
+      if (finalRel.status === "published" && finalRel.notified_at !== null && finalRel.notified_at > 0) {
+        break;
+      }
+      await sleep(250);
+    }
+    assert.equal(finalRel.status, "published");
+    assert.equal(inst2.store.commandRunByKey(ppRow!.run_key)?.status, "interrupted");
+    let ppAlive = false;
+    try {
+      process.kill(-(ppRow!.pgid ?? 0), 0);
+      ppAlive = true;
+    } catch {}
+    assert.equal(ppAlive, false, "группа процессов postPublish должна быть остановлена");
+
+    const lines = hostSends.filter((x) => /PLUG-2C/.test(x));
+    assert.equal(lines.length, 1, `ровно одна строка координатору: ${JSON.stringify(lines)}`);
+    assert.match(lines[0]!, /выложено PLUG-2C/);
+    assert.equal(existsSync(seedLockPath), false, "замок копии postPublish снят");
+
+    // Следующий принятый коммит в той же копии → настоящий runRelease проходит <= 30 с от старта inst2
+    writeFileSync(join(repo, "f2c-next.ts"), "export const c = 2;\n");
+    gitSync(repo, ["add", "f2c-next.ts"]);
+    gitSync(repo, ["commit", "-q", "-m", "feat: PLUG-203"]);
+    const sha2 = gitSync(repo, ["rev-parse", "HEAD"]);
+    seedExecutorAndReview(inst2.store, "PLUG-203", "proj_main", "thr_coord", sha2, "feat-2c", {
+      execThreadId: "thr_exec_2c_next",
+      revThreadId: "thr_rev_2c_next",
+    });
+    const sent2: string[] = [];
+    const warns2: string[] = [];
+    const deps2 = makeRealReleaseDeps(repo, inst2.store, inst2.instanceState, ["true"], sent2, warns2, {
+      revThreadId: "thr_rev_2c_next",
+    });
+    const nextRes = await runRelease({ taskKey: "PLUG-203", caller: CALLER_MAIN } as never, deps2);
+    const elapsedMs = Date.now() - tReload;
+    assert.equal(nextRes.status, "auditing");
+    assert.ok(elapsedMs <= 30_000, `следующий release занял ${elapsedMs} мс (>30 с)`);
+    assert.ok(
+      !existsSync(repoLockPath) || parseLock(readFileSync(repoLockPath, "utf8"))?.owner?.includes(inst2.instanceId),
+      "не осталось замка с протухшим владельцем",
+    );
+    assert.equal(uncaught.length, 0, `unexpected uncaught: ${uncaught.map(String).join("; ")}`);
+    assert.equal(warns2.filter((w) => /database connection is not open/i.test(w)).length, 0);
   } finally {
-    process.off("uncaughtException", onUncaught);
-    process.off("unhandledRejection", onRejection);
+    await active.lifecycle.dispose().catch(() => {});
+    hooksEnv.restore();
+    process.off("uncaughtException", onU);
+    process.off("unhandledRejection", onU);
   }
 });
 
@@ -1337,7 +2228,7 @@ test("§48.6 п.7 & Заметка архитектора №3: гонка во�
     );
     assert.equal(store.releasesByTask("PLUG-701").length, 0, "строки releases не создано при закрытых воротах");
 
-    // 8. Заметка архитектора №3: self-reload claim|defer|finish отказывают при вызове из треда агента (ctx.threadId)
+    // 8. Заметка архитектора №3: self-reload claim|defer|finish отказывают при вызове из треда агента (только ctx.threadId)
     const { bb, harness } = createFakePluginHost({
       pluginId: "orchestrator",
       dataDir: makeTempDir("orch-host-7-"),
@@ -1352,17 +2243,105 @@ test("§48.6 п.7 & Заметка архитектора №3: гонка во�
       assert.equal(res.exitCode, 1, `self-reload ${sub} must fail from agent thread`);
       assert.match(res.stderr, /permission-denied/);
     }
-    // Без треда (как сценарий автоматизации, где BB_THREAD_ID не задан) — проходит!
-    const savedThreadEnv = process.env.BB_THREAD_ID;
-    delete process.env.BB_THREAD_ID;
-    try {
-      const okRes = await harness.runCli(["self-reload", "claim", "unknown-run"], {});
-      assert.equal(okRes.exitCode, 0);
-      assert.equal(okRes.stdout.trim(), "stale");
-    } finally {
-      if (savedThreadEnv !== undefined) process.env.BB_THREAD_ID = savedThreadEnv;
-    }
+    // Без ctx.threadId (как сценарий автоматизации) — проходит!
+    const okRes = await harness.runCli(["self-reload", "claim", "unknown-run"], {});
+    assert.equal(okRes.exitCode, 0);
+    assert.equal(okRes.stdout.trim(), "stale");
     await harness.lifecycle.dispose();
+
+    // 9. Проверка самого sh-сценария самоперезагрузки: busy x24 → defer (без reload), stale → тихий выход, error → без reload, claimed-ok → reload + finish
+    {
+      const { root: sRoot, repo: sRepo, seed: sSeed } = makeRepoWithSeed("orch-script-7-");
+      const { db: sDb, store: sStore } = openMigratedDb();
+      const sInst = createInstanceState(`orch-${process.pid}-7s`, Date.now() - 10_000);
+      registerLiveInstance(sInst.instanceId);
+      const { deps: sDeps, automationCreates: sAutos } = makeSelfReloadDeps(sRepo, sSeed, sStore, {
+        instanceState: sInst,
+      });
+      try {
+        seedOrchestratorCommitAndPublishedRelease(sRepo, sStore, "PLUG-7S", "thr_coord_7s", "feat-7s");
+        await pumpReleases(sDeps);
+        await pumpReleases(sDeps);
+        assert.equal(sAutos.length, 1);
+        const autoArgs = sAutos[0]!;
+        const scriptBody = autoArgs[autoArgs.indexOf("--script") + 1]!;
+        for (const mode of ["busy", "stale", "error", "claimed-ok"] as const) {
+          const binDir = join(sRoot, `fake-bin-${mode}`);
+          mkdirSync(binDir, { recursive: true });
+          const logFile = join(sRoot, `bb-calls-${mode}.log`);
+          writeFileSync(join(binDir, "sleep"), "#!/bin/sh\nexit 0\n");
+          chmodSync(join(binDir, "sleep"), 0o755);
+          const claimLine =
+            mode === "busy"
+              ? "printf 'busy\\n'; exit 0"
+              : mode === "stale"
+                ? "printf 'stale\\n'; exit 0"
+                : mode === "error"
+                  ? "exit 1"
+                  : "printf 'claimed\\nthr_coord_7s\\n'; exit 0";
+          writeFileSync(
+            join(binDir, "bb"),
+            `#!/bin/sh
+printf '%s\\n' "$*" >> "${logFile}"
+if [ "$1" = "orchestrator" ] && [ "$2" = "self-reload" ] && [ "$3" = "claim" ]; then
+  ${claimLine}
+fi
+if [ "$1" = "orchestrator" ] && [ "$2" = "self-reload" ] && [ "$3" = "finish" ]; then
+  printf 'done\\n'; exit 0
+fi
+exit 0
+`,
+          );
+          chmodSync(join(binDir, "bb"), 0o755);
+          const scriptFile = join(sRoot, `reload-${mode}.sh`);
+          writeFileSync(scriptFile, scriptBody);
+          let rc = 0;
+          try {
+            execFileSync("/bin/sh", [scriptFile], {
+              env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+              timeout: 20_000,
+            });
+          } catch (e) {
+            rc = (e as { status?: number }).status ?? -1;
+          }
+          const lines = existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\n") : [];
+          const claimCount = lines.filter((l) => l.startsWith("orchestrator self-reload claim")).length;
+          const deferCount = lines.filter((l) => l.startsWith("orchestrator self-reload defer")).length;
+          const reloadCount = lines.filter((l) => l.startsWith("plugin reload")).length;
+          const finishCount = lines.filter((l) => l.startsWith("orchestrator self-reload finish")).length;
+          const tellCount = lines.filter((l) => l.startsWith("thread tell")).length;
+          if (mode === "busy") {
+            assert.equal(rc, 0);
+            assert.equal(claimCount, 24);
+            assert.equal(deferCount, 1);
+            assert.equal(reloadCount, 0);
+            assert.equal(finishCount, 0);
+            assert.equal(tellCount, 0);
+          } else if (mode === "stale") {
+            assert.equal(rc, 0);
+            assert.equal(claimCount, 1);
+            assert.equal(deferCount, 0);
+            assert.equal(reloadCount, 0);
+            assert.equal(finishCount, 0);
+            assert.equal(tellCount, 0);
+          } else if (mode === "error") {
+            assert.equal(reloadCount, 0);
+            assert.equal(finishCount, 0);
+            assert.equal(tellCount, 0);
+          } else {
+            assert.equal(rc, 0);
+            assert.equal(claimCount, 1);
+            assert.equal(deferCount, 0);
+            assert.equal(reloadCount, 1);
+            assert.equal(finishCount, 1);
+            assert.equal(tellCount, 0);
+          }
+        }
+      } finally {
+        unregisterLiveInstance(sInst.instanceId);
+        sDb.close();
+      }
+    }
   } finally {
     unregisterLiveInstance(inst.instanceId);
     db.close();
@@ -1470,7 +2449,7 @@ test("§48.6 п.9 & Заметка архитектора №2: отброшен
     harness.runService("orchestrator-watchdog");
     await new Promise((r) => setTimeout(r, 40));
 
-    // В старом экземпляре есть ждущая одобрения задача с interaction_id и активная проверка
+    // В старом экземпляре есть ждущая одобрения задача с interaction_id и живая проверка
     oldInst.store.insertTask({
       taskKey: "PLUG-WAIT",
       projectId: "proj_main",
@@ -1489,27 +2468,75 @@ test("§48.6 п.9 & Заметка архитектора №2: отброшен
       reason: "test",
       updates: { interaction_id: "inter-keep-me" },
     });
+    const rel9 = oldInst.store.insertRelease({
+      taskKey: "PLUG-9-LIVE",
+      projectId: "proj_main",
+      coordinatorThreadId: "thr_coord",
+      repoPath: "/tmp/orch-9-none",
+      branch: "b",
+      targetAction: "push",
+      targetBranch: "main",
+      repoRoot: "/tmp/orch-9-none",
+    });
+    const childCheck = spawn("/bin/sh", ["-c", "exec tail -f /dev/null"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const cr9 = oldInst.store.enqueueCommandRun(
+      {
+        source: "check",
+        runKey: `${rel9.id}:check:1`,
+        groupKey: `check:${rel9.id}`,
+        name: "long",
+        argv: ["tail"],
+        cwd: "/tmp",
+      },
+      Date.now(),
+    );
+    oldInst.store.claimCommandRun(cr9.id, Date.now());
+    (oldInst.store as unknown as { db: { prepare: (s: string) => { run: (...a: unknown[]) => void } } }).db
+      .prepare("UPDATE command_runs SET pid = ?, pgid = ? WHERE id = ?")
+      .run(childCheck.pid, childCheck.pid, cr9.id);
 
     let candidateInstId = "";
-    await assert.rejects(
-      harness.lifecycle.reload(async (candidateApi) => {
-        const created = await createPlugin(candidateApi, {
-          bbCli: { run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }) },
-        });
-        candidateInstId = created.instanceId;
-        throw new Error("candidate boom");
-      }),
-      /candidate boom/,
-    );
-    // Экземпляра кандидата нет в реестре, старый экземпляр жив, interaction_id НЕ сброшен!
-    assert.ok(candidateInstId);
-    assert.equal(isLiveInstance(candidateInstId), false, "отброшенный кандидат убран из реестра");
-    assert.equal(isLiveInstance(oldInst.instanceId), true, "старый экземпляр всё ещё в реестре");
-    assert.equal(
-      oldInst.store.getTask("PLUG-WAIT")?.interaction_id,
-      "inter-keep-me",
-      "отброшенный кандидат не сбросил interaction_id старого экземпляра",
-    );
+    try {
+      await assert.rejects(
+        harness.lifecycle.reload(async (candidateApi) => {
+          const created = await createPlugin(candidateApi, {
+            bbCli: { run: async () => ({ exitCode: 0, stdout: "[]", stderr: "" }) },
+          });
+          candidateInstId = created.instanceId;
+          throw new Error("candidate boom");
+        }),
+        /candidate boom/,
+      );
+      await sleep(1500);
+      // Экземпляра кандидата нет в реестре, старый экземпляр жив, interaction_id и живая проверка НЕ тронуты!
+      assert.ok(candidateInstId);
+      assert.equal(isLiveInstance(candidateInstId), false, "отброшенный кандидат убран из реестра");
+      assert.equal(isLiveInstance(oldInst.instanceId), true, "старый экземпляр всё ещё в реестре");
+      assert.equal(
+        oldInst.store.getTask("PLUG-WAIT")?.interaction_id,
+        "inter-keep-me",
+        "отброшенный кандидат не сбросил interaction_id старого экземпляра",
+      );
+      let checkStillAlive = false;
+      try {
+        process.kill(childCheck.pid!, 0);
+        checkStillAlive = true;
+      } catch {}
+      assert.equal(checkStillAlive, true, "проверка старого экземпляра должна остаться живой после неудачной загрузки кандидата");
+      assert.equal(
+        oldInst.store.commandRunByKey(`${rel9.id}:check:1`)?.status,
+        "running",
+        "строка command_runs старого экземпляра осталась running",
+      );
+      assert.equal(oldInst.store.getRelease(rel9.id)!.status, "auditing");
+    } finally {
+      try {
+        process.kill(-childCheck.pid!, "SIGKILL");
+      } catch {}
+    }
     } finally {
       await harness.lifecycle.dispose();
     }

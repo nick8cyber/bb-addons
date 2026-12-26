@@ -1959,6 +1959,7 @@ export async function runBootstrap(
           GIT_COMMITTER_NAME: repoId.name,
           GIT_COMMITTER_EMAIL: repoId.email,
         });
+        assertLockOwned(lockPath, bootstrapOwner, t);
         const ctRes = await deps.cmd.run(
           "git",
           ["-C", copy, "commit-tree", EMPTY_TREE_SHA, "-m", "chore: init repository"],
@@ -1969,6 +1970,7 @@ export async function runBootstrap(
         }
         startSha = ctRes.stdout.trim();
         if (!hasLocalTarget) {
+          assertLockOwned(lockPath, bootstrapOwner, t);
           const urRes = await deps.cmd.run(
             "git",
             ["-C", copy, "update-ref", `refs/heads/${targetBranch}`, startSha, ""],

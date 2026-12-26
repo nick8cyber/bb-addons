@@ -1781,9 +1781,10 @@ export function createCoordinatorRebinder(deps: {
     }
     const cache: ThreadReadCache = new Map();
     for (const orphan of orphans) {
-      await rebindOrphan({ orphanThreadId: orphan, trigger, threadId }, cache).catch((e) =>
-        deps.log?.warn?.(`orchestrator: reconcile rebind: ${describeError(e)}`),
-      );
+      await rebindOrphan({ orphanThreadId: orphan, trigger, threadId }, cache).catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        deps.log?.warn?.(`orchestrator: reconcile rebind: ${describeError(e)}`);
+      });
     }
     const left = listPendingHelperRebinds();
     if (left.length) await reparentPendingHelpers(left);
@@ -1850,10 +1851,12 @@ export function createCoordinatorRebinder(deps: {
       if (previous === "orchestrator" || actor === "gone") {
         trackBg(
           rebindOrphan({ orphanThreadId: threadId, trigger: "role-removed", threadId }).catch(
-            (e) =>
+            (e) => {
+              if (isPluginDisposedError(e)) return;
               deps.log?.warn?.(
                 `orchestrator: afterRoleWrite role-removed(${threadId}): ${describeError(e)}`,
-              ),
+              );
+            },
           ),
         );
       }
@@ -1861,11 +1864,12 @@ export function createCoordinatorRebinder(deps: {
     }
     if (role === "orchestrator" && actor !== "failover") {
       trackBg(
-        passOrphans("role-assigned", threadId, false).catch((e) =>
+        passOrphans("role-assigned", threadId, false).catch((e) => {
+          if (isPluginDisposedError(e)) return;
           deps.log?.warn?.(
             `orchestrator: afterRoleWrite role-assigned(${threadId}): ${describeError(e)}`,
-          ),
-        ),
+          );
+        }),
       );
     }
   };
@@ -2128,11 +2132,12 @@ export function threadRoleRpc(
             : { threadId, remove: ["role", "rolePack"] };
         await deps
           .updatePluginMetadata(update)
-          .catch((e) =>
+          .catch((e) => {
+            if (isPluginDisposedError(e)) return;
             deps.log?.warn?.(
               `orchestrator: role badge: ${describeError(e)}`,
-            ),
-          );
+            );
+          });
       }
       deps?.afterRoleWrite?.({
         threadId,
@@ -3068,11 +3073,18 @@ export async function createPlugin(
         if (action === "keep" || action === "accepted" || action === "revert" || action === "reverted") {
           recordConfirmationRefusal(current, "thread-card", action);
         }
-      }).catch(() => {
-        store.retrySettingCard(row.id, threadId, deliveredAt);
+      }).catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        try {
+          store.retrySettingCard(row.id, threadId, deliveredAt);
+        } catch (err) {
+          if (isPluginDisposedError(err)) return;
+          throw err;
+        }
         bb.log.warn(`orchestrator: settings alert interaction failed for ${setting}`);
       });
     } catch (err) {
+      if (isPluginDisposedError(err)) return;
       bb.log.warn(`orchestrator: setting confirmation delivery failed for ${row.setting}: ${describeError(err)}`);
     } finally {
       settingNoticesInFlight.delete(row.id);
@@ -3572,9 +3584,10 @@ export async function createPlugin(
         }
         store.metaSet(ROLE_MIGRATION_KEY, "1");
       })
-      .catch((e) =>
-        bb.log.warn(`orchestrator: role migration r26: ${describeError(e)}`),
-      );
+      .catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        bb.log.warn(`orchestrator: role migration r26: ${describeError(e)}`);
+      });
   }
 
   /**
@@ -4107,13 +4120,15 @@ export async function createPlugin(
       now,
       warn: (m) => bb.log.warn(m),
       t,
-    }).catch((e) =>
-      bb.log.warn(`orchestrator exec-settings: ${describeError(e)}`),
-    );
+    }).catch((e) => {
+      if (isPluginDisposedError(e)) return;
+      bb.log.warn(`orchestrator exec-settings: ${describeError(e)}`);
+    });
     // The fingerprint and registry update run before the first send await.
-    void reconcileSettingConfirmations().catch((e) =>
-      bb.log.warn(`orchestrator setting confirmations: ${describeError(e)}`),
-    );
+    void reconcileSettingConfirmations().catch((e) => {
+      if (isPluginDisposedError(e)) return;
+      bb.log.warn(`orchestrator setting confirmations: ${describeError(e)}`);
+    });
     return checked;
   };
 
@@ -4267,9 +4282,10 @@ export async function createPlugin(
 
     // §32.5.6 п. 4: срок off не дольше 24 ч от записи.
     try {
-      void capOffOverrides().catch((e) =>
-        bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`),
-      );
+      void capOffOverrides().catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`);
+      });
     } catch {
       // ещё не инициализировано (смена настроек во время старта)
     }
@@ -4340,9 +4356,10 @@ export async function createPlugin(
     // this handler can fire before `syncLeaksSnapshots` is initialized.
     void Promise.resolve()
       .then(() => syncLeaksSnapshots())
-      .catch((e) =>
-        bb.log.warn(`orchestrator: leaks snapshot sync: ${describeError(e)}`),
-      );
+      .catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        bb.log.warn(`orchestrator: leaks snapshot sync: ${describeError(e)}`);
+      });
     hooksLoad = parseEventHooks(currentSettings.eventHooks ?? "", t);
     for (const e of hooksLoad.errors) {
       bb.log.warn(`orchestrator eventHooks: ${e.path}: ${e.message}`);
@@ -4510,6 +4527,7 @@ export async function createPlugin(
             }
           })
           .catch((e) => {
+            if (isPluginDisposedError(e)) return;
             bb.log.warn(
               `orchestrator: tracker project auto-link error: ${describeError(e)}`,
             );
@@ -4530,11 +4548,12 @@ export async function createPlugin(
               ? { role: decided, rolePack: decidedPack }
               : { role: decided },
           })
-          .catch((e) =>
+          .catch((e) => {
+            if (isPluginDisposedError(e)) return;
             bb.log.warn(
               `orchestrator: role metadata: ${describeError(e)}`,
-            ),
-          );
+            );
+          });
       }
       return config;
     } catch (e) {
@@ -4712,11 +4731,12 @@ export async function createPlugin(
           setTimeout(() => {
             void bb.sdk.threads
               .archive({ threadId })
-              .catch((e) =>
+              .catch((e) => {
+                if (isPluginDisposedError(e)) return;
                 bb.log.warn(
                   `orchestrator: rejected child archive: ${describeError(e)}`,
-                ),
-              );
+                );
+              });
           }, 0);
         },
         rejectMessage: t("role.foreignChild"),
@@ -4881,11 +4901,12 @@ export async function createPlugin(
     workerPoolHealth.releaseDelegateSlot(id);
     void helperWatchdog
       .cancelHelpersOfDelegation(id)
-      .catch((e) =>
+      .catch((e) => {
+        if (isPluginDisposedError(e)) return;
         bb.log.warn(
           `orchestrator: delegation#${id} helper cascade: ${describeError(e)}`,
-        ),
-      );
+        );
+      });
   };
 
   const makeDelegateDeps = (taskPid: string | null | undefined, wtCtx: { repoRoot?: string } | null) => ({
@@ -5204,6 +5225,7 @@ export async function createPlugin(
     }
     // §24.4: асинхронный сбор реестра projects.json при загрузке и смене настроек
     syncProjectsRegistry().catch((e) => {
+      if (isPluginDisposedError(e)) return;
       bb.log.warn(`orchestrator: projects.json: ${describeError(e)}`);
     });
   };
@@ -5382,10 +5404,12 @@ export async function createPlugin(
       const v = result.value && typeof result.value === "object" ? (result.value as Record<string, unknown>) : {};
       const decision = v.action === "approve" ? "approve" : v.action === "reject" ? "reject" : null;
       if (!decision) return;
-      await decideLiveCheckout(req, decision, "ui").catch((e) =>
-        bb.log.warn(`orchestrator: live-checkout ${req.id}: ${describeError(e)}`),
-      );
+      await decideLiveCheckout(req, decision, "ui").catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        bb.log.warn(`orchestrator: live-checkout ${req.id}: ${describeError(e)}`);
+      });
     } catch (e) {
+      if (isPluginDisposedError(e)) return;
       bb.log.warn(`orchestrator: карточка live-checkout ${req.id}: ${describeError(e)}`);
     }
   };
@@ -6794,24 +6818,29 @@ export async function createPlugin(
           }
         })
         .catch((err) => {
+          if (isPluginDisposedError(err)) return;
           bb.log.warn(`orchestrator: owner gate interaction error: ${describeError(err)}`);
-          const current = store.getTask(task.task_key);
-          if (
-            current &&
-            current.node === "owner_gate" &&
-            current.status === "waiting_approval" &&
-            current.interaction_id === interactionId
-          ) {
-            store.transitionTask({
-              taskKey: task.task_key,
-              expectedNode: "owner_gate",
-              expectedStatus: "waiting_approval",
-              toNode: "owner_gate",
-              toStatus: "waiting_approval",
-              actor: "orchestrator",
-              reason: `gate-error: card failed (${describeError(err)})`,
-              updates: { interaction_id: null },
-            });
+          try {
+            const current = store.getTask(task.task_key);
+            if (
+              current &&
+              current.node === "owner_gate" &&
+              current.status === "waiting_approval" &&
+              current.interaction_id === interactionId
+            ) {
+              store.transitionTask({
+                taskKey: task.task_key,
+                expectedNode: "owner_gate",
+                expectedStatus: "waiting_approval",
+                toNode: "owner_gate",
+                toStatus: "waiting_approval",
+                actor: "orchestrator",
+                reason: `gate-error: card failed (${describeError(err)})`,
+                updates: { interaction_id: null },
+              });
+            }
+          } catch (e) {
+            if (!isPluginDisposedError(e)) throw e;
           }
         });
 
@@ -6956,6 +6985,7 @@ export async function createPlugin(
         specAmendOpenFailure,
       });
     } catch (e) {
+      if (isPluginDisposedError(e)) return;
       bb.log.warn(`orchestrator: shadow observe delegate: ${describeError(e)}`);
     }
   };
@@ -6972,6 +7002,7 @@ export async function createPlugin(
         now: now(),
       });
     } catch (e) {
+      if (isPluginDisposedError(e)) return;
       bb.log.warn(`orchestrator: shadow observe merge: ${describeError(e)}`);
     }
   };
@@ -6998,6 +7029,7 @@ export async function createPlugin(
         now: now(),
       });
     } catch (e) {
+      if (isPluginDisposedError(e)) return;
       bb.log.warn(`orchestrator: shadow observe release: ${describeError(e)}`);
     }
   };
@@ -7057,6 +7089,7 @@ export async function createPlugin(
         if (thread) pushToThread(thread, text);
       }
     } catch (err) {
+      if (isPluginDisposedError(err)) return;
       bb.log.warn(`orchestrator: workGraphProjects expiry: ${describeError(err)}`);
     } finally {
       expiringOverrides = false;
@@ -7152,9 +7185,10 @@ export async function createPlugin(
           return null;
         }
       },
-    }).catch((e) =>
-      bb.log.warn(`orchestrator run-queue: ${describeError(e)}`),
-    );
+    }).catch((e) => {
+      if (isPluginDisposedError(e)) return;
+      bb.log.warn(`orchestrator run-queue: ${describeError(e)}`);
+    });
   };
 
   /**
@@ -7936,16 +7970,19 @@ export async function createPlugin(
           getTrackerStatuses,
           now,
           log: bb.log,
-        }).catch((e) =>
-          bb.log.warn(`orchestrator: shadow-reconcile start: ${describeError(e)}`),
-        );
-        await capOffOverrides().catch((e) =>
-          bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`),
-        );
+        }).catch((e) => {
+          if (isPluginDisposedError(e)) return;
+          bb.log.warn(`orchestrator: shadow-reconcile start: ${describeError(e)}`);
+        });
+        await capOffOverrides().catch((e) => {
+          if (isPluginDisposedError(e)) return;
+          bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`);
+        });
         await pumpRunQueue();
-        await keepAliveService.keepAlivePass().catch((e) =>
-          bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`),
-        );
+        await keepAliveService.keepAlivePass().catch((e) => {
+          if (isPluginDisposedError(e)) return;
+          bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`);
+        });
       });
       // §5.6 п.9 (r34.1): the one-time historical upstream sweep at
       // plugin start — outside `beat`/`enqueue`: git+network must not
@@ -7955,22 +7992,25 @@ export async function createPlugin(
       run(live(() => coordinatorRebinder.orphanAuditPass()));
       maybeCheckPresets();
       const reconcileTimer = setInterval(() => {
-        void keepAliveService.keepAliveUsageRefresh().catch((e) =>
-          bb.log.warn(`orchestrator: keepalive usage: ${describeError(e)}`),
-        );
+        void keepAliveService.keepAliveUsageRefresh().catch((e) => {
+          if (isPluginDisposedError(e)) return;
+          bb.log.warn(`orchestrator: keepalive usage: ${describeError(e)}`);
+        });
         beat(async () => {
           // ADR-0049: safety cleanup first, queue advancement second.
           await pumpRelease();
           await watchdog.reconcile();
           await helperWatchdog.reconcile();
           // §32.5.4: проход reconcile — синхронизация shadow-очереди
-          await runShadowSync(true).catch((e) =>
-            bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`),
-          );
+          await runShadowSync(true).catch((e) => {
+            if (isPluginDisposedError(e)) return;
+            bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`);
+          });
           await pumpRunQueue();
-          await keepAliveService.keepAlivePass().catch((e) =>
-            bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`),
-          );
+          await keepAliveService.keepAlivePass().catch((e) => {
+            if (isPluginDisposedError(e)) return;
+            bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`);
+          });
         });
         // §5.6 (r34.1): the 60 s tracker+git fact-check — OFF
         // `enqueue`, single-flight inside the watchdog.
@@ -12156,9 +12196,10 @@ export async function createPlugin(
         if (cmd === "reconcile") {
           const res = await watchdog.reconcile();
           // §32.5.4: проход reconcile синхронизирует shadow-очередь с трекером
-          await runShadowSync(false).catch((e) =>
-            bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`),
-          );
+          await runShadowSync(false).catch((e) => {
+            if (isPluginDisposedError(e)) return;
+            bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`);
+          });
           const upstreamRes = await watchdog.reconcileUpstream();
           return json
             ? jsonOk({ ok: true, ...res, upstream: upstreamRes })
@@ -12906,7 +12947,7 @@ abandoned: ${res.reported
         // §48.3 п.5: служебные подкоманды сценария самоперезагрузки (вне enqueue и такта насоса).
         // Заметка архитектора №3: сценарий автоматизации исполняется без треда — вызов из треда агента запрещён.
         if (cmd === "self-reload") {
-          const isAgentThread = Boolean(ctx.threadId || process.env.BB_THREAD_ID);
+          const isAgentThread = Boolean(ctx.threadId);
           if (isAgentThread) {
             throw new OrchestratorError(
               "permission-denied",
