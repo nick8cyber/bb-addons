@@ -20,6 +20,18 @@ import * as journal from "./src/turn-journal.mjs";
 import * as chats from "./src/chat-store.mjs";
 import { classifyStudioFailure, filterStudioError, studioOutcomeReason } from "./src/aistudio-errors.mjs";
 import { BUILTIN_QUOTA_PATTERNS, BUILTIN_UNAVAILABLE_PATTERNS, replaceWatchdogPatterns } from "./src/watchdog-patterns.mjs";
+import {
+  BUSY_WAITED_TTL_MS,
+  DEFAULT_WAIT_BUSY_MS,
+  busyVerdict,
+  formatAccountUnavailableReason,
+  formatBusyRefusalReason,
+  formatUtcSec,
+  orderCandidates,
+  parsePoolSettings,
+  resolveBusyWaitMs,
+  resolveOrderRule,
+} from "./src/account-order.mjs";
 import fileEnvelope from "./src/file-envelope.cjs";
 import { resultPaths, WorktreeWriter } from "./src/worktree-writer.mjs";
 import {
@@ -101,6 +113,42 @@ const LEDGER_FILE = join(STATE_DIR, "accounts-state.json");
 const LOCK_FILE = join(STATE_DIR, "accounts-state.json.lock");
 const LOCK_STALE_MS = 5000;
 const LEASE_TTL_MS = 10 * 60_000;
+
+let clockNow = () => Date.now();
+let clockWaitSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let collectHook = null;
+const nowMs = () => clockNow();
+const waitSleep = (ms) => clockWaitSleep(ms);
+
+export function _setClockHooks({ now, sleep: sleepFn } = {}) {
+  clockNow = typeof now === "function" ? now : () => Date.now();
+  clockWaitSleep = typeof sleepFn === "function" ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
+}
+
+export function _setCollectHook(fn) {
+  collectHook = typeof fn === "function" ? fn : null;
+}
+
+export const MODELS = [
+  { value: "neon", name: "Gemini 4 Neon" },
+  { value: "carbon", name: "Gemini 4 Carbon" },
+  { value: "hydrogen", name: "Gemini 4 Hydrogen" },
+  { value: "pro", name: "Gemini 3.1 Pro" },
+  { value: "flash-lite", name: "Gemini 3.5 Flash-Lite" },
+];
+
+export function resolveModelId(val) {
+  if (!val || typeof val !== "string") return null;
+  const v = val.toLowerCase().trim();
+  if (v === "fast" || v === "flash" || v === "lite" || v.includes("flash-lite") || v.includes("flash")) return "flash-lite";
+  if (v.includes("carbon")) return "carbon";
+  if (v.includes("argon") || v.includes("neon")) return "neon";
+  if (v.includes("hydrogen")) return "hydrogen";
+  if (v.includes("pro")) return "pro";
+  const exact = MODELS.find((m) => m.value === v || m.name.toLowerCase() === v);
+  if (exact) return exact.value;
+  return null;
+}
 // A marked group younger than this with a live foreign owner is treated as
 // still launching (recordGroup precedes CDP readiness) — idle-reap skips it.
 const GROUP_STARTUP_GRACE_MS = 60_000;
@@ -127,38 +175,49 @@ const numEnv = (names, dflt) => {
 const argonMaxUploadBytes = () => numEnv(["WEB_GEMINI_MAX_UPLOAD_BYTES", "ARGON_MAX_UPLOAD_BYTES"], 25 * 1024 * 1024);
 const argonMaxUploadCount = () => Math.floor(numEnv(["WEB_GEMINI_MAX_UPLOAD_COUNT", "ARGON_MAX_UPLOAD_COUNT"], 5));
 
-/* ---------- account pool loading (§3.1) ---------- */
-export function loadBackends(stateDir = STATE_DIR, poolFile = POOL_FILE) {
+/* ---------- account pool loading (§3.1, §3.5.1) ---------- */
+export function readPoolFile(poolFile = POOL_FILE) {
+  if (!existsSync(poolFile)) {
+    return { exists: false, unreadable: false, data: null, error: null };
+  }
+  try {
+    const data = JSON.parse(readFileSync(poolFile, "utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return { exists: true, unreadable: true, data: null, error: "pool file must contain a JSON object" };
+    }
+    return { exists: true, unreadable: false, data, error: null };
+  } catch (e) {
+    return { exists: true, unreadable: true, data: null, error: e?.message || String(e) };
+  }
+}
+
+export function loadPool(stateDir = STATE_DIR, poolFile = POOL_FILE) {
   const byId = new Map();
 
   // 1. Primary: pool.json
-  try {
-    if (existsSync(poolFile)) {
-      const data = JSON.parse(readFileSync(poolFile, "utf8"));
-      if (Array.isArray(data.accounts)) {
-        for (const acc of data.accounts) {
-          if (!acc.id) continue;
-          let profileDir = acc.profileDir || "";
-          if (profileDir.startsWith("~/")) {
-            profileDir = join(homedir(), profileDir.slice(2));
-          } else if (profileDir.startsWith("~")) {
-            profileDir = join(homedir(), profileDir.slice(1));
-          }
-          const cdp = String(acc.cdpPort ?? acc.cdp ?? 9222);
-          if (!/^\d{2,5}$/.test(cdp)) continue;
-          byId.set(acc.id, {
-            id: acc.id,
-            email: acc.email || `${acc.id}@example.com`,
-            profileDir,
-            profile: acc.profile || acc.id,
-            cdp,
-            tier: acc.tier || null,
-            priority: Number.isInteger(acc.priority) ? acc.priority : 10,
-          });
-        }
+  const poolRead = readPoolFile(poolFile);
+  if (poolRead.exists && !poolRead.unreadable && Array.isArray(poolRead.data.accounts)) {
+    for (const acc of poolRead.data.accounts) {
+      if (!acc || !acc.id) continue;
+      let profileDir = acc.profileDir || "";
+      if (profileDir.startsWith("~/")) {
+        profileDir = join(homedir(), profileDir.slice(2));
+      } else if (profileDir.startsWith("~")) {
+        profileDir = join(homedir(), profileDir.slice(1));
       }
+      const cdp = String(acc.cdpPort ?? acc.cdp ?? 9222);
+      if (!/^\d{2,5}$/.test(cdp)) continue;
+      byId.set(acc.id, {
+        id: acc.id,
+        email: acc.email || `${acc.id}@example.com`,
+        profileDir,
+        profile: acc.profile || acc.id,
+        cdp,
+        tier: acc.tier || null,
+        priority: Number.isInteger(acc.priority) ? acc.priority : 10,
+      });
     }
-  } catch {}
+  }
 
   // 2. Fallback / compatibility: $stateDir/accounts/<label>/backend.json
   const poolDir = join(stateDir, "accounts");
@@ -266,12 +325,53 @@ export function loadBackends(stateDir = STATE_DIR, poolFile = POOL_FILE) {
     });
   }
 
-  return [...byId.values()];
+  const backends = [...byId.values()];
+  const settings = parsePoolSettings(poolRead.data, backends.map((b) => b.id), {
+    models: MODELS,
+    resolveModelId,
+    unreadable: poolRead.unreadable,
+  });
+
+  return {
+    backends,
+    poolFile,
+    poolExists: poolRead.exists,
+    unreadable: poolRead.unreadable,
+    readError: poolRead.error,
+    rawPool: poolRead.data,
+    settings,
+  };
 }
 
-export let BACKENDS = loadBackends();
-export function refreshBackends() {
-  BACKENDS = loadBackends();
+export function loadBackends(stateDir = STATE_DIR, poolFile = POOL_FILE) {
+  return loadPool(stateDir, poolFile).backends;
+}
+
+const initialPool = loadPool();
+export let BACKENDS = initialPool.backends;
+export let POOL_SETTINGS = initialPool.settings;
+const loggedSettingsIssues = new Set();
+
+function logPoolSettingsIssues(settings = POOL_SETTINGS) {
+  if (!settings || !Array.isArray(settings.issues) || settings.issues.length === 0) return;
+  for (const issue of settings.issues) {
+    const sig = JSON.stringify([issue.field, issue.key, issue.item, issue.why]);
+    if (loggedSettingsIssues.has(sig)) continue;
+    loggedSettingsIssues.add(sig);
+    slog("pool:settings-invalid", {
+      field: issue.field,
+      key: issue.key,
+      item: issue.item,
+      why: issue.why,
+    });
+  }
+}
+
+export function refreshBackends(stateDir = STATE_DIR, poolFile = POOL_FILE) {
+  const loaded = loadPool(stateDir, poolFile);
+  BACKENDS = loaded.backends;
+  POOL_SETTINGS = loaded.settings;
+  loggedSettingsIssues.clear();
   return BACKENDS;
 }
 const cdpUrlOf = (b) => `http://localhost:${b.cdp}`;
@@ -323,6 +423,7 @@ export function loadState(ledgerPath = LEDGER_FILE) {
     if (existsSync(ledgerPath)) {
       const raw = JSON.parse(readFileSync(ledgerPath, "utf8"));
       state.accounts = Object.assign(Object.create(null), raw.accounts || {});
+      const loadedAt = nowMs();
       for (const acc of Object.values(state.accounts)) {
         for (const health of [acc, ...Object.values(acc?.sites ?? {})]) {
           if (Array.isArray(health?.lockedModels)) {
@@ -333,7 +434,6 @@ export function loadState(ledgerPath = LEDGER_FILE) {
           if (health && Object.hasOwn(health, "modelCooldowns")) {
             const cooled = Object.create(null);
             if (health.modelCooldowns && typeof health.modelCooldowns === "object" && !Array.isArray(health.modelCooldowns)) {
-              const loadedAt = Date.now();
               for (const [model, until] of Object.entries(health.modelCooldowns)) {
                 if (!Number.isFinite(until) || until <= loadedAt) continue;
                 const key = resolveModelId(model) || String(model).toLowerCase();
@@ -341,6 +441,12 @@ export function loadState(ledgerPath = LEDGER_FILE) {
               }
             }
             health.modelCooldowns = { ...cooled };
+          }
+          // r39: истёкшие и нечисловые отметки uploadFailedUntilMs удаляются при загрузке.
+          if (health && Object.hasOwn(health, "uploadFailedUntilMs")) {
+            if (!Number.isFinite(health.uploadFailedUntilMs) || health.uploadFailedUntilMs <= loadedAt) {
+              delete health.uploadFailedUntilMs;
+            }
           }
         }
       }
@@ -355,7 +461,7 @@ export function loadState(ledgerPath = LEDGER_FILE) {
   }
 
   // Prune expired or dead leases
-  const now = Date.now();
+  const now = nowMs();
   for (const [id, lease] of Object.entries(state.leases)) {
     if (!lease || now - (lease.acquiredMs || 0) >= LEASE_TTL_MS || !isPidAlive(lease.pid)) {
       delete state.leases[id];
@@ -433,8 +539,14 @@ export function siteHealth(entry, site, create = false) {
 
 // r38 (provider-argon §3.4 «Модели нет в выборе»): модель на аккаунте
 // недоступна, пока modelCooldowns[<модель>] в будущем.
-export function modelCooldownUntil(health, model, now = Date.now()) {
+export function modelCooldownUntil(health, model, now = nowMs()) {
   const until = model ? health?.modelCooldowns?.[model] : 0;
+  return Number.isFinite(until) && until > now ? until : 0;
+}
+
+function uploadFailedUntil(health, site, now = nowMs()) {
+  if (site !== "gemini") return 0;
+  const until = health?.uploadFailedUntilMs ?? 0;
   return Number.isFinite(until) && until > now ? until : 0;
 }
 
@@ -465,13 +577,34 @@ export function getAccountPriority(b, state) {
   return 10;
 }
 
-function leasedUntil(state, b, owner, now) {
+function leaseInfo(state, b, owner, now) {
   const l = state.leases && state.leases[b.id];
   if (l && l.pid !== process.pid && now - (l.acquiredMs || 0) < LEASE_TTL_MS && isPidAlive(l.pid)) {
-    return l.acquiredMs + LEASE_TTL_MS;
+    return {
+      until: l.acquiredMs + LEASE_TTL_MS,
+      startedMs: Number.isFinite(l.startedMs) ? l.startedMs : null,
+      model: typeof l.model === "string" && l.model ? l.model : null,
+      site: typeof l.site === "string" && l.site ? l.site : null,
+      waitedOut: l.waitedOut && typeof l.waitedOut === "object" ? l.waitedOut : null,
+      rawLease: l,
+    };
   }
   const e = accEntry(state, b.id);
-  return e && (e.inUseUntilMs ?? 0) > now && e.owner !== owner ? e.inUseUntilMs : 0;
+  if (e && (e.inUseUntilMs ?? 0) > now && e.owner !== owner) {
+    return {
+      until: e.inUseUntilMs,
+      startedMs: null,
+      model: null,
+      site: null,
+      waitedOut: null,
+      rawLease: null,
+    };
+  }
+  return null;
+}
+
+function leasedUntil(state, b, owner, now) {
+  return leaseInfo(state, b, owner, now)?.until ?? 0;
 }
 
 // A port whose browser-group marker is flagged `reaping` is off-limits for
@@ -481,59 +614,156 @@ function reapingBusyUntil(stateDir, port, now) {
   return browserGroups.isReaping(meta, now) ? meta.reaping.sinceMs + browserGroups.REAPING_TTL_MS : 0;
 }
 
-export function pickBackendFromState(state, excludeId, owner, now, requestedModel = null, backends = BACKENDS, stateDir = STATE_DIR, site = SITE) {
-  const isLeased = (b) => Math.max(leasedUntil(state, b, owner, now), reapingBusyUntil(stateDir, b.cdp, now));
-
-  const req = requestedModel ? (resolveModelId(requestedModel) || requestedModel.toLowerCase()) : null;
-  const candidates = backends.filter((b) => {
-    const prio = getAccountPriority(b, state);
-    const excluded = excludeId instanceof Set ? excludeId.has(b.id) : b.id === excludeId;
-    return !excluded && prio > 0 && modelSupportedOnAccount(req, b, state, site);
-  });
-  if (candidates.length === 0) return { none: true };
-
-  const free = candidates.filter(
-    (b) => (siteHealth(accEntry(state, b.id), site)?.cooldownUntilMs ?? 0) <= now && isLeased(b) === 0
-  );
-  if (free.length === 0) {
-    const maxCandidatePrio = Math.max(...candidates.map((b) => getAccountPriority(b, state)));
-    const topCandidates = candidates.filter((b) => getAccountPriority(b, state) === maxCandidatePrio);
-    const soonest = Math.min(
-      ...topCandidates.map((b) => {
-        const freeAt = Math.max(isLeased(b), siteHealth(accEntry(state, b.id), site)?.cooldownUntilMs ?? 0);
-        return freeAt > now ? freeAt : Infinity;
-      })
-    );
-    if (!Number.isFinite(soonest)) return { none: true };
-    return soonest <= now + LEASE_TTL_MS + 10_000
-      ? { busyUntil: soonest }
-      : { cooledUntil: soonest };
-  }
-
-  // Pick highest priority tier first
-  const maxP = Math.max(...free.map((b) => getAccountPriority(b, state)));
-  const topTier = free.filter((b) => getAccountPriority(b, state) === maxP);
-
-  // When not requesting carbon, "all other things being equal" (equal priorities):
-  // prefer Pro accounts first to reserve Ultra accounts for Carbon
-  let eligibleTier = topTier;
-  if (site === "gemini" && req !== "carbon") {
-    const proAccounts = topTier.filter((b) => getAccountTier(b, state) === "pro");
-    if (proAccounts.length > 0) {
-      eligibleTier = proAccounts;
-    }
-  }
-
-  // Within the eligible tier: LRU by lastUsedMs, tie-break by ID
-  eligibleTier.sort(
-    (a, b) =>
-      (accEntry(state, a.id)?.lastUsedMs ?? 0) - (accEntry(state, b.id)?.lastUsedMs ?? 0) ||
-      a.id.localeCompare(b.id)
-  );
-  return { backend: eligibleTier[0] };
+function inspectBackend(b, state, owner, now, reqModel, stateDir, site) {
+  const entry = accEntry(state, b.id);
+  const health = siteHealth(entry, site);
+  const cool = health?.cooldownUntilMs ?? 0;
+  return {
+    priority: getAccountPriority(b, state),
+    tier: getAccountTier(b, state),
+    lastUsedMs: entry?.lastUsedMs ?? 0,
+    locked: Boolean(reqModel && health?.lockedModels?.includes(reqModel)),
+    modelCooldownUntil: modelCooldownUntil(health, reqModel, now),
+    cooldownUntil: cool > now ? cool : 0,
+    parkedReason: cool > now ? (health?.parkedReason ?? null) : null,
+    uploadFailedUntil: uploadFailedUntil(health, site, now),
+    lease: leaseInfo(state, b, owner, now),
+    reapingUntil: reapingBusyUntil(stateDir, b.cdp, now),
+  };
 }
 
-export function acquireInState(state, b, owner, now, site = SITE) {
+function buildSkippedForPicked(pickedId, backends, state, owner, now, reqModel, stateDir, site, orderRule = null, excludeId = null, hasFiles = false) {
+  const res = orderCandidates({
+    backends,
+    orderRule,
+    excludeId,
+    site,
+    model: reqModel,
+    now,
+    hasFiles,
+    inspect: (b) => inspectBackend(b, state, owner, now, reqModel, stateDir, site),
+  });
+  const byId = new Map(res.skipped.map((entry) => [entry.account, entry]));
+  if (res.winner && res.winner.id !== pickedId) {
+    byId.set(res.winner.id, { account: res.winner.id, why: "later" });
+  }
+  const skipped = [];
+  for (const b of backends) {
+    if (b.id === pickedId) continue;
+    const item = byId.get(b.id);
+    if (item) skipped.push(item);
+  }
+  return skipped;
+}
+
+export function pickBackendFromState(
+  state,
+  excludeId,
+  owner,
+  now,
+  requestedModel = null,
+  backends = BACKENDS,
+  stateDir = STATE_DIR,
+  site = SITE,
+  options = {},
+) {
+  const poolSettings = options.poolSettings !== undefined
+    ? options.poolSettings
+    : (backends === BACKENDS ? POOL_SETTINGS : null);
+
+  if (poolSettings?.unreadable) {
+    return { poolUnreadable: true, none: true, order: null, strict: false, skipped: [] };
+  }
+
+  const req = requestedModel ? (resolveModelId(requestedModel) || requestedModel.toLowerCase()) : null;
+  const orderRule = resolveOrderRule(poolSettings, req).rule;
+  const busyWaitSetting = resolveBusyWaitMs(poolSettings, req).value;
+  const hasFiles = Boolean(options.hasFiles);
+  const applyBusyWait = Boolean(options.applyBusyWait && busyWaitSetting !== null);
+  const triedAny = Boolean(options.triedAny);
+
+  const evalRes = orderCandidates({
+    backends,
+    orderRule,
+    excludeId,
+    site,
+    model: req,
+    now,
+    hasFiles,
+    inspect: (b) => inspectBackend(b, state, owner, now, req, stateDir, site),
+  });
+
+  if (evalRes.winner) {
+    return {
+      backend: evalRes.winner,
+      by: evalRes.by,
+      order: evalRes.order,
+      strict: evalRes.strict,
+      skipped: evalRes.skipped,
+    };
+  }
+
+  if (evalRes.candidates.length === 0) {
+    if (!triedAny && orderRule && evalRes.candidatesWithoutOrder.length > 0) {
+      return {
+        noneAllowed: true,
+        none: true,
+        order: evalRes.order,
+        strict: evalRes.strict,
+        skipped: evalRes.skipped,
+      };
+    }
+    return {
+      none: true,
+      order: evalRes.order,
+      strict: evalRes.strict,
+      skipped: evalRes.skipped,
+    };
+  }
+
+  const verdict = busyVerdict({
+    candidates: evalRes.candidates,
+    now,
+    site,
+    model: req,
+    hasOrder: Boolean(orderRule),
+    busyWaitSetting,
+    applyBusyWait,
+    explicitAccount: false,
+    waitDeadline: options.waitDeadline ?? null,
+    turnDeadline: options.turnDeadline ?? Infinity,
+    leaseTtlMs: LEASE_TTL_MS,
+  });
+
+  if (verdict.kind === "cooled") {
+    return {
+      cooledUntil: verdict.cooledUntil,
+      order: evalRes.order,
+      strict: evalRes.strict,
+      skipped: evalRes.skipped,
+    };
+  }
+  if (verdict.kind === "busy") {
+    return {
+      busyUntil: verdict.busyUntil,
+      waitable: verdict.waitable,
+      holders: verdict.holders,
+      noWait: verdict.noWait,
+      alreadyWaited: verdict.alreadyWaited,
+      order: evalRes.order,
+      strict: evalRes.strict,
+      skipped: evalRes.skipped,
+    };
+  }
+  return {
+    none: true,
+    order: evalRes.order,
+    strict: evalRes.strict,
+    skipped: evalRes.skipped,
+  };
+}
+
+export function acquireInState(state, b, owner, now, site = SITE, model = null) {
   const e = accEnsure(state, b.id, site);
   e.lastUsedMs = now;
   e.inUseUntilMs = now + LEASE_TTL_MS;
@@ -541,7 +771,16 @@ export function acquireInState(state, b, owner, now, site = SITE) {
   siteHealth(e, site, true).parkedReason = null;
   // `cdp` lets non-ACP readers (the driver's stopChrome teardown) map the
   // lease to a browser-group port without loading the backend pool.
-  state.leases[b.id] = { pid: process.pid, acquiredMs: now, cdp: b.cdp };
+  // r42 (PLUG-600 §3.5.3): startedMs (not modified by renewal), model and site.
+  const normModel = model ? (resolveModelId(model) || String(model).toLowerCase()) : null;
+  state.leases[b.id] = {
+    pid: process.pid,
+    acquiredMs: now,
+    startedMs: now,
+    cdp: b.cdp,
+    model: normModel,
+    site: site || SITE,
+  };
   // PLUG-374: the lease holder owns the browser group on this port — under
   // the same lock, so reapers always see a live verifiable owner. A refusal
   // (marker lock unavailable) must be recorded, not swallowed (заход 7).
@@ -550,6 +789,23 @@ export function acquireInState(state, b, owner, now, site = SITE) {
   } catch (e) {
     slog("lease:adopt-group-error", { cdp: b.cdp, error: String(e) });
   }
+}
+
+function markWaitedOut(waitable, model, now, site = SITE, ledgerPath = LEDGER_FILE, lockPath = LOCK_FILE) {
+  if (!model || !Array.isArray(waitable) || waitable.length === 0) return;
+  try {
+    withStateLock((state) => {
+      for (const c of waitable) {
+        const id = c?.backend?.id;
+        if (!id) continue;
+        const l = state.leases?.[id];
+        if (!l || l.pid === process.pid) continue;
+        if (now - (l.acquiredMs || 0) >= LEASE_TTL_MS || !isPidAlive(l.pid)) continue;
+        if (!l.waitedOut || typeof l.waitedOut !== "object") l.waitedOut = {};
+        l.waitedOut[model] = { at: now, site };
+      }
+    }, ledgerPath, lockPath);
+  } catch {}
 }
 
 /* ---------- parse reset time (§3.4) ---------- */
@@ -1161,7 +1417,7 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
         e.tier = "pro";
       }
     }
-    if (modelCooldown?.model && modelCooldown.untilMs > Date.now()) {
+    if (modelCooldown?.model && modelCooldown.untilMs > nowMs()) {
       const canonical = resolveModelId(modelCooldown.model) || String(modelCooldown.model).toLowerCase();
       if (!e.modelCooldowns || typeof e.modelCooldowns !== "object" || Array.isArray(e.modelCooldowns)) e.modelCooldowns = {};
       e.modelCooldowns[canonical] = Math.max(e.modelCooldowns[canonical] ?? 0, modelCooldown.untilMs);
@@ -1172,11 +1428,11 @@ export async function settleBackend(backendId, sessionId, untilMs, message, park
         ([k, v]) =>
           k !== backendId &&
           siteHealth(v, site)?.parkedReason &&
-          (siteHealth(v, site)?.cooldownUntilMs ?? 0) > Date.now() &&
+          (siteHealth(v, site)?.cooldownUntilMs ?? 0) > nowMs() &&
           BACKENDS.some((b) => b.id === k && getAccountPriority(b, state) > 0)
       ).length;
       if (enabled > 1 && parked >= enabled - 1) {
-        const breaker = { at: Date.now(), reason: parkedReason, account: backendId };
+        const breaker = { at: nowMs(), reason: parkedReason, account: backendId };
         if (site === "gemini") {
           state.breaker = breaker;
         } else {
@@ -1659,27 +1915,6 @@ export function normalizeThinking(val) {
   return "medium";
 }
 
-export const MODELS = [
-  { value: "neon", name: "Gemini 4 Neon" },
-  { value: "carbon", name: "Gemini 4 Carbon" },
-  { value: "hydrogen", name: "Gemini 4 Hydrogen" },
-  { value: "pro", name: "Gemini 3.1 Pro" },
-  { value: "flash-lite", name: "Gemini 3.5 Flash-Lite" },
-];
-
-export function resolveModelId(val) {
-  if (!val || typeof val !== "string") return null;
-  const v = val.toLowerCase().trim();
-  if (v === "fast" || v === "flash" || v === "lite" || v.includes("flash-lite") || v.includes("flash")) return "flash-lite";
-  if (v.includes("carbon")) return "carbon";
-  if (v.includes("argon") || v.includes("neon")) return "neon";
-  if (v.includes("hydrogen")) return "hydrogen";
-  if (v.includes("pro")) return "pro";
-  const exact = MODELS.find((m) => m.value === v || m.name.toLowerCase() === v);
-  if (exact) return exact.value;
-  return null;
-}
-
 // PLUG-280 §2.1: model↔account compatibility predicate — mirrors the
 // runtime checks in pickBackendFromState and bindBackend (lockedModels in
 // accounts-state.json + carbon requires the ultra tier).
@@ -1834,13 +2069,14 @@ export function classifyTaskNonAnswer(res, { context, write = false } = {}) {
 
 // Строка исхода не-ответа (§6 «Реакция»): шаг 2 фильтра §7.4.6 повторяется,
 // пока текст меняется; длина строки с префиксом — не более 284 символов.
-export function formatNonAnswerReason(kind, { match = "phrase", chars = 0, generationMs = 0, rounds = 0, retried = false, evidence = null } = {}) {
+export function formatNonAnswerReason(kind, { match = "phrase", chars = 0, generationMs = 0, rounds = 0, retried = false, evidence = null, accountsNoneLeft = false } = {}) {
   const lead = kind === "errored" ? "site error: source=answer" : "model refused:";
   const matchPart = kind === "errored" ? "" : ` match=${match === "shape" ? "shape" : "phrase"}`;
+  const accountsPart = accountsNoneLeft ? " accounts=none-left" : "";
   const shortEvidence = evidence ? String(evidence).replace(/^inner-agent\/turns\/[^/]+\//, "") : "none";
   const assemble = (incEvidence) => {
     const evPart = incEvidence ? ` evidence=${shortEvidence}` : "";
-    let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"}${matchPart}${evPart}`;
+    let line = `${lead} chars=${chars} generation=${formatStallDuration(generationMs)} rounds=${rounds} retried=${retried ? "yes" : "no"}${matchPart}${accountsPart}${evPart}`;
     for (let previous = null; previous !== line;) {
       previous = line;
       line = replaceWatchdogPatterns(line);
@@ -1906,7 +2142,7 @@ function turnError(id, outcome, reason, stage = "preflight", driverCode) {
 
 export function createTaskTurn(sessionId) {
   const controller = new AbortController();
-  const started = Date.now();
+  const started = nowMs();
   const sessionCapAt = started + SESSION_CAP_MS;
   let deadline = started + SEND_DEADLINE_MS;
   const toolCallId = "gemini-turn-" + randomUUID();
@@ -1928,7 +2164,7 @@ export function createTaskTurn(sessionId) {
   const setDeadline = (value) => {
     deadline = value;
     clearTimeout(timer);
-    const remaining = deadline - Date.now();
+    const remaining = deadline - nowMs();
     if (remaining <= 0) stop("deadline exceeded");
     else {
       timer = setTimeout(() => stop("deadline exceeded"), remaining);
@@ -1939,12 +2175,12 @@ export function createTaskTurn(sessionId) {
   setDeadline(deadline);
   const progress = (status, message) => {
     if (status === "in_progress") {
-      lastUpdateAt = Date.now();
+      lastUpdateAt = nowMs();
       sentOutsideOpenWindow ||= lastUpdateAt - started >= BB_PROGRESS_WINDOW_MS;
     }
     update({
       sessionUpdate: "tool_call_update", status, content: [{ type: "content", content: {
-        type: "text", text: message ?? (stage + " · " + Math.floor((Date.now() - started) / 1000) + "s"),
+        type: "text", text: message ?? (stage + " · " + Math.floor((nowMs() - started) / 1000) + "s"),
       } }],
     });
   };
@@ -1974,7 +2210,7 @@ export function createTaskTurn(sessionId) {
         if (stage === "generation") {
           setDeadline(sessionCapAt);
         } else if (prevStage === "generation" || stage === "verify" || stage === "commit") {
-          setDeadline(Math.min(Date.now() + SEND_DEADLINE_MS, sessionCapAt));
+          setDeadline(Math.min(nowMs() + SEND_DEADLINE_MS, sessionCapAt));
         }
       }
       if (turn.journal && turn.journal.turn.stage !== stage) {
@@ -2017,7 +2253,7 @@ export function createTaskTurn(sessionId) {
         await sleep(BB_PROGRESS_WINDOW_MS);
         progress("in_progress", result);
       } else if (outcome === "passed" && !sentOutsideOpenWindow) {
-        await sleep(Math.max(0, Math.min(lastUpdateAt + BB_PROGRESS_WINDOW_MS, deadline) - Date.now()));
+        await sleep(Math.max(0, Math.min(lastUpdateAt + BB_PROGRESS_WINDOW_MS, deadline) - nowMs()));
         progress("in_progress");
       }
       progress(outcome === "passed" ? "completed" : "failed", result);
@@ -2073,7 +2309,32 @@ async function probeAuthHint(backend) {
 }
 
 /* ---------- backend binding ---------- */
-async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false, excludeId = null, site = SITE } = {}) {
+function isExcludedAccount(excludeId, id) {
+  if (!excludeId) return false;
+  if (excludeId instanceof Set) return excludeId.has(id);
+  if (Array.isArray(excludeId)) return excludeId.includes(id);
+  return id === excludeId;
+}
+
+async function bindBackend(
+  s,
+  sessionId,
+  profile = s,
+  {
+    allowSameBackend = false,
+    excludeId = null,
+    softRetryBackendId = null,
+    sameAccountHint = null,
+    site = SITE,
+    hasFiles = false,
+    applyBusyWait = false,
+    waitDeadline = null,
+    turnDeadline = Infinity,
+    triedAny = false,
+    poolSettings = POOL_SETTINGS,
+  } = {},
+) {
+  logPoolSettingsIssues(poolSettings);
   const owner = `${process.pid}:${sessionId}`;
   const reqModel = profile.model
     ? (resolveModelId(profile.model) || profile.model.toLowerCase())
@@ -2085,7 +2346,7 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       return { error: `unknown account "${profile.account}" — pool has: ${BACKENDS.map((x) => x.id).join(", ")}` };
     }
     const st = withStateLock((state) => {
-      const now = Date.now();
+      const now = nowMs();
       const e = siteHealth(accEntry(state, b.id), site);
       const tier = getAccountTier(b, state);
       if (site === "gemini" && reqModel === "carbon" && tier !== "ultra") {
@@ -2104,63 +2365,223 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
         return { error: `account "${b.id}" is in cooldown until ${new Date(cool).toISOString()}`,
           unavailable: { reason: e?.parkedReason ? "parked" : "cooldown", until: cool } };
       }
-      const busyUntil = leasedUntil(state, b, owner, now);
-      if (busyUntil) return { busyUntil, account: b.id };
-      const reapUntil = reapingBusyUntil(STATE_DIR, b.cdp, now);
-      if (reapUntil > now) return { busyUntil: reapUntil, account: b.id };
-      acquireInState(state, b, owner, now, site);
-      return { ok: true };
+      const info = inspectBackend(b, state, owner, now, reqModel, STATE_DIR, site);
+      if (info.lease || info.reapingUntil > now) {
+        const cand = {
+          backend: b,
+          priority: info.priority,
+          tier: info.tier,
+          lastUsedMs: info.lastUsedMs,
+          cooldownUntil: 0,
+          parkedReason: null,
+          uploadFailedUntil: info.uploadFailedUntil,
+          lease: info.lease,
+          reapingUntil: info.reapingUntil,
+          freeAt: Math.max(info.lease?.until ?? 0, info.reapingUntil),
+        };
+        const busyWaitSetting = resolveBusyWaitMs(poolSettings, reqModel).value;
+        const verdict = busyVerdict({
+          candidates: [cand],
+          now,
+          site,
+          model: reqModel,
+          hasOrder: false,
+          busyWaitSetting,
+          applyBusyWait: Boolean(applyBusyWait && busyWaitSetting !== null),
+          explicitAccount: true,
+          waitDeadline,
+          turnDeadline,
+          leaseTtlMs: LEASE_TTL_MS,
+        });
+        const skipped = buildSkippedForPicked(null, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+        return {
+          busyUntil: verdict.busyUntil,
+          account: b.id,
+          waitable: verdict.waitable,
+          holders: verdict.holders,
+          noWait: verdict.noWait,
+          alreadyWaited: verdict.alreadyWaited,
+          order: null,
+          skipped,
+        };
+      }
+      acquireInState(state, b, owner, now, site, reqModel);
+      const skipped = buildSkippedForPicked(b.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+      return { ok: true, by: "explicit", order: null, skipped };
     });
     if (st.ok) {
       s.backend = b;
-      return { backend: b };
+      return { backend: b, by: st.by, order: st.order, skipped: st.skipped };
     }
     return st;
   }
 
   const st = withStateLock((state) => {
-    const now = Date.now();
-    if (s.backend) {
+    const now = nowMs();
+    if (s.backend && s.convId) {
       const e = siteHealth(accEntry(state, s.backend.id), site);
       const tier = getAccountTier(s.backend, state);
       const modelCool = modelCooldownUntil(e, reqModel, now);
       const isLocked = (reqModel && e?.lockedModels?.includes(reqModel)) || Boolean(modelCool) || (site === "gemini" && reqModel === "carbon" && tier !== "ultra");
       const cool = e?.cooldownUntilMs ?? 0;
-      const busy = leasedUntil(state, s.backend, owner, now);
-      const reapUntil = reapingBusyUntil(STATE_DIR, s.backend.cdp, now);
-      const reaping = reapUntil > now;
+      const info = inspectBackend(s.backend, state, owner, now, reqModel, STATE_DIR, site);
+      const busy = Boolean(info.lease);
+      const reaping = info.reapingUntil > now;
 
       if (cool <= now && !busy && !isLocked && !reaping) {
-        acquireInState(state, s.backend, owner, now, site);
-        return { backend: s.backend };
+        acquireInState(state, s.backend, owner, now, site, reqModel);
+        const skipped = buildSkippedForPicked(s.backend.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+        return { backend: s.backend, by: "pinned", order: null, skipped };
       }
       const prev = s.backend.id;
-      if (s.convId) {
-        if (busy) return { busyUntil: busy, account: prev };
-        if (reaping) return { busyUntil: reapUntil, account: prev };
-        if (modelCool) {
-          return { error: `account "${prev}" does not offer model "${reqModel}" until ${new Date(modelCool).toISOString()}; this conversation is pinned to it`,
-            unavailable: { reason: "cooldown", until: modelCool } };
-        }
-        if (isLocked) return { error: `account "${prev}" does not support model "${reqModel}" (tier: ${tier}); this conversation is pinned to it` };
-        return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()}; this conversation is pinned to it`,
-          unavailable: { reason: e?.parkedReason ? "parked" : "cooldown", until: cool } };
+      if (busy || reaping) {
+        const cand = {
+          backend: s.backend,
+          priority: info.priority,
+          tier: info.tier,
+          lastUsedMs: info.lastUsedMs,
+          cooldownUntil: 0,
+          parkedReason: null,
+          uploadFailedUntil: info.uploadFailedUntil,
+          lease: info.lease,
+          reapingUntil: info.reapingUntil,
+          freeAt: Math.max(info.lease?.until ?? 0, info.reapingUntil),
+        };
+        const verdict = busyVerdict({
+          candidates: [cand],
+          now,
+          site,
+          model: reqModel,
+          hasOrder: false,
+          busyWaitSetting: null,
+          applyBusyWait: false,
+          explicitAccount: true,
+          waitDeadline,
+          turnDeadline,
+          leaseTtlMs: LEASE_TTL_MS,
+        });
+        const skipped = buildSkippedForPicked(null, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+        return {
+          busyUntil: verdict.busyUntil,
+          account: prev,
+          waitable: verdict.waitable,
+          holders: verdict.holders,
+          noWait: false,
+          alreadyWaited: false,
+          order: null,
+          skipped,
+        };
       }
-      const r = pickBackendFromState(state, prev, owner, now, reqModel, BACKENDS, STATE_DIR, site);
+      if (modelCool) {
+        return { error: `account "${prev}" does not offer model "${reqModel}" until ${new Date(modelCool).toISOString()}; this conversation is pinned to it`,
+          unavailable: { reason: "cooldown", until: modelCool } };
+      }
+      if (isLocked) return { error: `account "${prev}" does not support model "${reqModel}" (tier: ${tier}); this conversation is pinned to it` };
+      return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()}; this conversation is pinned to it`,
+        unavailable: { reason: e?.parkedReason ? "parked" : "cooldown", until: cool } };
+    }
+
+    if (poolSettings?.unreadable) {
+      return {
+        error: "account unavailable: accounts=pool-unreadable evidence=none",
+        poolUnreadable: true,
+        unavailable: { accounts: "pool-unreadable" },
+        order: null,
+        skipped: [],
+      };
+    }
+
+    const orderRule = resolveOrderRule(poolSettings, reqModel).rule;
+
+    // §3.5.1: with an active `accountOrder`, remembered `s.backend` without a
+    // started conversation is NOT reused sticky; selection runs fresh and does
+    // not exclude `s.backend`.
+    // §3.3 r39: when sending files on Gemini Web, bypass sticky `s.backend` if
+    // it carries an active `uploadFailedUntilMs` mark.
+    const canReuseSticky = Boolean(s.backend) && !orderRule && !isExcludedAccount(excludeId, s.backend.id) &&
+      !(hasFiles && site === "gemini" && uploadFailedUntil(siteHealth(accEntry(state, s.backend.id), site), site, now) > now);
+
+    if (canReuseSticky) {
+      const e = siteHealth(accEntry(state, s.backend.id), site);
+      const tier = getAccountTier(s.backend, state);
+      const modelCool = modelCooldownUntil(e, reqModel, now);
+      const isLocked = (reqModel && e?.lockedModels?.includes(reqModel)) || Boolean(modelCool) || (site === "gemini" && reqModel === "carbon" && tier !== "ultra");
+      const cool = e?.cooldownUntilMs ?? 0;
+      const info = inspectBackend(s.backend, state, owner, now, reqModel, STATE_DIR, site);
+      const busy = Boolean(info.lease);
+      const reaping = info.reapingUntil > now;
+
+      if (cool <= now && !busy && !isLocked && !reaping) {
+        acquireInState(state, s.backend, owner, now, site, reqModel);
+        const skipped = buildSkippedForPicked(s.backend.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, excludeId, hasFiles);
+        return { backend: s.backend, by: "sticky", order: null, skipped };
+      }
+      const prev = s.backend.id;
+      const r = pickBackendFromState(state, prev, owner, now, reqModel, BACKENDS, STATE_DIR, site, {
+        poolSettings, hasFiles, applyBusyWait, waitDeadline, turnDeadline, triedAny,
+      });
       if (r.backend) {
-        acquireInState(state, r.backend, owner, now, site);
-        return { backend: r.backend };
+        acquireInState(state, r.backend, owner, now, site, reqModel);
+        return { backend: r.backend, by: r.by, order: r.order, skipped: r.skipped };
       }
-      if (r.busyUntil) return { busyUntil: r.busyUntil };
-      if (busy) return { busyUntil: busy, account: prev };
-      if (reaping) return { busyUntil: reapUntil, account: prev };
+      if (r.busyUntil) {
+        return {
+          busyUntil: r.busyUntil,
+          waitable: r.waitable,
+          holders: r.holders,
+          noWait: r.noWait,
+          alreadyWaited: r.alreadyWaited,
+          order: r.order,
+          skipped: r.skipped,
+        };
+      }
+      if (busy || reaping) {
+        const cand = {
+          backend: s.backend,
+          priority: info.priority,
+          tier: info.tier,
+          lastUsedMs: info.lastUsedMs,
+          cooldownUntil: 0,
+          parkedReason: null,
+          uploadFailedUntil: info.uploadFailedUntil,
+          lease: info.lease,
+          reapingUntil: info.reapingUntil,
+          freeAt: Math.max(info.lease?.until ?? 0, info.reapingUntil),
+        };
+        const busyWaitSetting = resolveBusyWaitMs(poolSettings, reqModel).value;
+        const verdict = busyVerdict({
+          candidates: [cand],
+          now,
+          site,
+          model: reqModel,
+          hasOrder: false,
+          busyWaitSetting,
+          applyBusyWait: Boolean(applyBusyWait && busyWaitSetting !== null),
+          explicitAccount: false,
+          waitDeadline,
+          turnDeadline,
+          leaseTtlMs: LEASE_TTL_MS,
+        });
+        const skipped = buildSkippedForPicked(null, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+        return {
+          busyUntil: verdict.busyUntil,
+          account: prev,
+          waitable: verdict.waitable,
+          holders: verdict.holders,
+          noWait: verdict.noWait,
+          alreadyWaited: verdict.alreadyWaited,
+          order: null,
+          skipped,
+        };
+      }
       if (r.none) {
         if (allowSameBackend) {
           const same = BACKENDS.find((b) => b.id === prev);
           const coolUntil = siteHealth(accEntry(state, prev), site)?.cooldownUntilMs ?? 0;
-          if (same && !isLocked && coolUntil <= now && leasedUntil(state, same, owner, now) === 0) {
-            acquireInState(state, same, owner, now, site);
-            return { backend: same };
+          if (same && !isLocked && coolUntil <= now && leasedUntil(state, same, owner, now) === 0 && reapingBusyUntil(STATE_DIR, same.cdp, now) <= now) {
+            acquireInState(state, same, owner, now, site, reqModel);
+            const skipped = buildSkippedForPicked(same.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, null, null, hasFiles);
+            return { backend: same, by: "same-account", order: null, skipped };
           }
         }
         return { error: site === "gemini" && reqModel === "carbon" ? "no accounts in pool with Carbon available" : "all accounts are in cooldown or busy and no sibling is free" };
@@ -2168,26 +2589,62 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
       return { error: `account "${prev}" is in cooldown until ${new Date(cool).toISOString()} and no sibling is free` };
     }
 
-    const r = pickBackendFromState(state, excludeId, owner, now, reqModel, BACKENDS, STATE_DIR, site);
-    if (r.backend) {
-      acquireInState(state, r.backend, owner, now, site);
-      return { backend: r.backend };
+    const r = pickBackendFromState(state, excludeId, owner, now, reqModel, BACKENDS, STATE_DIR, site, {
+      poolSettings, hasFiles, applyBusyWait, waitDeadline, turnDeadline, triedAny,
+    });
+    if (r.poolUnreadable) {
+      return {
+        error: "account unavailable: accounts=pool-unreadable evidence=none",
+        poolUnreadable: true,
+        unavailable: { accounts: "pool-unreadable" },
+        order: null,
+        skipped: [],
+      };
     }
-    if (r.busyUntil) return { busyUntil: r.busyUntil };
+    if (r.noneAllowed) {
+      return {
+        error: "account unavailable: accounts=none-allowed evidence=none",
+        noneAllowed: true,
+        unavailable: { accounts: "none-allowed" },
+        order: r.order,
+        skipped: r.skipped,
+      };
+    }
+    if (r.backend) {
+      acquireInState(state, r.backend, owner, now, site, reqModel);
+      const pickedBy = sameAccountHint && r.backend.id === sameAccountHint ? "same-account" : r.by;
+      return { backend: r.backend, by: pickedBy, order: r.order, skipped: r.skipped };
+    }
+    if (r.busyUntil) {
+      return {
+        busyUntil: r.busyUntil,
+        waitable: r.waitable,
+        holders: r.holders,
+        noWait: r.noWait,
+        alreadyWaited: r.alreadyWaited,
+        order: r.order,
+        skipped: r.skipped,
+      };
+    }
     if (r.none) {
       // PLUG-371: ретрай стола — исключённый аккаунт возвращаем только когда
-      // свободных соседей в пуле совсем нет.
-      if (allowSameBackend && excludeId) {
-        const same = BACKENDS.find((b) => b.id === excludeId);
+      // свободных соседей в пуле совсем нет. При строгом списке возврат разрешён
+      // только для softRetryBackendId, который разрешён списком и не исключён на ход.
+      const retryTarget = softRetryBackendId ?? (typeof excludeId === "string" ? excludeId : null);
+      if (allowSameBackend && retryTarget) {
+        const same = BACKENDS.find((b) => b.id === retryTarget);
+        const allowedByOrder = !(orderRule?.strict && same && !orderRule.allowed.has(same.id));
         const e = same ? siteHealth(accEntry(state, same.id), site) : null;
         const tier = same ? getAccountTier(same, state) : null;
         const sameLocked = Boolean(same) && (
           (reqModel && e?.lockedModels?.includes(reqModel)) || Boolean(modelCooldownUntil(e, reqModel, now)) ||
           (site === "gemini" && reqModel === "carbon" && tier !== "ultra")
         );
-        if (same && !sameLocked && (e?.cooldownUntilMs ?? 0) <= now && leasedUntil(state, same, owner, now) === 0) {
-          acquireInState(state, same, owner, now, site);
-          return { backend: same };
+        if (same && allowedByOrder && !sameLocked && (e?.cooldownUntilMs ?? 0) <= now &&
+            leasedUntil(state, same, owner, now) === 0 && reapingBusyUntil(STATE_DIR, same.cdp, now) <= now) {
+          acquireInState(state, same, owner, now, site, reqModel);
+          const skipped = buildSkippedForPicked(same.id, BACKENDS, state, owner, now, reqModel, STATE_DIR, site, orderRule, null, hasFiles);
+          return { backend: same, by: "same-account", order: r.order, skipped };
         }
       }
       return { error: site === "gemini" && reqModel === "carbon" ? "no accounts in pool with Carbon available" : "account pool is empty (no enabled backends)" };
@@ -2195,7 +2652,7 @@ async function bindBackend(s, sessionId, profile = s, { allowSameBackend = false
     if (r.cooledUntil) {
       const breaker = site === "gemini" ? state.breaker : state.breakers?.[site];
       const brk = breaker ? ` (breaker: ${breaker.reason} on ${breaker.account})` : "";
-      return { error: `all accounts are in cooldown; nearest reopen ${new Date(r.cooledUntil).toISOString()}${brk}` };
+      return { error: `all accounts are in cooldown; nearest reopen ${new Date(r.cooledUntil).toISOString()}${brk}`, order: r.order, skipped: r.skipped };
     }
     return { error: "account pool is empty (no enabled backends)" };
   });
@@ -2273,7 +2730,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   const maxPackageBytes = STUDIO && task ? Math.min(savedContextBytes, studioTaskBudget()) : savedContextBytes;
   const maxContextBytes = STUDIO && task ? 2 * maxPackageBytes : savedContextBytes;
   const studioStats = { accounts: 0, retries: 0, waitedMs: 0 };
-  const usedStudioBackends = new Set();
+  const excludedAccounts = new Set(Array.isArray(tj?.turn?.excludedAccounts) ? tj.turn.excludedAccounts : []);
+  const usedStudioBackends = new Set(excludedAccounts);
   let studioAlternate = false;
   const maxToolRounds = budgets?.maxToolRounds ?? webTools.MAX_TOOL_ROUNDS;
   const maxRepairRounds = budgets?.maxRepairRounds ?? context?.settings.maxRepairRounds;
@@ -2426,21 +2884,189 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       }
 
       const maxAttempts = Math.min(BACKENDS.length, 3);
-      const turnStarted = task?.started ?? Date.now();
+      const turnStarted = task?.started ?? nowMs();
       const turnDeadline = task?.deadline ?? (turnStarted + SEND_DEADLINE_MS);
       const sessionCapAt = task?.sessionCapAt ?? (turnStarted + SESSION_CAP_MS);
-      let waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
+      const dequeueAt = nowMs();
+      let defaultWaitDeadline = Math.min(dequeueAt + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+      let waitState = null;
       let attempts = 0;
+      let triedCount = 0;
       // AI Studio accounts that turned out not to offer the model. Finding that out costs one
       // page visit and closes the model there, so it does not use up the turn's attempts.
       let modelMisses = 0;
       let stallRetries = 0;
       let refusalRestarted = false;
-      let excludeBackendId = null;
+      let softExcludeId = null;
+      let sameAccountHint = null;
       let lastErr = null;
       let lastErrAttempt = 0;
       let lastErrSendNo = null;
       let streamedAny = false;
+
+      logPoolSettingsIssues(POOL_SETTINGS);
+      const reqModel = profile.model
+        ? (resolveModelId(profile.model) || profile.model.toLowerCase())
+        : null;
+      const orderRule = resolveOrderRule(POOL_SETTINGS, reqModel).rule;
+      const busyWaitSetting = resolveBusyWaitMs(POOL_SETTINGS, reqModel).value;
+
+      const addExcludedAccount = (accountId) => {
+        if (!accountId) return;
+        excludedAccounts.add(accountId);
+        if (STUDIO) usedStudioBackends.add(accountId);
+        if (tj?.turn) {
+          tj.turn.excludedAccounts = [...excludedAccounts];
+          persistJournal();
+        }
+      };
+
+      const recordRefusal = ({ order = null, beforeCollect = false, wait = null, accounts = null, skipped = [] }) => {
+        const payload = {
+          site: SITE,
+          model: reqModel,
+          order,
+          beforeCollect,
+          wait,
+          accounts,
+          skipped,
+        };
+        slog("bind:refused", { sessionId, ...payload });
+        if (tj?.turn) {
+          tj.turn.busyRefusal = payload;
+          persistJournal();
+        }
+      };
+
+      const recordPick = ({ account, by, order = null, skipped = [], wait = null }) => {
+        const payload = {
+          site: SITE,
+          model: reqModel,
+          account,
+          by,
+          order,
+          skipped,
+          wait,
+        };
+        slog("bind:pick", { sessionId, ...payload });
+        if (tj?.turn) {
+          if (!Array.isArray(tj.turn.accountPicks)) tj.turn.accountPicks = [];
+          tj.turn.accountPicks.push({ at: nowMs(), ...payload });
+          if (tj.turn.accountPicks.length > 10) {
+            tj.turn.accountPicks = tj.turn.accountPicks.slice(-10);
+          }
+          persistJournal();
+        }
+      };
+
+      // §3.5.1 & §3.5.2 pre-collect checks:
+      // 1. pool-unreadable in auto mode without started conv
+      // 2. none-allowed in auto mode without started conv (before any account tried)
+      // 3. busy check before collect for new tasks when busyWaitMs is configured
+      {
+        const isAutoNewConv = (!profile.account || profile.account === "auto") && !s.convId;
+        const owner = `${process.pid}:${sessionId}`;
+        if (isAutoNewConv && POOL_SETTINGS?.unreadable) {
+          recordRefusal({ order: null, beforeCollect: true, wait: null, accounts: "pool-unreadable", skipped: [] });
+          throw Object.assign(new Error("account unavailable: accounts=pool-unreadable evidence=none"), {
+            serverRefusal: true,
+            accountUnavailable: { accounts: "pool-unreadable" },
+          });
+        }
+        if (isAutoNewConv && orderRule && excludedAccounts.size === 0) {
+          const checkNow = nowMs();
+          const checkState = loadState();
+          const checkPick = pickBackendFromState(checkState, null, owner, checkNow, reqModel, BACKENDS, STATE_DIR, SITE, {
+            poolSettings: POOL_SETTINGS,
+            triedAny: false,
+          });
+          if (checkPick.noneAllowed) {
+            recordRefusal({ order: checkPick.order, beforeCollect: true, wait: null, accounts: "none-allowed", skipped: checkPick.skipped });
+            throw Object.assign(new Error("account unavailable: accounts=none-allowed evidence=none"), {
+              serverRefusal: true,
+              accountUnavailable: { accounts: "none-allowed" },
+            });
+          }
+        }
+        if (task && !task.resume && !s.convId && busyWaitSetting !== null) {
+          const checkNow = nowMs();
+          const checkState = loadState();
+          let checkRes = null;
+          if (profile.account && profile.account !== "auto") {
+            const b = BACKENDS.find((x) => x.id === profile.account);
+            if (b) {
+              const e = siteHealth(accEntry(checkState, b.id), SITE);
+              const tier = getAccountTier(b, checkState);
+              const modelCool = modelCooldownUntil(e, reqModel, checkNow);
+              const isLocked = (reqModel && e?.lockedModels?.includes(reqModel)) || Boolean(modelCool) || (SITE === "gemini" && reqModel === "carbon" && tier !== "ultra");
+              const cool = e?.cooldownUntilMs ?? 0;
+              if (!isLocked && cool <= checkNow) {
+                const info = inspectBackend(b, checkState, owner, checkNow, reqModel, STATE_DIR, SITE);
+                if (info.lease || info.reapingUntil > checkNow) {
+                  const cand = {
+                    backend: b,
+                    priority: info.priority,
+                    tier: info.tier,
+                    lastUsedMs: info.lastUsedMs,
+                    cooldownUntil: 0,
+                    parkedReason: null,
+                    uploadFailedUntil: info.uploadFailedUntil,
+                    lease: info.lease,
+                    reapingUntil: info.reapingUntil,
+                    freeAt: Math.max(info.lease?.until ?? 0, info.reapingUntil),
+                  };
+                  const verdict = busyVerdict({
+                    candidates: [cand],
+                    now: checkNow,
+                    site: SITE,
+                    model: reqModel,
+                    hasOrder: false,
+                    busyWaitSetting,
+                    applyBusyWait: true,
+                    explicitAccount: true,
+                    waitDeadline: null,
+                    turnDeadline,
+                    leaseTtlMs: LEASE_TTL_MS,
+                  });
+                  if (verdict.kind === "busy") {
+                    const skipped = buildSkippedForPicked(null, BACKENDS, checkState, owner, checkNow, reqModel, STATE_DIR, SITE, null, null, false);
+                    checkRes = { ...verdict, order: null, skipped };
+                  }
+                }
+              }
+            }
+          } else {
+            checkRes = pickBackendFromState(
+              checkState,
+              excludedAccounts.size > 0 ? excludedAccounts : null,
+              owner,
+              checkNow,
+              reqModel,
+              BACKENDS,
+              STATE_DIR,
+              SITE,
+              {
+                poolSettings: POOL_SETTINGS,
+                applyBusyWait: true,
+                waitDeadline: null,
+                turnDeadline,
+                triedAny: excludedAccounts.size > 0,
+              },
+            );
+          }
+          if (checkRes?.busyUntil && (checkRes.noWait || checkRes.alreadyWaited)) {
+            const rule = checkRes.noWait ? "no-wait" : "already-waited";
+            const limitMs = checkRes.noWait ? 0 : Math.max(0, Math.min(busyWaitSetting, turnDeadline - checkNow));
+            const waitObj = { waitedMs: 0, limitMs, outcome: "refused", rule, holders: checkRes.holders };
+            recordRefusal({ order: checkRes.order ?? null, beforeCollect: true, wait: waitObj, accounts: null, skipped: checkRes.skipped ?? [] });
+            const busyReason = formatBusyRefusalReason({ waitable: checkRes.waitable, now: checkNow, waitedMs: 0, rule });
+            throw Object.assign(new Error(busyReason), {
+              serverRefusal: true,
+              accountUnavailable: { reason: "busy", formatted: busyReason, until: checkRes.busyUntil },
+            });
+          }
+        }
+      }
 
       const loggedStallEvidence = new Set();
       const loggedSelections = new WeakSet();
@@ -2659,6 +3285,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
 
       if (task) {
         task.ping("collect");
+        if (collectHook) await collectHook({ sessionId, resume: Boolean(task.resume) });
         try {
           if (task.resume) {
             // §7.3: продолжение хода — пакет берётся из записи журнала
@@ -2745,15 +3372,48 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
       while (true) {
         activeSendNo = null;
         if (s.cancelled || task?.signal.aborted) return { cancelled: true };
+        const applyBusyWaitNow = Boolean(task && !s.convId && busyWaitSetting !== null);
+        const isStrictAutoNow = Boolean(orderRule?.strict && (!profile.account || profile.account === "auto"));
+        const effectiveExclude = STUDIO
+          ? usedStudioBackends
+          : (() => {
+              const set = new Set(excludedAccounts);
+              if (softExcludeId) set.add(softExcludeId);
+              return set.size > 0 ? set : null;
+            })();
+        const softRetryBackendId = !STUDIO && (stallRetries > 0 || (!isStrictAutoNow && refusalRestarted)) &&
+          softExcludeId && !excludedAccounts.has(softExcludeId)
+          ? softExcludeId
+          : null;
+        const hasFilesNow = Boolean(
+          task ? (!resumedConv && packed?.files?.length) : (uploadFiles.length > 0),
+        );
         const bound = await bindBackend(s, sessionId, profile, {
-          allowSameBackend: !STUDIO && (stallRetries > 0 || refusalRestarted),
-          excludeId: STUDIO ? usedStudioBackends : excludeBackendId,
+          allowSameBackend: Boolean(softRetryBackendId),
+          excludeId: effectiveExclude,
+          softRetryBackendId,
+          sameAccountHint,
+          hasFiles: hasFilesNow,
+          applyBusyWait: applyBusyWaitNow,
+          waitDeadline: waitState?.deadline ?? (applyBusyWaitNow ? null : defaultWaitDeadline),
+          turnDeadline,
+          triedAny: triedCount > 0 || excludedAccounts.size > 0 || usedStudioBackends.size > 0,
         });
         if (bound.error) {
+          waitState = null;
           if (task?.resume?.convId && s.convId && !resumeFallbackDone) {
             // Прежний backend недоступен — повторная доставка в новый чат.
             switchToRedelivery("backend-unavailable");
             continue;
+          }
+          if (bound.noneAllowed || bound.poolUnreadable) {
+            recordRefusal({
+              order: bound.order ?? null,
+              beforeCollect: false,
+              wait: null,
+              accounts: bound.poolUnreadable ? "pool-unreadable" : "none-allowed",
+              skipped: bound.skipped ?? [],
+            });
           }
           slog("bind:error", { sessionId, error: bound.error });
           if (!task && s.convId && !chatRestarted && profile.account === "auto") {
@@ -2774,23 +3434,104 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         if (bound.busyUntil) {
           task?.ping("queue");
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
-          if (Date.now() >= waitDeadline) {
-            throw Object.assign(new Error(`account "${bound.account || "picked"}" is busy until ${new Date(bound.busyUntil).toISOString()}`), {
-              serverRefusal: true, accountUnavailable: { reason: "busy", until: bound.busyUntil },
+          const now = nowMs();
+          if (!waitState) {
+            const deadline = applyBusyWaitNow
+              ? (busyWaitSetting === 0 ? now : Math.min(now + busyWaitSetting, turnDeadline))
+              : defaultWaitDeadline;
+            const limitMs = applyBusyWaitNow
+              ? (busyWaitSetting === 0 ? 0 : Math.max(0, deadline - now))
+              : Math.max(0, deadline - now);
+            waitState = {
+              startedAt: now,
+              deadline,
+              limitMs,
+              lastHolders: bound.holders ?? [],
+              applyBusyWait: applyBusyWaitNow,
+            };
+          } else {
+            waitState.lastHolders = bound.holders ?? [];
+          }
+          let refuseRule = null;
+          if (bound.noWait) refuseRule = "no-wait";
+          else if (bound.alreadyWaited) refuseRule = "already-waited";
+          else if (now >= waitState.deadline) refuseRule = "timeout";
+
+          if (refuseRule) {
+            const waitedMs = Math.max(0, now - waitState.startedAt);
+            if (refuseRule === "timeout" && waitState.applyBusyWait && busyWaitSetting > 0) {
+              markWaitedOut(bound.waitable, reqModel, now, SITE);
+            }
+            const waitObj = {
+              waitedMs,
+              limitMs: waitState.limitMs,
+              outcome: "refused",
+              rule: refuseRule,
+              holders: bound.holders ?? [],
+            };
+            recordRefusal({
+              order: bound.order ?? null,
+              beforeCollect: false,
+              wait: waitObj,
+              accounts: null,
+              skipped: bound.skipped ?? [],
+            });
+            const busyReason = formatBusyRefusalReason({
+              waitable: bound.waitable ?? [],
+              now,
+              waitedMs,
+              rule: refuseRule,
+            });
+            waitState = null;
+            throw Object.assign(new Error(busyReason), {
+              serverRefusal: true,
+              accountUnavailable: { reason: "busy", formatted: busyReason, until: bound.busyUntil },
             });
           }
-          slog("bind:busy", { sessionId, account: bound.account, busyUntil: new Date(bound.busyUntil).toISOString() });
-          const wakeAt = Math.min(Date.now() + Math.max(bound.busyUntil - Date.now() + 500, 3000), Date.now() + 15_000);
-          while (!s.cancelled && !task?.signal.aborted && Date.now() < wakeAt) await sleep(500);
+          slog("bind:busy", {
+            sessionId,
+            account: bound.account,
+            busyUntil: new Date(bound.busyUntil).toISOString(),
+            holders: bound.holders ?? [],
+            waitUntil: formatUtcSec(waitState.deadline),
+          });
+          const rawWake = Math.min(now + Math.max(bound.busyUntil - now + 500, 3000), now + 15_000);
+          const wakeAt = (waitState.applyBusyWait && busyWaitSetting > 0)
+            ? Math.min(rawWake, waitState.deadline)
+            : rawWake;
+          while (!s.cancelled && !task?.signal.aborted && nowMs() < wakeAt) {
+            const step = Math.min(500, Math.max(1, wakeAt - nowMs()));
+            await waitSleep(step);
+          }
           continue;
         }
-        if (s.cancelled || task?.signal.aborted || Date.now() >= turnDeadline) {
+        if (s.cancelled || task?.signal.aborted || nowMs() >= turnDeadline) {
           if (bound.backend) await releaseLease(bound.backend.id);
           if (s.cancelled || task?.signal.aborted) return { cancelled: true };
           throw new TaskTurnError("deadline exceeded");
         }
 
+        const pickWaitObj = waitState
+          ? {
+              waitedMs: Math.max(0, nowMs() - waitState.startedAt),
+              limitMs: waitState.limitMs,
+              outcome: "acquired",
+              rule: null,
+              holders: waitState.lastHolders,
+            }
+          : null;
+        waitState = null;
+        sameAccountHint = null;
+        triedCount += 1;
+
         const backend = bound.backend;
+        recordPick({
+          account: backend.id,
+          by: bound.by ?? (orderRule ? "order" : "priority"),
+          order: bound.order ?? null,
+          skipped: bound.skipped ?? [],
+          wait: pickWaitObj,
+        });
         if (STUDIO) {
           usedStudioBackends.add(backend.id);
           studioStats.accounts = usedStudioBackends.size;
@@ -2806,7 +3547,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           try {
             withStateLock((state) => {
               if (state.leases && state.leases[backend.id] && state.leases[backend.id].pid === process.pid) {
-                state.leases[backend.id].acquiredMs = Date.now();
+                state.leases[backend.id].acquiredMs = nowMs();
               }
             });
           } catch {}
@@ -3432,7 +4173,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           clearTimeout(deadlineTimer);
           const limit = task ? task.deadline : turnDeadline;
           attemptDeadlineIsCap = limit >= sessionCapAt;
-          const rem = limit - Date.now();
+          const rem = limit - nowMs();
           if (rem <= 0) {
             resolveDeadline("deadline");
             return;
@@ -3524,7 +4265,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             continue;
           }
           if (err instanceof NonAnswerError) {
-            // inner-agent §6 r22 «Реакция»: без запроса исправления, без
+            // inner-agent §6 r22/r28 «Реакция»: без запроса исправления, без
             // кулдауна и парковки; один повтор хода в новом чате с первым
             // сохранённым пакетом, повторный не-ответ — failed.
             await releaseLease(backend.id);
@@ -3534,9 +4275,45 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             activePromptSessionId = null;
             activeSendNo = null;
             if (write) recordFirstResponse({ outcome: "rejected", code: "refused" });
+            const isStrictAuto = Boolean(orderRule?.strict && (!profile.account || profile.account === "auto"));
             const retried = (budgets?.refusalRetries ?? 0) >= 1;
             const pkg = !retried && tj ? journal.loadTurnPackage(STATE_DIR, tj.sessKey, tj.turn) : null;
-            const canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted;
+            let canRestart = Boolean(pkg?.ok) && !s.cancelled && !task.signal.aborted;
+            let accountsLeftFalse = false;
+            if (canRestart && isStrictAuto) {
+              const nextExclude = STUDIO
+                ? new Set([...usedStudioBackends, backend.id])
+                : new Set([...excludedAccounts, backend.id]);
+              const restartNow = nowMs();
+              const restartDeadline = busyWaitSetting !== null
+                ? Math.min(restartNow + busyWaitSetting, turnDeadline)
+                : Math.min(restartNow + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+              let hasSuitable = false;
+              try {
+                const nextPick = pickBackendFromState(
+                  loadState(),
+                  nextExclude,
+                  `${process.pid}:${sessionId}`,
+                  restartNow,
+                  profile.model,
+                  BACKENDS,
+                  STATE_DIR,
+                  SITE,
+                  {
+                    poolSettings: POOL_SETTINGS,
+                    applyBusyWait: busyWaitSetting !== null,
+                    waitDeadline: restartDeadline,
+                    turnDeadline,
+                    triedAny: true,
+                  },
+                );
+                hasSuitable = Boolean(nextPick.backend || nextPick.busyUntil);
+              } catch {}
+              if (!hasSuitable) {
+                canRestart = false;
+                accountsLeftFalse = true;
+              }
+            }
             const nonAnswerRec = STUDIO ? null : findTurnEvidenceRecord(["non-answer"], currentAttempt, err.sendNo);
             const evidencePath = nonAnswerRec?.evidence ?? null;
             const selectionObj = STUDIO ? null : (err.selection ?? nonAnswerRec?.selection ?? null);
@@ -3544,9 +4321,15 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
               sessionId, kind: err.kind, match: err.match, chars: err.chars, generationMs: err.generationMs,
               rounds: err.rounds, retried: retried ? "yes" : "no", account: backend.id,
               evidence: evidencePath, selection: selectionObj,
+              ...(accountsLeftFalse ? { accountsLeft: false } : {}),
             });
             if (!canRestart) {
-              throw new TaskTurnError(formatNonAnswerReason(err.kind, { ...err, retried, evidence: evidencePath }));
+              throw new TaskTurnError(formatNonAnswerReason(err.kind, {
+                ...err,
+                retried,
+                evidence: evidencePath,
+                accountsNoneLeft: accountsLeftFalse,
+              }));
             }
             budgets.refusalRetries = (budgets.refusalRetries ?? 0) + 1;
             budgets.toolRounds = 0;
@@ -3568,19 +4351,45 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             resumeFallbackDone = true;
             packed = { message: pkg.message, files: pkg.files, packageSha256: pkg.packageSha256, totalBytes: pkg.totalBytes };
             task.packageSha256 = pkg.packageSha256;
-            // Аккаунт не-ответа исключается, если в пуле есть другой свободный.
-            let otherFree = false;
-            try {
-              const exclude = STUDIO ? new Set([...usedStudioBackends]) : backend.id;
-              otherFree = Boolean(pickBackendFromState(loadState(), exclude, `${process.pid}:${sessionId}`, Date.now(), profile.model).backend);
-            } catch {}
-            if (STUDIO) {
-              if (!otherFree) usedStudioBackends.delete(backend.id);
+            if (isStrictAuto) {
+              addExcludedAccount(backend.id);
+              softExcludeId = null;
+              sameAccountHint = null;
+              defaultWaitDeadline = Math.min(nowMs() + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+              waitState = null;
+              refusalRestarted = true;
+              slog("task:restart", { sessionId, reason: err.kind, match: err.match, excludedAccount: backend.id });
             } else {
-              excludeBackendId = otherFree ? backend.id : null;
+              // Аккаунт не-ответа исключается, если в пуле есть другой свободный.
+              let otherFree = false;
+              try {
+                const exclude = STUDIO ? new Set([...usedStudioBackends]) : backend.id;
+                otherFree = Boolean(pickBackendFromState(
+                  loadState(),
+                  exclude,
+                  `${process.pid}:${sessionId}`,
+                  nowMs(),
+                  profile.model,
+                  BACKENDS,
+                  STATE_DIR,
+                  SITE,
+                  { poolSettings: POOL_SETTINGS, triedAny: true },
+                ).backend);
+              } catch {}
+              if (STUDIO) {
+                if (!otherFree) {
+                  usedStudioBackends.delete(backend.id);
+                  sameAccountHint = backend.id;
+                } else {
+                  sameAccountHint = null;
+                }
+              } else {
+                softExcludeId = otherFree ? backend.id : null;
+                sameAccountHint = otherFree ? null : backend.id;
+              }
+              refusalRestarted = true;
+              slog("task:restart", { sessionId, reason: err.kind, match: err.match, excludedAccount: otherFree ? backend.id : null });
             }
-            refusalRestarted = true;
-            slog("task:restart", { sessionId, reason: err.kind, match: err.match, excludedAccount: otherFree ? backend.id : null });
             task.ping("delivery");
             continue;
           }
@@ -3606,30 +4415,55 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             activePromptSessionId = null;
             return { cancelled: true };
           }
-          // inner-agent §7.5.3: the first message was not submitted, so the same
-          // package may go to another free account, once per turn.
-          if (err?.code === "WEB_GEMINI_DELIVERY_FAILED" && !s.convId && !write && profile.account === "auto" &&
-              !deliveryRetried && !(budgets?.deliveryRetries ?? 0) && !s.cancelled && !task?.signal.aborted &&
-              pickBackendFromState(loadState(), backend.id, `${process.pid}:${sessionId}`, Date.now(), profile.model).backend) {
-            await releaseLease(backend.id);
-            activeBackendId = null;
-            activeAbort = null;
-            activeAttempt = null;
-            activePromptSessionId = null;
-            deliveryRetried = true;
-            s.backend = null;
-            excludeBackendId = backend.id;
-            if (task) {
-              budgets.deliveryRetries = 1;
-              budgets.contextBytes = Math.max(0, (budgets.contextBytes ?? 0) - (packageCharge ?? 0));
-              packageCharge = null;
-              persistJournal();
-              task.ping("delivery");
+          // inner-agent §7.5.3 / r28: the first message was not submitted, so the
+          // same package may go to another free account, once per turn.
+          const isStrictAutoDelivery = Boolean(orderRule?.strict && (!profile.account || profile.account === "auto"));
+          const deliveryEligible = err?.code === "WEB_GEMINI_DELIVERY_FAILED" && !s.convId && !write &&
+            (!profile.account || profile.account === "auto") && !deliveryRetried && !(budgets?.deliveryRetries ?? 0) &&
+            !s.cancelled && !task?.signal.aborted;
+          if (deliveryEligible) {
+            const nextExclude = new Set([...excludedAccounts, backend.id]);
+            const altFree = pickBackendFromState(
+              loadState(),
+              nextExclude,
+              `${process.pid}:${sessionId}`,
+              nowMs(),
+              profile.model,
+              BACKENDS,
+              STATE_DIR,
+              SITE,
+              { poolSettings: POOL_SETTINGS, triedAny: true },
+            ).backend;
+            if (altFree) {
+              await releaseLease(backend.id);
+              activeBackendId = null;
+              activeAbort = null;
+              activeAttempt = null;
+              activePromptSessionId = null;
+              deliveryRetried = true;
+              s.backend = null;
+              if (isStrictAutoDelivery) {
+                addExcludedAccount(backend.id);
+                softExcludeId = null;
+              } else {
+                softExcludeId = backend.id;
+              }
+              if (task) {
+                budgets.deliveryRetries = 1;
+                budgets.contextBytes = Math.max(0, (budgets.contextBytes ?? 0) - (packageCharge ?? 0));
+                packageCharge = null;
+                persistJournal();
+                task.ping("delivery");
+              }
+              slog(task ? "task:delivery-retry" : "chat:delivery-retry", {
+                sessionId,
+                account: backend.id,
+                ...(err.deliveryStep ? { step: err.deliveryStep } : {}),
+              });
+              continue;
             }
-            slog(task ? "task:delivery-retry" : "chat:delivery-retry", { sessionId, account: backend.id });
-            continue;
           }
-          // PLUG-281 / §7.6.2: oversized prompt, delivery failure, or opt-in
+          // PLUG-281 / §7.6.2 / §7.5.3 r28: oversized prompt, delivery failure, or opt-in
           // model-not-selected check — release the lease, never probe/rotate/cool down.
           if (err instanceof TaskTurnError || (err && ["WEB_GEMINI_PROMPT_TOO_LARGE", "ARGON_PROMPT_TOO_LARGE", "WEB_GEMINI_DELIVERY_FAILED", "WEB_GEMINI_MODEL_NOT_SELECTED"].includes(err.code))) {
             await releaseLease(backend.id);
@@ -3638,7 +4472,23 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
             activeAttempt = null;
             activePromptSessionId = null;
             if (err?.code === "WEB_GEMINI_MODEL_NOT_SELECTED") throw err;
-            if (task && !(err instanceof TaskTurnError)) throw new TaskTurnError("mandatory task context could not be delivered to the web model");
+            if (task && !(err instanceof TaskTurnError)) {
+              const accountsLeftFalse = Boolean(deliveryEligible && isStrictAutoDelivery);
+              if (err?.code === "WEB_GEMINI_DELIVERY_FAILED") {
+                slog("task:delivery-failed", {
+                  sessionId,
+                  account: backend.id,
+                  step: err.deliveryStep ?? null,
+                  retried: Boolean(deliveryRetried || (budgets?.deliveryRetries ?? 0)),
+                  ...(accountsLeftFalse ? { accountsLeft: false } : {}),
+                });
+              }
+              throw new TaskTurnError(
+                accountsLeftFalse
+                  ? "mandatory task context could not be delivered to the web model: accounts=none-left"
+                  : "mandatory task context could not be delivered to the web model",
+              );
+            }
             throw err;
           }
           const hint = await (task ? Promise.race([probeAuthHint(backend), task.aborted.then(() => null)]) : probeAuthHint(backend));
@@ -3667,7 +4517,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           const lockedModel = cls.lockedModel ?? (studioError && cls.category === "model-locked" ? profile.model : null);
           // r38: модели нет в выборе — кулдаун модели на аккаунте, не парковка.
           const modelCooldown = cls.category === "model-missing"
-            ? { model: cls.cooledModel ?? profile.model, untilMs: Date.now() + (cls.modelCooldownMs ?? MODEL_COOLDOWN_MS) }
+            ? { model: cls.cooledModel ?? profile.model, untilMs: nowMs() + (cls.modelCooldownMs ?? MODEL_COOLDOWN_MS) }
             : null;
           let cooled;
           if (studioError && cls.category === "request-unsupported") {
@@ -3685,13 +4535,14 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (STUDIO && cls.category === "model-missing") {
             modelMisses += 1;
             // The wait for a busy account starts after the accounts without the model, not before them.
-            waitDeadline = Math.min(Date.now() + 130_000, turnDeadline);
+            defaultWaitDeadline = Math.min(nowMs() + DEFAULT_WAIT_BUSY_MS, turnDeadline);
+            waitState = null;
           }
 
           if (!task && s.convId && !chatRestarted && !streamedAny && cls.rotatable &&
               cls.category !== "site-unavailable" && // an overloaded site refuses every account
               profile.account === "auto" && attempts < maxAttempts && cooled !== "breaker") {
-            excludeBackendId = backend.id;
+            softExcludeId = backend.id;
             restartChat(cls.category, backend.id);
             continue;
           }
@@ -3712,7 +4563,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
 
           // PLUG-371: один авторетрай в рамках хода при stalled, если остаётся >25% бюджета SEND_DEADLINE.
           // При s.convId ретрай запрещён — рестарт tool-loop ушёл бы в чужой начатый разговор.
-          const remainingPhaseBudget = (turnStarted + SEND_DEADLINE_MS) - Date.now();
+          const remainingPhaseBudget = (turnStarted + SEND_DEADLINE_MS) - nowMs();
           const hasStallBudget = remainingPhaseBudget > 0.25 * SEND_DEADLINE_MS;
           const canStallRetry = isStalled && stallRetries < 1 && hasStallBudget && !streamedAny && !s.convId && cooled !== "breaker";
 
@@ -3730,7 +4581,7 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           if (isStalled) {
             if (canStallRetry) {
               stallRetries += 1;
-              excludeBackendId = backend.id;
+              softExcludeId = backend.id;
               slog("task:stall-retry", { sessionId, attempt: attempts, remainingBudget: remainingPhaseBudget });
             } else {
               if (hint) err.authHint = hint;
@@ -3879,6 +4730,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
           } else {
             reason = "deadline exceeded";
           }
+        } else if (err?.serverRefusal && formatAccountUnavailableReason(err)) {
+          reason = formatAccountUnavailableReason(err);
         } else {
           reason = err instanceof TaskTurnError ? err.message : "web model request failed at " + task.stage;
         }
@@ -3891,6 +4744,8 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
         const detail = webTools.maskForWeb(err.message ?? "");
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: detail ? reason + "\n" + detail : reason,
           data: { outcome: "failed", reason, stage: "generation", ...(err.code && !err.serverRefusal ? { driverCode: err.code } : {}) } } });
+      } else if (err?.serverRefusal && (err.accountUnavailable?.accounts === "none-allowed" || err.accountUnavailable?.accounts === "pool-unreadable")) {
+        out({ jsonrpc: "2.0", id, error: { code: -32000, message: formatAccountUnavailableReason(err) } });
       } else if (err && (err.code === "WEB_GEMINI_PROMPT_TOO_LARGE" || err.code === "ARGON_PROMPT_TOO_LARGE" || err.code === "WEB_GEMINI_MODEL_NOT_SELECTED")) {
         out({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
       } else {
@@ -3904,17 +4759,13 @@ export async function runPrompt(id, sessionId, text, attachments = {}) {
   }
 }
 
-// AI Studio §8: отказ сервера до драйвера (закреплённый или явно выбранный
-// аккаунт недоступен, прочий отказ выбора аккаунта) — свои строки исхода,
-// без driverCode. Для остальных ошибок — null.
+// AI Studio §8 / provider-argon §3.5.4: отказ сервера до драйвера (закреплённый
+// или явно выбранный аккаунт недоступен, занятые кандидаты, none-allowed /
+// pool-unreadable, прочий отказ выбора аккаунта) — свои строки исхода, без
+// driverCode. Для остальных ошибок — null.
 export function studioRefusalReason(err) {
   if (!err?.serverRefusal) return null;
-  const unavailable = err.accountUnavailable;
-  if (unavailable && ["cooldown", "parked", "busy"].includes(unavailable.reason)) {
-    const until = Number.isFinite(unavailable.until) && unavailable.until > 0 ? new Date(unavailable.until).toISOString() : "-";
-    return `account unavailable: reason=${unavailable.reason} until=${until} evidence=none`;
-  }
-  return "provider error: evidence=none";
+  return formatAccountUnavailableReason(err) || "provider error: evidence=none";
 }
 
 /* ---------- shutdown handlers ---------- */
@@ -4094,7 +4945,7 @@ function convBackendUsable(backendId, site = SITE) {
   if (!b) return false;
   try {
     const state = loadState();
-    return (siteHealth(accEntry(state, b.id), site)?.cooldownUntilMs ?? 0) <= Date.now();
+    return (siteHealth(accEntry(state, b.id), site)?.cooldownUntilMs ?? 0) <= nowMs();
   } catch {
     return false;
   }
@@ -4363,7 +5214,7 @@ async function runBoundPrompt(msg, session) {
       session.backend = useConv ? BACKENDS.find((b) => b.id === turn.backendId) : null;
       slog("task:resume", { sessionId, turnNo: plan.turn.turnNo, attempt: plan.turn.attempts?.at(-1)?.n, convId: useConv ? plan.turn.convId : null });
     }
-    if (Date.now() >= task.deadline) task.stop("deadline exceeded");
+    if (nowMs() >= task.deadline) task.stop("deadline exceeded");
     task.signal.throwIfAborted();
     await runPrompt(msg.id, sessionId, text, { task, context, blocks, materials: plan.materials });
   } catch (error) {
@@ -4813,6 +5664,7 @@ export function startServer({ webDriver } = {}) {
     require("./src/aistudio-driver.js").baseUrl();
   }
   if (webDriver) driver = webDriver;
+  logPoolSettingsIssues(POOL_SETTINGS);
   process.on("SIGTERM", () => { void cleanShutdown(); });
   process.on("SIGINT", () => { void cleanShutdown(); });
   reapOrphanAcpServers();
