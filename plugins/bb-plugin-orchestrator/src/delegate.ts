@@ -2304,7 +2304,7 @@ export async function runDelegate(
         deps,
       )
     : null;
-  // §5.4 (r34.71, PLUG-594): assemble call instructions + optional
+  // §5.4 (r34.72, PLUG-594): assemble call instructions + optional
   // `design_check_packet` BEFORE `store.insert` so the same row insert
   // persists `attach.dispatch_instructions` for every reissue and retry.
   let designCheckPacket: string | undefined;
@@ -2342,7 +2342,7 @@ export async function runDelegate(
       // §20.1 п.4: the attach spec survives onto the row — a reissue
       // lists the same `--attach` paths in the seed prompt. §33.0/§7:
       // the verified preset snapshot rides beside it for the deferred
-      // queue and the final pre-spawn comparison. §5.4 (r34.71): the
+      // queue and the final pre-spawn comparison. §5.4 (r34.72): the
       // call's instructions (plus `design_check_packet`) ride in
       // `attach.dispatch_instructions`.
       attach: withDispatchInstructions(
@@ -2489,7 +2489,7 @@ function launchedMode(
  * and throws `dispatch-unknown`.
  */
 interface DispatchOpts {
-  /** §5.4 (r34.71): route-selection warning (`reviewer-same-model`,
+  /** §5.4 (r34.72): route-selection warning (`reviewer-same-model`,
    * skipped `public` routes) for the first launch only — never stored
    * in `attach` and dropped when `advanceRoute` moves to another route. */
   routeWarning?: string;

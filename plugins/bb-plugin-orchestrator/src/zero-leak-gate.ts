@@ -500,7 +500,7 @@ export function withExecutionMode(
   return serializeDelegateAttach(obj);
 }
 
-/** §5.4 (r34.71, PLUG-594): persisted call instructions (plus any
+/** §5.4 (r34.72, PLUG-594): persisted call instructions (plus any
  * `design_check_packet`) stored in `delegations.attach.dispatch_instructions`. */
 export function attachDispatchInstructions(
   attach: string | null | undefined,
@@ -510,7 +510,7 @@ export function attachDispatchInstructions(
   return raw;
 }
 
-/** §5.4 (r34.71, PLUG-594): write `dispatch_instructions` into `attach`;
+/** §5.4 (r34.72, PLUG-594): write `dispatch_instructions` into `attach`;
  * empty or whitespace-only text creates no key. */
 export function withDispatchInstructions(
   attach: string | null | undefined,
