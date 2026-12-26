@@ -68,6 +68,18 @@ function fakeCli(respond?: (args: string[]) => BbCliResult | undefined): {
         calls.push(args);
         const r = respond?.(args);
         if (r) return r;
+        if (args[0] === "tasks" && args[1] === "show") {
+          const tk = args[2] ?? "PLUG-1";
+          return ok(
+            JSON.stringify({
+              task: { id: `task-${tk}`, key: tk, title: "Rehearsal task", status: "in_progress" },
+              project: { name: "p", linkedBbProjectId: null },
+              subtasks: [],
+              attachments: [],
+              comments: [],
+            }),
+          );
+        }
         return ok();
       },
     },
@@ -181,6 +193,20 @@ export async function createRehearsalHost(
       "orchestrator-setup-ru",
       "orchestrator-coordinator-ru",
     ],
+    sdk: {
+      projects: {
+        list: async () => [
+          {
+            id: "proj_rehearsal",
+            name: "p",
+            sources: [{ type: "local_path", path: "/tmp/fake-repo", hostId: "local", isDefault: true }],
+          },
+        ],
+      },
+      system: {
+        config: async () => ({ primaryHostId: "local" }),
+      },
+    } as any,
   });
   await createPlugin(host.bb, {
     bbCli: cli,

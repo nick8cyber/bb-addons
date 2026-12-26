@@ -960,17 +960,30 @@ test("§33.0 п.9 run-queue: a public-only level without sandbox is blocked sand
 
 test("enqueue: --privacy is validated before any write and persisted in payload.privacy", async () => {
   const s = store();
-  const deps = { store: s, ctx: ownerCtx, workGraphMode: "strict" as const, projectId: "proj_m", hasChecksCommands: true };
+  const makeDeps = (taskKey: string) => ({
+    store: s,
+    ctx: ownerCtx,
+    workGraphMode: "strict" as const,
+    confirmedProject: {
+      status: "confirmed" as const,
+      taskKey,
+      projectId: "proj_m",
+      attempts: 1,
+      elapsedMs: 1,
+    },
+    repoRoot: process.cwd(),
+    hasChecksCommands: true,
+  });
   await assert.rejects(
-    runEnqueue({ taskKey: "SYN-5", route: "research", privacy: "loud" }, deps),
+    runEnqueue({ taskKey: "SYN-5", route: "research", privacy: "loud" }, makeDeps("SYN-5")),
     (e: unknown) => (e as OrchestratorError).code === "invalid-arguments",
   );
   assert.ok(!s.getTask("SYN-5"), "no queue row before validation passes");
-  const res = await runEnqueue({ taskKey: "SYN-5", route: "research", privacy: "strict", attach: ["secrets/a.pem"] }, deps);
+  const res = await runEnqueue({ taskKey: "SYN-5", route: "research", privacy: "strict", attach: ["secrets/a.pem"] }, makeDeps("SYN-5"));
   const payload = JSON.parse(res.task.payload ?? "{}");
   assert.equal(payload.privacy, "strict");
   assert.deepEqual(payload.attach_paths, ["secrets/a.pem"]);
-  const normal = await runEnqueue({ taskKey: "SYN-6", route: "research" }, deps);
+  const normal = await runEnqueue({ taskKey: "SYN-6", route: "research" }, makeDeps("SYN-6"));
   assert.equal(normal.task.payload ?? null, null);
 });
 

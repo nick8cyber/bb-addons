@@ -256,6 +256,20 @@ async function hostWith(
       "orchestrator-setup-ru",
       "orchestrator-coordinator-ru",
     ],
+    sdk: {
+      projects: {
+        list: async () => [
+          {
+            id: "proj_bb",
+            name: "p",
+            sources: [{ type: "local_path", path: "/tmp/fake-repo", hostId: "local", isDefault: true }],
+          },
+        ],
+      },
+      system: {
+        config: async () => ({ primaryHostId: "local" }),
+      },
+    } as any,
   });
   await createPlugin(host.bb, {
     bbCli: cli,
@@ -2177,7 +2191,14 @@ test("§34.4 (ADR-0037): Queue stall alarm sets node_alarm_at on enqueue and tri
   const t0 = 1000000;
   const enq = await runEnqueue(
     { taskKey: "STALL-1", route: "research", level: "research", dependsOn: "BLOCKER-1" },
-    { store, ctx: { projectId: "p1" }, workGraphMode: "strict", now: () => t0 },
+    {
+      store,
+      ctx: { projectId: "p1" },
+      workGraphMode: "strict",
+      confirmedProject: { status: "confirmed", taskKey: "STALL-1", projectId: "p1", attempts: 1, elapsedMs: 1 },
+      repoRoot: "/fake/repo",
+      now: () => t0,
+    },
   );
   assert.equal(enq.ok, true);
   const t = store.getTask("STALL-1")!;
@@ -2237,7 +2258,13 @@ test("§34.5 (ADR-0037): Rule 81 end-to-end via runRunQueue on spec_review with 
 
   await runEnqueue(
     { taskKey: "FEAT-VAC-1", route: "feature" },
-    { store, ctx: { projectId: "p1" }, workGraphMode: "strict" },
+    {
+      store,
+      ctx: { projectId: "p1" },
+      workGraphMode: "strict",
+      confirmedProject: { status: "confirmed", taskKey: "FEAT-VAC-1", projectId: "p1", attempts: 1, elapsedMs: 1 },
+      repoRoot: "/fake/repo",
+    },
   );
   store.transitionTask({
     taskKey: "FEAT-VAC-1",
@@ -2338,6 +2365,7 @@ test("§34.5 (ADR-0037): Rule 82 end-to-end via runRunQueue on fix route and own
       store,
       ctx: { projectId: "p1" },
       workGraphMode: "strict",
+      confirmedProject: { status: "confirmed", taskKey: "FIX-VAC-1", projectId: "p1", attempts: 1, elapsedMs: 1 },
       cmd: mockCmd,
       repoRoot: "/fake/repo",
     },
@@ -2376,6 +2404,7 @@ test("§34.5 (ADR-0037): Rule 82 end-to-end via runRunQueue on fix route and own
       store,
       ctx: { projectId: "p1" },
       workGraphMode: "strict",
+      confirmedProject: { status: "confirmed", taskKey: "FIX-VAC-1", projectId: "p1", attempts: 1, elapsedMs: 1 },
       cmd: mockCmd,
       repoRoot: "/fake/repo",
       runTddCheck: async () => ({ ok: true, failedAsExpected: false }),
@@ -2395,6 +2424,7 @@ test("§34.5 (ADR-0037): Rule 82 end-to-end via runRunQueue on fix route and own
       store,
       ctx: { projectId: "p1" },
       workGraphMode: "strict",
+      confirmedProject: { status: "confirmed", taskKey: "FIX-VAC-1", projectId: "p1", attempts: 1, elapsedMs: 1 },
       cmd: mockCmd,
       repoRoot: "/fake/repo",
       runTddCheck: async () => ({ ok: true, failedAsExpected: true, output: "tests failed as expected" }),
@@ -2957,6 +2987,7 @@ test("§34.5 (ADR-0037 / Reviewer Non-blocker 4): runEnqueue updates task with a
       cmd,
       ctx: { caller: "owner", projectId: "p1" } as any,
       workGraphMode: "strict",
+      confirmedProject: { status: "confirmed", taskKey: "ENQ-1", projectId: "p1", attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       runTddCheck: async () => ({
         ok: true,

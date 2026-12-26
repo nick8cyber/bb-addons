@@ -45,7 +45,22 @@ import {
 } from "./project-config.js";
 import { OrchestratorError, isThreadGoneError } from "./errors.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
-import { isZeroLeakRefusal, zeroLeakGate, type PresetSnapshot } from "./zero-leak-gate.js";
+import {
+  effectiveRouteTrust,
+  isZeroLeakRefusal,
+  zeroLeakGate,
+  type PresetSnapshot,
+} from "./zero-leak-gate.js";
+import {
+  canHealTaskProjectHistory,
+  formatWatchdogTaskProjectLine,
+  healTaskProjectSafe,
+  recordTaskProjectUnavailable,
+  storedTaskProjectId,
+  taskNotFoundError,
+  taskProjectUnavailableError,
+  type ConfirmedTaskProject,
+} from "./task-project.js";
 import {
   atomicThreadSpawnMetadataSupported,
   type ServerCapabilitiesProbe,
@@ -132,7 +147,6 @@ import {
   materializeSpecReviewContractOnVerdict,
   resolveTaskSpecContract,
 } from "./spec-gate.js";
-import { resolveTaskProjectId } from "./workgraph.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
 import {
   createTrackerStatusClient,
@@ -491,6 +505,7 @@ export interface WatchdogDeps {
       coordinatorProjectId?: string | null;
       from?: string;
       auditRootDelegationId?: number;
+      confirmedProject?: ConfirmedTaskProject;
     },
   ): Promise<DispatchStepsResult>;
   /** §4 steps 4–6 on a `dispatching` row that already has `thread_id`. */
@@ -578,6 +593,8 @@ export interface WatchdogDeps {
   remoteKillGraceMs?: number;
   remoteLeaseRenewTimeoutMs?: number;
   setIntervalFn?: typeof setInterval;
+  /** §49.1: retry-delay sleep override for tests. */
+  sleep?: (ms: number) => Promise<void>;
   clearIntervalFn?: typeof clearInterval;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
@@ -1658,19 +1675,65 @@ export function createWatchdog(deps: WatchdogDeps) {
       );
       return;
     }
-    // Zero-Leak §3.2 п.3: privacy, stored paths and the task diff; the
-    // live preflight (snapshot-sandbox mode) runs per public candidate.
-    const context = await delegationAdmissionContext(row, deps);
+    // Zero-Leak §3.2 п.3 + §49.3 п.2: confirm task project only when reissue
+    // is actually eligible (`autoFallback` on and not excluded by setup errors).
     let nextName: string | undefined;
     let nextRoute: PolicyRoute | undefined;
     let nextSnapshot: PresetSnapshot | undefined;
     let admissionError: OrchestratorError | undefined;
+    let context: Awaited<ReturnType<typeof delegationAdmissionContext>> | undefined;
+    let skippedPublicUnavailable = false;
     if (
       info.level?.autoFallback &&
       info.policy &&
       !hasSetupError(row, "audit-input-lost") &&
       !hasSetupError(row, "review-verdict-unreadable")
     ) {
+      context = await delegationAdmissionContext(row, {
+        store,
+        bbCli: deps.bbCli,
+        cmd: deps.cmd,
+        resolveRepoRoot: deps.resolveRepoRoot,
+        log,
+        now,
+        sleep: deps.sleep,
+      });
+      // §49.3 п.2ж: `task_not_found` is a definitive answer — close the chain
+      // immediately without trying any route, without commenting on the task,
+      // and without recording `task-project.*` events.
+      if (context.taskProject?.status === "not-found") {
+        const notFoundErr = taskNotFoundError(row.task_key, "watchdog", t);
+        const recorded = store.inTransaction(() => {
+          const current = store.get(row.id);
+          if (
+            !current ||
+            hasSetupError(current, notFoundErr.code) ||
+            hasSetupError(current, "coordinator-cancel") ||
+            hasSetupError(current, "coordinator-cancel-pending")
+          ) {
+            return false;
+          }
+          store.setSetupError(
+            row.id,
+            notFoundErr.code,
+            JSON.stringify({
+              message: notFoundErr.message,
+              hint: notFoundErr.hint,
+            }),
+          );
+          store.finalizeChain(
+            current.id,
+            outcomeTerminalStatus(outcome),
+            "not-reissuable",
+            now(),
+          );
+          return true;
+        });
+        if (recorded) {
+          await notifyCoordinator(row, formatWatchdogTaskProjectLine(notFoundErr));
+        }
+        return;
+      }
       // §5.4 rev 13 + §16.8/§2.3 (PLUG-182): for a natural chain route the
       // candidates are the routes AFTER the current one (only routes an
       // auto-reissue already used are excluded — `reissue_of IS NOT
@@ -1745,7 +1808,14 @@ export function createWatchdog(deps: WatchdogDeps) {
             )),
           }, t);
           if (!gate.allowed) {
-            admissionError = gate.error;
+            if (
+              context.taskProject?.status === "unavailable" &&
+              effectiveRouteTrust(target.route).trust === "public"
+            ) {
+              skippedPublicUnavailable = true;
+            } else {
+              admissionError = gate.error;
+            }
             continue;
           }
           nextName = target.name;
@@ -1758,20 +1828,34 @@ export function createWatchdog(deps: WatchdogDeps) {
         break;
       }
     }
-    if (nextName && nextRoute) {
+    if (nextName && nextRoute && context) {
       const role = levelRole(info.policy, row.level);
       const taskRow = store.getTask(row.task_key);
-      let effectivePid = row.level === RELEASE_AUDIT_LEVEL ? context.projectId : taskRow?.project_id || null;
-      if (!effectivePid && row.level !== RELEASE_AUDIT_LEVEL) {
-        effectivePid = await resolveTaskProjectId(store, row.task_key, {
-          bbCli: deps.bbCli,
-          cmd: deps.cmd,
-          heal: true,
-          log,
-        }).catch(() => null);
-      }
-      if (!effectivePid) {
-        effectivePid = row.project_id;
+      // §49.3 п.2з: derive reissue row project strictly from the selection
+      // outcome without calling `resolveTaskProjectId`.
+      let effectivePid: string | null;
+      let confirmedForDispatch: ConfirmedTaskProject | undefined;
+      if (row.level === RELEASE_AUDIT_LEVEL) {
+        effectivePid = context.projectId;
+      } else if (context.taskProject?.status === "confirmed") {
+        effectivePid = context.taskProject.projectId;
+        confirmedForDispatch = context.taskProject;
+      } else if (context.taskProject?.status === "unlinked") {
+        effectivePid = storedTaskProjectId(store, row.task_key, {
+          skipIds: context.taskProject.trackerProjectIds,
+          fallbackRow: row,
+        });
+        confirmedForDispatch = context.taskProject;
+      } else {
+        if (context.taskProject?.status === "unavailable") {
+          log.warn?.(
+            `orchestrator: task ${row.task_key} project unavailable during reissue route selection (${context.taskProject.reason}, attempts=${context.taskProject.attempts}, elapsedMs=${context.taskProject.elapsedMs}); continuing to route ${nextName}`,
+          );
+        }
+        effectivePid = storedTaskProjectId(store, row.task_key, {
+          fallbackRow: row,
+        });
+        confirmedForDispatch = undefined;
       }
       if (
         !isSpecGateExempt({
@@ -1844,6 +1928,12 @@ export function createWatchdog(deps: WatchdogDeps) {
           return;
         }
       }
+      // §49.2 п.7: snapshot pre-write healing conditions BEFORE `store.reissue`.
+      const shouldHealHistory =
+        row.level !== RELEASE_AUDIT_LEVEL &&
+        context.taskProject?.status === "confirmed" &&
+        effectivePid === context.taskProject.projectId &&
+        canHealTaskProjectHistory(store, row.task_key, context.taskProject.projectId);
       // §5.4 rev 15: the task may already carry an active delegation (the
       // coordinator re-delegated manually while the stop retried) — the
       // unique index then refuses the insert; the row keeps its outcome
@@ -1881,6 +1971,11 @@ export function createWatchdog(deps: WatchdogDeps) {
         return;
       }
       if (fresh) {
+        // §49.2 п.7: heal historical rows immediately after `store.reissue`,
+        // before launching the new row.
+        if (shouldHealHistory && context.taskProject?.status === "confirmed") {
+          healTaskProjectSafe(store, row.task_key, context.taskProject.projectId, log);
+        }
         try {
           const coord = await getThread(fresh.coordinator_thread_id).catch(() => null);
           const res = await deps.dispatch(fresh, {
@@ -1888,6 +1983,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             coordinatorProjectId: coord?.projectId ?? null,
             from: fresh.continue_from ?? undefined,
             auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(fresh) : undefined,
+            ...(confirmedForDispatch ? { confirmedProject: confirmedForDispatch } : {}),
           });
           await report(
             row,
@@ -1902,6 +1998,16 @@ export function createWatchdog(deps: WatchdogDeps) {
         } catch (e) {
           const code = (e as { code?: string }).code;
           if (isZeroLeakRefusal(e) || code === "spawn-schema-rejected" || code === "audit-input-lost") return;
+          // §49.3 п.2г / п.2ж: explicit tracker refusals close the chain without
+          // route hold or unavailable-pattern classification.
+          if (code === "task-project-unavailable") {
+            await report(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
+            return;
+          }
+          if (code === "task-not-found") {
+            await notifyCoordinator(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
+            return;
+          }
           if (
             code === "dispatch-failed" &&
             (await dispatchRefusalIsUnavailable(fresh, message(e)))
@@ -1956,6 +2062,55 @@ export function createWatchdog(deps: WatchdogDeps) {
         finishReleaseAuditWithoutSuccessor(row, outcome);
         return;
       }
+    }
+    // §49.3 п.2б / п.2г: `public` was skipped due to tracker silence and no
+    // non-public route was available — close the chain with `not-reissuable`,
+    // record `task-project.unavailable`, and report the watchdog refusal.
+    if (skippedPublicUnavailable && context?.taskProject?.status === "unavailable") {
+      const unavail = context.taskProject;
+      const error = taskProjectUnavailableError(row.task_key, unavail, "watchdog", t);
+      const recorded = store.inTransaction(() => {
+        const current = store.get(row.id);
+        if (
+          !current ||
+          hasSetupError(current, error.code) ||
+          hasSetupError(current, "coordinator-cancel") ||
+          hasSetupError(current, "coordinator-cancel-pending")
+        ) {
+          return false;
+        }
+        store.setSetupError(
+          row.id,
+          error.code,
+          JSON.stringify({
+            message: error.message,
+            hint: error.hint,
+            details: error.details,
+          }),
+        );
+        store.finalizeChain(
+          current.id,
+          outcomeTerminalStatus(outcome),
+          "not-reissuable",
+          now(),
+        );
+        return true;
+      });
+      if (recorded) {
+        recordTaskProjectUnavailable(
+          store,
+          {
+            taskKey: row.task_key,
+            reason: unavail.reason,
+            attempts: unavail.attempts,
+            elapsedMs: unavail.elapsedMs,
+            caller: "watchdog",
+          },
+          now(),
+        );
+        await report(row, formatWatchdogTaskProjectLine(error));
+      }
+      return;
     }
     if (admissionError) {
       const error = admissionError;
@@ -7526,6 +7681,14 @@ ${specNextStep}` : "");
           }
         } catch (e) {
           const err = e as { code?: string };
+          if (err.code === "task-project-unavailable") {
+            await report(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
+            return;
+          }
+          if (err.code === "task-not-found") {
+            await notifyCoordinator(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
+            return;
+          }
           if (err.code !== "dispatch-failed" && !isZeroLeakRefusal(e) &&
               err.code !== "spawn-schema-rejected" && err.code !== "audit-input-lost") {
             s.errors.push(`delegation #${row.id}: queue retry failed`);
@@ -7726,6 +7889,16 @@ ${specNextStep}` : "");
           } catch (e) {
             const err = e as { code?: string };
             if (isZeroLeakRefusal(e) || err.code === "spawn-schema-rejected" || err.code === "audit-input-lost") return;
+            if (err.code === "task-project-unavailable") {
+              s.errors.push(`delegation #${row.id}: reissue dispatch failed`);
+              await report(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
+              return;
+            }
+            if (err.code === "task-not-found") {
+              s.errors.push(`delegation #${row.id}: reissue dispatch failed`);
+              await notifyCoordinator(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
+              return;
+            }
             if (
               err.code === "dispatch-failed" ||
               err.code === DEVIN_PRESET_CONTRACT

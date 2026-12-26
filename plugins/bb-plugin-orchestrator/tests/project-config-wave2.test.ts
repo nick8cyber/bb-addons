@@ -174,6 +174,7 @@ async function createWave2Host(opts: {
   cmd?: CmdRunner;
   now?: () => number;
   threads?: Record<string, { id: string; projectId: string; status?: string; parentThreadId?: string | null; environmentId?: string | null; originPluginId?: string | null }>;
+  projects?: Array<{ id: string; path: string }>;
   coalesceSettingsWrites?: boolean;
 } = {}) {
   const savedWrites: Record<string, unknown>[] = [];
@@ -244,6 +245,14 @@ async function createWave2Host(opts: {
       },
       environments: {
         get: async () => ({ id: "env_alpha", hostId: "host_local" }),
+      },
+      projects: {
+        list: async () =>
+          (opts.projects ?? []).map((p) => ({
+            id: p.id,
+            name: p.id,
+            sources: [{ type: "local_path", path: p.path, hostId: "host_local", isDefault: true }],
+          })),
       },
       system: {
         config: async () => ({ primaryHostId: "host_local" }),
@@ -622,6 +631,10 @@ test("PLUG-533 (W2) approvalMode resolution, enqueue, runRunQueue, RPC projectAp
         proj_alpha: { approvalMode: "manual" },
       }),
     },
+    projects: [
+      { id: "proj_alpha", path: repoDir },
+      { id: "proj_beta", path: repoDir },
+    ],
     cli: makeFakeCli(
       [
         { id: "proj_alpha", path: repoDir },

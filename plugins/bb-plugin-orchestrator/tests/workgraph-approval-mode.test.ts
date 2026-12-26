@@ -90,9 +90,8 @@ test("§29.3: resolution order 1 - explicit --mode auto|manual by owner", async 
       bbCli: fakeCli(),
       ctx: {}, // Human/owner
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-102", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
-      mergeBaseBranch: "main",
-      approvalMode: "manual", // Overridden by explicit flag
     },
   );
   assert.equal(resAuto.task.confirmation_mode, "auto");
@@ -105,6 +104,7 @@ test("§29.3: resolution order 1 - explicit --mode auto|manual by owner", async 
       bbCli: fakeCli(),
       ctx: {}, // Human/owner
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-103", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: "auto", // Overridden by explicit flag
@@ -123,6 +123,7 @@ test("§29.3: resolution order 1 - explicit --mode auto|manual by owner", async 
           bbCli: fakeCli(),
           ctx: {},
           workGraphMode: "strict",
+          confirmedProject: { status: "unlinked", taskKey: "PLUG-104", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
           repoRoot: "/tmp",
           mergeBaseBranch: "main",
         },
@@ -143,6 +144,7 @@ test("§29.3: resolution order 1 - agent passing --mode is rejected with permiss
           bbCli: fakeCli(),
           ctx: { threadId: "thr_agent" },
           workGraphMode: "strict",
+          confirmedProject: { status: "unlinked", taskKey: "PLUG-105", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
           repoRoot: "/tmp",
           mergeBaseBranch: "main",
         },
@@ -161,6 +163,7 @@ test("§29.3: resolution order 1 - agent passing --mode is rejected with permiss
           bbCli: fakeCli(),
           ctx: {},
           workGraphMode: "strict",
+          confirmedProject: { status: "unlinked", taskKey: "PLUG-106", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
           repoRoot: "/tmp",
           mergeBaseBranch: "main",
         },
@@ -181,6 +184,7 @@ test("§29.3: resolution order 2 - project setting orchestrator.approvalMode app
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-107", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: "auto",
@@ -197,6 +201,7 @@ test("§29.3: resolution order 2 - project setting orchestrator.approvalMode app
       bbCli: fakeCli(),
       ctx: { threadId: "thr_coord" },
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-108", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: "auto",
@@ -213,6 +218,7 @@ test("§29.3: resolution order 2 - project setting orchestrator.approvalMode app
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-109", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: "manual",
@@ -232,6 +238,7 @@ test("§29.3: resolution order 3 - fallback per route when approvalMode is null"
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-110", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: null,
@@ -248,6 +255,7 @@ test("§29.3: resolution order 3 - fallback per route when approvalMode is null"
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-111", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: null,
@@ -264,6 +272,7 @@ test("§29.3: resolution order 3 - fallback per route when approvalMode is null"
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-112", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: null,
@@ -280,6 +289,7 @@ test("§29.3: resolution order 3 - fallback per route when approvalMode is null"
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-113", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: null,
@@ -296,6 +306,7 @@ test("§29.3: resolution order 3 - fallback per route when approvalMode is null"
       bbCli: fakeCli(),
       ctx: {},
       workGraphMode: "strict",
+      confirmedProject: { status: "unlinked", taskKey: "PLUG-114", trackerProjectIds: [], attempts: 1, elapsedMs: 1 },
       repoRoot: "/tmp",
       mergeBaseBranch: "main",
       approvalMode: null,
@@ -392,14 +403,14 @@ test("§29.4: all 7 human-only commands reject agent callers with permission-den
   await assert.rejects(
     () => runEnqueue(
       { taskKey: "PLUG-121", route: "feature", level: "complex", mode: "auto" },
-      { store, cmd: fakeCmd(), bbCli: fakeCli(), ctx: agentCtx, workGraphMode: "strict", repoRoot: "/tmp", mergeBaseBranch: "main" },
+      { store, cmd: fakeCmd(), bbCli: fakeCli(), ctx: agentCtx, workGraphMode: "strict", confirmedProject: { status: "unlinked", taskKey: "PLUG-121", trackerProjectIds: [], attempts: 1, elapsedMs: 1 }, repoRoot: "/tmp", mergeBaseBranch: "main" },
     ),
     /owner-only/,
   );
   await assert.rejects(
     () => runEnqueue(
       { taskKey: "PLUG-122", route: "fix", level: "simple", acceptance: "contract" },
-      { store, cmd: fakeCmd(), bbCli: fakeCli(), ctx: agentCtx, workGraphMode: "strict", repoRoot: "/tmp", mergeBaseBranch: "main" },
+      { store, cmd: fakeCmd(), bbCli: fakeCli(), ctx: agentCtx, workGraphMode: "strict", confirmedProject: { status: "unlinked", taskKey: "PLUG-122", trackerProjectIds: [], attempts: 1, elapsedMs: 1 }, repoRoot: "/tmp", mergeBaseBranch: "main" },
     ),
     /owner-only/,
   );

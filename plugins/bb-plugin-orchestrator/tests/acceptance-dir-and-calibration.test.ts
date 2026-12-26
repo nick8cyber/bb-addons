@@ -467,6 +467,13 @@ async function runOwnerAcceptanceUpdate(params: {
       store: params.store,
       ctx: {} as any,
       workGraphMode: "strict",
+      confirmedProject: {
+        status: "unlinked",
+        taskKey: params.taskKey,
+        trackerProjectIds: [],
+        attempts: 1,
+        elapsedMs: 1,
+      },
       cmd,
       repoRoot: params.repoRoot,
       mergeBaseBranch: "main",

@@ -202,15 +202,20 @@ export function zeroLeakGate(
   t: T = T_RU,
 ): ZeroLeakGateResult {
   const { trust, trustSource } = effectiveRouteTrust(input.route);
+  const projectId = input.projectId?.trim() ?? "";
+  // §49.3 п.3 (r34.73, PLUG-596): an empty projectId is treated as an
+  // unconfirmed repository under both states of ZERO_LEAK_SANDBOX_AVAILABLE,
+  // so an unconfirmed task never enters a public route even once the sandbox
+  // is enabled.
+  const unconfirmed = input.unconfirmedRepository === true || !projectId;
   const reasons = isConfidentialProject(
-    input.unconfirmedRepository ? "" : input.projectId,
+    unconfirmed ? "" : projectId,
     input.policy,
     input.privacy,
   );
   if (input.hasUntrustedOperatorMetadata === true) {
     reasons.push("untrusted-operator-metadata");
   }
-  const projectId = input.projectId ?? "";
   const implemented = input.sandboxImplementedOverride ?? zeroLeakSandboxImplemented();
   if (trust === "trusted-local" || trust === "trusted-cloud") {
     return { allowed: true, trust, trustSource, reasons, executionMode: "standard" };
@@ -260,10 +265,10 @@ export function zeroLeakGate(
     if (input.touchesConfidentialPaths === true) strictReasons.push("confidential-paths");
     return refuse("route-unavailable", strictReasons, "zl.strictMessage", "zl.strictHint");
   }
-  if (input.hasUntrustedOperatorMetadata === true || input.unconfirmedRepository === true) {
+  if (input.hasUntrustedOperatorMetadata === true || unconfirmed) {
     const untrusted: ConfidentialReason[] = [];
     if (input.hasUntrustedOperatorMetadata === true) untrusted.push("untrusted-operator-metadata");
-    if (input.unconfirmedRepository === true) untrusted.push("private-project");
+    if (unconfirmed) untrusted.push("private-project");
     return refuse("sandbox-not-implemented", untrusted, "zl.untrustedMessage", "zl.untrustedHint");
   }
   if (input.sandboxAvailable !== true) {

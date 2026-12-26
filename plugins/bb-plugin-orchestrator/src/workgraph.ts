@@ -64,6 +64,12 @@ import {
 } from "./spec-check.js";
 import { readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
 import {
+  canHealTaskProjectHistory,
+  healTaskProjectSafe,
+  taskQueueProjectId,
+  type ConfirmedTaskProject,
+} from "./task-project.js";
+import {
   isZeroLeakRefusal,
   matchesConfidentialPaths,
   parseZeroLeakPrivacy,
@@ -443,7 +449,7 @@ export async function resolveTaskProjectId(
     } catch {}
   } else if (bbCli) {
     try {
-      const res = await bbCli.run(["tasks", "show", key, "--json"], { timeoutMs: 5000 });
+      const res = await bbCli.run(["tasks", "show", key, "--json"], { timeoutMs: 10_000 });
       if (res.exitCode === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         trackerPid = extractProjectIdFromRecord(parsed);
@@ -451,7 +457,7 @@ export async function resolveTaskProjectId(
     } catch {}
   } else if (cmd) {
     try {
-      const res = await cmd.run("bb", ["tasks", "show", key, "--json"], { timeoutMs: 5000 });
+      const res = await cmd.run("bb", ["tasks", "show", key, "--json"], { timeoutMs: 10_000 });
       if (res.exitCode === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         trackerPid = extractProjectIdFromRecord(parsed);
@@ -460,7 +466,7 @@ export async function resolveTaskProjectId(
   } else if (typeof process !== "undefined" && process.env?.PATH) {
     try {
       const defaultCli = createBbCli();
-      const res = await defaultCli.run(["tasks", "show", key, "--json"], { timeoutMs: 5000 });
+      const res = await defaultCli.run(["tasks", "show", key, "--json"], { timeoutMs: 10_000 });
       if (res.exitCode === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         trackerPid = extractProjectIdFromRecord(parsed);
@@ -1056,8 +1062,8 @@ export async function runEnqueue(
     bbCli?: BbCli;
     ctx: PluginCliContext;
     workGraphMode: WorkGraphMode;
-    projectId?: string | null;
-    tracker?: TaskTrackerLike | null;
+    /** §49.2 п.6: authoritative tracker project confirmation (`confirmed` or `unlinked`). */
+    confirmedProject: ConfirmedTaskProject;
     repoRoot?: string;
     mergeBaseBranch?: string | null;
     now?: () => number;
@@ -1092,30 +1098,25 @@ export async function runEnqueue(
 
   const isOwner = isOwnerCalling(deps.ctx);
   const now = deps.now ? deps.now() : Date.now();
-  const taskKey = normalizeTaskKey(input.taskKey);
-  if (!taskKey) {
+  const rawInputKey = normalizeTaskKey(input.taskKey);
+  if (!rawInputKey) {
     throw new OrchestratorError(
       "invalid-arguments",
       "укажи ключ задачи: bb orchestrator enqueue <KEY> ...",
     );
   }
+  const taskKey = normalizeTaskKey(deps.confirmedProject.taskKey || rawInputKey);
+  const existing = deps.store.getTask(taskKey);
 
-  // §41.6 п.1 + §41.4 п.3: Resolve canonical task project before enqueueing so
-  // project-specific policy errors refuse before any task_queue write.
-  let preResolvedProjectId: string | null = null;
+  // §49.2 п.6 + §41.4 п.3: derive the project strictly from `deps.confirmedProject`
+  // (never `resolveTaskProjectId` or `ctx.projectId`).
+  const knownProjectId: string | null =
+    deps.confirmedProject.status === "confirmed"
+      ? deps.confirmedProject.projectId
+      : taskQueueProjectId(existing, deps.confirmedProject.trackerProjectIds);
+
   if (deps.loadPolicyForProject) {
-    preResolvedProjectId =
-      (deps.projectId && deps.projectId.trim()) ||
-      (await resolveTaskProjectId(deps.store, taskKey, {
-        bbCli: deps.bbCli,
-        cmd: deps.cmd,
-        tracker: deps.tracker,
-        heal: true,
-        log: deps.log,
-      })) ||
-      (deps.ctx.projectId && deps.ctx.projectId.trim()) ||
-      null;
-    const pLoad = await deps.loadPolicyForProject(preResolvedProjectId);
+    const pLoad = await deps.loadPolicyForProject(knownProjectId);
     if (!pLoad.policy) {
       if (
         pLoad.source === "project" ||
@@ -1267,7 +1268,21 @@ export async function runEnqueue(
     confirmationMode = route === "feature" ? "manual" : "auto";
   }
 
-  const repoRoot = deps.repoRoot ?? deps.ctx?.cwd ?? process.cwd();
+  // §49.2 п.6: when the task has a known project (`confirmed`, or `unlinked`
+  // with a prior queue row project), `runEnqueue` requires `deps.repoRoot`
+  // and refuses `no-repo` before reading acceptance, running git, or writing.
+  let repoRoot: string;
+  if (knownProjectId) {
+    if (!deps.repoRoot || !deps.repoRoot.trim()) {
+      throw new OrchestratorError(
+        "no-repo",
+        `не найден репозиторий проекта ${knownProjectId}`,
+      );
+    }
+    repoRoot = deps.repoRoot;
+  } else {
+    repoRoot = deps.repoRoot ?? deps.ctx?.cwd ?? process.cwd();
+  }
   const acceptanceInputCwd = deps.ctx?.cwd ?? process.cwd();
 
   // Acceptance contract reading
@@ -1302,7 +1317,6 @@ export async function runEnqueue(
     }
   }
 
-  const existing = deps.store.getTask(taskKey);
   if (existing) {
     if (existing.status !== "done" && existing.status !== "cancelled") {
       let existingPayload: Record<string, unknown> = {};
@@ -1590,25 +1604,26 @@ export async function runEnqueue(
     deps.policy?.timing?.queueStallMinutes ?? 30;
   const initialNodeAlarmAt = now + queueStallMinutes * 60_000;
 
-  const targetProjectId =
-    preResolvedProjectId ||
-    (deps.projectId && deps.projectId.trim()) ||
-    (await resolveTaskProjectId(deps.store, taskKey, {
-      bbCli: deps.bbCli,
-      cmd: deps.cmd,
-      tracker: deps.tracker,
-      heal: true,
-      log: deps.log,
-    })) ||
-    (deps.ctx.projectId && deps.ctx.projectId.trim()) ||
-    "";
-
+  // §49.2 п.6: only confirmed projects are written to task_queue.
+  // `unlinked` leaves a new row empty and preserves an existing row's value.
   if (existing) {
+    const projectIdToWrite =
+      deps.confirmedProject.status === "confirmed"
+        ? deps.confirmedProject.projectId
+        : existing.project_id;
+    const shouldHeal =
+      deps.confirmedProject.status === "confirmed" &&
+      projectIdToWrite === deps.confirmedProject.projectId &&
+      canHealTaskProjectHistory(
+        deps.store,
+        taskKey,
+        deps.confirmedProject.projectId,
+      );
     // Reissue / reset
     const task = deps.store.resetTaskForEnqueue(
       {
         taskKey,
-        projectId: targetProjectId || existing.project_id,
+        projectId: projectIdToWrite,
         route,
         level,
         priority,
@@ -1621,16 +1636,36 @@ export async function runEnqueue(
       },
       now,
     );
+    if (shouldHeal && deps.confirmedProject.status === "confirmed") {
+      healTaskProjectSafe(
+        deps.store,
+        taskKey,
+        deps.confirmedProject.projectId,
+        deps.log,
+      );
+    }
     deps.store.updateTask(taskKey, { node_alarm_at: initialNodeAlarmAt });
     task.node_alarm_at = initialNodeAlarmAt;
     return { ok: true, task, reissued: true };
   }
 
   // New task insert
+  const projectIdToWrite =
+    deps.confirmedProject.status === "confirmed"
+      ? deps.confirmedProject.projectId
+      : "";
+  const shouldHeal =
+    deps.confirmedProject.status === "confirmed" &&
+    projectIdToWrite === deps.confirmedProject.projectId &&
+    canHealTaskProjectHistory(
+      deps.store,
+      taskKey,
+      deps.confirmedProject.projectId,
+    );
   const task = deps.store.insertTask(
     {
       taskKey,
-      projectId: targetProjectId,
+      projectId: projectIdToWrite,
       coordinatorThreadId: deps.ctx.threadId ?? "",
       route,
       level,
@@ -1644,6 +1679,14 @@ export async function runEnqueue(
     },
     now,
   );
+  if (shouldHeal && deps.confirmedProject.status === "confirmed") {
+    healTaskProjectSafe(
+      deps.store,
+      taskKey,
+      deps.confirmedProject.projectId,
+      deps.log,
+    );
+  }
   deps.store.updateTask(taskKey, { node_alarm_at: initialNodeAlarmAt });
   task.node_alarm_at = initialNodeAlarmAt;
   return { ok: true, task };
