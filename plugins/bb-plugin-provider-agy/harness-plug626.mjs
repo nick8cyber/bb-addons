@@ -1824,10 +1824,14 @@ scenario("V10.6", async () => {
     if (how === "discard") h.send("thread/discard", { threadId: T });
     if (how === "close") {
       const realExit = process.exit;
-      process.exit = () => {};
-      h.bridge.onClose?.();
-      await sleep(400);
-      process.exit = realExit;
+      let exited = false;
+      process.exit = () => { exited = true; };
+      try {
+        h.bridge.onClose?.();
+        await h.until(() => exited, "bridge exit", 10_000);
+      } finally {
+        process.exit = realExit;
+      }
     }
     await sleep(50);
     check(`V10.6/${how}-clears-the-watch`, armed === 1 && live.size === 0, [armed, live.size, timers()]);
