@@ -128,6 +128,8 @@ import {
   parseDelegateAttach,
   presetSnapshotFrom,
   samePresetSnapshot,
+  attachContinueBase,
+  withContinueBase,
   withDispatchInstructions,
   withPresetSnapshot,
   normalizeGitOrigin,
@@ -1283,6 +1285,32 @@ export async function resolveRolePackPin(input: {
   };
 }
 
+/** §50.1 п.2 (PLUG-608): the full SHA of the base at dispatch time; null
+ * when it cannot be resolved — the round then goes out without the key. */
+async function resolveDispatchBase(
+  ref: string,
+  deps: Pick<DelegateDeps, "cmd" | "repoRoot" | "log">,
+): Promise<string | null> {
+  if (SHA40_RE.test(ref)) return ref;
+  let reason = "git runner or repository root is unavailable";
+  if (deps.cmd && deps.repoRoot) {
+    try {
+      const res = await deps.cmd.run(
+        "git",
+        ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+        { cwd: deps.repoRoot },
+      );
+      const sha = res.stdout.trim();
+      if (res.exitCode === 0 && SHA40_RE.test(sha)) return sha;
+      reason = res.stderr.trim() || `git rev-parse exit ${res.exitCode}`;
+    } catch (e) {
+      reason = message(e);
+    }
+  }
+  deps.log?.warn?.(`orchestrator: continue base ${ref} is not resolved: ${reason}`);
+  return null;
+}
+
 export async function runDelegate(
   params: DelegateParams,
   deps: DelegateDeps,
@@ -2346,6 +2374,14 @@ export async function runDelegate(
     ? dispatchInstructionParts.join("\n\n")
     : undefined;
 
+  // §50.1 (PLUG-608): the base ref is resolved ONCE, before the insert — a
+  // branch may move before the round ends, and the whole reissue chain is
+  // checked against this SHA. Reviews have no result, hence no base.
+  const continueBaseSha =
+    effectiveContinueFrom && role !== "auditor" && !isExplicitSpecReview
+      ? await resolveDispatchBase(effectiveContinueFrom, deps)
+      : null;
+
   // §49.2 п.7: snapshot pre-write healing conditions BEFORE `store.insert`
   // so history is healed only after a successful non-cancelled dispatch.
   const shouldHealHistory =
@@ -2373,14 +2409,17 @@ export async function runDelegate(
       // queue and the final pre-spawn comparison. §5.4 (r34.75): the
       // call's instructions (plus `design_check_packet`) ride in
       // `attach.dispatch_instructions`.
-      attach: withDispatchInstructions(
-        withZeroLeakLaunch(
-          withPresetSnapshot(
-            JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+      attach: withContinueBase(
+        withDispatchInstructions(
+          withZeroLeakLaunch(
+            withPresetSnapshot(
+              JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+            ),
+            { privacy, touchesConfidentialPaths },
           ),
-          { privacy, touchesConfidentialPaths },
+          dispatchInstructions,
         ),
-        dispatchInstructions,
+        continueBaseSha,
       ),
     });
   } catch (e) {
@@ -4396,7 +4435,12 @@ async function dispatchViaSpawn(
           repoPath: canonicalRepo,
           repoKey,
           baseSha: baseShaCandidate,
-          continueFrom: opts.from ?? liveRow.continue_from ?? null,
+          // §50.1 п.3: the pinned SHA first — a reissue passes the original
+          // ref in `opts.from`, and a branch may have moved since.
+          continueFrom:
+            attachContinueBase(store.get(row.id)?.attach ?? row.attach) ??
+            opts.from ?? liveRow.continue_from ?? null,
+          recordContinueBase: roleForLevel(row.level, knownPolicy) !== "auditor",
           targetBranch: p?.baseBranch ?? null,
           contractBaseSha,
           probeRemoteSandbox,

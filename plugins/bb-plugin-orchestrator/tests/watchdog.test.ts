@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,6 +27,8 @@ import {
 } from "../src/watchdog.js";
 import { createT } from "../src/i18n/index.js";
 import { WORKER_POOL_PROTOCOL_VERSION } from "../src/worker-pool-contract.js";
+import { pullRemoteDelegationIntoQuarantine } from "../src/remote-delegate.js";
+import { withContinueBase } from "../src/zero-leak-gate.js";
 
 const POLICY = JSON.stringify({
   version: 1,
@@ -2407,6 +2409,12 @@ test("§5.3 r23: an errored resume that lifts no turn within the window → fail
 const git = (repo: string, args: string[]) =>
   execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
 
+/** §50.2 п.1: git whose exit code is the answer. */
+const realGitResult = async (repo: string, args: string[]) => {
+  const res = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  return { exitCode: res.status, stdout: res.stdout, stderr: res.stderr };
+};
+
 function makeExecutorRepo(opts: { commits?: number; dirty?: boolean } = {}) {
   const repo = makeTempDir("round-");
   execFileSync("git", ["init", repo]);
@@ -2433,6 +2441,7 @@ const roundDeps = (repo: string, branchName = "exec-branch") => ({
     mergeBaseBranch: "master",
   }),
   git: async (r: string, args: string[]) => git(r, args),
+  gitResult: realGitResult,
 });
 
 async function runToDone(h: ReturnType<typeof makeHarness>) {
@@ -2759,6 +2768,7 @@ test("PLUG-556 (§45.8 п.1 д): no prefinish nudge for no_code, auditor/researc
         ? {
             environment: async () => null,
             git: async (r, args) => git(r, args),
+            gitResult: realGitResult,
           }
         : {
             environment: async () => ({
@@ -2768,6 +2778,9 @@ test("PLUG-556 (§45.8 п.1 д): no prefinish nudge for no_code, auditor/researc
               mergeBaseBranch: "master",
             }),
             git: async () => {
+              throw new Error("git boom");
+            },
+            gitResult: async () => {
               throw new Error("git boom");
             },
           },
@@ -2956,6 +2969,7 @@ test("§4.1: a missing environment lands in setup_errors, not the outcome", asyn
     round: {
       environment: async () => null,
       git: async () => "",
+      gitResult: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     },
   });
   const row = await runToDone(h);
@@ -3741,6 +3755,7 @@ const ROUND_FAKE: WatchdogDeps["round"] = {
       return "base0000\u0000branch: Created from main\n";
     return "";
   },
+  gitResult: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
 };
 
 test("§16.5: done delivers ONE plugin message with branch/sha7/копия/output", async () => {
@@ -8496,6 +8511,7 @@ test("PLUG-539 (CR5) a pinned local spec round reads HEAD once for the spec chec
         if (args.length === 2 && args[0] === "rev-parse" && args[1] === "HEAD") headReads++;
         return baseRound.git(r, args);
       },
+      gitResult: baseRound.gitResult,
     },
     rolePackGate: { env: gateEnv() },
   });
@@ -9353,4 +9369,742 @@ test("PLUG-564 (§36.4а HANDOFF п.3): only the result reports of the watchdog 
   assert.equal(refused.length, 1);
   assert.ok(!refused[0]!.includes(REM), "reissue refusal: no reminder");
   assert.ok(!r.sends.some((s) => JSON.stringify(s.input).includes(REM)), "no watchdog report carries the reminder");
+});
+
+// ── PLUG-608 (§50): a result without its base is not accepted ──────────
+
+const LICENSE_REFUSAL =
+  "⚠ You do not have a valid license of this product. Contact your administrator. (#3501)";
+
+const POLICY_608 = JSON.stringify({
+  version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
+  firstResponseSeconds: 30,
+  maxRunSeconds: 300,
+  levels: {
+    simple: { chain: ["simple", "simple-alt"], autoFallback: true },
+    strict: { chain: ["strict"], autoFallback: false },
+    writer: { role: "spec", chain: ["simple", "simple-alt"], autoFallback: true },
+    review: { role: "auditor", chain: ["simple", "simple-alt"], autoFallback: true },
+    "deep-check": { role: "auditor", chain: ["simple"], autoFallback: false },
+    "release-audit": { chain: ["simple", "simple-alt"], autoFallback: true },
+    research: { role: "researcher", chain: ["simple"], autoFallback: true },
+    architect: { role: "architect", chain: ["simple"], autoFallback: true },
+  },
+  routes: {
+    simple: { preset: "simple", provider: "acp-opencode", unavailablePatterns: ["route is gone"] },
+    "simple-alt": { preset: "simple-alt", provider: "agy" },
+    strict: { preset: "strict", provider: "acp-devin" },
+  },
+});
+
+/** `prev` carries the base; `exec-branch` starts at `master` plus `mainAhead`
+ * foreign commits, and gets the base only with `onBase`. */
+function makeBaseRepo(opts: { mainAhead?: number; onBase?: boolean } = {}) {
+  const repo = makeExecutorRepo({ commits: 0 });
+  git(repo, ["checkout", "-q", "-b", "prev"]);
+  const base = commitIn(repo, "base-round");
+  git(repo, ["checkout", "-q", opts.onBase ? "-B" : "-", ...(opts.onBase ? ["exec-branch"] : [])]);
+  for (let i = 0; i < (opts.mainAhead ?? 0); i++) commitIn(repo, `main-${i}`);
+  return { repo, base, tip: git(repo, ["rev-parse", "HEAD"]) };
+}
+
+function commitIn(repo: string, name: string): string {
+  writeFileSync(join(repo, `${name}.txt`), name);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", name]);
+  return git(repo, ["rev-parse", "HEAD"]);
+}
+
+type Harness608 = ReturnType<typeof makeHarness>;
+
+function startBaseRound(
+  h: Harness608,
+  input: {
+    base?: string | null;
+    ref?: string;
+    pin?: boolean;
+    level?: string;
+    noCode?: boolean;
+    output?: string | null;
+  },
+) {
+  const row = h.insertActive({
+    threadId: "thr_e1",
+    level: input.level,
+    route: input.level === "strict" ? "strict" : "simple",
+    preset: input.level === "strict" ? "strict" : "simple",
+    provider: input.level === "strict" ? "acp-devin" : "acp-opencode",
+    noCode: input.noCode,
+  });
+  if (input.base) {
+    h.store.setContinueFrom(row.id, input.ref ?? input.base);
+    if (input.pin !== false) h.store.setAttach(row.id, withContinueBase(row.attach, input.base));
+  }
+  if (input.output !== undefined) h.outputs.set("thr_e1", input.output);
+  h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+  h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+  h.eventLog.set("thr_e1", [
+    ev(1, "turn/started", T0),
+    ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+  ]);
+  return row;
+}
+
+const taskComments = (h: Harness608) =>
+  h.calls.filter((c) => c[0] === "tasks" && c[1] === "comment").map((c) => c.at(-1)!);
+/** Dispatch of a reissue comments on the task itself («Раздано: …»). */
+const outcomeComments = (h: Harness608) =>
+  taskComments(h).filter((c) => !c.startsWith("Раздано"));
+const diagnostics = (h: Harness608) => taskComments(h).filter((c) => /Итог захода не принят/.test(c));
+const sendsTo = (h: Harness608, threadId: string) => h.sends.filter((s) => s.threadId === threadId);
+const holdsOf = (h: Harness608) =>
+  h.db.prepare("SELECT * FROM route_holds").all() as Record<string, unknown>[];
+const stepOf = (h: Harness608, id: number, step: string) =>
+  h.store.findSetupError(h.store.get(id)!, step)?.message;
+
+function assertNoResult(row: DelegationRow) {
+  assert.deepEqual(
+    [row.result_sha, row.result_branch, row.result_commits, row.result_dirty].map((v) => v ?? null),
+    [null, null, null, null],
+  );
+}
+
+test("PLUG-608 (§50.6 п.2а, 2б): a tip without the base is reissued, not done", async () => {
+  for (const mainAhead of [16, 0]) {
+    const { repo, base, tip } = makeBaseRepo({ mainAhead });
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo), dispatchThreadId: "thr_e2" });
+    const row = startBaseRound(h, { base, output: null });
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "reissued");
+    assertNoResult(fresh);
+    assert.equal(stepOf(h, row.id, "result-base-missing"), `base ${base}, tip ${tip}`);
+    assert.equal(stepOf(h, row.id, "result-base-missing-opt-out"), undefined);
+    const next = h.store.listActive()[0]!;
+    assert.equal(next.route, "simple-alt");
+    assert.equal(next.round, row.round);
+    assert.equal(next.continue_from, base);
+    assert.equal(JSON.parse(next.attach!).continue_base_sha, base, "the reissue inherits the base");
+    assert.equal(holdsOf(h).length, 0);
+    assert.equal(sendsTo(h, "thr_e1").length, 0, "no reminder to the executor");
+    assert.equal(sendsTo(h, "thr_coord").length, 1, "one line to the coordinator");
+    assert.equal(outcomeComments(h).length, 2, "the diagnosis and the outcome line");
+    assert.equal(diagnostics(h).length, 1);
+    assert.match(diagnostics(h)[0]!, new RegExp(`exec-branch[^]*${tip}[^]*${base}[^]*правки: нет[^]*без ответа`));
+    assert.equal(h.store.listEvents("delegation.done").length, 0);
+    assert.equal(h.store.listEvents("delegation.result").length, 0);
+  }
+});
+
+test("PLUG-608 (§50.2 п.5): the same tip evaluated again adds no second diagnosis", async () => {
+  const { repo, base, tip } = makeBaseRepo({ mainAhead: 1 });
+  const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+  const row = startBaseRound(h, { base });
+  h.store.addSetupError(row.id, "result-base-missing", `base ${base}, tip ${tip}`);
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+  assert.equal(diagnostics(h).length, 0);
+});
+
+test("PLUG-608 (§50.6 п.2в, 2з): own work without the base is refused, the copy stays, autoFallback off fails", async () => {
+  const { repo, base } = makeBaseRepo();
+  const own = commitIn(repo, "own-work");
+  writeFileSync(join(repo, "draft.txt"), "draft");
+  const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+  const secret = `ghp_${"a1B2".repeat(9)}`;
+  const row = startBaseRound(h, { base, level: "strict", output: `сделал правку, токен ${secret}` });
+  await idleOnce(h, "thr_e1", 2);
+  const fresh = h.store.get(row.id)!;
+  assert.equal(fresh.status, "failed");
+  assertNoResult(fresh);
+  assert.match(stepOf(h, row.id, "chain-exhausted")!, /^auto-fallback-off/);
+  assert.equal(sendsTo(h, "thr_coord").length, 1);
+  assert.match(diagnostics(h)[0]!, new RegExp(`${own}[^]*правки: есть[^]*сделал правку`));
+  assert.ok(!diagnostics(h)[0]!.includes(secret), "the answer is redacted");
+  assert.equal(git(repo, ["rev-parse", "exec-branch"]), own);
+  assert.match(git(repo, ["status", "--porcelain"]), /draft\.txt/);
+});
+
+test("PLUG-608 (§50.6 п.2г): no commits on the own base stays done", async () => {
+  const { repo, base } = makeBaseRepo({ onBase: true });
+  assert.equal(git(repo, ["rev-parse", "HEAD"]), base);
+  for (const noCode of [true, false]) {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    const row = startBaseRound(h, { base, noCode, output: "Без коммита: менять нечего" });
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done");
+    assert.equal(fresh.result_sha, base);
+    assert.equal(fresh.result_commits, 0);
+    assert.equal(diagnostics(h).length, 0);
+  }
+});
+
+test("PLUG-608 (§50.6 п.2д): researcher and architect are done without a recorded tip", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 2 });
+  for (const level of ["research", "architect"]) {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    const row = startBaseRound(h, { base, level, output: "отчёт" });
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done", level);
+    assertNoResult(h.store.get(row.id)!);
+    assert.equal(stepOf(h, row.id, "result-base-missing"), undefined);
+    assert.ok(h.warns.some((w) => w.includes("does not contain base")));
+  }
+  // The spec role is an executor here.
+  const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+  const row = startBaseRound(h, { base, level: "writer" });
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+});
+
+test("PLUG-608 (§50.6 п.2е): cancellation and revival never record a tip without the base", async () => {
+  const { repo, base, tip } = makeBaseRepo({ onBase: true });
+  const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+  const row = startBaseRound(h, { base, noCode: true, output: "ответ" });
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.store.get(row.id)!.result_sha, tip);
+  // The revived round loses the base: the accepted result stays.
+  git(repo, ["checkout", "-q", "-B", "exec-branch", "master"]);
+  h.eventLog.get("thr_e1")!.push(ev(3, "turn/started", T0 + 5000));
+  h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+  await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 3 });
+  assert.equal(h.store.get(row.id)!.status, "running");
+  h.eventLog.get("thr_e1")!.push(
+    ev(4, "system/thread/interrupted", T0 + 5010, { reason: "manual-stop" }),
+  );
+  h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+  await idleOnce(h, "thr_e1", 4);
+  assert.equal(h.store.get(row.id)!.status, "cancelled");
+  assert.equal(h.store.get(row.id)!.result_sha, tip);
+
+  const fresh = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+  const cancelled = startBaseRound(fresh, { base });
+  fresh.eventLog.get("thr_e1")!.push(
+    ev(3, "system/thread/interrupted", T0 + 20, { reason: "manual-stop" }),
+  );
+  await idleOnce(fresh, "thr_e1", 3);
+  assert.equal(fresh.store.get(cancelled.id)!.status, "cancelled");
+  assertNoResult(fresh.store.get(cancelled.id)!);
+});
+
+test("PLUG-608 (§50.6 п.2ж): a failed base check is done without a result and without a reminder", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+  const broken = {
+    ...roundDeps(repo),
+    gitResult: async () => ({ exitCode: 128, stdout: "", stderr: "fatal" }),
+  };
+  for (const input of [{ base }, { base, ref: "HEAD", pin: false }]) {
+    const h = makeHarness({ policyText: POLICY_608, round: broken });
+    const row = startBaseRound(h, input);
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done");
+    assertNoResult(fresh);
+    assert.match(stepOf(h, row.id, "round-result")!, /не удалось проверить/);
+    assert.equal(sendsTo(h, "thr_e1").length, 0);
+    assert.equal(diagnostics(h).length, 0);
+  }
+});
+
+test("PLUG-608 (§50.6 п.2к): a pending reminder is a barrier before the probe", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+  let probes = 0;
+  let journalDown = false;
+  const h = makeHarness({
+    policyText: POLICY_608,
+    round: {
+      ...roundDeps(repo),
+      environment: async () => {
+        probes++;
+        return roundDeps(repo).environment();
+      },
+    },
+    eventsListFail: (a) => journalDown && a.types?.[0] === "turn/started" && a.limit === "1",
+  });
+  const row = startBaseRound(h, { base });
+  h.store.setSetupError(row.id, "prefinish-nudge", "1:2");
+  await idleOnce(h, "thr_e1", 2);
+  journalDown = true;
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.store.get(row.id)!.status, "running");
+  assert.equal(probes, 0);
+  journalDown = false;
+  h.eventLog.get("thr_e1")!.push(
+    ev(3, "turn/started", T0 + 20),
+    ev(4, "turn/completed", T0 + 30, { status: "completed" }),
+  );
+  await idleOnce(h, "thr_e1", 4);
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+});
+
+test("PLUG-608 (§50.6 п.2л): a cancellation under way outranks both refusals", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+  for (const mark of ["coordinator-cancel", "coordinator-cancel-pending"]) {
+    for (const [level, output] of [["simple", null], ["simple", LICENSE_REFUSAL], ["research", null]] as const) {
+      const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+      const row = startBaseRound(h, { base, level, output });
+      h.store.addSetupError(row.id, mark, "cli");
+      await idleOnce(h, "thr_e1", 2);
+      assert.equal(h.store.get(row.id)!.status, "running", `${mark} ${level}`);
+      assert.equal(h.store.list().length, 1);
+      assert.equal(taskComments(h).length, 0);
+      assert.equal(holdsOf(h).length, 0);
+    }
+  }
+});
+
+test("PLUG-608 (§50.6 п.2м): auditors are known by role — the base is not checked", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+  let baseChecks = 0;
+  for (const [level, output] of [
+    ["deep-check", '{"verdict":"OK","blockers":0}'],
+    ["release-audit", '{"verdict":"APPROVE","findings":[]}'],
+  ] as const) {
+    const h = makeHarness({
+      policyText: POLICY_608,
+      round: {
+        ...roundDeps(repo),
+        gitResult: async (r, args) => {
+          baseChecks++;
+          return realGitResult(r, args);
+        },
+      },
+    });
+    const row = startBaseRound(h, { base, pin: false, level, output });
+    assert.equal(h.store.threadRole("thr_e1"), undefined, "no stored thread role");
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done", level);
+    assertNoResult(h.store.get(row.id)!);
+  }
+  assert.equal(baseChecks, 0);
+});
+
+test("PLUG-608 (§50.6 п.2н): an absent base object keeps the snapshot and never counts", async () => {
+  const { repo, tip } = makeBaseRepo({ mainAhead: 1 });
+  writeFileSync(join(repo, "draft.txt"), "draft");
+  const counted: string[][] = [];
+  const h = makeHarness({
+    policyText: POLICY_608,
+    round: {
+      ...roundDeps(repo),
+      git: async (r, args) => {
+        if (args[0] === "rev-list") counted.push(args);
+        return git(r, args);
+      },
+    },
+  });
+  const row = startBaseRound(h, { base: "1".repeat(40) });
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+  assert.equal(counted.length, 0);
+  assert.match(diagnostics(h)[0]!, new RegExp(`exec-branch[^]*${tip}[^]*правки: есть`));
+});
+
+test("PLUG-608 (§50.6 п.2о): an opt-out answer without the base is a final failure with the question kept", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 3 });
+  const question = "конфликт слияния с базой в a.txt, чью правку оставить?";
+  const cases = [
+    { output: `Без коммита: ${question}` },
+    { output: `No commit: ${question}` },
+    { output: `Отчёт.\nПроверил файлы.\nБез коммита: ${question}` },
+    { output: `${"длинный отчёт ".repeat(200)}\nБез коммита: ${question}` },
+    { output: `Без коммита: ${question}`, noCode: true },
+  ];
+  for (const input of cases) {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    const row = startBaseRound(h, { base, ...input });
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "failed");
+    assertNoResult(fresh);
+    assert.match(stepOf(h, row.id, "chain-exhausted")!, /^excluded:result-base-missing-opt-out@/);
+    assert.ok(stepOf(h, row.id, "result-base-missing"));
+    assert.equal(stepOf(h, row.id, "reissue-decision-pending"), undefined);
+    assert.equal(h.store.list().length, 1, "no new dispatch");
+    assert.equal(h.spawnCalls.length, 0);
+    assert.equal(holdsOf(h).length, 0);
+    const lines = sendsTo(h, "thr_coord");
+    assert.equal(lines.length, 1);
+    assert.match(JSON.stringify(lines[0]!.input), /завершился с ошибкой.*итог не содержит базу.*комментарии задачи/);
+    assert.equal(taskComments(h).length, 2);
+    assert.ok(diagnostics(h)[0]!.includes(question));
+    // A later reconcile pass does not reopen the decision.
+    await h.wd.reconcile();
+    assert.equal(h.store.list().length, 1);
+  }
+  // The marker mid-line, or an unreadable answer — the ordinary reissue.
+  for (const mode of ["mid-line", "unreadable"]) {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    const row = startBaseRound(h, { base, output: "Итог — Без коммита: нет" });
+    if (mode === "unreadable") {
+      h.threads.output = async () => { throw new Error("output down"); };
+    }
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "reissued", mode);
+  }
+});
+
+test("PLUG-608 (review note 1): the reissue pass keeps the opt-out exclusion", async () => {
+  const h = makeHarness({ policyText: POLICY_608 });
+  const row = startBaseRound(h, {});
+  h.eventLog.set("thr_e1", []); // nothing to revive on
+  h.store.addSetupError(row.id, "result-base-missing-opt-out", "mark");
+  h.store.setOutcomeStatus(row.id, "failed", T0);
+  await h.wd.reconcile();
+  assert.equal(h.store.get(row.id)!.status, "failed");
+  assert.equal(h.store.list().length, 1);
+  assert.match(stepOf(h, row.id, "chain-exhausted")!, /^excluded:result-base-missing-opt-out/);
+});
+
+test("PLUG-608 (§50.6 п.2п): the coordinator's answer revives the round and clears both marks", async () => {
+  for (const outcome of ["merged", "errors", "asks-again"] as const) {
+    const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo), dispatchThreadId: "thr_e2" });
+    const row = startBaseRound(h, { base, output: "Без коммита: конфликт" });
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "failed");
+    h.eventLog.get("thr_e1")!.push(ev(3, "turn/started", T0 + 5000));
+    h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+    await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 3 });
+    assert.equal(h.store.get(row.id)!.status, "running");
+    assert.equal(stepOf(h, row.id, "result-base-missing"), undefined);
+    assert.equal(stepOf(h, row.id, "result-base-missing-opt-out"), undefined);
+    h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    const log = h.eventLog.get("thr_e1")!;
+    if (outcome === "merged") {
+      git(repo, ["merge", "-q", "-m", "merge base", base]);
+      h.outputs.set("thr_e1", "влил базу");
+      log.push(ev(4, "turn/completed", T0 + 5010, { status: "completed" }));
+      await idleOnce(h, "thr_e1", 4);
+      const fresh = h.store.get(row.id)!;
+      assert.equal(fresh.status, "done");
+      assert.equal(fresh.result_sha, git(repo, ["rev-parse", "HEAD"]));
+    } else if (outcome === "errors") {
+      log.push(ev(4, "provider/error", T0 + 5010, { message: "backend hiccup" }));
+      await idleOnce(h, "thr_e1", 4);
+      assert.equal(h.store.get(row.id)!.status, "running");
+      log.push(
+        ev(5, "turn/started", T0 + 6000),
+        ev(6, "provider/error", T0 + 6010, { message: "backend hiccup" }),
+      );
+      await idleOnce(h, "thr_e1", 6);
+      assert.equal(h.store.get(row.id)!.status, "reissued");
+    } else {
+      log.push(ev(4, "turn/completed", T0 + 5010, { status: "completed" }));
+      await idleOnce(h, "thr_e1", 4);
+      assert.equal(h.store.get(row.id)!.status, "failed");
+      assert.equal(diagnostics(h).length, 2, "a new question gets its own comment");
+    }
+  }
+});
+
+test("PLUG-608 (§50.6 п.3): commits are counted from the base", async () => {
+  const { repo, base } = makeBaseRepo({ onBase: true });
+  commitIn(repo, "own-1");
+  commitIn(repo, "own-2");
+  git(repo, ["checkout", "-q", "master"]);
+  for (let i = 0; i < 16; i++) commitIn(repo, `foreign-${i}`);
+  git(repo, ["checkout", "-q", "exec-branch"]);
+  const count = async () => {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    // `prev` moves on after the dispatch — the pinned SHA still counts.
+    const row = startBaseRound(h, { base, ref: "prev", output: "готово" });
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done");
+    return h.store.get(row.id)!.result_commits;
+  };
+  git(repo, ["branch", "-f", "prev", "master"]);
+  assert.equal(await count(), 2);
+  git(repo, ["merge", "-q", "-m", "merge main", "master"]);
+  assert.equal(await count(), 2 + 16 + 1);
+});
+
+test("PLUG-608 (§50.6 п.4): the license refusal as the whole answer is an unavailable route", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+  const bare = LICENSE_REFUSAL.slice(2);
+  const cases = [
+    { level: "simple", base, output: LICENSE_REFUSAL },
+    { level: "simple", base: null, output: `⚠\uFE0F ${bare}` },
+    { level: "simple", base, output: `\n\n${bare}\n` },
+    { level: "review", base: null, output: LICENSE_REFUSAL },
+  ];
+  for (const input of cases) {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    const row = startBaseRound(h, input);
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "reissued");
+    assertNoResult(fresh);
+    assert.equal(h.store.listActive()[0]!.route, "simple-alt");
+    const holds = holdsOf(h);
+    assert.equal(holds.length, 1);
+    assert.ok(Object.values(holds[0]!).includes("simple"), "the ROUTE is held, not the quota group");
+    assert.ok(Object.values(holds[0]!).includes(T0 + 15 * 60_000));
+    assert.equal(sendsTo(h, "thr_e1").length, 0, "no reminder of any kind");
+    assert.match(JSON.stringify(sendsTo(h, "thr_coord")), /отказал по лицензии \(#3501\)/);
+    assert.equal(diagnostics(h).length, 0);
+  }
+});
+
+test("PLUG-608 (§50.6 п.4): release-audit refused on license grounds goes to the next route", async () => {
+  const h = makeHarness({ policyText: POLICY_608 });
+  const row = startBaseRound(h, { level: "release-audit", output: LICENSE_REFUSAL });
+  await idleOnce(h, "thr_e1", 2);
+  assert.notEqual(h.store.get(row.id)!.status, "done");
+  assert.equal(h.store.get(row.id)!.verdict_nudged_at, null);
+  assert.equal(sendsTo(h, "thr_e1").length, 0);
+  assert.equal(holdsOf(h).length, 1);
+});
+
+test("PLUG-608 (§50.6 п.4): a quoted refusal and error patterns in an answer change nothing", async () => {
+  const { repo, base } = makeBaseRepo({ onBase: true });
+  commitIn(repo, "own");
+  const bare = LICENSE_REFUSAL.slice(2);
+  const answers = [
+    `Разобрал отказ: ${LICENSE_REFUSAL} — это лицензия.`,
+    `«${LICENSE_REFUSAL}»`,
+    `"${bare}"`,
+    `\`\`\`\n${LICENSE_REFUSAL}\n\`\`\``,
+    `${LICENSE_REFUSAL}\nЭто ответ провайдера.`,
+    "⚠ You do not have a valid license of this product.",
+    `You do not have a valid license of this product ${"x".repeat(600)} (#3501)`,
+    "model not found",
+    "route is gone",
+  ];
+  for (const output of answers) {
+    const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+    const row = startBaseRound(h, { base, output });
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(h.store.get(row.id)!.status, "done", output.slice(0, 60));
+    assert.equal(h.store.get(row.id)!.result_commits, 1);
+    assert.equal(holdsOf(h).length, 0);
+  }
+  const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
+  const row = startBaseRound(h, { base });
+  h.threads.output = async () => { throw new Error("output down"); };
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(h.store.get(row.id)!.status, "done", "an unreadable answer is not a refusal");
+});
+
+test("PLUG-608 (§50.6 п.4): a turn failed on the license holds the route on the first error", async () => {
+  const texts = [LICENSE_REFUSAL, "You do not have a valid license of this product"];
+  const paths = ["idle", "turn-failed", "thread-failed", "thread-error"] as const;
+  for (const text of texts) {
+    for (const path of paths) {
+      const h = makeHarness({ policyText: POLICY_608 });
+      const row = startBaseRound(h, { output: null });
+      h.eventLog.set("thr_e1", [
+        ev(1, "turn/started", T0),
+        ev(2, "provider/error", T0 + 10, { message: text }),
+      ]);
+      if (path === "idle") {
+        await idleOnce(h, "thr_e1", 2);
+      } else if (path === "turn-failed") {
+        await h.wd.onTurnFailed({ threadId: "thr_e1" });
+      } else {
+        h.threadDtos.set("thr_e1", dto("thr_e1", "error"));
+        if (path === "thread-failed") await h.wd.onThreadFailed(dto("thr_e1", "error"), text);
+        else await h.wd.reconcile();
+      }
+      const fresh = h.store.get(row.id)!;
+      assert.equal(fresh.status, "reissued", path);
+      assert.equal(h.store.listActive()[0]!.route, "simple-alt", path);
+      const holds = holdsOf(h);
+      assert.ok(Object.values(holds[0]!).includes(T0 + 15 * 60_000), path);
+      assert.equal(sendsTo(h, "thr_e1").length, 0, `${path}: no «continue the task»`);
+      assert.equal(fresh.resume_count, 0);
+      assert.doesNotMatch(fresh.setup_errors, /resume-await|errored-resume-sent/);
+    }
+  }
+});
+
+test("PLUG-608 (§50.6 п.4): a dispatch refused on license grounds holds the route", async () => {
+  let refused = false;
+  const h = makeHarness({
+    policyText: JSON.stringify({
+      ...JSON.parse(POLICY_608),
+      levels: { simple: { chain: ["simple", "simple-alt", "strict"], autoFallback: true } },
+    }),
+    spawnThrow: () => {
+      if (refused) return Object.assign(new Error("HTTP 400: later refusal"), { status: 400, code: "invalid_params" });
+      refused = true;
+      return Object.assign(new Error(`HTTP 400: ${LICENSE_REFUSAL}`), { status: 400, code: "invalid_params" });
+    },
+  });
+  startBaseRound(h, { output: null });
+  h.threadDtos.set("thr_e1", dto("thr_e1", "error"));
+  await h.wd.onThreadFailed(dto("thr_e1", "error"), "provider blew up");
+  const held = JSON.stringify(holdsOf(h));
+  assert.match(held, /simple-alt/);
+  assert.ok(h.store.list().some((r) => r.route === "strict"), "the chain goes on");
+});
+
+// ── PLUG-608: the remote final ─────────────────────────────────────────
+
+/** Remote base = `master`, the round's base = `prev` on top of it. */
+function makeRemoteBaseRound(opts: {
+  tip: "without-base" | "with-base";
+  bundle?: boolean;
+  fenced?: boolean;
+  output?: string | null;
+  base?: string | null;
+  pin?: boolean;
+  headSha?: string;
+}) {
+  const made = makeBaseRepo({ onBase: opts.tip === "with-base" });
+  const { repo, base } = made;
+  const remoteBase = git(repo, ["rev-parse", "master"]);
+  const headSha = opts.headSha ?? commitIn(repo, "remote-work");
+  const input = {
+    headSha,
+    dirty: false,
+    ...(opts.bundle === false ? {} : { bundle: makeBundle(repo, remoteBase) }),
+  };
+  const host = fakeRemotePullHost(input);
+  const call = host.client.call;
+  host.client.call = async (method, payload) => {
+    const res = await call(method, payload);
+    return method === "worker-pool.fenceDelegation" && opts.fenced === false
+      ? { protocolVersion: WORKER_POOL_PROTOCOL_VERSION, ok: true, fenced: false, killedPids: [], sandboxBootId: "boot-test" } as never
+      : res;
+  };
+  const nodeFailures: string[] = [];
+  const released: number[] = [];
+  const h = makeHarness({
+    policyText: POLICY_608,
+    workerPoolHealth: {
+      ...(fakeWorkerPool(host.client, makeTempDir("plug608-cache-")) as object),
+      reportNodeFailure: (_id: string, reason: string) => nodeFailures.push(reason),
+      releaseDelegateSlot: (id: number) => released.push(id),
+    } as never,
+    resolveRepoRoot: async () => repo,
+  });
+  const row = startBaseRound(h, {
+    base: opts.base === undefined ? base : opts.base,
+    ...(opts.pin === false ? { pin: false } : {}),
+    output: opts.output ?? null,
+  });
+  h.store.allocateRemoteEpoch({
+    taskKey: row.task_key,
+    delegationId: row.id,
+    hostId: "host_w",
+    nodeId: "node_w",
+    baseSha: remoteBase,
+    workspacePath: "/remote/work",
+    bootId: "boot-test",
+  });
+  const pull = (final: boolean) =>
+    pullRemoteDelegationIntoQuarantine({
+      store: h.store,
+      hostClient: host.client as never,
+      repoPath: repo,
+      delegationId: row.id,
+      taskKey: row.task_key,
+      threadId: "thr_e1",
+      hostId: "host_w",
+      nodeId: "node_w",
+      epoch: 1,
+      baseSha: remoteBase,
+      continueFromSha: base,
+      bundleMaxBytes: 8 << 20,
+      final,
+      isSpecOnly: false,
+    });
+  return { h, row, repo, base, remoteBase, headSha, input, host, nodeFailures, released, pull };
+}
+
+test("PLUG-608 (§50.6 п.6а): a remote tip without the base advances nothing and is reissued", async () => {
+  for (const bundle of [true, false]) {
+    const r = makeRemoteBaseRound({ tip: "without-base", bundle });
+    const checkpoint = await r.pull(false);
+    assert.ok(!checkpoint.ok && checkpoint.kind === "result-base-missing");
+    assert.equal(r.h.store.getRemoteEpoch(r.row.task_key)!.last_pulled_sha, null);
+    assertNoResult(r.h.store.get(r.row.id)!);
+    assert.equal(git(r.repo, ["for-each-ref", "refs/bb-incoming", "refs/heads/bb"]), "");
+    await idleOnce(r.h, "thr_e1", 2);
+    const fresh = r.h.store.get(r.row.id)!;
+    assert.equal(fresh.status, "reissued");
+    assertNoResult(fresh);
+    assert.equal(stepOf(r.h, r.row.id, "result-base-missing"), `base ${r.base}, tip ${r.headSha}`);
+    assert.equal(diagnostics(r.h).length, 1);
+    assert.match(diagnostics(r.h)[0]!, /bb\/round/);
+    assert.deepEqual(r.nodeFailures, []);
+    assert.equal(stepOf(r.h, r.row.id, "remote-lease-failover"), undefined);
+  }
+});
+
+test("PLUG-608 (§50.2 п.5): an unconfirmed fence re-evaluates the row without a second diagnosis", async () => {
+  const r = makeRemoteBaseRound({ tip: "without-base", fenced: false });
+  await idleOnce(r.h, "thr_e1", 2);
+  await idleOnce(r.h, "thr_e1", 2);
+  assert.equal(r.h.store.get(r.row.id)!.status, "running", "waits for the node gate");
+  assert.ok(stepOf(r.h, r.row.id, "remote-lease-quarantine"));
+  assert.equal(diagnostics(r.h).length, 1);
+  await r.h.wd.stopAllRemoteLeases();
+});
+
+test("PLUG-608 (§50.6 п.6б): a head the node never delivered stays an integrity refusal", async () => {
+  const r = makeRemoteBaseRound({ tip: "without-base", bundle: false, headSha: "2".repeat(40) });
+  await idleOnce(r.h, "thr_e1", 2);
+  assert.equal(r.h.store.get(r.row.id)!.status, "failed");
+  assert.match(stepOf(r.h, r.row.id, "remote-pull-failed")!, /^quarantine-tip-mismatch/);
+  assert.equal(stepOf(r.h, r.row.id, "result-base-missing"), undefined);
+});
+
+test("PLUG-608 (§50.6 п.6в): a base that is set but not determined never falls back to remote_base_sha", async () => {
+  // «Без коммита:» is not read here: the absence of the base is not proven.
+  const r = makeRemoteBaseRound({
+    tip: "with-base", base: "no-such-branch", pin: false, output: "Без коммита: вопрос",
+  });
+  await idleOnce(r.h, "thr_e1", 2);
+  const fresh = r.h.store.get(r.row.id)!;
+  assert.equal(fresh.status, "reissued");
+  assertNoResult(fresh);
+  assert.match(stepOf(r.h, r.row.id, "outcome-detail")!, /result-base-unknown/);
+  assert.ok(!r.host.methods.includes("worker-pool.pullSnapshot"));
+  assert.equal(diagnostics(r.h).length, 0);
+  assert.deepEqual(r.nodeFailures, []);
+
+  const none = makeRemoteBaseRound({ tip: "with-base", base: null });
+  await idleOnce(none.h, "thr_e1", 2);
+  assert.equal(none.h.store.get(none.row.id)!.status, "done");
+  assert.equal(none.h.store.get(none.row.id)!.result_commits, 2, "counted from remote_base_sha");
+  const based = makeRemoteBaseRound({ tip: "with-base" });
+  await idleOnce(based.h, "thr_e1", 2);
+  assert.equal(based.h.store.get(based.row.id)!.result_commits, 1, "counted from the base");
+});
+
+test("PLUG-608 (§50.6 п.6д): history rewritten after an accepted checkpoint keeps the accepted result", async () => {
+  const r = makeRemoteBaseRound({ tip: "with-base" });
+  assert.ok((await r.pull(false)).ok);
+  assert.equal(r.h.store.get(r.row.id)!.result_sha, r.headSha);
+  git(r.repo, ["checkout", "-q", "-B", "exec-branch", "master"]);
+  r.input.headSha = commitIn(r.repo, "rewritten");
+  (r.input as { bundle?: unknown }).bundle = makeBundle(r.repo, r.remoteBase);
+  await idleOnce(r.h, "thr_e1", 2);
+  const fresh = r.h.store.get(r.row.id)!;
+  assert.equal(fresh.status, "reissued");
+  assert.equal(fresh.result_sha, r.headSha);
+  assert.match(stepOf(r.h, r.row.id, "result-base-missing")!, new RegExp(r.input.headSha));
+});
+
+test("PLUG-608 (§50.6 п.6е): a remote opt-out is final at once, whatever the fence answered", async () => {
+  for (const fenced of [true, false]) {
+    const r = makeRemoteBaseRound({ tip: "without-base", fenced, output: "Без коммита: конфликт с базой" });
+    await idleOnce(r.h, "thr_e1", 2);
+    const fresh = r.h.store.get(r.row.id)!;
+    assert.equal(fresh.status, "failed");
+    assert.match(stepOf(r.h, r.row.id, "chain-exhausted")!, /^excluded:result-base-missing-opt-out@/);
+    assert.equal(r.h.store.list().length, 1);
+    assert.equal(stepOf(r.h, r.row.id, "remote-lease-quarantine"), undefined);
+    assert.ok(r.host.methods.includes("worker-pool.fenceDelegation"));
+    assert.ok(r.host.methods.includes("worker-pool.cleanupDelegation"), "the remote copy is cleaned up");
+    assert.ok(r.released.includes(r.row.id));
+    assert.equal(r.h.store.getRemoteEpoch(r.row.task_key)!.active_delegation_id, null);
+    assert.deepEqual(r.nodeFailures, []);
+    assert.match(diagnostics(r.h)[0]!, /конфликт с базой/);
+    assert.equal(sendsTo(r.h, "thr_coord").length, 1);
+  }
 });

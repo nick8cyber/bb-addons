@@ -52,6 +52,8 @@ import {
   type WorkerPoolHealth,
   type WorkerPoolHostClient,
 } from "./worker-pool.js";
+import { resultContainsBase } from "./round-base.js";
+import { attachContinueBase, withContinueBase } from "./zero-leak-gate.js";
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import type { SandboxProbeResult } from "./zero-leak-sandbox.js";
 
@@ -186,6 +188,9 @@ export interface PrepareRemoteDelegationInput {
   repoKey: string;
   baseSha: string;
   continueFrom?: string | null;
+  /** §50.1 п.2: pin the resolved base in `attach` when the row has none;
+   * `false` for reviews — they have no result to check. */
+  recordContinueBase?: boolean;
   targetBranch?: string | null;
   contractBaseSha?: string | null;
   probeRemoteSandbox: (target: {
@@ -263,6 +268,12 @@ export async function prepareRemoteDelegation(
       };
     }
     continueFromSha = sha;
+    if (input.recordContinueBase !== false) {
+      const attach = input.store.get(input.delegationId)?.attach;
+      if (attach !== undefined && !attachContinueBase(attach)) {
+        input.store.setAttach(input.delegationId, withContinueBase(attach, sha));
+      }
+    }
     // §6.1 п.3 / §6.2 п.4: verify `baseSha` is an ancestor of `continueFromSha`
     // before dispatching remotely so quarantine pull will not reject valid work
     // as `quarantine-not-descendant-of-base` when `HEAD` has moved past `continueFrom`.
@@ -492,6 +503,8 @@ export interface PullRemoteDelegationInput {
   epoch: number;
   baseSha: string;
   continueFromSha?: string | null;
+  /** §50.2 п.7: the round has a base, but its SHA is not determined. */
+  continueBaseUnresolved?: boolean;
   bundleMaxBytes: number;
   cacheRoot?: string;
   final: boolean;
@@ -533,13 +546,35 @@ export type PullRemoteDelegationResult =
         | "transport"
         | "stale-epoch"
         | "spec-code-violation"
-        | "role-path-violation";
+        | "role-path-violation"
+        | "result-base-unknown";
       code: string;
       message: string;
       codePaths?: string[];
       /** custom-roles §10.3: present for `role-path-violation`. */
       violations?: RolePackViolation[];
+    }
+  | {
+      /** §50.2 п.7 (PLUG-608): the tip does not contain the round's base. */
+      ok: false;
+      kind: "result-base-missing";
+      code: "result-base-missing";
+      message: string;
+      baseSha: string;
+      headSha: string;
+      branchName: string | null;
+      dirty: boolean;
     };
+
+/** §50.2 п.7: git on the PRIMARY server did not answer — not a node fault. */
+const resultBaseUnknown = (
+  message: string,
+): Extract<PullRemoteDelegationResult, { ok: false }> => ({
+  ok: false,
+  kind: "result-base-unknown",
+  code: "result-base-unknown",
+  message,
+});
 
 const rolePathViolation = (
   violations: RolePackViolation[],
@@ -623,6 +658,9 @@ export async function pullRemoteDelegationIntoQuarantine(
 
     const lastPulledSha = epochRow.last_pulled_sha;
     const rolePack = input.rolePack ?? null;
+    if (!rolePack && input.continueBaseUnresolved) {
+      return resultBaseUnknown("the round's base did not resolve to a commit");
+    }
     // custom-roles §2 п.1: the pinned anchor is the ONLY count/base anchor
     // of a role-pack round — continue_from is never re-resolved.
     const countAnchor = rolePack
@@ -630,6 +668,31 @@ export async function pullRemoteDelegationIntoQuarantine(
       : input.continueFromSha && SHA40_RE.test(input.continueFromSha)
         ? input.continueFromSha
         : input.baseSha;
+    const runGit = (args: string[]) => runGitAsync(input.repoPath, args);
+    /** §50.2 п.7: null — accepted (or the round has no base to check). */
+    const refuseWithoutBase = async (
+      tip: string,
+      branchName: string | null,
+      dirty: boolean,
+    ): Promise<Extract<PullRemoteDelegationResult, { ok: false }> | null> => {
+      const base = input.continueFromSha;
+      if (rolePack || !base || !SHA40_RE.test(base)) return null;
+      const state = await resultContainsBase(runGit, base, tip);
+      if (state === "contained") return null;
+      if (state === "unknown") {
+        return resultBaseUnknown(`git could not check base ${base} against ${tip}`);
+      }
+      return {
+        ok: false,
+        kind: "result-base-missing",
+        code: "result-base-missing",
+        message: `tip ${tip} does not contain base ${base}`,
+        baseSha: base,
+        headSha: tip,
+        branchName,
+        dirty,
+      };
+    };
     const pinRow = rolePack ? input.store.get(input.delegationId) : undefined;
     const pinOf = () => ({
       role_pack_rev: pinRow?.role_pack_rev ?? null,
@@ -809,6 +872,33 @@ export async function pullRemoteDelegationIntoQuarantine(
       }
       if (!snap.hasBundle) {
         const expectedTip = lastPulledSha ?? input.baseSha;
+        if (!rolePack && input.continueFromSha) {
+          // The base is checked only against a tip this repository has: a
+          // head the node never delivered stays an integrity refusal below.
+          const known = await runGit([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            `${snap.headSha}^{commit}`,
+          ]);
+          if (known.exitCode === 0) {
+            const refusal = await refuseWithoutBase(
+              snap.headSha,
+              snap.branchName ?? null,
+              Boolean(snap.dirty),
+            );
+            if (refusal) return refusal;
+          } else if (known.exitCode === 1) {
+            return {
+              ok: false,
+              kind: "integrity",
+              code: "quarantine-tip-mismatch",
+              message: `no-bundle snapshot headSha ${snap.headSha} is unknown to the primary repository`,
+            };
+          } else {
+            return resultBaseUnknown(`git could not look up snapshot headSha ${snap.headSha}`);
+          }
+        }
         if (snap.headSha !== expectedTip) {
           return {
             ok: false,
@@ -1121,6 +1211,16 @@ export async function pullRemoteDelegationIntoQuarantine(
           message: `quarantine tip ${quarantineTip} !== snapshot headSha ${snap.headSha}`,
         };
       }
+
+      // §50.2 п.7: before the remote base and fast-forward checks — a tip
+      // without the round's base may fail those too, and their refusal is
+      // final, with no reissue.
+      const baseRefusal = await refuseWithoutBase(
+        quarantineTip,
+        snap.branchName ?? null,
+        Boolean(snap.dirty),
+      );
+      if (baseRefusal) return baseRefusal;
 
       const baseAnc = await runGitAsync(input.repoPath, [
         "merge-base",
