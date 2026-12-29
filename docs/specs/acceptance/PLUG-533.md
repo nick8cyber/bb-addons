@@ -1,5 +1,8 @@
 # Договор приёмки — `orchestrator`: попроектные конфигурации `projectConfigs`, Волна 2 (PLUG-533)
 
+> [!NOTE]
+> **Изменено PLUG-581 ([orchestrator.md §51](../orchestrator.md), r34.79).** Договор принят и не переоткрывается. В W6 меняется: «Оставить» и «Вернуть» нажимаются на карточке, но идут через RPC окна настроек (`listSettingConfirmations` → `confirmSettingChange`), ответ формы значением keep/revert отклоняется; `payload` получает `recordId`, `cardVersion`, `kind`. Срок карточки 10 минут. Правила свежести (`revision`, `newValueHash`, `checksHash`) и `setting.card_stale` не меняются.
+
 - **Вид работы:** новая функция поверх Волны 1 (`PLUG-532`, уже в `main`). Нормативный текст обновлён до кода: `docs/specs/orchestrator.md` — ревизия `34.56`.
 - **Нормативный текст:** `docs/specs/orchestrator.md` §41.9 пп. 1–13 и ссылки в §13, §18.5–§18.6, §19.1, §19.3 п.8, §29 п.2–п.3, §32.2–§32.3, §41 (таблица волн, §41.1 п.3, §41.8 п.1, §41.10–§41.11).
 - **ADR:** [ADR-0080](../../adr/0080-orchestrator-per-project-configs.md), раздел «Решение — Волна 2».

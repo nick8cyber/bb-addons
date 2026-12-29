@@ -15,9 +15,17 @@ import {
   type PluginPendingInteractionProps,
 } from "@get-bb/plugin-sdk/app";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { rpcContract } from "./server";
 import { createT, resolveLang } from "./src/i18n/index.js";
+import {
+  decideSettingCard,
+  peekSettingCard,
+  readSettingCardRef,
+  type SettingCardAction,
+  type SettingCardOutcome,
+  type SettingCardRpc,
+} from "./src/setting-card.js";
 import {
   type WorkGraphMode,
   normalizeWorkGraphMode,
@@ -880,27 +888,105 @@ function OwnerGateCard(props: PluginPendingInteractionProps) {
 }
 
 /**
- * §32.3 (PLUG-360): Critical settings alert card for outside_menu changes.
+ * §51.2 (PLUG-581): alert card for a setting changed outside the plugin menu.
+ * The decision buttons use the RPC path of the settings window. The form answer
+ * only closes the card: `closed` after an outcome, `later` without a decision.
  */
 function CriticalSettingsAlertCard({ interaction, submit }: PluginPendingInteractionProps) {
+  const rpc = useRpc<Contract>();
   const { values } = useSettings();
   const t = createT(resolveLang(values?.language));
   const payload = (interaction.payload ?? {}) as Record<string, unknown>;
-  const oldValue = String(payload.oldValue ?? "").slice(0, 1200);
-  const newValue = String(payload.newValue ?? "").slice(0, 1200);
+  const ref = readSettingCardRef(payload);
+  const cardRpc: SettingCardRpc = {
+    list: (input) => rpc.call("listSettingConfirmations", input),
+    confirm: (input) => rpc.call("confirmSettingChange", input),
+  };
+  const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [outcome, setOutcome] = useState<SettingCardOutcome | null>(null);
+  const answered = useRef(false);
+
+  const answer = async (action: "closed" | "later") => {
+    if (answered.current) return;
+    answered.current = true;
+    setBusy(true);
+    try {
+      await submit({ action });
+    } catch {
+      // The form is still open and hides the composer, so keep a way out.
+      answered.current = false;
+      setFailed(true);
+      setBusy(false);
+    }
+  };
+  const finish = (result: SettingCardOutcome) => {
+    setOutcome(result);
+    return answer("closed");
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void peekSettingCard(cardRpc, ref).then((result) => {
+      if (alive && result !== "pending") void finish(result);
+    }, () => {
+      if (alive) setFailed(true);
+    }).finally(() => {
+      if (alive) setChecking(false);
+    });
+    return () => { alive = false; };
+    // One check per card: the payload of an open card never changes.
+  }, [interaction.id]);
+
+  const decide = async (action: SettingCardAction) => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      await finish(await decideSettingCard(cardRpc, ref, action));
+    } catch {
+      setFailed(true);
+      setBusy(false);
+    }
+  };
+  const decision = (action: SettingCardAction, primary: boolean) => (
+    <button
+      type="button"
+      className={primary ? "orch-btn orch-btn--primary" : "orch-btn"}
+      disabled={busy || checking}
+      onClick={() => void decide(action)}
+    >{t(`keepalive.settingCard.${action}`)}</button>
+  );
 
   return (
     <div style={{ border: "1px solid rgba(239, 68, 68, 0.4)", borderRadius: 8, padding: 12 }}>
       <strong>{interaction.title}</strong>
-      {payload.kind === "exec" ? <p>{t("keepalive.settingCard.execChanged")}</p> : (
-        <SettingValues oldValue={oldValue} newValue={newValue} />
+      {outcome ? (
+        <p role="status">
+          {t(`keepalive.settingCard.outcome.${outcome}`, { setting: String(payload.setting ?? "") })}
+        </p>
+      ) : (
+        <>
+          {payload.kind === "exec" ? <p>{t("keepalive.settingCard.execChanged")}</p> : (
+            <SettingValues oldValue={String(payload.oldValue ?? "")} newValue={String(payload.newValue ?? "")} />
+          )}
+          <p>{t("keepalive.settingCard.cardHint")}</p>
+        </>
       )}
-      <p>{t("keepalive.settingCard.confirmWhere")}</p>
-      <button type="button" disabled={busy} onClick={() => {
-        setBusy(true);
-        void submit({ action: "dismiss" }).catch(() => setBusy(false));
-      }}>{t("keepalive.settingCard.dismiss")}</button>
+      {failed && <p role="alert">{t("keepalive.settingCard.cardError")}</p>}
+      {(!outcome || failed) && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+          {!outcome && (payload.kind === "exec" ? decision("accept", true) : (
+            <>
+              {decision("keep", true)}
+              {decision("revert", false)}
+            </>
+          ))}
+          <button type="button" className="orch-btn" disabled={busy} onClick={() => void answer("later")}>
+            {t("keepalive.settingCard.later")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -924,7 +1010,7 @@ type SettingConfirmationItem = {
   oldDisplay: string;
   newDisplay: string;
   createdAt: number;
-  confirmToken: string;
+  confirmToken?: string;
 };
 
 function SettingConfirmationsSection() {
@@ -967,7 +1053,7 @@ function SettingConfirmationsSection() {
   return (
     <section>
       <h3>{t("keepalive.settingCard.section")}</h3>
-      <button type="button" disabled={busy} onClick={() => {
+      <button type="button" className="orch-btn" disabled={busy} onClick={() => {
         setBusy(true);
         setError(null);
         setRefresh((n) => n + 1);
@@ -985,15 +1071,15 @@ function SettingConfirmationsSection() {
           ) : <SettingValues oldValue={item.oldDisplay} newValue={item.newDisplay} />}
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
             {item.kind === "exec" ? (
-              <button type="button" disabled={busy} onClick={() => void decide(item, "accept")}>
+              <button type="button" className="orch-btn orch-btn--primary" disabled={busy} onClick={() => void decide(item, "accept")}>
                 {t("keepalive.settingCard.accept")}
               </button>
             ) : (
               <>
-                <button type="button" disabled={busy} onClick={() => void decide(item, "keep")}>
+                <button type="button" className="orch-btn orch-btn--primary" disabled={busy} onClick={() => void decide(item, "keep")}>
                   {t("keepalive.settingCard.keep")}
                 </button>
-                <button type="button" disabled={busy} onClick={() => void decide(item, "revert")}>
+                <button type="button" className="orch-btn" disabled={busy} onClick={() => void decide(item, "revert")}>
                   {t("keepalive.settingCard.revert")}
                 </button>
               </>
