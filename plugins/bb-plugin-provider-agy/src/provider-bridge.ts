@@ -278,6 +278,8 @@ interface Turn {
   prompt: string;
   /** Emitted once the turn reaches the head of the queue. */
   started: boolean;
+  /** Wall-clock ms when `writeTurn` handed this turn's prompt to `agy`. */
+  startedAtMs: number | null;
   /** agy step_index → the assistant-message item that step streams into. */
   items: Map<number, OpenItem>;
   itemOrdinal: number;
@@ -702,10 +704,11 @@ function quotaResetAtMs(message: string): number | null {
  */
 function emitRateLimitBlocked(session: Session, message: string): void {
   session.rateLimitsBlocked = true;
-  const resetsAtMs = quotaResetAtMs(message);
+  const resetsAtMs =
+    quotaResetAtMs(message) ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
   const oneLine = message.replace(/[\r\n]+/gu, " ").slice(0, 160);
   log(
-    `rateLimits blocked for thread ${session.threadId}: resetsAtMs=${resetsAtMs === null ? "unknown" : new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
+    `rateLimits blocked for thread ${session.threadId}: resetsAtMs=${new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
   );
   emitDeltas(session, {
     kind: "provider.rateLimits",
@@ -718,7 +721,7 @@ function emitRateLimitBlocked(session: Session, message: string): void {
           providerKey: null,
           label: "Gemini individual quota",
           status: "blocked",
-          resetsAtMs: quotaResetAtMs(message),
+          resetsAtMs,
         },
       ],
       reachedReason: message,
@@ -1675,6 +1678,7 @@ function reportError(
   log(
     `reporting error from ${source} for thread ${session.threadId}: ${text}`,
   );
+  maybeEmitRateLimitBlocked(session, text);
   emitDeltas(session, {
     kind: "provider.error",
     message: text,
@@ -1690,7 +1694,6 @@ function reportError(
           },
         }),
   });
-  maybeEmitRateLimitBlocked(session, text);
 }
 
 function promptText(input: readonly PromptInput[]): string {
@@ -2207,6 +2210,7 @@ function settleTurnFailed(
   turn: Turn,
   message: string,
 ): void {
+  maybeEmitRateLimitBlocked(session, message);
   if (!turn.started) {
     emitTurnStarted(session, turn);
   }
@@ -2224,7 +2228,6 @@ function settleTurnFailed(
         : { errorInfo: sessionErrorInfo(session, nativeErrorInfo(message), turn) }),
     });
   }
-  maybeEmitRateLimitBlocked(session, message);
   emitDeltas(session, {
     kind: "turn.boundary",
     providerTurnId: turn.turnId,
@@ -2282,6 +2285,7 @@ function failSession(
   // everything failed (including the queued retry turn) and stop the timer.
   clearQuotaRetryTimer(session);
   session.lastFailure = message;
+  maybeEmitRateLimitBlocked(session, message);
   if (surfaceError && session.providerThreadId !== null) {
     emitDeltas(session, {
       kind: "provider.error",
@@ -2290,7 +2294,6 @@ function failSession(
       ...(errorInfo === undefined ? {} : { errorInfo }),
     });
   }
-  maybeEmitRateLimitBlocked(session, message);
   const turns = [...session.turns, ...session.pending];
   session.turns = [];
   session.pending = [];
@@ -2896,6 +2899,7 @@ function handleResult(
     // (a tool step or stderr banner carrying the same text) does not need a
     // second, turn-scoped copy of it: the boundary below still names the
     // error, and the reader has already been told once.
+    maybeEmitRateLimitBlocked(session, message);
     const alreadyShown = message === session.lastReportedError;
     if (!alreadyShown) {
       session.lastReportedError = message;
@@ -2909,7 +2913,6 @@ function handleResult(
           : { errorInfo: sessionErrorInfo(session, nativeErrorInfo(message, turn.toolErrors.has(message)), turn) }),
       });
     }
-    maybeEmitRateLimitBlocked(session, message);
     emitDeltas(session, {
       kind: "turn.boundary",
       providerTurnId: turn.turnId,
@@ -2947,7 +2950,13 @@ function handleResult(
           ? modelFamilyOf(session.spawnConfig.model)
           : null;
       if (
-        clearAccountGroupQuotaCooldown(ledger, session.accountLabel, family)
+        clearAccountGroupQuotaCooldown(
+          ledger,
+          session.accountLabel,
+          family,
+          Date.now(),
+          turn.startedAtMs ?? undefined,
+        )
       ) {
         saveLedger(cliproxyRelayDataDir, ledger);
       }
@@ -3030,7 +3039,9 @@ function writeTurn(session: Session, turn: Turn): void {
   // turns (up to AGY_IDLE_KILL_MS) was otherwise killed on the first sweep
   // tick after any pause of 15–30 min — the new turn lost before agy saw it
   // (CI/CD thread, 5 times 26.10–01.11).
-  session.lastChildOutputAt = Date.now();
+  const now = Date.now();
+  turn.startedAtMs = now;
+  session.lastChildOutputAt = now;
   child.stdin.write(
     agyUserMessageLine(
       session.writeGuardrail
@@ -3143,6 +3154,7 @@ function createTurn(args: {
     compactFallback: args.compactFallback,
     fullText: "",
     started: false,
+    startedAtMs: null,
     items: new Map(),
     itemOrdinal: 0,
     toolItems: new Map(),

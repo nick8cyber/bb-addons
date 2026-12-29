@@ -334,19 +334,36 @@ completed after that block (the window reopened, the child rebuilt, the
 account is plainly working again), the snapshot clears to `allowed` — a stale
 blocked state would otherwise stick to the thread forever.
 
-### The quota auto-retry
+### The quota auto-retry (stream-json vs ACP)
 
-Visibility alone still left the thread dead until a human typed again after
-the window opened. The bridge now re-runs the turn itself: when a turn fails
-on a rate-limit whose reset is parsed and near enough, the failure settles
-honestly (the reader keeps the quota text and the blocked snapshot), and a
-retry turn carrying the SAME prompt is queued behind a timer set to the reset
-plus a 5s grace. When the window reopens, the child is rebuilt against the
-same conversation — the standard rebuild path, `session/replaced` +
+On **ACP** (the default transport), the wrapper does **not** hold a whole-pool
+in-memory wait timer:
+
+- For threads with prior conversation history (`hasConversationHistory`) and a
+  short reset within `preserveContextWaitMinutes` (default `15` min,
+  `AGY_PRESERVE_CONTEXT_MAX_WAIT_MS`), the wrapper waits in-place on the sticky
+  account with a `provider.warning` and replays the prompt on the same
+  `providerThreadId` (`AGY_AUTO_RETRY_MAX` and `AGY_AUTO_RETRY_MAX_WAIT_MS`
+  bound this short wait on ACP).
+- When the whole pool is cooling down (no free sibling), the wrapper settles
+  the turn immediately with an atomic delta packet (`provider.rateLimits`
+  blocked with a finite `resetsAtMs` strictly before `provider.error` with
+  `settlesTurn: false` and `turn.boundary (failed)` — and `result` instead of
+  `-32000`, without `input.accepted`, when quota hits before `agy` accepts the
+  prompt). BB's persistent `provider-retry` owns scheduling the retry so it is
+  visible in the thread queue card and survives restarts.
+
+On **stream-json** (fallback transport), the bridge keeps its own in-memory
+auto-retry: when a turn fails on a rate-limit whose reset is parsed and near
+enough, the failure settles honestly (`provider.rateLimits` blocked goes out
+before `provider.error` and carries a finite `resetsAtMs`), and a retry turn
+carrying the SAME prompt is queued behind a timer set to the reset plus a 5s
+grace. When the window reopens, the child is rebuilt against the same
+conversation — the standard rebuild path, `session/replaced` +
 `thread/identity` + `session.reset` — and the retry turn re-runs on it as an
 ordinary first-turn-shaped turn (no `input/accepted`: the original input was
-accepted once, on the turn that failed). From there everything is normal:
-the retry streams, settles, and its completion clears the blocked snapshot.
+accepted once, on the turn that failed). From there everything is normal: the
+retry streams, settles, and its completion clears the blocked snapshot.
 
 Bounds, so a burnt window cannot hold a thread hostage:
 
@@ -445,11 +462,13 @@ not block Gemini on the same account and vice versa, and:
   the host-daemon turn assembler keeps the open turn attached through the
   handoff boundary and preserves partial streamed output inside
   `[quota-rotation-handoff]`), and the session stays on the new account;
-- **the whole pool is burnt** — the turn re-runs when the earliest window
-  within the highest priority tier present reopens (or the burnt
-  account's own window, if that is sooner); `priority: 0` accounts are
-  ignored — see "Account priority and pool tiers" (the quota auto-retry
-  bounds below apply); the conversation resumes.
+- **the whole pool is burnt** — on ACP, the wrapper settles the turn
+  immediately with `provider.rateLimits` (`blocked`, `resetsAtMs` = earliest
+  suitable carrier's cooldown end) followed by `provider.error` (429,
+  `settlesTurn: false`) and `turn.boundary (failed)` so bb's persistent
+  `provider-retry` schedules the retry (no in-memory whole-pool timer). On
+  stream-json, the bridge keeps its own auto-retry bounds above; `priority: 0`
+  accounts are always ignored.
 
 #### Account priority and pool tiers
 
@@ -530,10 +549,11 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   neither counts toward the eligibility breaker nor is held back by it.
   When every account is parked, even a model-less `thread/start` fails
   honestly instead of silently falling back to direct mode.
-- **Same-account waits**: when the only suitable carriers are cooling, a
-  quota turn waits out the earliest suitable window and may land back on the
-  session's own account; `rateLimits` reports the nearest resetsAt among
-  accounts that could serve the model.
+- **All carriers cooling**: when the only suitable carriers are cooling, an
+  ACP turn fails immediately with `provider.rateLimits` blocked until the
+  nearest suitable carrier's `resetsAtMs` (and `earliest window reopens at
+  <ISO>` in the message) so bb's `provider-retry` re-runs the turn once the
+  window reopens.
 - **Cold start waits on catalogs**: when no eligible account's catalog names
   the requested family and at least one account still has no usable record
   (absent, or `raw: []` — an empty record means "unknown", e.g. refusal marks

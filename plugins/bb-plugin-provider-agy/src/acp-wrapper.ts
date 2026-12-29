@@ -104,6 +104,7 @@ import {
   COMPACT_SEED_MAX_ATTEMPTS,
   DEFAULT_QUOTA_COOLDOWN_MS,
   HANDOFF_STREAMED_TEXT_CAP,
+  HANDOFF_TAG,
   MAX_ARTIFACT_RETRIES,
   PROTECTED_CHILD_ENV,
   QUOTA_RETRY_JITTER_MS,
@@ -907,7 +908,13 @@ interface QueuedInternalTurn {
   /** A daemon turn consumed by this replay: owed accepted+result now. */
   consumeRequestId?: JsonRpcId;
   consumeClientRequestId?: string;
-  onSettled: ((session: WSession, status: string) => void) | null;
+  onSettled:
+    | ((
+        session: WSession,
+        status: string,
+        boundary?: Record<string, unknown>,
+      ) => void)
+    | null;
 }
 
 type QueuedTurn = QueuedDaemonTurn | QueuedInternalTurn;
@@ -966,6 +973,10 @@ interface WSession {
   suppressErrorNotify: boolean;
   /** The prompt text of the currently open / last delegated turn. */
   lastTurnPrompt: string | null;
+  /** Client request id of an open turn whose prompt has not yet been handed to `agy`. */
+  unacceptedClientRequestId: string | null;
+  /** Wall-clock ms when `drainQueue` handed the active turn's prompt to `agy`. */
+  turnStartedAtMs: number | null;
   /** The daemon turn a cooldown-triggered rotation replays as handoff. */
   pendingConsume: QueuedDaemonTurn | null;
   settledInternal: QueuedInternalTurn["onSettled"];
@@ -1048,6 +1059,8 @@ function newSession(threadId: string, cwd: string): WSession {
     suppressAcceptedNext: false,
     suppressErrorNotify: false,
     lastTurnPrompt: null,
+    unacceptedClientRequestId: null,
+    turnStartedAtMs: null,
     pendingConsume: null,
     settledInternal: null,
     recentAssistantText: "",
@@ -3528,22 +3541,71 @@ function armRateLimitUnblockTimer(session: WSession): void {
   session.unblockTimer.unref?.();
 }
 
-function emitRateLimits(
+const RATE_LIMIT_ERROR_INFO = {
+  category: "rate-limit" as const,
+  providerCode: null,
+  httpStatusCode: 429,
+};
+
+const PROVIDER_RETRY_CONTINUE_PROMPT = "Please continue.";
+
+function isContinueRetryPrompt(text: string): boolean {
+  return text.trim() === PROVIDER_RETRY_CONTINUE_PROMPT;
+}
+
+function recordLastTurnPrompt(session: WSession, text: string): void {
+  const hasExisting =
+    session.lastTurnPrompt !== null && session.lastTurnPrompt.trim().length > 0;
+  const trimmed = text.trim();
+  if (
+    hasExisting &&
+    (isContinueRetryPrompt(text) ||
+      trimmed === "/compact" ||
+      text.startsWith(HANDOFF_TAG))
+  ) {
+    return;
+  }
+  session.lastTurnPrompt = text;
+}
+
+function resolveHandoffGoalPrompt(
   session: WSession,
+  incomingPrompt: string,
+): string {
+  if (
+    isContinueRetryPrompt(incomingPrompt) &&
+    session.lastTurnPrompt !== null &&
+    session.lastTurnPrompt.trim().length > 0
+  ) {
+    return session.lastTurnPrompt;
+  }
+  return incomingPrompt;
+}
+
+function computeEffectiveResetsAtMs(
+  session: WSession,
+  message: string,
+  blockedUntilMs?: number,
+): number {
+  let effective =
+    blockedUntilMs ??
+    quotaResetAtMs(message) ??
+    nearestCooldownEnd(session) ??
+    Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+  if (session.accountLabel === null) {
+    // §2.3 п.13 & п.19: direct mode & relay clamp to DEFAULT_QUOTA_COOLDOWN_MS
+    const maxResetsAt = Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+    effective = Math.min(effective, maxResetsAt);
+  }
+  return effective;
+}
+
+function makeRateLimitsDelta(
   status: "blocked" | "allowed",
   resetsAtMs: number | null,
   reason: string | null,
-): void {
-  let effectiveResetsAtMs = resetsAtMs;
-  if (status === "blocked" && session.accountLabel === null) {
-    // §2.3 п.13 (ревизия 18): direct mode & relay: clamp to DEFAULT_QUOTA_COOLDOWN_MS
-    const maxResetsAt = Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
-    effectiveResetsAtMs =
-      resetsAtMs !== null
-        ? Math.min(resetsAtMs, maxResetsAt)
-        : maxResetsAt;
-  }
-  emitDeltas(session.threadId, {
+): Record<string, unknown> {
+  return {
     kind: "provider.rateLimits",
     rateLimits: {
       providerId: "agy",
@@ -3554,61 +3616,124 @@ function emitRateLimits(
           providerKey: null,
           label: "Gemini individual quota",
           status,
-          resetsAtMs: effectiveResetsAtMs,
+          resetsAtMs,
         },
       ],
       reachedReason: reason,
       overageStatus: null,
       overageReason: null,
     },
-  });
-  session.rateLimitsBlocked = status === "blocked";
-  session.blockedResetsAtMs = status === "blocked" ? effectiveResetsAtMs : null;
+  };
+}
 
+/**
+ * Drain queued daemon turns into an atomic quota-block delta batch in exact
+ * FIFO queue order (§2.3 п.19):
+ * - Unacked requests receive `sendResult` (never `-32000`); alreadyAcked
+ *   requests receive no second reply.
+ * - Normal turns get `turn.open` -> `provider.error (429, settlesTurn: false)`
+ *   -> `turn.boundary (failed)` with NO `input.accepted`.
+ * - `[orchestrator:keepalive]` pings close in-place with `provider.warning`
+ *   and `turn.boundary (completed)` right at their queue position.
+ */
+function drainQueuedDaemonTurnsIntoQuotaPacket(
+  session: WSession,
+  message: string,
+  deltas: Record<string, unknown>[],
+): void {
+  const remaining: QueuedTurn[] = [];
+  const daemonItems: QueuedDaemonTurn[] = [];
+  for (const item of session.queue) {
+    if (item.kind === "daemon") {
+      daemonItems.push(item);
+    } else {
+      remaining.push(item);
+    }
+  }
+  session.queue = remaining;
+  for (const item of daemonItems) {
+    if (!item.alreadyAcked) {
+      sendResult(item.requestId, { threadId: session.threadId });
+    }
+  }
+  const ownerLabel = session.accountLabel ?? "direct";
+  for (const item of daemonItems) {
+    const itemPrompt = promptText(item.params.input as PromptItem[] | undefined);
+    if (isKeepalivePrompt(itemPrompt)) {
+      log(
+        `thread ${session.threadId}: skipping [orchestrator:keepalive] during quota cooldown on ${ownerLabel} to preserve session context`,
+      );
+      const creqId =
+        typeof item.params.clientRequestId === "string"
+          ? item.params.clientRequestId
+          : undefined;
+      deltas.push(
+        { kind: "turn.open" },
+        ...(creqId !== undefined
+          ? [{ kind: "input.accepted", clientRequestId: creqId }]
+          : []),
+        {
+          kind: "provider.warning",
+          summary:
+            "Keepalive ping skipped during quota cooldown to preserve session context.",
+          details: message.slice(0, 300),
+          vouchedTurn: true,
+        },
+        { kind: "turn.boundary", status: "completed" },
+      );
+    } else {
+      deltas.push(
+        { kind: "turn.open" },
+        {
+          kind: "provider.error",
+          message,
+          errorInfo: RATE_LIMIT_ERROR_INFO,
+          category: RATE_LIMIT_ERROR_INFO.category,
+          settlesTurn: false,
+        },
+        {
+          kind: "turn.boundary",
+          status: "failed",
+          error: { message },
+        },
+      );
+    }
+  }
+}
+
+function emitRateLimits(
+  session: WSession,
+  status: "blocked" | "allowed",
+  resetsAtMs: number | null,
+  reason: string | null,
+): void {
   if (status === "blocked") {
-    // §2.3 п.13 (ревизия 18): all daemon turns currently in session.queue
-    // immediately fail with honest rate-limit refusal (HTTP 429, settlesTurn: true)
-    // instead of hanging unanswered behind rateLimitsBlocked.
     const retryMsg =
       reason ?? "⚠ Rate limit reached (429): slow down and try again later.";
-    const info = {
-      category: "rate-limit" as const,
-      providerCode: null,
-      httpStatusCode: 429,
-    };
-    const remaining: QueuedTurn[] = [];
-    for (const item of session.queue) {
-      if (item.kind === "daemon") {
-        if (
-          item.alreadyAcked &&
-          typeof item.params.clientRequestId === "string"
-        ) {
-          emitDeltas(session.threadId, {
-            kind: "input.accepted",
-            clientRequestId: item.params.clientRequestId,
-          });
-        }
-        emitDeltas(session.threadId, {
-          kind: "provider.error",
-          message: retryMsg,
-          errorInfo: info,
-          category: info.category,
-          settlesTurn: true,
-        });
-        if (!item.alreadyAcked) {
-          sendError(item.requestId, -32000, retryMsg);
-        }
-      } else {
-        remaining.push(item);
-      }
-    }
-    session.queue = remaining;
+    const effectiveResetsAtMs = computeEffectiveResetsAtMs(
+      session,
+      retryMsg,
+      resetsAtMs ?? undefined,
+    );
+    session.rateLimitsBlocked = true;
+    session.blockedResetsAtMs = effectiveResetsAtMs;
     armRateLimitUnblockTimer(session);
-  } else if (status === "allowed") {
+    const deltas: Record<string, unknown>[] = [
+      makeRateLimitsDelta("blocked", effectiveResetsAtMs, reason),
+    ];
+    drainQueuedDaemonTurnsIntoQuotaPacket(session, retryMsg, deltas);
+    emitDeltas(session.threadId, ...deltas);
+  } else {
     if (session.unblockTimer !== null) {
       clearTimeout(session.unblockTimer);
       session.unblockTimer = null;
     }
+    session.rateLimitsBlocked = false;
+    session.blockedResetsAtMs = null;
+    emitDeltas(
+      session.threadId,
+      makeRateLimitsDelta("allowed", null, null),
+    );
   }
 }
 
@@ -3737,25 +3862,17 @@ function handlePreOpenTurnError(
         turn.params.input as PromptItem[] | undefined,
       );
       if (isKeepalivePrompt(turnPrompt)) {
-        skipKeepaliveOnOfflineAuth(
-          session,
-          honestOffline,
-          turn.alreadyAcked ? undefined : turn,
-        );
+        skipKeepaliveOnOfflineAuth(session, honestOffline, turn);
         return;
       }
-      if (!turn.alreadyAcked) {
-        session.pendingConsume = turn;
-      }
+      session.pendingConsume = turn;
       failOut(session, honestOffline);
       return;
     }
   }
   const cause = classifyRotationCause(errorText, session);
   if (cause !== null && !session.stopped) {
-    if (!turn.alreadyAcked) {
-      session.pendingConsume = turn;
-    }
+    session.pendingConsume = turn;
     if (
       cause === "model" &&
       dataDir !== "" &&
@@ -3775,6 +3892,10 @@ function handlePreOpenTurnError(
     rawWrite(`${rawLine}\n`);
   } else if (!turn.alreadyAcked) {
     sendError(turn.requestId, -32000, errorText);
+  } else {
+    session.pendingConsume = turn;
+    failOut(session, errorText);
+    return;
   }
   queueMicrotask(() => {
     if (sessions.get(session.threadId) === session && !session.stopped) {
@@ -3827,7 +3948,6 @@ function drainQueue(session: WSession): void {
       );
       const nextModel = queuedSel.modelId ?? session.model;
       if (
-        !head.alreadyAcked &&
         dataDir !== "" &&
         accountsEnabled(process.env) &&
         session.accountLabel !== null
@@ -3911,8 +4031,9 @@ function drainQueue(session: WSession): void {
       session.artifactNudgeQueued = false;
       session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
       params.options = rewriteOptions(session, rawTurnOpts);
-      session.lastTurnPrompt = promptText(params.input as PromptItem[]);
+      recordLastTurnPrompt(session, promptText(params.input as PromptItem[]));
       session.bridgeTurnBusy = true;
+      session.turnStartedAtMs = Date.now();
       if (head.alreadyAcked) {
         internalIdCounter -= 1;
         const turnReqId = internalIdCounter;
@@ -4000,6 +4121,7 @@ function drainQueue(session: WSession): void {
       sendResult(head.consumeRequestId, { threadId: session.threadId });
     }
     if (head.consumeClientRequestId !== undefined) {
+      session.unacceptedClientRequestId = null;
       emitDeltas(session.threadId, {
         kind: "input.accepted",
         clientRequestId: head.consumeClientRequestId,
@@ -4009,6 +4131,7 @@ function drainQueue(session: WSession): void {
       `injecting internal turn ${head.tag} on ${session.threadId} (queue left ${session.queue.length})`,
     );
     session.bridgeTurnBusy = true;
+    session.turnStartedAtMs = Date.now();
     feedLine({ jsonrpc: "2.0", id, method: "turn/start", params });
     return;
   }
@@ -4423,14 +4546,14 @@ function canWaitToPreserveContext(
 /**
  * Decide what a quota/eligibility failure does to the still-open daemon
  * turn: wait in-place on the sticky session when a short reset is imminent
- * and prior history exists, rotate now on a free sibling, wait inside when
- * the whole pool is cooling, or let the failure reach the daemon.
+ * and prior history exists, rotate now on a free sibling, or let the failure
+ * reach the daemon (whole-pool quota waits are delegated to bb provider-retry).
  */
 function planRotation(
   session: WSession,
   cause: RotationCause,
   message: string,
-): "rotate" | "wait" | "wait-preserve" | "fail" {
+): "rotate" | "wait-preserve" | "fail" {
   const cooled = coolSessionAccount(session, cause, message);
   if (cooled === "breaker") {
     return "fail";
@@ -4461,25 +4584,6 @@ function planRotation(
   });
   if (account !== null) {
     return "rotate";
-  }
-  if (cause !== "quota") {
-    // Dead causes never wait on a cooldown clock: rotate or fail. A model
-    // refusal fails honestly — the session's model decides which accounts
-    // could ever be siblings, so waiting cannot help.
-    return "fail";
-  }
-  const resetAt = quotaResetAtMs(message);
-  const waitMs =
-    resetAt === null
-      ? Number.POSITIVE_INFINITY // no clock to wait on honestly
-      : Math.max(resetAt + QUOTA_RETRY_JITTER_MS - Date.now(), 1_000);
-  if (
-    session.autoRetryCount < quotaRetryMaxAttempts() &&
-    waitMs <= quotaRetryMaxWaitMs()
-  ) {
-    session.autoRetryCount += 1;
-    session.waitUntilMs = waitMs;
-    return "wait";
   }
   return "fail";
 }
@@ -4519,9 +4623,16 @@ function nearestCooldownEnd(session: WSession): number | null {
 }
 
 /**
- * The failure reaches the daemon: a provider.error carrying the native
- * errorInfo provider-retry reads, the blocked rateLimits snapshot, and — for
- * a turn the daemon still holds open — the failed boundary that closes it.
+ * The failure reaches the daemon (§2.3 п.19):
+ * - For quota refusals: single atomic delta packet starting with
+ *   `provider.rateLimits (blocked)` carrying a finite `resetsAtMs`, followed
+ *   by optional `turn.open`, `provider.error (429, settlesTurn: false)`, and
+ *   `turn.boundary (failed)` — with `sendResult` (never `-32000`) and NO
+ *   `input.accepted` for unaccepted turns, plus queued daemon turns drained in
+ *   queue order.
+ * - For non-quota refusals: `-32000` for unacked pre-open requests, or
+ *   `provider.error (settlesTurn: false)` + `turn.boundary (failed)` for open
+ *   or alreadyAcked turns.
  */
 function failOut(
   session: WSession,
@@ -4530,46 +4641,110 @@ function failOut(
 ): void {
   resolveInteractions(session.threadId);
   const pending = session.pendingConsume;
-  if (pending !== null) {
-    sendError(pending.requestId, -32000, message);
-    session.pendingConsume = null;
-  }
+  session.pendingConsume = null;
+  session.unacceptedClientRequestId = null;
   const info =
     options.blockedUntilMs !== undefined
-      ? { category: "rate-limit" as const, providerCode: null, httpStatusCode: 429 }
+      ? RATE_LIMIT_ERROR_INFO
       : nativeErrorInfo(message);
-  // A refusal answered on the turn/start request already surfaces as
-  // "Command turn.submit failed" — a provider.error delta would print the
-  // same text a second time (E2E C6). Rate-limit refusals still emit it:
-  // provider-retry reads the errorInfo from the delta, not the reply.
-  const retrySignal =
+  const isQuotaRefusal =
     options.blockedUntilMs !== undefined || info?.category === "rate-limit";
-  if (!(pending !== null && !session.daemonTurnOpen && !retrySignal)) {
-    emitDeltas(session.threadId, {
+
+  if (isQuotaRefusal) {
+    const effectiveResetsAtMs = computeEffectiveResetsAtMs(
+      session,
+      message,
+      options.blockedUntilMs,
+    );
+    session.rateLimitsBlocked = true;
+    session.blockedResetsAtMs = effectiveResetsAtMs;
+    armRateLimitUnblockTimer(session);
+    if (pending !== null && !pending.alreadyAcked) {
+      sendResult(pending.requestId, { threadId: session.threadId });
+    }
+    const deltas: Record<string, unknown>[] = [
+      makeRateLimitsDelta("blocked", effectiveResetsAtMs, message),
+    ];
+    if (session.daemonTurnOpen) {
+      deltas.push(
+        {
+          kind: "provider.error",
+          message,
+          errorInfo: RATE_LIMIT_ERROR_INFO,
+          category: RATE_LIMIT_ERROR_INFO.category,
+          settlesTurn: false,
+        },
+        {
+          kind: "turn.boundary",
+          status: "failed",
+          error: { message },
+        },
+      );
+      session.daemonTurnOpen = false;
+    } else if (pending !== null) {
+      deltas.push(
+        { kind: "turn.open" },
+        {
+          kind: "provider.error",
+          message,
+          errorInfo: RATE_LIMIT_ERROR_INFO,
+          category: RATE_LIMIT_ERROR_INFO.category,
+          settlesTurn: false,
+        },
+        {
+          kind: "turn.boundary",
+          status: "failed",
+          error: { message },
+        },
+      );
+    } else {
+      deltas.push({
+        kind: "provider.error",
+        message,
+        errorInfo: RATE_LIMIT_ERROR_INFO,
+        category: RATE_LIMIT_ERROR_INFO.category,
+        settlesTurn: false,
+      });
+    }
+    drainQueuedDaemonTurnsIntoQuotaPacket(session, message, deltas);
+    emitDeltas(session.threadId, ...deltas);
+  } else {
+    const errorDelta: Record<string, unknown> = {
       kind: "provider.error",
       message,
       ...(info === undefined ? {} : { errorInfo: info, category: info.category }),
-      settlesTurn: true,
-    });
+      settlesTurn: false,
+    };
+    if (session.daemonTurnOpen) {
+      if (pending !== null && !pending.alreadyAcked) {
+        sendError(pending.requestId, -32000, message);
+      }
+      emitDeltas(session.threadId, errorDelta, {
+        kind: "turn.boundary",
+        status: "failed",
+        error: { message },
+      });
+      session.daemonTurnOpen = false;
+    } else if (pending !== null) {
+      if (!pending.alreadyAcked) {
+        sendError(pending.requestId, -32000, message);
+      } else {
+        emitDeltas(
+          session.threadId,
+          { kind: "turn.open" },
+          errorDelta,
+          {
+            kind: "turn.boundary",
+            status: "failed",
+            error: { message },
+          },
+        );
+      }
+    } else {
+      emitDeltas(session.threadId, errorDelta);
+    }
   }
-  if (session.daemonTurnOpen) {
-    emitDeltas(session.threadId, {
-      kind: "turn.boundary",
-      status: "failed",
-      error: { message },
-    });
-    session.daemonTurnOpen = false;
-  }
-  if (options.blockedUntilMs !== undefined) {
-    emitRateLimits(session, "blocked", options.blockedUntilMs, message);
-  } else if (classifyError(message) === "rate-limit") {
-    emitRateLimits(
-      session,
-      "blocked",
-      quotaResetAtMs(message) ?? nearestCooldownEnd(session),
-      message,
-    );
-  }
+
   session.rotating = false;
   session.waitingSameSession = false;
   session.rotationCause = null;
@@ -4578,6 +4753,25 @@ function failOut(
       drainQueue(session);
     }
   });
+}
+
+/**
+ * Pool-exhausted quota refusal (§2.3 п.19): use the nearest suitable carrier's
+ * cooldown end (a sibling may reopen earlier than the failing account's text)
+ * and include `earliest window reopens at <ISO>` in the message.
+ */
+function failOutQuotaExhausted(session: WSession, message: string): void {
+  if (session.accountLabel !== null) {
+    const resetsAt = nearestCooldownEnd(session) ?? quotaResetAtMs(message);
+    if (resetsAt !== null) {
+      const text = message.includes("earliest window reopens at ")
+        ? message
+        : `earliest window reopens at ${new Date(resetsAt).toISOString()} (${message})`;
+      failOut(session, text, { blockedUntilMs: resetsAt });
+      return;
+    }
+  }
+  failOut(session, message);
 }
 
 /**
@@ -4652,6 +4846,8 @@ function startRotation(
         maybeProbeCatalog(session.accountLabel);
       }
       failOutModel(session, message);
+    } else if (cause === "quota") {
+      failOutQuotaExhausted(session, message);
     } else {
       failOut(session, poolExhaustedText(cause, message));
     }
@@ -4758,31 +4954,6 @@ function startRotation(
   });
 }
 
-function scheduleWaitRetry(
-  session: WSession,
-  cause: RotationCause,
-  message: string,
-): void {
-  const waitMs = Math.min(session.waitUntilMs, MAX_SET_TIMEOUT_MS);
-  session.rotating = true;
-  session.waitingSameSession = false;
-  session.hasConversationHistory = false;
-  session.rotationCause = cause;
-  session.waitTimer = setTimeout(() => {
-    session.waitTimer = null;
-    if (session.stopped || sessions.get(session.threadId) !== session) {
-      return;
-    }
-    log(`thread ${session.threadId}: quota wait elapsed; retrying rotation`);
-    session.rotating = false;
-    startRotation(session, cause, message, true);
-  }, waitMs);
-  session.waitTimer.unref?.();
-  log(
-    `thread ${session.threadId}: whole pool cooling; internal retry in ${Math.round(waitMs / 1000)}s (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
-  );
-}
-
 /**
  * Skip an `[orchestrator:keepalive]` cache-warming ping when the sticky
  * account is in quota cooldown: never rotate onto another account (which
@@ -4799,6 +4970,7 @@ function skipKeepaliveWithWarning(
   resolveInteractions(session.threadId);
   const consumed = preOpenTurn ?? session.pendingConsume;
   session.pendingConsume = null;
+  session.unacceptedClientRequestId = null;
   const ownerLabel = session.accountLabel ?? "direct";
   log(
     `thread ${session.threadId}: skipping [orchestrator:keepalive] ${logContext} on ${ownerLabel} to preserve session context`,
@@ -4904,22 +5076,16 @@ function schedulePreserveContextWait(
     vouchedTurn: true,
   };
   if (consumed !== null) {
-    session.lastTurnPrompt = replayPrompt;
+    recordLastTurnPrompt(session, replayPrompt);
     if (!consumed.alreadyAcked) {
       sendResult(consumed.requestId, { threadId: session.threadId });
     }
     const creqId =
       typeof consumed.params.clientRequestId === "string"
         ? consumed.params.clientRequestId
-        : undefined;
-    emitDeltas(
-      session.threadId,
-      { kind: "turn.open" },
-      ...(creqId !== undefined
-        ? [{ kind: "input.accepted", clientRequestId: creqId }]
-        : []),
-      warningDelta,
-    );
+        : null;
+    session.unacceptedClientRequestId = creqId;
+    emitDeltas(session.threadId, { kind: "turn.open" }, warningDelta);
     session.daemonTurnOpen = true;
   } else {
     emitDeltas(session.threadId, warningDelta);
@@ -4966,28 +5132,44 @@ function schedulePreserveContextWait(
           return;
         }
         session.hasConversationHistory = true;
+        const replayCreqId = session.unacceptedClientRequestId ?? undefined;
+        session.unacceptedClientRequestId = null;
         session.queue.unshift({
           kind: "internal",
           tag: "same-session-replay",
           input: [{ type: "text", text: replayPrompt }],
           suppressOpen: session.daemonTurnOpen,
           suppressAccepted: true,
-          onSettled: (s, status) => {
+          consumeClientRequestId: replayCreqId,
+          onSettled: (s, status, boundary) => {
             if (status === "completed") {
               s.autoRetryCount = 0;
               clearRateLimit(s);
             }
             s.waitingSameSession = false;
-            if (s.daemonTurnOpen) {
+            if (status === "failed") {
               s.bridgeTurnBusy = false;
-              const errMsg =
-                s.armedError !== null && !s.armedError.handled
-                  ? s.armedError.message
-                  : message;
-              if (s.armedError !== null) {
-                s.armedError.handled = true;
+              const armed = s.armedError;
+              const armedMsg =
+                armed !== null && !armed.handled ? armed.message : "";
+              if (armed !== null) {
+                armed.handled = true;
               }
-              startRotation(s, "quota", errMsg);
+              const boundaryMsg =
+                boundary !== undefined &&
+                typeof boundary.error === "object" &&
+                boundary.error !== null &&
+                typeof (boundary.error as { message?: unknown }).message ===
+                  "string"
+                  ? (boundary.error as { message: string }).message
+                  : "";
+              const errMsg = armedMsg || boundaryMsg || "turn failed";
+              const cause = classifyRotationCause(errMsg, s);
+              if (cause !== null) {
+                handleClassifiedError(s, cause, errMsg);
+              } else {
+                failOut(s, errMsg);
+              }
               return;
             }
             drainQueue(s);
@@ -5034,13 +5216,35 @@ function handleCompactClassifiedError(
         });
   }
 
+  const finishCompactFail = (): void => {
+    const wasFreshConversation =
+      compact.stage !== "summary" ||
+      (compact.oldProviderThreadId !== null &&
+        session.providerThreadId !== compact.oldProviderThreadId);
+    session.compact = null;
+    session.settledInternal = null;
+    if (cause === "quota") {
+      if (wasFreshConversation) {
+        session.needsHandoff = true;
+      }
+      failOutQuotaExhausted(session, message);
+      return;
+    }
+    failOut(
+      session,
+      cause === "validation-required"
+        ? `account ${session.accountLabel ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
+        : cause === "tos-disabled"
+          ? `account ${session.accountLabel ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
+          : poolExhaustedText(cause, message),
+    );
+  };
+
   const plan = planRotation(session, cause, message);
   switch (plan) {
     case "rotate": {
       if (compact.seedAttempts >= COMPACT_SEED_MAX_ATTEMPTS) {
-        session.compact = null;
-        session.settledInternal = null;
-        failOut(session, poolExhaustedText(cause, message));
+        finishCompactFail();
         return;
       }
       let { account } = freeSibling(session, session.accountLabel);
@@ -5070,59 +5274,12 @@ function handleCompactClassifiedError(
         runCompactSeed(session);
         return;
       }
-      session.compact = null;
-      session.settledInternal = null;
-      failOut(
-        session,
-        cause === "validation-required"
-          ? `account ${session.accountLabel ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
-          : cause === "tos-disabled"
-            ? `account ${session.accountLabel ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
-            : poolExhaustedText(cause, message),
-      );
+      finishCompactFail();
       return;
     }
     case "wait-preserve":
-    case "wait": {
-      session.settledInternal = null;
-      const waitMs = Math.min(session.waitUntilMs, MAX_SET_TIMEOUT_MS);
-      session.waitTimer = setTimeout(() => {
-        session.waitTimer = null;
-        if (session.stopped || sessions.get(session.threadId) !== session) {
-          return;
-        }
-        log(
-          `thread ${session.threadId}: compaction wait elapsed; running compact seed on cooled account`,
-        );
-        if (session.compact !== null) {
-          const launchErr = buildLaunch(session);
-          if (launchErr !== null) {
-            session.compact = null;
-            failOut(session, `agy cannot launch: ${launchErr}`);
-            return;
-          }
-          runCompactSeed(session);
-        } else {
-          drainQueue(session);
-        }
-      }, waitMs);
-      session.waitTimer.unref?.();
-      log(
-        `thread ${session.threadId}: whole pool cooling during compaction; seed retry in ${Math.round(waitMs / 1000)}s (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
-      );
-      return;
-    }
     case "fail": {
-      session.compact = null;
-      session.settledInternal = null;
-      failOut(
-        session,
-        cause === "validation-required"
-          ? `account ${session.accountLabel ?? "?"} needs Google account verification and no free pool account can take over the compaction fallback`
-          : cause === "tos-disabled"
-            ? `account ${session.accountLabel ?? "?"} was disabled by Google (Terms of Service) and no free pool account can take over the compaction fallback`
-            : poolExhaustedText(cause, message),
-      );
+      finishCompactFail();
       return;
     }
   }
@@ -5154,9 +5311,6 @@ function handleClassifiedError(
     case "wait-preserve":
       schedulePreserveContextWait(session, session.waitUntilMs, message);
       return;
-    case "wait":
-      scheduleWaitRetry(session, cause, message);
-      return;
     case "fail":
       if (cause === "model") {
         // §2.3 п.10: no fresh supporter to move to — re-poll the refuser's
@@ -5165,6 +5319,8 @@ function handleClassifiedError(
           maybeProbeCatalog(session.accountLabel);
         }
         failOutModel(session, message);
+      } else if (cause === "quota") {
+        failOutQuotaExhausted(session, message);
       } else {
         failOut(session, poolExhaustedText(cause, message));
       }
@@ -5178,10 +5334,13 @@ function handleClassifiedError(
 
 function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
   const daemonOpen = session.daemonTurnOpen;
-  const prompt =
+  session.needsHandoff = false;
+  const incomingPrompt =
     consume !== undefined
       ? promptText(consume.params.input as PromptItem[] | undefined)
       : (session.lastTurnPrompt ?? "");
+  const prompt = resolveHandoffGoalPrompt(session, incomingPrompt);
+  recordLastTurnPrompt(session, prompt);
   const text = buildQuotaHandoffPrompt({
     prompt,
     recentAssistantText: session.recentAssistantText,
@@ -5189,17 +5348,22 @@ function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
     queuedFollowers: session.queue.length,
     threadId: session.threadId,
   });
+  const consumeClientRequestId =
+    typeof consume?.params.clientRequestId === "string"
+      ? consume.params.clientRequestId
+      : (session.unacceptedClientRequestId ?? undefined);
+  session.unacceptedClientRequestId = null;
   session.queue.unshift({
     kind: "internal",
     tag: "handoff",
     input: [{ type: "text", text }],
     suppressOpen: daemonOpen,
     suppressAccepted: true,
-    consumeRequestId: consume?.requestId,
-    consumeClientRequestId:
-      typeof consume?.params.clientRequestId === "string"
-        ? consume.params.clientRequestId
+    consumeRequestId:
+      consume !== undefined && !consume.alreadyAcked
+        ? consume.requestId
         : undefined,
+    consumeClientRequestId,
     onSettled: (s, status) => {
       if (status === "completed") {
         s.autoRetryCount = 0;
@@ -5757,10 +5921,18 @@ function onProviderErrorDelta(
   return "drop";
 }
 
-function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void {
+function onTurnBoundary(
+  session: WSession,
+  delta: Record<string, unknown>,
+  holdDaemonOpen = false,
+): void {
   const status = typeof delta.status === "string" ? delta.status : "failed";
+  const turnStartedAtMs = session.turnStartedAtMs;
+  session.turnStartedAtMs = null;
   session.bridgeTurnBusy = false;
-  session.daemonTurnOpen = false;
+  if (!holdDaemonOpen) {
+    session.daemonTurnOpen = false;
+  }
   if (status === "cancelled" || status === "interrupted") {
     session.queue = session.queue.filter(
       (q) => !(q.kind === "internal" && q.tag === "artifact-nudge"),
@@ -5787,6 +5959,8 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
           ledger,
           session.accountLabel,
           session.model ?? null,
+          Date.now(),
+          turnStartedAtMs ?? undefined,
         )
       ) {
         saveLedger(dataDir, ledger);
@@ -5806,7 +5980,7 @@ function onTurnBoundary(session: WSession, delta: Record<string, unknown>): void
       return;
     }
     if (settled !== null) {
-      settled(session, status);
+      settled(session, status, delta);
       return;
     }
     if (
@@ -5964,14 +6138,20 @@ function processDeltaLine(
           onLicenseRefusalBoundary(session, refusal);
           continue;
         }
+        const boundaryStatus =
+          typeof delta.status === "string" ? delta.status : "failed";
+        const holdSameSessionFailure =
+          session.waitingSameSession && boundaryStatus === "failed";
         session.streamedAgentMessage = false;
         if (session.stopped) {
           stoppingSessions.delete(session.threadId);
         }
         flushCandidateBuffer(session, out);
         session.agentMessageText = "";
-        out.push(delta);
-        onTurnBoundary(session, delta);
+        if (!holdSameSessionFailure) {
+          out.push(delta);
+        }
+        onTurnBoundary(session, delta, holdSameSessionFailure);
         continue;
       }
       case "input.accepted": {
@@ -6209,8 +6389,6 @@ function processDeltaLine(
         if (onProviderErrorDelta(session, delta) === "drop") {
           continue;
         }
-        // A pass-through quota error carries the native errorInfo the
-        // generic bridge never sets (spec §3).
         const errText =
           typeof delta.detail === "string" && delta.detail.length > 0
             ? delta.detail
@@ -6218,18 +6396,82 @@ function processDeltaLine(
               ? delta.message
               : "";
         const info = nativeErrorInfo(errText);
-        if (info !== undefined && delta.errorInfo === undefined) {
-          out.push({ ...delta, errorInfo: info, category: info.category });
-          if (info.category === "rate-limit") {
-            emitRateLimits(
+        const settlesFromSdk = delta.settlesTurn !== false;
+        const enrichedError: Record<string, unknown> = {
+          ...delta,
+          ...(info !== undefined && delta.errorInfo === undefined
+            ? { errorInfo: info, category: info.category }
+            : {}),
+          settlesTurn: false,
+        };
+        if (!settlesFromSdk) {
+          if (info?.category === "rate-limit") {
+            const effectiveResetsAtMs = computeEffectiveResetsAtMs(
               session,
-              "blocked",
-              quotaResetAtMs(errText) ?? nearestCooldownEnd(session),
               errText,
             );
+            session.rateLimitsBlocked = true;
+            session.blockedResetsAtMs = effectiveResetsAtMs;
+            armRateLimitUnblockTimer(session);
+            out.push(
+              makeRateLimitsDelta("blocked", effectiveResetsAtMs, errText),
+            );
           }
-        } else {
-          out.push(delta);
+          out.push(enrichedError);
+          continue;
+        }
+        // During same-session-replay, hold the failure so onSettled decides
+        // whether to rotate or failOut once without duplicating provider.error.
+        if (session.waitingSameSession) {
+          const synthBoundary = {
+            kind: "turn.boundary",
+            status: "failed",
+            error: { message: errText },
+          };
+          onTurnBoundary(session, synthBoundary, true);
+          continue;
+        }
+        if (
+          session.heldTextClose !== null ||
+          session.candidateBuffer.length > 0
+        ) {
+          flushCandidateBuffer(session, out);
+        }
+        session.agentMessageText = "";
+        if (info?.category === "rate-limit") {
+          const effectiveResetsAtMs = computeEffectiveResetsAtMs(
+            session,
+            errText,
+          );
+          session.rateLimitsBlocked = true;
+          session.blockedResetsAtMs = effectiveResetsAtMs;
+          armRateLimitUnblockTimer(session);
+          out.push(makeRateLimitsDelta("blocked", effectiveResetsAtMs, errText));
+        }
+        out.push(enrichedError);
+        const synthBoundary = {
+          kind: "turn.boundary",
+          status: "failed",
+          error: { message: errText },
+        };
+        const wasOpen = session.daemonTurnOpen;
+        if (wasOpen) {
+          out.push(synthBoundary);
+        }
+        if (info?.category === "rate-limit") {
+          drainQueuedDaemonTurnsIntoQuotaPacket(
+            session,
+            errText ||
+              "⚠ Rate limit reached (429): slow down and try again later.",
+            out,
+          );
+        }
+        if (
+          wasOpen ||
+          session.bridgeTurnBusy ||
+          session.settledInternal !== null
+        ) {
+          onTurnBoundary(session, synthBoundary);
         }
         continue;
       }
@@ -7285,6 +7527,8 @@ function discardSession(session: WSession): void {
   session.quotaProbing = false;
   session.waitingSameSession = false;
   session.offlineResumeError = null;
+  session.unacceptedClientRequestId = null;
+  session.turnStartedAtMs = null;
   if (session.pendingInitId !== null) {
     const initId = session.pendingInitId;
     session.pendingInitId = null;
@@ -7930,22 +8174,27 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     }
   }
   if (session.rateLimitsBlocked && session.accountLabel === null) {
-    // §2.3 п.13 (ревизия 18): incoming turn in direct/relay mode before resetsAt is immediately rejected with 429
+    // §2.3 п.13 & п.19: incoming turn in direct/relay mode before resetsAt
+    // closes with the atomic quota refusal packet using the existing block
+    // deadline (never extending it, never answering -32000); keepalive pings
+    // skip cleanly in-place.
     const retryMsg =
       "⚠ Rate limit reached (429): slow down and try again later.";
-    const info = {
-      category: "rate-limit" as const,
-      providerCode: null,
-      httpStatusCode: 429,
+    const turnPrompt = promptText(params.input as PromptItem[] | undefined);
+    const incomingTurn: QueuedDaemonTurn = {
+      kind: "daemon",
+      requestId: id,
+      params,
     };
-    emitDeltas(session.threadId, {
-      kind: "provider.error",
-      message: retryMsg,
-      errorInfo: info,
-      category: info.category,
-      settlesTurn: true,
+    if (isKeepalivePrompt(turnPrompt)) {
+      skipKeepaliveOnQuota(session, retryMsg, incomingTurn);
+      return;
+    }
+    session.pendingConsume = incomingTurn;
+    failOut(session, retryMsg, {
+      blockedUntilMs:
+        session.blockedResetsAtMs ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS,
     });
-    sendError(id, -32000, retryMsg);
     return;
   }
   const turnOptions = optionsRecord(params.options);
@@ -8034,8 +8283,16 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
             clearRateLimit(session);
             if (session.needsHandoff) {
               session.needsHandoff = false;
+              const incomingPrompt = promptText(
+                held.params.input as PromptItem[] | undefined,
+              );
+              const goalPrompt = resolveHandoffGoalPrompt(
+                session,
+                incomingPrompt,
+              );
+              recordLastTurnPrompt(session, goalPrompt);
               const text = buildQuotaHandoffPrompt({
-                prompt: promptText(held.params.input as PromptItem[] | undefined),
+                prompt: goalPrompt,
                 recentAssistantText: session.recentAssistantText,
                 cwd: session.cwd,
                 queuedFollowers: session.queue.length,
@@ -8151,8 +8408,11 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   }
   if (session.needsHandoff) {
     session.needsHandoff = false;
+    const incomingPrompt = promptText(params.input as PromptItem[] | undefined);
+    const goalPrompt = resolveHandoffGoalPrompt(session, incomingPrompt);
+    recordLastTurnPrompt(session, goalPrompt);
     const text = buildQuotaHandoffPrompt({
-      prompt: promptText(params.input as PromptItem[] | undefined),
+      prompt: goalPrompt,
       recentAssistantText: session.recentAssistantText,
       cwd: session.cwd,
       queuedFollowers: session.queue.length,
@@ -8255,6 +8515,9 @@ function handleThreadStop(id: JsonRpcId, params: Record<string, unknown>): void 
   const threadId = params.threadId;
   const session =
     typeof threadId === "string" ? sessions.get(threadId) : undefined;
+  if (session !== undefined) {
+    session.unacceptedClientRequestId = null;
+  }
   if (session !== undefined && session.offlineResumeError !== null) {
     discardSession(session);
     sendResult(id, {});

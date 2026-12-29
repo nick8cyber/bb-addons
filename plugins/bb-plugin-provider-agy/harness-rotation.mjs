@@ -1451,24 +1451,39 @@ await sleep(100);
     JSON.stringify(Object.fromEntries(Object.entries(readAcpModels()).map(([k, v]) => [k, v.families]))));
 
   // A. Quota on the only solo-model carrier: no suitable sibling exists, so
-  // the wrapper waits out the reset and replays the turn on the same account.
-  // quota-once is a per-home sentinel: the replayed prompt succeeds.
+  // the wrapper settles the turn immediately with rateLimits blocked (no
+  // in-memory whole-pool wait, §2.3 п.19), and a subsequent turn/start after
+  // the 3s reset completes on the same account (m2).
+  // quota-once is a per-home sentinel: the second prompt succeeds.
   acpControl.modeByLabel = { m2: "quota-once" };
   writeAcpControl();
   favor("m2");
   const newsA = newsSnapshot();
   await startModel("t-model-quota", "solo-model");
-  await turnModel("t-model-quota", "wait on the only carrier", "solo-model");
+  await turnModel("t-model-quota", "wait on the only carrier", "solo-model", 1);
+  const blockedA = messages.find((m) => m.method === "thread/delta"
+    && m.params?.threadId === "t-model-quota"
+    && (m.params.deltas ?? []).some((d) => d.kind === "provider.rateLimits" && d.rateLimits?.status === "blocked"));
+  await waitFor(
+    () => messages.some((m) => m.method === "thread/delta"
+      && m.params?.threadId === "t-model-quota"
+      && (m.params.deltas ?? []).some((d) => d.kind === "provider.rateLimits" && d.rateLimits?.status === "allowed")),
+    15_000,
+    "t-model-quota: rateLimits allowed after 3s reset",
+  );
+  await turnModel("t-model-quota", "retry after reset", "solo-model", 2);
   await sleep(300);
   const spawnedA = acpTranscript().filter((l) => l.method === "session/new").map((l) => l.home);
   check("models/quota-waits-on-the-only-carrier",
-    statuses("t-model-quota") === "completed" &&
-    acpNews("m2") === newsA.m2 + 2 &&
+    blockedA !== undefined &&
+    statuses("t-model-quota") === "failed,completed" &&
+    acpNews("m2") === newsA.m2 + 1 &&
     acpNews("m1") === newsA.m1 && acpNews("m3") === newsA.m3 && acpNews("m4") === newsA.m4,
     `${statuses("t-model-quota")} homes=${JSON.stringify(spawnedA)}`);
 
-  // The same model with the carrier cooled for an hour: honest failure and
-  // a blocked rateLimits named by that account's cooldown end.
+  // The same model with the carrier cooled for an hour: pre-open quota
+  // refusal answers with result (never -32000) and an atomic delta packet
+  // starting with blocked rateLimits named by that account's cooldown end.
   {
     const ledger = readAcpLedger();
     ledger.accounts.m2.cooldownUntilMs = Date.now() + 3_600_000;
@@ -1487,13 +1502,20 @@ await sleep(100);
   const blockedDelta = messages.find((m) => m.method === "thread/delta"
     && m.params?.threadId === "t-model-blocked"
     && (m.params.deltas ?? []).some((d) => d.kind === "provider.rateLimits" && d.rateLimits?.status === "blocked"));
-  const blockedWindow = (blockedDelta?.params?.deltas ?? [])
+  const blockedDeltas = blockedDelta?.params?.deltas ?? [];
+  const blockedWindow = blockedDeltas
     .find((d) => d.kind === "provider.rateLimits")?.rateLimits?.windows?.[0];
+  const blockedErr = blockedDeltas.find((d) => d.kind === "provider.error");
+  const blockedBnd = blockedDeltas.find((d) => d.kind === "turn.boundary");
   check("models/blocked-ratelimits-name-carrier-reset",
-    blockReply?.error?.message === "account in quota cooldown" &&
+    blockReply?.result?.threadId === "t-model-blocked" &&
+    blockReply?.error === undefined &&
+    blockedErr?.message?.includes("account in quota cooldown") &&
+    blockedErr?.settlesTurn === false &&
+    blockedBnd?.status === "failed" &&
     typeof blockedWindow?.resetsAtMs === "number" &&
     Math.abs(blockedWindow.resetsAtMs - resetsAt) < 15_000,
-    `err=${blockReply?.error?.message ?? "none"} resetsAt=${blockedWindow?.resetsAtMs ?? "none"}`);
+    `reply=${JSON.stringify(blockReply)} err=${blockedErr?.message ?? "none"} resetsAt=${blockedWindow?.resetsAtMs ?? "none"}`);
   writeAcpLedger(readAcpLedger()); // keep entries; drop per-instance pins
   acpControl.modeByLabel = {};
   writeAcpControl();

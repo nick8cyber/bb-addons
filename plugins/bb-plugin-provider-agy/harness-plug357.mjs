@@ -1009,16 +1009,28 @@ const start = (id, tid, customOpts = options) =>
   const isClamped = typeof resetsAt === "number" && resetsAt <= maxAllowed && resetsAt > now;
   check("blocker3/direct-rate-limits-clamped-30m", isClamped, `resetsAt=${resetsAt} diffMs=${resetsAt - now}`);
 
-  // Immediate rejection of incoming turn before resetsAt with 429
+  // Immediate refusal of incoming turn before resetsAt with 429 packet (§2.3 п.19: result + atomic packet, no -32000)
+  const creq302 = creq();
   directSend({
     jsonrpc: "2.0",
     id: 302,
     method: "turn/start",
-    params: { threadId: "t-b3-dir", providerThreadId: ptid, clientRequestId: creq(), options: directOpts, input: [{ type: "text", text: "second turn", mentions: [] }] },
+    params: { threadId: "t-b3-dir", providerThreadId: ptid, clientRequestId: creq302, options: directOpts, input: [{ type: "text", text: "second turn", mentions: [] }] },
   });
-  await waitFor(() => replies(302).length === 1, 10000, "direct second turn rejected");
+  await waitFor(() => replies(302).length === 1 && boundaries("t-b3-dir").length >= 3, 10000, "direct second turn rejected");
   const reply302 = replies(302)[0];
-  check("blocker3/direct-incoming-rejected-429", reply302?.error?.message?.includes("Rate limit reached (429)"), reply302?.error?.message ?? "no error");
+  const err302 = perrors("t-b3-dir").at(-1);
+  const bnd302 = boundaries("t-b3-dir").at(-1);
+  check(
+    "blocker3/direct-incoming-rejected-429",
+    reply302?.result?.threadId === "t-b3-dir" &&
+      reply302?.error === undefined &&
+      err302?.message?.includes("Rate limit reached (429)") &&
+      err302?.errorInfo?.httpStatusCode === 429 &&
+      err302?.settlesTurn === false &&
+      bnd302?.status === "failed",
+    `reply=${JSON.stringify(reply302)} err=${JSON.stringify(err302)} bnd=${JSON.stringify(bnd302)}`
+  );
 
   // Queued turn rejected immediately on 429 in direct mode
   directSend({
@@ -1054,14 +1066,17 @@ const start = (id, tid, customOpts = options) =>
     params: { threadId: "t-b3-queued", providerThreadId: ptidQueued, clientRequestId: creq(), options: directOpts, input: [{ type: "text", text: "queued turn", mentions: [] }] },
   });
 
-  await waitFor(() => replies(312).length === 1, 20000, "queued turn settled");
+  await waitFor(() => replies(312).length === 1 && boundaries("t-b3-queued").length >= 3, 20000, "queued turn settled");
   const reply312 = replies(312)[0];
-  const dListQueued = deltas("t-b3-queued");
-  const settledErrors = perrors("t-b3-queued").filter((d) => d.settlesTurn === true);
+  const rateLimitErrors = perrors("t-b3-queued").filter((d) => d.errorInfo?.httpStatusCode === 429 && d.settlesTurn === false);
+  const failedBoundaries = boundaries("t-b3-queued").filter((b) => b.status === "failed");
   check(
     "blocker3/direct-queued-turn-fails-429",
-    reply312?.error && settledErrors.some((d) => d.errorInfo?.httpStatusCode === 429),
-    `reply=${JSON.stringify(reply312)} settledErrors=${settledErrors.length}`
+    reply312?.result?.threadId === "t-b3-queued" &&
+      reply312?.error === undefined &&
+      rateLimitErrors.length >= 2 &&
+      failedBoundaries.length >= 2,
+    `reply=${JSON.stringify(reply312)} rateLimitErrors=${rateLimitErrors.length} failedBoundaries=${failedBoundaries.length}`
   );
 
   // Unblock timer cancelled on thread/stop: quota with Resets in 1s -> thread/stop -> wait > 1s -> verify allowed never arrives

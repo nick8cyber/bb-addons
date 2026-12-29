@@ -333,6 +333,51 @@ async function runPrompt(id, text) {
     await sleep(30);
     process.exit(0);
   }
+  const promptFail = takeFail("promptFailByLabel", homeLabel);
+  if (promptFail === "quota") {
+    out({ jsonrpc: "2.0", id, error: { code: 429, message: quotaMsg } });
+    return;
+  }
+  if (promptFail === "quota-no-reset") {
+    out({ jsonrpc: "2.0", id, error: { code: 429, message: "429 Resource has been exhausted (rate limit exceeded)" } });
+    return;
+  }
+  if (promptFail === "quota-text") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 127h43m16s.\n" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (promptFail === "err-500") {
+    out({ jsonrpc: "2.0", id, error: { code: -32000, message: "API error (attempt 1): INTERNAL (code 500): synthetic backend failure" } });
+    return;
+  }
+  if (promptFail === "err-generic") {
+    out({ jsonrpc: "2.0", id, error: { code: -32000, message: "synthetic uncategorized failure" } });
+    return;
+  }
+  if (typeof promptFail === "object" && promptFail !== null && typeof promptFail.error === "string") {
+    out({ jsonrpc: "2.0", id, error: { code: promptFail.code ?? -32000, message: promptFail.error } });
+    return;
+  }
+  if (text.includes("[[hold-then-quota]]")) {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      if (cancelled) break;
+      if (releaseFile && existsSync(releaseFile)) break;
+      if (Date.now() > deadline) break;
+      await sleep(20);
+    }
+    out({ jsonrpc: "2.0", id, error: { code: 429, message: quotaMsg } });
+    return;
+  }
+  if (!text.includes("[quota-rotation-handoff]") && text.includes("[[err-500]]")) {
+    out({ jsonrpc: "2.0", id, error: { code: -32000, message: "API error (attempt 1): INTERNAL (code 500): synthetic backend failure" } });
+    return;
+  }
+  if (!text.includes("[quota-rotation-handoff]") && text.includes("[[err-generic]]")) {
+    out({ jsonrpc: "2.0", id, error: { code: -32000, message: "synthetic uncategorized failure" } });
+    return;
+  }
   if (
     !text.includes("[quota-rotation-handoff]") &&
     text.includes("[[stream-then-quota]]")
@@ -634,6 +679,20 @@ async function runPrompt(id, text) {
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ " } });
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Note: here is normal answer" } });
     out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  if (
+    (text.includes("[compaction-handoff]") || text.includes("[compaction-memo]")) &&
+    (seedMode === "err-500" || seedMode === "err-500-always")
+  ) {
+    if (controlFile !== null && seedMode === "err-500") {
+      try {
+        const c = JSON.parse(readFileSync(controlFile, "utf8"));
+        c.seedMode = "ok";
+        writeFileSync(controlFile, JSON.stringify(c));
+      } catch {}
+    }
+    out({ jsonrpc: "2.0", id, error: { code: -32000, message: "API error (attempt 1): INTERNAL (code 500): seed failed" } });
     return;
   }
   if (

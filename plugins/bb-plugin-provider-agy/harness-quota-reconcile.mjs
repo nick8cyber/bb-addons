@@ -479,11 +479,22 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
       options: { model: "claude-opus-5-5", reasoningLevel: "high", ...pol },
     },
   });
-  await waitFor(() => replies(tClaude2).length === 1, 15_000, "t-claude-quota second turn reply");
+  await waitFor(
+    () => replies(tClaude2).length === 1 && boundaries("t-claude-quota").length >= 2,
+    15_000,
+    "t-claude-quota second turn reply",
+  );
+  const claude2Err = perrors("t-claude-quota").at(-1);
+  const claude2Bnd = boundaries("t-claude-quota").at(-1);
   check(
     "group-quota/claude-remains-cooled",
-    replies(tClaude2)[0]?.error?.message === "account in quota cooldown",
-    JSON.stringify(replies(tClaude2)[0]),
+    replies(tClaude2)[0]?.result?.threadId === "t-claude-quota" &&
+      replies(tClaude2)[0]?.error === undefined &&
+      claude2Err?.message?.includes("account in quota cooldown") &&
+      claude2Err?.errorInfo?.httpStatusCode === 429 &&
+      claude2Err?.settlesTurn === false &&
+      claude2Bnd?.status === "failed",
+    `reply=${JSON.stringify(replies(tClaude2)[0])} err=${JSON.stringify(claude2Err)} bnd=${JSON.stringify(claude2Bnd)}`,
   );
 }
 
@@ -550,17 +561,26 @@ await waitFor(() => replies(initId).length === 1, 10_000, "initialize");
       options: { model: "gemini-4-carbon", reasoningLevel: "high", ...pol },
     },
   });
-  await waitFor(() => replies(tExhausted).length === 1, 15_000, "t-still-exhausted turn reply");
+  await waitFor(
+    () => replies(tExhausted).length === 1 && boundaries("t-still-exhausted").length >= 1,
+    15_000,
+    "t-still-exhausted turn reply",
+  );
   const exErr = perrors("t-still-exhausted").at(-1);
+  const exBnd = boundaries("t-still-exhausted").at(-1);
   const exRl = rateLimits("t-still-exhausted").at(-1)?.rateLimits?.windows?.[0];
   check(
     "reconcile/exhausted-stays-429-not-ineligible",
-    replies(tExhausted)[0]?.error?.message === "account in quota cooldown" &&
+    replies(tExhausted)[0]?.result?.threadId === "t-still-exhausted" &&
+      replies(tExhausted)[0]?.error === undefined &&
+      exErr?.message?.includes("account in quota cooldown") &&
       exErr?.errorInfo?.category === "rate-limit" &&
       exErr?.errorInfo?.httpStatusCode === 429 &&
+      exErr?.settlesTurn === false &&
+      exBnd?.status === "failed" &&
       typeof exRl?.resetsAtMs === "number" &&
       Math.abs(exRl.resetsAtMs - realResetMs) < 15_000,
-    `reply=${JSON.stringify(replies(tExhausted)[0])} err=${JSON.stringify(exErr)} rl=${JSON.stringify(exRl)}`,
+    `reply=${JSON.stringify(replies(tExhausted)[0])} err=${JSON.stringify(exErr)} bnd=${JSON.stringify(exBnd)} rl=${JSON.stringify(exRl)}`,
   );
 
   // --- Case 5: Same live session unblocks immediately once cooldown clears ---

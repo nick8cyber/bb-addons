@@ -478,7 +478,7 @@ export function loadLedger(dataDir: string): AccountsLedger {
         lastError: typeof o.lastError === "string" ? o.lastError : null,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
         ...(ineligibleAtMs > 0 ? { ineligibleAtMs } : {}),
-        ...(cooldownUpdatedAtMs > 0 && !oReconciled
+        ...(cooldownUpdatedAtMs > 0 && cooldownUntilMs > 0
           ? { cooldownUpdatedAtMs }
           : {}),
         ...(parkedReason !== undefined ? { parkedReason } : {}),
@@ -704,6 +704,13 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         finiteNonNeg(entry.cooldownUpdatedAtMs),
         finiteNonNeg(diskEntry?.cooldownUpdatedAtMs),
       );
+      if (diskReconciledFresher) {
+        if (cooldownUntilMs === 0) {
+          delete entry.cooldownUpdatedAtMs;
+        } else if (cooldownUpdatedAtMs > 0) {
+          entry.cooldownUpdatedAtMs = cooldownUpdatedAtMs;
+        }
+      }
       const writtenMs = Math.max(now, finiteNonNeg(diskEntry?.writtenMs));
       const cooldownReconciledAtMs =
         weReconciled ||
@@ -711,7 +718,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         (typeof diskEntry?.cooldownReconciledAtMs === "number" &&
           cooldownUntilMs <= finiteNonNeg(diskEntry.cooldownUntilMs) &&
           cooldownUpdatedAtMs <= diskEntry.cooldownReconciledAtMs)
-          ? writtenMs
+          ? Math.max(writtenMs, weReconciled ? cooldownUpdatedAtMs : 0)
           : undefined;
       setOwn(merged, label, {
         cooldownUntilMs,
@@ -722,7 +729,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         lastError: freshSide.lastError ?? null,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
         ...(ineligibleAtMs > 0 ? { ineligibleAtMs } : {}),
-        ...(cooldownUpdatedAtMs > 0 && cooldownReconciledAtMs === undefined
+        ...(cooldownUpdatedAtMs > 0 && cooldownUntilMs > 0
           ? { cooldownUpdatedAtMs }
           : {}),
         ...(freshSide.parkedReason !== undefined
@@ -818,9 +825,11 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
             priority: _stalePriority,
             install: _staleInstall,
             quotaCooldowns: rawQuotaCooldowns,
+            cooldownUpdatedAtMs: rawCooldownUpdatedAtMs,
             ...rest
           } = entry;
           const cleanCooldownUntilMs = finiteNonNeg(entry.cooldownUntilMs);
+          const cleanCooldownUpdatedAtMs = finiteNonNeg(rawCooldownUpdatedAtMs);
           const cleanQuotaCooldowns = capQuotaCooldowns(
             rawQuotaCooldowns,
             cleanCooldownUntilMs,
@@ -835,6 +844,9 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
                 typeof entry.lastError === "string" ? entry.lastError : null,
               ...(cleanQuotaCooldowns !== undefined
                 ? { quotaCooldowns: cleanQuotaCooldowns }
+                : {}),
+              ...(cleanCooldownUntilMs > 0 && cleanCooldownUpdatedAtMs > 0
+                ? { cooldownUpdatedAtMs: cleanCooldownUpdatedAtMs }
                 : {}),
               ...(priority !== undefined ? { priority } : {}),
               ...(install !== undefined ? { install } : {}),
@@ -1052,6 +1064,10 @@ export function reconcileAccountQuotaCooldown(
     nextCooldown < prevCooldown ||
     (nextQc?.gemini ?? 0) < (prevQc?.gemini ?? 0) ||
     (nextQc?.["3p"] ?? 0) < (prevQc?.["3p"] ?? 0);
+  const anyIncreased =
+    nextCooldown > prevCooldown ||
+    (nextQc?.gemini ?? 0) > (prevQc?.gemini ?? 0) ||
+    (nextQc?.["3p"] ?? 0) > (prevQc?.["3p"] ?? 0);
   target.cooldownUntilMs = nextCooldown;
   if (nextQc !== undefined) {
     target.quotaCooldowns = nextQc;
@@ -1061,7 +1077,7 @@ export function reconcileAccountQuotaCooldown(
   if (nextCooldown === 0) {
     target.lastError = null;
     delete target.cooldownUpdatedAtMs;
-  } else if (nextCooldown > prevCooldown) {
+  } else if (anyIncreased) {
     target.cooldownUpdatedAtMs = nowMs;
   }
   if (anyDecreased) {
@@ -1076,12 +1092,15 @@ export function reconcileAccountQuotaCooldown(
 
 /**
  * Lift a stale quota cooldown after a turn actually completes on `label`.
+ * Only a turn that started strictly AFTER `cooldownUpdatedAtMs` may clear it;
+ * an older parallel turn finishing must never erase a fresher cooldown.
  */
 export function clearAccountGroupQuotaCooldown(
   ledger: AccountsLedger,
   label: string,
   family?: string | null,
   nowMs = Date.now(),
+  turnStartedAtMs?: number,
 ): boolean {
   const entry = Object.hasOwn(ledger.accounts, label)
     ? ledger.accounts[label]
@@ -1090,6 +1109,13 @@ export function clearAccountGroupQuotaCooldown(
     return false;
   }
   if (effectiveCooldownUntilMs(entry, family) <= nowMs) {
+    return false;
+  }
+  if (
+    typeof turnStartedAtMs !== "number" ||
+    !Number.isFinite(turnStartedAtMs) ||
+    !(turnStartedAtMs > finiteNonNeg(entry?.cooldownUpdatedAtMs))
+  ) {
     return false;
   }
   const target = ledgerEntry(ledger, label);
