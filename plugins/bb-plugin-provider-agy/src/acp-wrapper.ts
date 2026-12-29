@@ -928,6 +928,9 @@ interface CompactFallback {
   seedPromptText: string;
 }
 
+/** Prefix for temporary providerThreadId returned by a deferred thread/start (§2.3 п.20). */
+const DEFERRED_THREAD_ID_PREFIX = "agy-deferred-";
+
 interface WSession {
   threadId: string;
   cwd: string;
@@ -1022,6 +1025,8 @@ interface WSession {
   lastChildPid: number | null;
   /** Non-null when a daemon `thread/resume` hit an offline OAuth refresh error and deferred turn classification until `turn/start` arrives. */
   offlineResumeError: string | null;
+  /** §2.3 п.20 (ревизия 38, PLUG-622): session deferred on a cooled pool without spawning `agy acp`; launched lazily on the first runnable turn. */
+  deferredLaunch: { kind: "start" | "resume"; accountLabel: string } | null;
 }
 
 const sessions = new Map<string, WSession>();
@@ -1089,6 +1094,7 @@ function newSession(threadId: string, cwd: string): WSession {
     geminiDir: null,
     lastChildPid: null,
     offlineResumeError: null,
+    deferredLaunch: null,
   };
 }
 
@@ -2641,6 +2647,15 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
       resolve([]);
       return;
     }
+    const probeSeq = `${process.pid}-${++modelsProbeSeq}`;
+    const controlFile = join(shimDir(), `ctl-models-${probeSeq}.ndjson`);
+    const cleanupControlFile = () => {
+      try {
+        unlinkSync(controlFile);
+      } catch {
+        // ENOENT is expected when the shim cleaned up on orderly shutdown.
+      }
+    };
     let child;
     try {
       child = spawn(process.execPath, [materializeShim(), "acp", ...args], {
@@ -2650,39 +2665,90 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
           ...shimRuntimeEnv(),
           AGY_SHIM_REAL_BIN: bin,
           AGY_SHIM_EVENTS: eventsFilePath(),
-          AGY_SHIM_CONTROL: join(shimDir(), "ctl-models.ndjson"),
+          AGY_SHIM_CONTROL: controlFile,
           AGY_SHIM_THREAD_ID: "__models__",
           // Unique per probe: concurrent probes sharing one name would
-          // write the same stderr-<id>-<nonce>.log and an orderly probe
-          // would delete a sibling's file mid-write.
-          AGY_SHIM_NONCE: `models-${process.pid}-${++modelsProbeSeq}`,
+          // write the same stderr-<id>-<nonce>.log / ctl-models-<seq>.ndjson
+          // and an orderly probe would delete a sibling's file mid-write.
+          AGY_SHIM_NONCE: `models-${probeSeq}`,
           AGY_SHIM_SET_MODE: "",
         },
         stdio: ["pipe", "pipe", "ignore"],
       });
     } catch {
+      cleanupControlFile();
       resolve([]);
       return;
     }
+    let settled = false;
     let tail = "";
     const pending = new Map<
       number,
-      (result: unknown, error: unknown) => void
+      {
+        resolve: (value: { result: unknown; error: unknown }) => void;
+        reject: (err: Error) => void;
+        timer: NodeJS.Timeout;
+      }
     >();
     let nextId = 1;
+    const rejectAllPending = (err: Error) => {
+      for (const [id, entry] of pending) {
+        clearTimeout(entry.timer);
+        pending.delete(id);
+        entry.reject(err);
+      }
+    };
+    const finish = (models: { id: string; displayName: string }[]) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(models);
+    };
     const timer = setTimeout(() => {
+      rejectAllPending(new Error("probe timeout"));
       killProcessTreeGracefully(child);
-      resolve([]);
+      finish([]);
     }, 15_000);
+    timer.unref?.();
     const send = (method: string, params: Record<string, unknown>) =>
       new Promise<{ result: unknown; error: unknown }>((res, rej) => {
+        if (settled) {
+          rej(new Error("probe closed"));
+          return;
+        }
         const id = nextId++;
-        pending.set(id, (result, error) => res({ result, error }));
-        child.stdin.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`,
-        );
-        setTimeout(() => rej(new Error("timeout")), 14_000).unref?.();
+        const reqTimer = setTimeout(() => {
+          pending.delete(id);
+          rej(new Error("timeout"));
+        }, 14_000);
+        reqTimer.unref?.();
+        pending.set(id, { resolve: res, reject: rej, timer: reqTimer });
+        try {
+          child.stdin.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`,
+          );
+        } catch (err) {
+          clearTimeout(reqTimer);
+          pending.delete(id);
+          rej(err instanceof Error ? err : new Error(String(err)));
+        }
       });
+    child.stdin?.on("error", () => {});
+    child.once("error", (err) => {
+      log(`acp models query child error: ${err.message}`);
+      rejectAllPending(err);
+      cleanupControlFile();
+      finish([]);
+    });
+    child.once("exit", (code, signal) => {
+      rejectAllPending(
+        new Error(`probe exited (${code ?? signal ?? "unknown"})`),
+      );
+      cleanupControlFile();
+      finish([]);
+    });
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       tail += chunk;
@@ -2699,9 +2765,13 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
             result?: unknown;
             error?: unknown;
           };
-          if (typeof msg.id === "number" && pending.has(msg.id)) {
-            pending.get(msg.id)?.(msg.result, msg.error);
-            pending.delete(msg.id);
+          if (typeof msg.id === "number") {
+            const entry = pending.get(msg.id);
+            if (entry !== undefined) {
+              clearTimeout(entry.timer);
+              pending.delete(msg.id);
+              entry.resolve({ result: msg.result, error: msg.error });
+            }
           }
         } catch {
           // Non-JSON noise.
@@ -2739,22 +2809,22 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
             label !== null &&
             isAccountIneligible(errorText)
           ) {
-            // §2.3 п.11 (ревизия 15): the eligibility family splits the
-            // same way here — a verify request/link parks permanently as
-            // validation-required (no cooldownUntilMs), any other refusal
-            // cools for the 2h location window; the mass-park breaker is
-            // checked first.
+            // §2.3 п.11 (ревизия 38): the eligibility family splits the same
+            // way here — a verify request/link parks permanently through the
+            // single parkAccountPermanently stamp (far-future cooldownUntilMs),
+            // any other refusal cools for the 2h location window; the mass-park
+            // breaker is checked first.
             const ledger = loadLedger(dataDir);
             if (checkIneligibleBreaker(ledger, Date.now())) {
               log(
                 `models probe: ineligible breaker open; not parking ${label}`,
               );
             } else if (hasVerificationRequest(errorText)) {
-              markAccountIneligible(ledger, label, {
-                parkedReason: "validation-required",
-                lastError: errorText.slice(0, 300),
-              });
-              saveLedger(dataDir, ledger);
+              parkAccountPermanently(
+                label,
+                "validation-required",
+                errorText.slice(0, 300),
+              );
               log(
                 `models probe: account ${label} parked (validation-required) on session/new refusal; owner verifies the account in a browser: https://support.google.com/accounts/answer/185833`,
               );
@@ -2772,7 +2842,7 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
               );
             }
           }
-          resolve([]);
+          finish([]);
           return;
         }
         const session = newResp.result as {
@@ -2783,7 +2853,7 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
         } | null;
         const options =
           session?.configOptions?.find((c) => c.id === "model")?.options ?? [];
-        resolve(
+        finish(
           options
             .filter((o) => typeof o.value === "string" && o.value.length > 0)
             .map((o) => ({
@@ -2792,9 +2862,10 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
             })),
         );
       } catch {
-        resolve([]);
+        finish([]);
       } finally {
         clearTimeout(timer);
+        rejectAllPending(new Error("probe finished"));
         killProcessTreeGracefully(child);
       }
     })();
@@ -3915,6 +3986,82 @@ function enqueueDaemonTurn(
   session.queue.push({ kind: "daemon", requestId, params });
 }
 
+/**
+ * §2.3 п.20 (ревизия 38, PLUG-622): lazily spawn `agy acp` for a deferred
+ * session on the first runnable daemon turn, keeping the turn at the head of
+ * `session.queue` so concurrent turns/steers preserve order and only one
+ * launch happens.
+ */
+function launchDeferredSession(
+  session: WSession,
+  head: QueuedDaemonTurn,
+): void {
+  const deferred = session.deferredLaunch;
+  if (deferred === null) {
+    return;
+  }
+  const rawTurnOpts = optionsRecord(head.params.options);
+  const queuedSel = resolveModelSelection(
+    typeof rawTurnOpts.model === "string" ? rawTurnOpts.model : undefined,
+    typeof rawTurnOpts.reasoningLevel === "string"
+      ? rawTurnOpts.reasoningLevel
+      : undefined,
+  );
+  session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
+  if (queuedSel.modelId !== undefined) {
+    session.model = queuedSel.modelId;
+  }
+  if (queuedSel.reasoningLevel !== undefined) {
+    session.reasoningLevel = queuedSel.reasoningLevel;
+  }
+  session.restoring = true;
+  const label = session.accountLabel ?? deferred.accountLabel;
+  log(
+    `thread ${session.threadId}: launching deferred ${deferred.kind} on ${label}`,
+  );
+  const launchError = buildLaunch(session);
+  if (launchError !== null) {
+    session.restoring = false;
+    const idx = session.queue.indexOf(head);
+    if (idx !== -1) {
+      session.queue.splice(idx, 1);
+    }
+    handlePreOpenTurnError(
+      session,
+      head,
+      `agy cannot launch: ${launchError}`,
+      null,
+    );
+    return;
+  }
+  const req =
+    deferred.kind === "resume" && session.providerThreadId !== null
+      ? internalRequest("thread/resume", {
+          ...session.baseParams,
+          threadId: session.threadId,
+          cwd: session.cwd,
+          providerThreadId: session.providerThreadId,
+          options: rewriteOptions(session, { ...session.baseOptions }),
+        })
+      : synthThreadStart(session);
+  void req.then(({ ok, error }) => {
+    if (session.stopped || sessions.get(session.threadId) !== session) {
+      return;
+    }
+    session.restoring = false;
+    if (ok) {
+      clearRateLimit(session);
+      drainQueue(session);
+      return;
+    }
+    const idx = session.queue.indexOf(head);
+    if (idx !== -1) {
+      session.queue.splice(idx, 1);
+    }
+    handlePreOpenTurnError(session, head, errorMessageOf(error), null);
+  });
+}
+
 function drainQueue(session: WSession): void {
   for (;;) {
     if (
@@ -4029,11 +4176,22 @@ function drainQueue(session: WSession): void {
           return;
         }
       }
+      if (session.deferredLaunch !== null) {
+        launchDeferredSession(session, head);
+        return;
+      }
       session.queue.shift();
       session.artifactRetries = 0;
       session.artifactNudgeQueued = false;
       session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
       params.options = rewriteOptions(session, rawTurnOpts);
+      if (
+        session.providerThreadId !== null &&
+        typeof params.providerThreadId === "string" &&
+        params.providerThreadId.startsWith(DEFERRED_THREAD_ID_PREFIX)
+      ) {
+        params.providerThreadId = session.providerThreadId;
+      }
       recordLastTurnPrompt(session, promptText(params.input as PromptItem[]));
       session.bridgeTurnBusy = true;
       session.turnStartedAtMs = Date.now();
@@ -4460,17 +4618,16 @@ function coolSessionAccount(
       );
       return "breaker";
     }
-    // §2.3 п.11 (ревизия 15, решение владельца 19.11): a refusal asking the
-    // owner to verify the account — "verify your account" (with or without
-    // "to continue") or an accounts.google.com link — parks permanently as
-    // validation-required: parkedReason + ineligibleAtMs + lastError, with
-    // NO cooldownUntilMs — the parked mark alone keeps it out of selection.
+    // §2.3 п.11 (ревизия 38, PLUG-622): a refusal asking the owner to verify
+    // the account — "verify your account" (with or without "to continue") or
+    // an accounts.google.com link — parks permanently through the unified
+    // parkAccountPermanently stamp (far-future cooldownUntilMs).
     if (cause === "ineligible" && hasVerificationRequest(message)) {
-      markAccountIneligible(ledger, session.accountLabel, {
-        parkedReason: "validation-required",
-        lastError: message.slice(0, 300),
-      });
-      saveLedger(dataDir, ledger);
+      parkAccountPermanently(
+        session.accountLabel,
+        "validation-required",
+        message.slice(0, 300),
+      );
       log(
         `thread ${session.threadId}: account ${session.accountLabel} parked (validation-required; manual unpark required); owner verifies the account in a browser: https://support.google.com/accounts/answer/185833`,
       );
@@ -4748,6 +4905,14 @@ function failOut(
   session.rotating = false;
   session.waitingSameSession = false;
   session.rotationCause = null;
+  if (session.deferredLaunch?.kind === "resume") {
+    session.accountLabel = session.deferredLaunch.accountLabel;
+    session.hasConversationHistory = true;
+    session.envVars = filterEnvVars(
+      session.baseOptions.envVars,
+      session.accountLabel !== null,
+    );
+  }
   queueMicrotask(() => {
     if (sessions.get(session.threadId) === session && !session.stopped) {
       drainQueue(session);
@@ -4851,6 +5016,40 @@ function startRotation(
     } else {
       failOut(session, poolExhaustedText(cause, message));
     }
+    return;
+  }
+  if (session.deferredLaunch?.kind === "start") {
+    if (cause === "model" && session.model !== undefined) {
+      session.modelRefusalMoved.add(session.model);
+    }
+    const movedFrom = session.accountLabel;
+    session.accountLabel = account.label;
+    session.deferredLaunch = { kind: "start", accountLabel: account.label };
+    session.envVars = filterEnvVars(
+      session.baseOptions.envVars,
+      session.accountLabel !== null,
+    );
+    if (dataDir !== "") {
+      const ledger = loadLedger(dataDir);
+      markAccountUse(ledger, account.label);
+      saveLedger(dataDir, ledger);
+    }
+    const moveInstall = installNameFor(account.label);
+    log(
+      `thread ${session.threadId}: move ${movedFrom ?? "none"} → ${account.label} (${cause}${moveInstall !== null ? `, install=${moveInstall}` : ""})`,
+    );
+    const pending = session.pendingConsume;
+    session.pendingConsume = null;
+    if (pending !== null) {
+      session.queue.unshift(pending);
+    }
+    session.rotating = false;
+    session.waitingSameSession = false;
+    session.rotationCause = null;
+    if (session.rateLimitsBlocked) {
+      clearRateLimit(session);
+    }
+    drainQueue(session);
     return;
   }
   session.rotating = true;
@@ -5726,6 +5925,7 @@ function onThreadIdentity(params: Record<string, unknown>): void {
   if (session === undefined) {
     return;
   }
+  session.deferredLaunch = null;
   session.providerThreadId =
     typeof providerThreadId === "string" ? providerThreadId : null;
   rememberThreadRecord(threadId, session.cwd, session.providerThreadId);
@@ -7537,6 +7737,7 @@ function discardSession(session: WSession): void {
   session.quotaProbing = false;
   session.waitingSameSession = false;
   session.offlineResumeError = null;
+  session.deferredLaunch = null;
   session.unacceptedClientRequestId = null;
   session.pendingAcceptedClientRequestId = null;
   session.turnStartedAtMs = null;
@@ -7768,6 +7969,35 @@ function finishThreadStartAfterReconcile(
       : "full";
   session.declaredMode = declared;
   session.agyMode = mapPermissionMode(declared).agy;
+  if (
+    poolPick === "picked" &&
+    session.accountLabel !== null &&
+    dataDir !== ""
+  ) {
+    const { cooled, untilMs } = sessionAccountCooled(session);
+    const entry = loadLedger(dataDir).accounts[session.accountLabel];
+    const remCoolMs = untilMs - Date.now();
+    if (
+      cooled &&
+      isQuotaCooldownOnly(entry) &&
+      remCoolMs > sessionPreserveContextMaxWaitMs(session)
+    ) {
+      const tempId = `${DEFERRED_THREAD_ID_PREFIX}${randomUUID()}`;
+      session.deferredLaunch = {
+        kind: "start",
+        accountLabel: session.accountLabel,
+      };
+      log(
+        `thread ${session.threadId}: thread/start deferred; ${session.accountLabel} cools until ${new Date(untilMs).toISOString()}`,
+      );
+      sendNotification("thread/identity", {
+        threadId: session.threadId,
+        providerThreadId: tempId,
+      });
+      sendResult(id, { providerThreadId: tempId, sessionRestorable: true });
+      return;
+    }
+  }
   const launchError = buildLaunch(session);
   if (launchError !== null) {
     // §5 п.2: an install that cannot run answers honestly — never a
@@ -7792,6 +8022,15 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
     typeof providerThreadId !== "string"
   ) {
     feedLine({ jsonrpc: "2.0", id, method: "thread/resume", params });
+    return;
+  }
+  if (providerThreadId.startsWith(DEFERRED_THREAD_ID_PREFIX)) {
+    const startParams: Record<string, unknown> = { ...params };
+    delete startParams.providerThreadId;
+    log(
+      `thread ${threadId}: thread/resume received temporary deferred id ${providerThreadId}; starting fresh instead`,
+    );
+    handleThreadStart(id, startParams);
     return;
   }
   stoppingSessions.delete(threadId);
@@ -7989,6 +8228,28 @@ function finishThreadResume(
           : `account ${session.accountLabel} is parked (${ownerParkedReason}); unpark it in accounts-state.json and retry`,
       );
       discardSession(session);
+      return;
+    }
+    if (
+      cooled &&
+      !ownerUnfit &&
+      !preserveShortQuotaOnResume &&
+      session.accountLabel !== null &&
+      isQuotaCooldownOnly(ledger.accounts[session.accountLabel])
+    ) {
+      session.hasConversationHistory = true;
+      session.envVars = filterEnvVars(
+        session.baseOptions.envVars,
+        session.accountLabel !== null,
+      );
+      session.deferredLaunch = {
+        kind: "resume",
+        accountLabel: session.accountLabel,
+      };
+      log(
+        `thread ${threadId}: thread/resume deferred; ${session.accountLabel} cools until ${new Date(untilMs).toISOString()}`,
+      );
+      sendResult(id, { providerThreadId, sessionRestorable: true });
       return;
     }
     session.hasConversationHistory = true;
@@ -8237,6 +8498,14 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     // queued turn reaches the head of the queue.
     session.model = incoming.modelId;
     session.baseOptions = { ...session.baseOptions, model: turnOptions.model };
+  }
+  if (
+    sessionIdle &&
+    session.rateLimitsBlocked &&
+    session.accountLabel !== null &&
+    !sessionAccountCooled(session).cooled
+  ) {
+    clearRateLimit(session);
   }
   // §7: a turn on a cooled account rotates first, then replays as handoff;
   // §2.3: a turn whose options name a model the session's account does not
@@ -8513,6 +8782,10 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
       params,
       alreadyAcked: true,
     });
+    return;
+  }
+  if (session.deferredLaunch !== null) {
+    handleTurnStart(id, params);
     return;
   }
   // PLUG-310: a raw steer rides queuedInputs into the bridge's reconcile

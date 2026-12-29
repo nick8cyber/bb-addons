@@ -2333,8 +2333,9 @@ await sleep(100);
   // R2. §2.3 п.11 (ревизия 15, PLUG-332): an eligibility refusal carrying
   // a verify request/link — "Verify your account." plus an
   // accounts.google.com URL, WITHOUT the strict validation markers —
-  // parks permanently as validation-required: parkedReason + ineligibleAtMs
-  // + lastError, and NO cooldownUntilMs. The turn rotates to a sibling.
+  // parks permanently as validation-required through parkAccountPermanently:
+  // parkedReason + ineligibleAtMs + lastError + far-future cooldownUntilMs
+  // (rev 38, PLUG-622). The turn rotates to a sibling.
   acpControl.modeByLabel = { m1: "ineligible" };
   writeAcpControl();
   writeAcpLedger({ accounts: {
@@ -2347,10 +2348,10 @@ await sleep(100);
   await turnModel("t-verify-link", "verify me via a link", "fake-model");
   await sleep(400);
   const r2Entry = readAcpLedger().accounts.m1 ?? {};
-  check("models/verify-link-is-validation-no-cooldown",
+  check("models/verify-link-is-validation-permanent",
     r2Entry.parkedReason === "validation-required" &&
     (r2Entry.ineligibleAtMs ?? 0) > 0 &&
-    (r2Entry.cooldownUntilMs ?? 0) <= Date.now() &&
+    r2Entry.cooldownUntilMs === 8_640_000_000_000_000 &&
     (r2Entry.lastError ?? "").includes("accounts.google.com") &&
     statuses("t-verify-link") === "completed",
     `entry=${JSON.stringify(r2Entry)} statuses=${statuses("t-verify-link")}`);

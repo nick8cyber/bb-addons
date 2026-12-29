@@ -5,9 +5,10 @@
  * compaction-fallback prompt builders, the artifact-write refusal handling,
  * and the cliproxy relay resolution. These functions are transport-agnostic —
  * the stream-json bridge stays a self-contained rollback path behind
- * AGY_TRANSPORT=stream-json, except it imports the shared static prompt
- * hint templates (`contextRecoveryHint`, `HANDOFF_FILES_HINT`) from here so
- * recovery guidance cannot drift between transports.
+ * AGY_TRANSPORT=stream-json, except it imports the shared error classifier
+ * (`classifyError`, `httpStatusCodeFor`) and static prompt hint templates
+ * (`contextRecoveryHint`, `HANDOFF_FILES_HINT`) from here so error taxonomy
+ * and recovery guidance cannot drift between transports.
  */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -35,7 +36,7 @@ export function classifyError(
   }
   const text = message.toLowerCase();
   if (
-    /\bquota\b|rate.?limit|resets? in|resource exhausted|\b429\b|try again later/u.test(
+    /\bquota\b|rate.?limit|usage limit reached|resets? in|resource exhausted|\b429\b|try again later/u.test(
       text,
     )
   ) {
@@ -44,7 +45,9 @@ export function classifyError(
   const billing =
     /upgrade your subscription|increase your limits|billing|payment|credits?/u;
   const overloaded =
-    /overloaded|busy|temporar|degenerat|can't satisfy|no capacity/u;
+    /overloaded|temporarily unavailable|\b(?:server|service|model) is (?:currently |temporarily )?busy\b|degenerat|can't satisfy|no capacity/u;
+  const authToken =
+    /\b(?:invalid|expired|missing|access|refresh|oauth|auth|authentication|bearer) token\b|\btoken (?:(?:is|was|has|has been) )?(?:expired|revoked|invalid)\b/u;
   // Google's own server-side failure, in agy's own framing only ("API error
   // (attempt 1): INTERNAL (code 500): …", also inside its AGY_ERROR JSON):
   // transient, so it must reach bb as `internal` + the HTTP code — what bb's
@@ -52,8 +55,7 @@ export function classifyError(
   // step's error (a command's "504" re-run as a whole turn would repeat the
   // commands), and never when the text also names a cause that must not be
   // retried this way (eligibility, auth, billing) or a faster one
-  // (overloaded). Checked before the generic `token` match below, which
-  // would otherwise swallow agy's JSON tail.
+  // (overloaded).
   if (
     !opts.toolError &&
     serverErrorCode(message) !== null &&
@@ -69,9 +71,10 @@ export function classifyError(
       ? isAccountIneligible(message)
       : /not eligible for Antigravity|verify your account/iu.test(message)) ||
     isAuthDead(message) ||
-    /unauthori|not authorized|sign in|logged in|login|\b401\b|\b403\b|token/u.test(
+    /unauthori|not authorized|sign in|logged in|login|\b401\b|\b403\b/u.test(
       text,
-    )
+    ) ||
+    authToken.test(text)
   ) {
     return "unauthorized";
   }

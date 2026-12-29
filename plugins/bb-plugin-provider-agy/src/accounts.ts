@@ -1698,15 +1698,111 @@ export function isAgentValidationMessage(text: string): boolean {
  * with the marker and stays a single short line. Prose that merely mentions
  * the words must reach the user.
  */
-// "Third-party quota reached. Please switch to Gemini models or upgrade…" is
-// the same refusal for the Claude/GPT bucket (quota group "3p"); missing it
-// left a Claude thread answering the refusal forever on an exhausted account
-// instead of rotating to a sibling whose 3P quota is untouched.
+// §2.3 п.13 (ревизия 38 — PLUG-622): exact single-line agy quota refusal
+// forms, including third-party windowed usage-limit text such as
+// "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait
+// for your limit to reset. Resets in 4h31m15s."
+export const AGENT_QUOTA_MAX_LEN = 300;
 const AGENT_QUOTA_MESSAGE_PATTERN =
-  /^⚠\uFE0F?\s*(?:Individual|Third-party) quota reached\b[^\n]{0,300}$/iu;
+  /^⚠\uFE0F?[ \t]*(?:(?:\d{1,3}(?:-|[ \t]+)(?:hour|day|week|month)|hourly|daily|weekly|monthly)[ \t]+)?(?:individual|third-party)[ \t]+(?:quota|usage[ \t]+limit)[ \t]+reached\b[^\r\n]*$/iu;
+
+const AGENT_QUOTA_SCOPES = ["individual", "third-party"] as const;
+const AGENT_QUOTA_KINDS = ["quota", "usage limit"] as const;
+const AGENT_QUOTA_NUMERIC_UNITS = ["hour", "day", "week", "month"] as const;
+const AGENT_QUOTA_NAMED_WINDOWS = [
+  "hourly",
+  "daily",
+  "weekly",
+  "monthly",
+] as const;
+
+const AGENT_QUOTA_NUMERIC_TAILS: readonly string[] = (() => {
+  const out: string[] = [];
+  for (const unit of AGENT_QUOTA_NUMERIC_UNITS) {
+    for (const scope of AGENT_QUOTA_SCOPES) {
+      for (const kind of AGENT_QUOTA_KINDS) {
+        out.push(`${unit} ${scope} ${kind} reached`);
+      }
+    }
+  }
+  return out;
+})();
+
+const AGENT_QUOTA_PLAIN_AND_NAMED_HEADS: readonly string[] = (() => {
+  const out: string[] = [];
+  for (const scope of AGENT_QUOTA_SCOPES) {
+    for (const kind of AGENT_QUOTA_KINDS) {
+      out.push(`${scope} ${kind} reached`);
+    }
+  }
+  for (const win of AGENT_QUOTA_NAMED_WINDOWS) {
+    for (const scope of AGENT_QUOTA_SCOPES) {
+      for (const kind of AGENT_QUOTA_KINDS) {
+        out.push(`${win} ${scope} ${kind} reached`);
+      }
+    }
+  }
+  return out;
+})();
 
 export function isAgentQuotaMessage(text: string): boolean {
-  return AGENT_QUOTA_MESSAGE_PATTERN.test(text.trim());
+  const trimmed = text.trim();
+  return (
+    trimmed.length <= AGENT_QUOTA_MAX_LEN &&
+    AGENT_QUOTA_MESSAGE_PATTERN.test(trimmed)
+  );
+}
+
+/**
+ * §2.3 п.13 (ревизия 38 — PLUG-622): returns true iff `text` can be extended
+ * into a valid single-line agy quota refusal marker (within AGENT_QUOTA_MAX_LEN).
+ * Trailing spaces/tabs on chunk boundaries are preserved and collapsed to a
+ * single space for prefix matching so chunk splits never leak `⚠`.
+ */
+export function isAgentQuotaCandidate(text: string): boolean {
+  const trimmedLeading = text.replace(/^[ \t\r\n]+/u, "");
+  if (trimmedLeading === "") {
+    return true;
+  }
+  if (trimmedLeading.trimEnd().length > AGENT_QUOTA_MAX_LEN) {
+    return false;
+  }
+  if (
+    trimmedLeading.includes("\n") ||
+    trimmedLeading.includes("\r") ||
+    trimmedLeading.length > AGENT_QUOTA_MAX_LEN
+  ) {
+    return isAgentQuotaMessage(trimmedLeading);
+  }
+  if (isAgentQuotaMessage(trimmedLeading)) {
+    return true;
+  }
+  const m = /^⚠\uFE0F?[ \t]*(.*)$/u.exec(trimmedLeading);
+  if (m === null) {
+    return false;
+  }
+  if (m[1] === "") {
+    return true;
+  }
+  const rest = m[1].toLowerCase().replace(/[ \t]+/gu, " ");
+  if (/^\d/u.test(rest)) {
+    const numMatch = /^(\d{1,3})(.*)$/u.exec(rest);
+    if (numMatch === null) {
+      return false;
+    }
+    const afterDigits = numMatch[2];
+    if (afterDigits === "") {
+      return true;
+    }
+    if (afterDigits[0] !== "-" && afterDigits[0] !== " ") {
+      return false;
+    }
+    const afterSep = afterDigits.slice(1);
+    return AGENT_QUOTA_NUMERIC_TAILS.some((head) => head.startsWith(afterSep));
+  }
+  return AGENT_QUOTA_PLAIN_AND_NAMED_HEADS.some((head) =>
+    head.startsWith(rest),
+  );
 }
 
 /**
@@ -1804,7 +1900,7 @@ export function isAgentMarkerCandidate(text: string): boolean {
     return false;
   }
   if (
-    AGENT_QUOTA_PREFIX_PATTERN.test(text) ||
+    isAgentQuotaCandidate(text) ||
     AGENT_VALIDATION_PREFIX_PATTERN.test(text) ||
     AGENT_INTERRUPTED_PREFIX_PATTERN.test(text) ||
     isAgentLicenseCandidate(text)

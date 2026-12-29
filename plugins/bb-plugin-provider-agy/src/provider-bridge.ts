@@ -98,7 +98,12 @@ import {
   resolveInstall,
   type InstallResolution,
 } from "./installs.js";
-import { contextRecoveryHint, HANDOFF_FILES_HINT } from "./recovery.js";
+import {
+  classifyError,
+  contextRecoveryHint,
+  HANDOFF_FILES_HINT,
+  httpStatusCodeFor,
+} from "./recovery.js";
 
 // ---------------------------------------------------------------------------
 // Wire plumbing. One stdout writer, protocol traffic only — a stray log line
@@ -507,103 +512,6 @@ const ACTIONABLE_ERROR =
 
 /** Lines agy prints while it is still running normally, not failures. */
 const BENIGN_STDERR = /^warning[: ]/iu;
-
-function classifyError(
-  message: string,
-  opts: { toolError?: boolean } = {},
-):
-  | "rate-limit"
-  | "unauthorized"
-  | "billing"
-  | "overloaded"
-  | "internal"
-  | undefined {
-  // §2.3 п.11, §4 (ревизия 35, PLUG-613): license refusal beats quota
-  // keywords (e.g. "try again later"), except for tool-step errors.
-  if (!opts.toolError && isLicenseRefusal(message)) {
-    return "unauthorized";
-  }
-  const text = message.toLowerCase();
-  if (
-    /\bquota\b|rate.?limit|resets? in|resource exhausted|\b429\b|try again later/u.test(
-      text,
-    )
-  ) {
-    return "rate-limit";
-  }
-  const billing =
-    /upgrade your subscription|increase your limits|billing|payment|credits?/u;
-  const overloaded =
-    /overloaded|busy|temporar|degenerat|can't satisfy|no capacity/u;
-  // Google's own server-side failure, in agy's own framing only ("API error
-  // (attempt 1): INTERNAL (code 500): …", also inside its AGY_ERROR JSON):
-  // transient, so it must reach bb as `internal` + the HTTP code — what bb's
-  // provider-retry needs to re-run the turn by itself. Never for a tool
-  // step's error (a command's "504" re-run as a whole turn would repeat the
-  // commands), and never when the text also names a cause that must not be
-  // retried this way (eligibility, auth, billing) or a faster one
-  // (overloaded). Checked before the generic `token` match below, which
-  // would otherwise swallow agy's JSON tail.
-  if (
-    !opts.toolError &&
-    serverErrorCode(message) !== null &&
-    !isAccountIneligible(message) &&
-    !/unauthori|not authorized|invalid token|sign in|logged in|login|\b401\b|\b403\b/u.test(text) &&
-    !billing.test(text) &&
-    !overloaded.test(text)
-  ) {
-    return "internal";
-  }
-  if (
-    (!opts.toolError
-      ? isAccountIneligible(message)
-      : /not eligible for Antigravity|verify your account/iu.test(message)) ||
-    /unauthori|not authorized|sign in|logged in|login|\b401\b|\b403\b|token/u.test(
-      text,
-    )
-  ) {
-    return "unauthorized";
-  }
-  if (billing.test(text)) {
-    return "billing";
-  }
-  if (overloaded.test(text)) {
-    return "overloaded";
-  }
-  return undefined;
-}
-
-/**
- * The 5xx code of a Google server-side failure reported in agy's own
- * "API error (attempt N): … (code 50x)" framing, or null. Bare phrases such
- * as "deadline exceeded" or "gateway timeout" are deliberately not enough:
- * they are just as likely a tool's or a fetched page's own text.
- */
-function serverErrorCode(message: string): number | null {
-  const framed = /api error \(attempt \d+\):[^\n]*?\(code (50[0234])\)/iu.exec(message);
-  return framed === null ? null : Number(framed[1]);
-}
-
-/** The HTTP code bb's native `errorInfo` can hang on a classified message. */
-function httpStatusCodeFor(
-  category: ReturnType<typeof classifyError>,
-  message = "",
-): number | null {
-  switch (category) {
-    case "internal":
-      return serverErrorCode(message) ?? 500;
-    case "rate-limit":
-      return 429;
-    case "unauthorized":
-      return 401;
-    case "billing":
-      return 402;
-    case "overloaded":
-      return 503;
-    default:
-      return null;
-  }
-}
 
 /** The native `errorInfo` a provider.error should carry, when it can. */
 function nativeErrorInfo(
@@ -1040,8 +948,9 @@ function compactFallbackStage(
   const category = classifyError(message);
   if (category === "rate-limit" || isAccountIneligible(message)) return null;
   if (turn.compact && turn.compactFallback === undefined) {
-    // Auth matched narrowly: classifyError's bare `token` would also catch
-    // "input token count exceeds the maximum", which compaction by hand fixes.
+    // Auth matched narrowly so only genuine sign-in/auth failures skip
+    // compaction fallback, while context-overflow errors ("input token count
+    // exceeds the maximum") still fall back to manual compaction.
     const auth = /unauthori|not authorized|invalid token|sign in|logged in|login|\b401\b|\b403\b/iu.test(message);
     return category === "billing" || auth ? null : "summary";
   }

@@ -31,7 +31,7 @@
  * fails "Unknown model ID" the way real agy does.
  */
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const argv = process.argv.slice(2);
@@ -357,6 +357,25 @@ async function runPrompt(id, text) {
   }
   if (typeof promptFail === "object" && promptFail !== null && typeof promptFail.error === "string") {
     out({ jsonrpc: "2.0", id, error: { code: promptFail.code ?? -32000, message: promptFail.error } });
+    return;
+  }
+  const replySpec = ctl.replyChunksByLabel?.[homeLabel] ?? ctl.replyChunks ?? null;
+  if (
+    replySpec !== null &&
+    Array.isArray(replySpec.chunks) &&
+    !(text.includes("[quota-rotation-handoff]") && replySpec.skipHandoff !== false)
+  ) {
+    for (const chunk of replySpec.chunks) {
+      upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } });
+    }
+    if (replySpec.toolAfter) {
+      upd({ sessionUpdate: "tool_call", toolCallId: "tc-chunks-after", title: "run_command", kind: "execute", status: "in_progress", rawInput: { command: "echo ok" } });
+      upd({ sessionUpdate: "tool_call_update", toolCallId: "tc-chunks-after", status: "completed", rawOutput: "ok" });
+      if (typeof replySpec.afterToolText === "string" && replySpec.afterToolText.length > 0) {
+        upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: replySpec.afterToolText } });
+      }
+    }
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
     return;
   }
   if (text.includes("[[hold-then-quota]]")) {
@@ -917,118 +936,161 @@ rlFake.on("line", (line) => {
   const p = msg.params ?? {};
   switch (msg.method) {
     case "initialize":
+      if (control().exitOnInit === true) {
+        process.exit(1);
+      }
       out({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1,
         agentCapabilities: { loadSession: true, promptCapabilities: { image: false }, sessionCapabilities: {} },
         authMethods: [] } });
       return;
     case "session/new": {
-      const startFail = takeFail("startFailByLabel", homeLabel);
-      if (typeof startFail === "object" && startFail !== null && typeof startFail.error === "string") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: startFail.code ?? 403, message: startFail.error } });
-        return;
+      const newCtl = control();
+      if (typeof newCtl.recordShimFilesDir === "string") {
+        try {
+          record({ __shimFiles: readdirSync(newCtl.recordShimFilesDir).sort() });
+        } catch {}
       }
-      if (startFail === "license") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)" } });
-        return;
+      const startDelayMs =
+        Number(newCtl.startDelayMsByLabel?.[homeLabel] ?? newCtl.sessionNewDelayMs ?? 0);
+      const finishSessionNew = () => {
+        const startFail = takeFail("startFailByLabel", homeLabel);
+        const startQuotaMsg =
+          control().quotaMsg ??
+          process.env.AGY_FAKE_QUOTA_MSG ??
+          "Quota exhausted for this account; retry later. Resets in 2h30m.";
+        if (typeof startFail === "object" && startFail !== null && typeof startFail.error === "string") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: startFail.code ?? 403, message: startFail.error } });
+          return;
+        }
+        if (startFail === "quota") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 429, message: startQuotaMsg } });
+          return;
+        }
+        if (startFail === "license") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)" } });
+          return;
+        }
+        if (startFail === "validation") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
+          return;
+        }
+        if (startFail === "tos") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "This service has been disabled in this account for violation of Terms of Service." } });
+          return;
+        }
+        if (startFail === "auth-dead") {
+          writeFakeAuthDeadLog();
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+          return;
+        }
+        if (startFail === "auth-network") {
+          writeFakeAuthNetworkLog();
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+          return;
+        }
+        if (startFail) {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `injected session/new failure (${startFail})` } });
+          return;
+        }
+        if ((control().modeByLabel?.[homeLabel] ?? control().errorMode ?? modeEnv) === "validation-error") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
+          return;
+        }
+        sessionId = `fake-acp-${++sessionCounter}-${homeLabel}`;
+        const newResult = { sessionId, configOptions: configOptionsFor() };
+        if (!omitModes()) newResult.modes = modesPayload();
+        out({ jsonrpc: "2.0", id: msg.id, result: newResult });
+      };
+      if (Number.isFinite(startDelayMs) && startDelayMs > 0) {
+        setTimeout(finishSessionNew, startDelayMs);
+      } else {
+        finishSessionNew();
       }
-      if (startFail === "validation") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
-        return;
-      }
-      if (startFail === "tos") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "This service has been disabled in this account for violation of Terms of Service." } });
-        return;
-      }
-      if (startFail === "auth-dead") {
-        writeFakeAuthDeadLog();
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
-        return;
-      }
-      if (startFail === "auth-network") {
-        writeFakeAuthNetworkLog();
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
-        return;
-      }
-      if (startFail) {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `injected session/new failure (${startFail})` } });
-        return;
-      }
-      if ((control().modeByLabel?.[homeLabel] ?? control().errorMode ?? modeEnv) === "validation-error") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
-        return;
-      }
-      sessionId = `fake-acp-${++sessionCounter}-${homeLabel}`;
-      const newResult = { sessionId, configOptions: configOptionsFor() };
-      if (!omitModes()) newResult.modes = modesPayload();
-      out({ jsonrpc: "2.0", id: msg.id, result: newResult });
       return;
     }
     case "session/load": {
-      const loadFail = takeFail("loadFailByLabel", homeLabel);
-      if (typeof loadFail === "object" && loadFail !== null && typeof loadFail.error === "string") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: loadFail.code ?? 403, message: loadFail.error } });
-        return;
-      }
-      if (loadFail === "license") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)" } });
-        return;
-      }
-      if (loadFail === "validation") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
-        return;
-      }
-      if (loadFail === "tos") {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "This service has been disabled in this account for violation of Terms of Service." } });
-        return;
-      }
-      if (loadFail === "auth-dead") {
-        writeFakeAuthDeadLog();
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
-        return;
-      }
-      if (loadFail === "auth-network") {
-        writeFakeAuthNetworkLog();
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
-        return;
-      }
-      if (loadFail) {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `injected session/load failure (${loadFail})` } });
-        return;
-      }
-      if (typeof p.sessionId !== "string" || !p.sessionId.startsWith("fake-")) {
-        out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `no such session ${p.sessionId}` } });
-        return;
-      }
-      sessionId = p.sessionId;
-      const loadCtl = control();
-      if (typeof loadCtl.loadModeId === "string" && loadCtl.loadModeId.length > 0) {
-        modes.currentModeId = loadCtl.loadModeId;
-      } else if (loadCtl.resetModeOnLoad === true) {
-        modes.currentModeId = "default";
-      }
-      const loadResult = { configOptions: configOptionsFor() };
-      if (!omitModes()) loadResult.modes = modesPayload();
-      const driftFail = takeFail("setModelDriftFailByLabel", homeLabel);
-      if (driftFail !== null) {
-        setModelDriftFail = driftFail;
-        setModelDriftCalls = 0;
-        loadResult.configOptions = loadResult.configOptions.filter((o) => o.id !== "model");
-        loadResult.models = {
-          currentModelId: "drifted-model",
-          availableModels: catalogFor(homeLabel).map((e) => ({
-            modelId: e.id,
-            name: e.displayName,
-          })),
-        };
+      const loadDelayMs =
+        Number(control().loadDelayMsByLabel?.[homeLabel] ?? control().sessionLoadDelayMs ?? 0);
+      const finishSessionLoad = () => {
+        const loadFail = takeFail("loadFailByLabel", homeLabel);
+        const loadQuotaMsg =
+          control().quotaMsg ??
+          process.env.AGY_FAKE_QUOTA_MSG ??
+          "Quota exhausted for this account; retry later. Resets in 2h30m.";
+        if (typeof loadFail === "object" && loadFail !== null && typeof loadFail.error === "string") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: loadFail.code ?? 403, message: loadFail.error } });
+          return;
+        }
+        if (loadFail === "quota") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 429, message: loadQuotaMsg } });
+          return;
+        }
+        if (loadFail === "license") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "SUBSCRIPTION_REQUIRED: You do not have a valid license of this product (#3501)" } });
+          return;
+        }
+        if (loadFail === "validation") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "PERMISSION_DENIED: VALIDATION_REQUIRED — Verify your account to continue" } });
+          return;
+        }
+        if (loadFail === "tos") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 403, message: "This service has been disabled in this account for violation of Terms of Service." } });
+          return;
+        }
+        if (loadFail === "auth-dead") {
+          writeFakeAuthDeadLog();
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+          return;
+        }
+        if (loadFail === "auth-network") {
+          writeFakeAuthNetworkLog();
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+          return;
+        }
+        if (loadFail) {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `injected session/load failure (${loadFail})` } });
+          return;
+        }
+        if (typeof p.sessionId !== "string" || !p.sessionId.startsWith("fake-")) {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: `no such session ${p.sessionId}` } });
+          return;
+        }
+        sessionId = p.sessionId;
+        const loadCtl = control();
+        if (typeof loadCtl.loadModeId === "string" && loadCtl.loadModeId.length > 0) {
+          modes.currentModeId = loadCtl.loadModeId;
+        } else if (loadCtl.resetModeOnLoad === true) {
+          modes.currentModeId = "default";
+        }
+        const loadResult = { configOptions: configOptionsFor() };
+        if (!omitModes()) loadResult.modes = modesPayload();
+        const driftFail = takeFail("setModelDriftFailByLabel", homeLabel);
+        if (driftFail !== null) {
+          setModelDriftFail = driftFail;
+          setModelDriftCalls = 0;
+          loadResult.configOptions = loadResult.configOptions.filter((o) => o.id !== "model");
+          loadResult.models = {
+            currentModelId: "drifted-model",
+            availableModels: catalogFor(homeLabel).map((e) => ({
+              modelId: e.id,
+              name: e.displayName,
+            })),
+          };
+        } else {
+          setModelDriftFail = null;
+          setModelDriftCalls = 0;
+        }
+        out({ jsonrpc: "2.0", id: msg.id, result: loadResult });
+        // Real agy answers session/load mid-replay: the stored history keeps
+        // streaming as session/update notifications after the response.
+        const replay = replayed.splice(0);
+        setImmediate(() => { for (const u of replay) out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } }); });
+      };
+      if (Number.isFinite(loadDelayMs) && loadDelayMs > 0) {
+        setTimeout(finishSessionLoad, loadDelayMs);
       } else {
-        setModelDriftFail = null;
-        setModelDriftCalls = 0;
+        finishSessionLoad();
       }
-      out({ jsonrpc: "2.0", id: msg.id, result: loadResult });
-      // Real agy answers session/load mid-replay: the stored history keeps
-      // streaming as session/update notifications after the response.
-      const replay = replayed.splice(0);
-      setImmediate(() => { for (const u of replay) out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } }); });
       return;
     }
     case "session/set_mode": {

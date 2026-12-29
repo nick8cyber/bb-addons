@@ -1409,12 +1409,17 @@ async function bridgeRun(transport) {
   }
   await sleep(300);
   const overlay = readJson(join(root, "accounts-overlay.json"));
+  const overlayEntry = overlay?.accounts?.[ownerLabel];
+  const overlayCooldownOk =
+    transport === "acp"
+      ? overlayEntry?.cooldownUntilMs === 8_640_000_000_000_000
+      : !((overlayEntry?.cooldownUntilMs ?? 0) > Date.now());
   check(
     `${transport}/ineligible-mark-in-overlay`,
-    (overlay?.accounts?.[ownerLabel]?.ineligibleAtMs ?? 0) > 0 &&
-      overlay?.accounts?.[ownerLabel]?.parkedReason === "validation-required" &&
-      !((overlay?.accounts?.[ownerLabel]?.cooldownUntilMs ?? 0) > Date.now()),
-    JSON.stringify(overlay?.accounts?.[ownerLabel] ?? null),
+    (overlayEntry?.ineligibleAtMs ?? 0) > 0 &&
+      overlayEntry?.parkedReason === "validation-required" &&
+      overlayCooldownOk,
+    JSON.stringify(overlayEntry ?? null),
   );
   writeJson(join(root, "accounts-state.json"), { accounts: wipedAccounts });
   // A second conversation pinned to the owner: the rotation below repins

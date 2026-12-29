@@ -317,10 +317,14 @@ message reaching the thread on two channels within one turn is reported once
 
 On the ACP transport agy reports the same exhausted window as ordinary agent
 text and closes the turn cleanly — no error ever reaches the bridge. The
-wrapper recognises that exact one-line message, hides it, cools the account
-until the stated reset and re-runs the turn on a free sibling (or fails with
-the `rate-limit` error when none is free) — spec `provider-agy-acp.md` §2.3
-п. 13.
+wrapper recognises exact single-line refusal forms up to 300 characters —
+`⚠ Individual quota reached…`, `⚠ Third-party quota reached…`, and windowed
+usage-limit text such as `⚠ 5-hour third-party usage limit reached. Switch to
+Gemini models or wait for your limit to reset. Resets in 4h31m15s.` — buffers
+their prefixes character-by-character without leaking `⚠`, cools the account
+until the stated reset (or 30 min without `Resets in`) and re-runs the turn on
+a free sibling (or fails with the `rate-limit` error when none is free) — spec
+`provider-agy-acp.md` §2.3 п. 13.
 
 A period of blocked quota is reported to bb natively, not just as error
 text. When the classified message carries the reset window — `Resets in
@@ -352,6 +356,17 @@ in-memory wait timer:
   `-32000`, without `input.accepted`, when quota hits before `agy` accepts the
   prompt). BB's persistent `provider-retry` owns scheduling the retry so it is
   visible in the thread queue card and survives restarts.
+- **Deferred session launch on a cooled pool (§2.3 п. 20):** when
+  `thread/resume` finds its owner in a quota cooldown longer than
+  `preserveContextWaitMinutes` with no free sibling, or `thread/start` picks a
+  quota-cooled account beyond that window (meaning every suitable account is
+  cooling), the wrapper answers immediately without spawning `agy acp` (using a
+  temporary `agy-deferred-<uuid>` id for `thread/start` that is never persisted
+  and is redirected to a fresh start if resumed). Turns arriving while the pool
+  remains cooled receive the standard `provider-retry` refusal packet with zero
+  `agy acp` spawns; the first runnable turn (after cooldown expiry, a sibling
+  reopening, or switching to a model in an uncooled quota group) spawns
+  `agy acp` lazily on demand.
 
 On **stream-json** (fallback transport), the bridge keeps its own in-memory
 auto-retry: when a turn fails on a rate-limit whose reset is parsed and near
@@ -612,7 +627,7 @@ which always read the session's pinned account.
 
 If Google refuses an account during eligibility checks, behavior depends on the refusal type:
 - A refusal requiring manual verification (`VALIDATION_REQUIRED` / `verify your account to continue` / agent text `⚠ Verification Required`) triggers permanent parking (`validation-required`, `cooldownUntilMs` in the far future, no automatic unpark or expiry, manual unpark only — see `validation-required` above).
-- An eligibility refusal that carries a verification request or link — `verify your account` (even without `to continue`) or an `accounts.google.com` URL — is treated the same way: it needs the owner in a browser, so the account parks permanently as `validation-required` (`parkedReason` + `ineligibleAtMs` + `lastError`, **no `cooldownUntilMs`** — the parked mark alone removes it from selection), the verification link is journaled for the owner without tokens, and only a manual unpark after browser verification brings the account back. The eligibility breaker is still checked before the mark — a mass refusal must not park the pool for good.
+- An eligibility refusal that carries a verification request or link — `verify your account` (even without `to continue`) or an `accounts.google.com` URL — is treated the same way: it needs the owner in a browser, so on ACP it parks permanently through the unified `parkAccountPermanently` stamp (`parkedReason: "validation-required"`, `ineligibleAtMs`, `lastError`, and far-future `cooldownUntilMs`; the stream-json rollback bridge keeps `cooldownUntilMs` unset), the verification link is journaled for the owner without tokens, and manual unpark after browser verification must clear both `parkedReason` and `cooldownUntilMs`. The eligibility breaker is still checked before the mark — a mass refusal must not park the pool for good.
 - Any other eligibility refusal — a location refusal (`not currently available in your location`), a generic `not eligible for Antigravity` / `Eligibility check failed` with no verification request and no verification URL, or a license refusal (`SUBSCRIPTION_REQUIRED`, `valid license of this product`, `#3501` not followed by another digit — either as an error or as the exact single-line agent text `⚠ You do not have a valid license of this product … (#3501)` up to 600 chars) — uses a 2-hour cooldown (`AGY_LOCATION_COOLDOWN_MS`), counts toward the eligibility breaker, and is logged with reason `location`. On the ACP transport, cooling an account for a `#3501` license refusal also queues an out-of-band `agy models` probe (at the front of the queue, bypassing the 30-minute normal throttle, rate-limited to once per 5 minutes per account) so an underlying `validation-required` or `tos-disabled` state is promoted to permanent parking while any other outcome preserves the 2-hour cooldown and `#3501` `lastError`. Ordinary model prose quoting or discussing `#3501` never triggers cooldown, parking, probing, or rotation.
 
 The failed turn re-runs on a free sibling after about one second. The daily eligibility cooldown is gone: what used to be a 24-hour `AGY_INELIGIBLE_COOLDOWN_MS` park now becomes permanent `validation-required` parking (older 24-hour marks are not migrated — they expire on their own and re-park permanently on the next refusal). Refusals without a verification request never take the old 24-hour cooldown either — they cool for 2 hours and still count toward the ineligible breaker.

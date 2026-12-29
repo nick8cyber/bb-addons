@@ -910,7 +910,7 @@ async function createAcpEnv(name, labels = ["a1", "a2"], opts = {}) {
     await env.close();
   }
 
-  // (b) #3501 + accounts.google.com -> validation-required (no cooldownUntilMs per rev 15)
+  // (b) #3501 + accounts.google.com -> validation-required (far-future cooldownUntilMs via parkAccountPermanently per rev 38)
   const env2 = await createAcpEnv("l2-priority-url", ["a1", "a2"], {
     control: {
       startFailByLabel: {
@@ -929,7 +929,8 @@ async function createAcpEnv(name, labels = ["a1", "a2"], opts = {}) {
     const a1 = env2.readLedger().accounts.a1;
     check(
       "L2/acp-license-with-google-url-parks-validation-required",
-      a1?.parkedReason === "validation-required" && (a1?.cooldownUntilMs ?? 0) === 0,
+      a1?.parkedReason === "validation-required" &&
+        a1?.cooldownUntilMs === TOS_DISABLED_COOLDOWN_UNTIL_MS,
       `parked=${a1?.parkedReason} cd=${a1?.cooldownUntilMs}`,
     );
   } finally {
