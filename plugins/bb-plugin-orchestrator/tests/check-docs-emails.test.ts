@@ -17,6 +17,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DOCS_EMAIL_ALLOWED_MODEL_LABEL,
+  DOCS_EMAIL_ALLOWED_TRAIL_HYPHEN,
   DOCS_EMAIL_CYRILLIC,
   DOCS_EMAIL_CYRILLIC_DOMAIN,
   DOCS_EMAIL_CYRILLIC_LOCAL,
@@ -39,8 +41,14 @@ import {
   DOCS_EMAIL_PREFIX_HYPHEN_DOMAIN,
   DOCS_EMAIL_PREFIX_SPOOF,
   DOCS_EMAIL_PREFIX_SPOOF_DOMAIN,
+  DOCS_EMAIL_PREFIX_SPOOF_TRAIL_HYPHEN,
   DOCS_EMAIL_SUBDOMAIN,
   DOCS_EMAIL_SUBDOMAIN_DOMAIN,
+  DOCS_EMAIL_TRAIL_DOT_DIGIT_DISALLOWED,
+  DOCS_EMAIL_TRAIL_DOT_HYPHEN_DISALLOWED,
+  DOCS_EMAIL_TRAIL_DOT_YEAR_DISALLOWED,
+  DOCS_EMAIL_TRAIL_ELLIPSIS_DISALLOWED,
+  DOCS_EMAIL_TRAIL_HYPHEN_DISALLOWED,
   LEAK_PERSONAL_EMAIL,
 } from "./fixtures/leak-samples.js";
 
@@ -120,14 +128,23 @@ function runCheckChanged(
   };
 }
 
+const MANDATED_FOOTER =
+  "check-docs-emails: replace it with a neutral label (a1, a2) or an address at example.com; the address is not printed on purpose";
+
 function runCheckEmails(
   cwd: string,
   args: string[] = [],
+  opts?: { scriptPath?: string; extraEnv?: Record<string, string> },
 ): { status: number | null; stdout: string; stderr: string } {
-  const res = spawnSync(process.execPath, ["scripts/check-docs-emails.mjs", ...args], {
-    cwd,
-    encoding: "utf8",
-  });
+  const res = spawnSync(
+    process.execPath,
+    [opts?.scriptPath ?? "scripts/check-docs-emails.mjs", ...args],
+    {
+      cwd,
+      encoding: "utf8",
+      env: opts?.extraEnv ? { ...process.env, ...opts.extraEnv } : process.env,
+    },
+  );
   return {
     status: res.status,
     stdout: res.stdout ?? "",
@@ -151,9 +168,13 @@ function assertNoLeak(
   forbidden: readonly string[],
   label: string,
 ): void {
-  // The mandated footer in §4 п.7 literally names `example.com`; strip that
-  // exact allowlisted domain before checking fragments like `EXAMPLE`.
-  const scrubbed = output.replaceAll("example.com", "").toLowerCase();
+  // Strip only the exact mandated footer line (§4 п.7) before checking
+  // fragments like `EXAMPLE` or `example.com`.
+  const scrubbed = output
+    .split(/\r?\n/)
+    .filter((line) => line !== MANDATED_FOOTER)
+    .join("\n")
+    .toLowerCase();
   for (const needle of forbidden) {
     assert.equal(
       scrubbed.includes(needle.toLowerCase()),
@@ -366,10 +387,90 @@ test("PLUG-614 E6 & E7: allowlist bypasses, all 6 separators, Cyrillic, mixed li
     }
   }
 
-  // Trailing dot + invalid label must not backtrack to allowlisted `example.com`.
+  // Glued trailing tails must NOT mask a disallowed longest valid domain prefix.
+  const gluedDisallowedCases = [
+    {
+      name: "trail-hyphen",
+      line: DOCS_EMAIL_TRAIL_HYPHEN_DISALLOWED,
+      forbidden: [
+        DOCS_EMAIL_TRAIL_HYPHEN_DISALLOWED,
+        DOCS_EMAIL_HYPHEN_TLD_LOCAL,
+        DOCS_EMAIL_HYPHEN_TLD_DOMAIN,
+      ],
+    },
+    {
+      name: "trail-dot-digit",
+      line: DOCS_EMAIL_TRAIL_DOT_DIGIT_DISALLOWED,
+      forbidden: [
+        DOCS_EMAIL_TRAIL_DOT_DIGIT_DISALLOWED,
+        DOCS_EMAIL_HYPHEN_TLD_LOCAL,
+        DOCS_EMAIL_HYPHEN_TLD_DOMAIN,
+      ],
+    },
+    {
+      name: "trail-dot-year",
+      line: DOCS_EMAIL_TRAIL_DOT_YEAR_DISALLOWED,
+      forbidden: [
+        DOCS_EMAIL_TRAIL_DOT_YEAR_DISALLOWED,
+        DOCS_EMAIL_HYPHEN_TLD_LOCAL,
+        DOCS_EMAIL_HYPHEN_TLD_DOMAIN,
+      ],
+    },
+    {
+      name: "trail-ellipsis",
+      line: DOCS_EMAIL_TRAIL_ELLIPSIS_DISALLOWED,
+      forbidden: [
+        DOCS_EMAIL_TRAIL_ELLIPSIS_DISALLOWED,
+        DOCS_EMAIL_HYPHEN_TLD_LOCAL,
+        DOCS_EMAIL_HYPHEN_TLD_DOMAIN,
+      ],
+    },
+    {
+      name: "trail-dot-hyphen",
+      line: DOCS_EMAIL_TRAIL_DOT_HYPHEN_DISALLOWED,
+      forbidden: [
+        DOCS_EMAIL_TRAIL_DOT_HYPHEN_DISALLOWED,
+        DOCS_EMAIL_HYPHEN_TLD_LOCAL,
+        DOCS_EMAIL_HYPHEN_TLD_DOMAIN,
+      ],
+    },
+    {
+      name: "prefix-spoof-trail-hyphen",
+      line: DOCS_EMAIL_PREFIX_SPOOF_TRAIL_HYPHEN,
+      forbidden: [
+        DOCS_EMAIL_PREFIX_SPOOF_TRAIL_HYPHEN,
+        DOCS_EMAIL_HYPHEN_TLD_LOCAL,
+        DOCS_EMAIL_PREFIX_SPOOF_DOMAIN,
+      ],
+    },
+  ];
+
+  for (const tc of gluedDisallowedCases) {
+    const repo = makeTempRepo({
+      docsFiles: { "docs/glued.md": `header\n${tc.line}\n` },
+    });
+    try {
+      const res = runCheckEmails(repo);
+      assert.equal(res.status, 1, `${tc.name}: expected exit 1`);
+      const lines = findingLines(res.stderr);
+      assert.equal(lines.length, 1, `${tc.name}: expected 1 finding, got ${lines.length}`);
+      assert.match(lines[0], /^check-docs-emails: docs\/glued\.md:2: email address not in the allowlist$/);
+      assertNoLeak(res.stdout + "\n" + res.stderr, tc.forbidden, tc.name);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+
+  // Trailing dot + invalid label / trailing hyphen on allowlisted `example.com`,
+  // and non-domain model labels, must stay clean (exit 0).
   const invalidTrailRepo = makeTempRepo({
     docsFiles: {
-      "docs/trail.md": `${DOCS_EMAIL_INVALID_TRAIL}\n${DOCS_EMAIL_INVALID_TRAIL_HYPHEN}\n`,
+      "docs/trail.md": [
+        DOCS_EMAIL_INVALID_TRAIL,
+        DOCS_EMAIL_INVALID_TRAIL_HYPHEN,
+        DOCS_EMAIL_ALLOWED_TRAIL_HYPHEN,
+        DOCS_EMAIL_ALLOWED_MODEL_LABEL,
+      ].join("\n") + "\n",
     },
   });
   try {
@@ -569,5 +670,89 @@ test("PLUG-614 E12: reads HEAD objects (untracked ignored, symlink target checke
     );
   } finally {
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("PLUG-614 H1: failing or killed git cat-file --batch exits 2 with one stderr line", () => {
+  const realGitRes = spawnSync("which", ["git"], { encoding: "utf8" });
+  assert.equal(realGitRes.status, 0);
+  const realGit = realGitRes.stdout.trim();
+
+  const cases = [
+    {
+      name: "exit-1",
+      batchBody: 'echo "stub batch failure" >&2; exit 1',
+    },
+    {
+      name: "killed-by-signal",
+      batchBody: "kill -KILL $$",
+    },
+  ];
+
+  for (const tc of cases) {
+    const repo = makeTempRepo({ withDocs: true, withEmailsScript: true });
+    const fakeBin = mkdtempSync(join(tmpdir(), "bb-plug-614-gitstub-"));
+    try {
+      const stubPath = join(fakeBin, "git");
+      writeFileSync(
+        stubPath,
+        `#!/usr/bin/env bash
+if [ "$1" = "cat-file" ] && [ "$2" = "--batch" ]; then
+  ${tc.batchBody}
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+      );
+      chmodSync(stubPath, 0o755);
+
+      const res = runCheckEmails(repo, [], {
+        extraEnv: { PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
+      });
+      assert.equal(res.status, 2, `${tc.name}: expected exit 2, got ${res.status}`);
+      const errLines = res.stderr.split(/\r?\n/).filter((l) => l.length > 0);
+      assert.equal(
+        errLines.length,
+        1,
+        `${tc.name}: expected exactly 1 stderr line, got ${errLines.length}: ${res.stderr}`,
+      );
+    } finally {
+      rmSync(fakeBin, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test("PLUG-614 H2: running from docs/ subdirectory scans the full docs/ tree", () => {
+  const cleanRepo = makeTempRepo({
+    docsFiles: { "docs/nested/page.md": "Clean nested doc.\n" },
+  });
+  try {
+    const res = runCheckEmails(join(cleanRepo, "docs"), [], {
+      scriptPath: "../scripts/check-docs-emails.mjs",
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /check-docs-emails: OK \(2 files, binary skipped: 0\)/);
+  } finally {
+    rmSync(cleanRepo, { recursive: true, force: true });
+  }
+
+  const leakRepo = makeTempRepo({
+    docsFiles: { "docs/nested/page.md": `line 1\n${DOCS_EMAIL_HYPHEN_TLD}\n` },
+  });
+  try {
+    const res = runCheckEmails(join(leakRepo, "docs"), [], {
+      scriptPath: "../scripts/check-docs-emails.mjs",
+    });
+    assert.equal(res.status, 1, res.stderr);
+    assert.deepEqual(findingLines(res.stderr), [
+      "check-docs-emails: docs/nested/page.md:2: email address not in the allowlist",
+    ]);
+    assertNoLeak(
+      res.stdout + "\n" + res.stderr,
+      [DOCS_EMAIL_HYPHEN_TLD, DOCS_EMAIL_HYPHEN_TLD_LOCAL, DOCS_EMAIL_HYPHEN_TLD_DOMAIN],
+      "subdir-leak",
+    );
+  } finally {
+    rmSync(leakRepo, { recursive: true, force: true });
   }
 });

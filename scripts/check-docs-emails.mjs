@@ -35,6 +35,34 @@ const LABEL_RE = /^[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?$/u;
 const LAST_LABEL_RE = /^[\p{L}][\p{L}\p{N}-]*[\p{L}\p{N}]$/u;
 const VERSION_DOMAIN_RE = /^\d+\.\d+\.\d+(?:$|-)/;
 
+function longestValidDomainPrefix(rawDomain) {
+  const labels = rawDomain.split(".");
+  let bestIndex = -1;
+  let bestLast = "";
+
+  for (let i = 0; i < labels.length; i++) {
+    const label = labels[i];
+    if (i >= 1) {
+      // As the final label of a candidate prefix, ignore trailing hyphens
+      // glued onto the address (e.g. `example.com-`, `example.com.zqx-`).
+      let end = label.length;
+      while (end > 0 && label.charCodeAt(end - 1) === 0x2d) end--;
+      const candidateLast = end === label.length ? label : label.slice(0, end);
+      if (LAST_LABEL_RE.test(candidateLast)) {
+        bestIndex = i;
+        bestLast = candidateLast;
+      }
+    }
+    if (!LABEL_RE.test(label)) {
+      break;
+    }
+  }
+
+  if (bestIndex === -1) return null;
+  if (bestIndex === 1) return `${labels[0]}.${bestLast}`;
+  return `${labels.slice(0, bestIndex).join(".")}.${bestLast}`;
+}
+
 function hasDisallowedEmail(text) {
   for (const m of text.matchAll(SEPARATOR_RE)) {
     const sepIndex = m.index;
@@ -45,27 +73,19 @@ function hasDisallowedEmail(text) {
     const leftWindow = text.slice(winStart, sepIndex);
     if (!LOCAL_PART_RE.test(leftWindow)) continue;
 
-    // Greedy linear scan over valid domain/dot characters (no backtracking
-    // to a shorter allowed prefix such as `example.com` in `example.com.1`).
+    // Greedy linear scan over valid domain/dot characters, then pick the
+    // longest valid §4 п.4 prefix so glued tails like `-`, `.1`, `.2026`,
+    // `...next`, `.-x` cannot suppress a real domain (while keeping
+    // `example.com.1` and `example.com-` resolved to `example.com`).
     const tokenMatch = text.slice(sepEnd).match(DOMAIN_TOKEN_RE);
     if (!tokenMatch) continue;
-    const domain = tokenMatch[0].replace(/\.+$/, "");
+    const rawDomain = tokenMatch[0].replace(/\.+$/, "");
+    if (!rawDomain) continue;
+
+    if (VERSION_DOMAIN_RE.test(rawDomain)) continue;
+
+    const domain = longestValidDomainPrefix(rawDomain);
     if (!domain) continue;
-
-    if (VERSION_DOMAIN_RE.test(domain)) continue;
-
-    const labels = domain.split(".");
-    if (labels.length < 2) continue;
-
-    let valid = true;
-    for (let i = 0; i < labels.length - 1; i++) {
-      if (!LABEL_RE.test(labels[i])) {
-        valid = false;
-        break;
-      }
-    }
-    if (!valid) continue;
-    if (!LAST_LABEL_RE.test(labels[labels.length - 1])) continue;
 
     if (!ALLOWED_EMAIL_DOMAINS.has(domain.toLowerCase())) {
       return true;
@@ -116,10 +136,13 @@ function createBatchReader() {
   });
 
   let closed = false;
+  let processClosed = false;
   let closeCode = null;
+  let closeSignal = null;
   let closeError = null;
   let buffered = Buffer.alloc(0);
   let waiters = [];
+  let closeWaiters = [];
 
   function notify() {
     const current = waiters;
@@ -127,23 +150,45 @@ function createBatchReader() {
     for (const w of current) w();
   }
 
+  function notifyClose() {
+    notify();
+    const current = closeWaiters;
+    closeWaiters = [];
+    for (const w of current) w();
+  }
+
+  function batchClosedError(prefix) {
+    return new Error(
+      `${prefix}${stderrText ? `: ${stderrText.trim()}` : ""}`,
+    );
+  }
+
+  child.stdin.on("error", (err) => {
+    if (!closeError) closeError = err;
+    closed = true;
+    processClosed = true;
+    notifyClose();
+  });
   child.stdout.on("data", (chunk) => {
     buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
     notify();
   });
   child.stdout.on("end", () => {
     closed = true;
-    notify();
+    notifyClose();
   });
   child.on("error", (err) => {
-    closeError = err;
+    if (!closeError) closeError = err;
     closed = true;
-    notify();
+    processClosed = true;
+    notifyClose();
   });
-  child.on("close", (code) => {
+  child.on("close", (code, signal) => {
     closeCode = code;
+    closeSignal = signal;
     closed = true;
-    notify();
+    processClosed = true;
+    notifyClose();
   });
 
   function waitForMore() {
@@ -203,11 +248,44 @@ function createBatchReader() {
     buffered = buffered.subarray(1);
   }
 
-  async function requestObject(sha, onChunk) {
+  async function writeRequest(sha) {
     if (closeError) throw closeError;
-    if (!child.stdin.write(`${sha}\n`)) {
-      await new Promise((resolve) => child.stdin.once("drain", resolve));
+    if (closed || processClosed || child.stdin.destroyed) {
+      throw batchClosedError("git cat-file --batch closed while writing");
     }
+    let drained = false;
+    try {
+      drained = child.stdin.write(`${sha}\n`);
+    } catch (err) {
+      if (!closeError) closeError = err;
+      closed = true;
+      processClosed = true;
+      notifyClose();
+      throw err;
+    }
+    if (closeError) throw closeError;
+    if (!drained) {
+      await new Promise((resolve, reject) => {
+        const finish = (err) => {
+          child.stdin.off("drain", onDrain);
+          const idx = closeWaiters.indexOf(onAbort);
+          if (idx !== -1) closeWaiters.splice(idx, 1);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onDrain = () => finish(null);
+        const onAbort = () =>
+          finish(
+            closeError ?? batchClosedError("git cat-file --batch closed while writing"),
+          );
+        closeWaiters.push(onAbort);
+        child.stdin.once("drain", onDrain);
+      });
+    }
+  }
+
+  async function requestObject(sha, onChunk) {
+    await writeRequest(sha);
     const header = await readLine();
     const parts = header.split(" ");
     if (parts.length < 3 || parts[1] !== "blob") {
@@ -221,19 +299,37 @@ function createBatchReader() {
   }
 
   async function close() {
-    child.stdin.end();
-    if (closeCode === null && !closeError) {
-      await new Promise((resolve) => child.once("close", resolve));
+    if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+      child.stdin.end();
+    }
+    while (!processClosed && !closeError) {
+      await new Promise((resolve) => closeWaiters.push(resolve));
     }
     if (closeError) throw closeError;
+    if (closeSignal !== null) {
+      throw batchClosedError(`git cat-file --batch killed by ${closeSignal}`);
+    }
     if (closeCode !== 0) {
-      throw new Error(
-        `git cat-file --batch exited with ${closeCode}${stderrText ? `: ${stderrText.trim()}` : ""}`,
-      );
+      throw batchClosedError(`git cat-file --batch exited with ${closeCode}`);
     }
   }
 
-  return { requestObject, close };
+  function abort() {
+    try {
+      child.stdin.destroy();
+    } catch {
+      // ignore teardown errors
+    }
+    if (!processClosed) {
+      try {
+        child.kill();
+      } catch {
+        // ignore teardown errors
+      }
+    }
+  }
+
+  return { requestObject, close, abort };
 }
 
 async function scanBlob(reader, sha, recordFinding) {
@@ -306,35 +402,41 @@ async function scanBlob(reader, sha, recordFinding) {
 async function main() {
   if (process.argv.length > 2) {
     console.error("check-docs-emails: unexpected argument (no arguments supported)");
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   const headCheck = await runGitCapture(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
   if (headCheck.code !== 0) {
     console.error("check-docs-emails: cannot resolve HEAD commit");
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
-  const docsEntry = await runGitCapture(["ls-tree", "-z", "HEAD", "--", "docs"]);
+  const docsEntry = await runGitCapture(["ls-tree", "--full-tree", "-z", "HEAD", "--", "docs"]);
   if (docsEntry.code !== 0) {
     console.error(`check-docs-emails: git ls-tree failed: ${docsEntry.stderr || docsEntry.code}`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
   if (docsEntry.stdout.length === 0) {
     console.log("check-docs-emails: OK (0 files, binary skipped: 0)");
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   const docsType = await runGitCapture(["cat-file", "-t", "HEAD:docs"]);
   if (docsType.code !== 0 || docsType.stdout.toString("utf8").trim() !== "tree") {
     console.error("check-docs-emails: HEAD:docs is not a tree");
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
-  const listing = await runGitCapture(["ls-tree", "-r", "-z", "HEAD", "--", "docs"]);
+  const listing = await runGitCapture(["ls-tree", "--full-tree", "-r", "-z", "HEAD", "--", "docs"]);
   if (listing.code !== 0) {
     console.error(`check-docs-emails: git ls-tree failed: ${listing.stderr || listing.code}`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   const entries = [];
@@ -344,20 +446,23 @@ async function main() {
     const tab = rec.indexOf("\t");
     if (tab === -1) {
       console.error("check-docs-emails: malformed git ls-tree output");
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
     const meta = rec.slice(0, tab).split(" ");
     const filePath = rec.slice(tab + 1);
     if (meta.length < 3) {
       console.error("check-docs-emails: malformed git ls-tree metadata");
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
     const [mode, type, sha] = meta;
     // Skip submodules; inspect regular blobs and symlinks (mode 120000).
     if (type === "commit" || mode === "160000") continue;
     if (type !== "blob") {
       console.error(`check-docs-emails: unexpected git object type '${type}'`);
-      process.exit(2);
+      process.exitCode = 2;
+      return;
     }
     entries.push({ sha, filePath });
   }
@@ -384,9 +489,11 @@ async function main() {
     }
     await reader.close();
   } catch (err) {
+    reader.abort();
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`check-docs-emails: ${msg.replace(/\r?\n/g, " ")}`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   if (totalFindings > 0) {
@@ -399,15 +506,19 @@ async function main() {
     console.error(
       "check-docs-emails: replace it with a neutral label (a1, a2) or an address at example.com; the address is not printed on purpose",
     );
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   console.log(`check-docs-emails: OK (${entries.length} files, binary skipped: ${binarySkipped})`);
-  process.exit(0);
+  process.exitCode = 0;
 }
+
+// Fail closed if the event loop ever drains before main() picks an outcome.
+process.exitCode = 2;
 
 main().catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
   console.error(`check-docs-emails: ${msg.replace(/\r?\n/g, " ")}`);
-  process.exit(2);
+  process.exitCode = 2;
 });
