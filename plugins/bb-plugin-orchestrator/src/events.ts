@@ -52,6 +52,7 @@ export const EVENT_KINDS = [
   "setting.card_stale",
   "setting.confirmed",
   "setting.confirm_refused",
+  "setting.card_legacy_renderer",
   "keepalive.ping",
   "keepalive.compact",
   "keepalive.sleep",

@@ -839,6 +839,10 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
    WHERE kind = 'behavior_change'
      AND TRIM(COALESCE(prepared_base_sha, '')) <> ''
      AND TRIM(COALESCE(spec_sha, '')) <> '';`,
+  // §51.6 (PLUG-581): when the setting card timed out and when the owner got
+  // the push about it. Older rows keep NULL.
+  `ALTER TABLE setting_confirmations ADD COLUMN card_expired_at INTEGER;
+   ALTER TABLE setting_confirmations ADD COLUMN expired_push_at INTEGER;`,
 ];
 
 /**
@@ -1080,6 +1084,8 @@ export interface SettingConfirmationRow {
   card_thread_id: string | null;
   card_delivered_at: number | null;
   confirmed_line_at: number | null;
+  card_expired_at: number | null;
+  expired_push_at: number | null;
 }
 
 export interface ReleaseRow {
@@ -3668,11 +3674,32 @@ export class DelegationStore {
     ).get() !== undefined;
   }
 
-  undeliveredSettingConfirmations(): SettingConfirmationRow[] {
+  /** Pending records whose card has not been shown yet. */
+  undeliveredSettingCards(): SettingConfirmationRow[] {
     return this.db.prepare(
       `SELECT * FROM setting_confirmations
-       WHERE (state = 'pending' AND card_delivered_at IS NULL)
-          OR (state IN ('kept', 'reverted') AND confirmed_line_at IS NULL)
+       WHERE state = 'pending' AND card_delivered_at IS NULL
+       ORDER BY id LIMIT 20`,
+    ).all() as SettingConfirmationRow[];
+  }
+
+  /** §51.4 п.3: the record of this setting that waits for its card, if any. */
+  undeliveredSettingCard(
+    kind: SettingConfirmationRow["kind"], setting: string,
+  ): SettingConfirmationRow | undefined {
+    return this.db.prepare(
+      `SELECT * FROM setting_confirmations
+       WHERE kind = ? AND setting = ? AND state = 'pending' AND card_delivered_at IS NULL`,
+    ).get(kind, setting) as SettingConfirmationRow | undefined;
+  }
+
+  /** §51.5–§51.6: records that still owe the owner a push — a decision was
+   * made, or the card timed out without one. */
+  undeliveredSettingPushes(): SettingConfirmationRow[] {
+    return this.db.prepare(
+      `SELECT * FROM setting_confirmations
+       WHERE (state IN ('kept', 'reverted') AND confirmed_line_at IS NULL)
+          OR (state = 'pending' AND card_expired_at IS NOT NULL AND expired_push_at IS NULL)
        ORDER BY id LIMIT 20`,
     ).all() as SettingConfirmationRow[];
   }
@@ -3712,6 +3739,18 @@ export class DelegationStore {
   markSettingConfirmationLineDelivered(id: number, at: number): void {
     this.db.prepare(
       "UPDATE setting_confirmations SET confirmed_line_at = ? WHERE id = ?",
+    ).run(at, id);
+  }
+
+  markSettingCardExpired(id: number, at: number): void {
+    this.db.prepare(
+      "UPDATE setting_confirmations SET card_expired_at = ? WHERE id = ? AND state = 'pending'",
+    ).run(at, id);
+  }
+
+  markSettingExpiredPushDelivered(id: number, at: number): void {
+    this.db.prepare(
+      "UPDATE setting_confirmations SET expired_push_at = ? WHERE id = ?",
     ).run(at, id);
   }
 

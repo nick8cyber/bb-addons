@@ -69,3 +69,30 @@
   background: var(--border, rgba(128, 128, 128, 0.2));
   margin: 4px 0;
 }
+
+/* §51.2 п.6 (PLUG-581): BB exports no button component, so these follow its
+   theme variables. The fallbacks cover themes without them. */
+.orch-btn {
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 12px;
+  background: var(--secondary, #e4e4e7);
+  color: var(--secondary-foreground, #18181b);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  border-radius: var(--radius, 6px);
+  cursor: pointer;
+}
+
+.orch-btn--primary {
+  background: var(--primary, #222);
+  color: var(--primary-foreground, #fff);
+}
+
+.orch-btn:focus-visible {
+  outline: 2px solid var(--ring, #3b82f6);
+}
+
+.orch-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

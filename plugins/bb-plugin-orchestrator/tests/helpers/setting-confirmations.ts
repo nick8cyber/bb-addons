@@ -7,6 +7,8 @@ export type ListedSettingChange = {
   id: number;
   kind: "critical" | "exec";
   setting: string;
+  revision: number;
+  newHash: string;
   oldDisplay: string;
   newDisplay: string;
   confirmToken: string;
@@ -31,10 +33,17 @@ export function decideSettingChange(
   return harness.callRpc("confirmSettingChange", { id: item.id, confirmToken: item.confirmToken, action });
 }
 
-export async function dismissAndConfirmSetting(harness: Harness, card: Card, action: "keep" | "revert") {
-  harness.submitInteraction(card.id, { action: "dismiss" });
-  const item = await settingChange(harness, String((card.payload as { setting: string }).setting));
-  assert.deepEqual(await decideSettingChange(harness, item, action), { ok: true });
+/** The same calls the card's decision button makes: list → confirm → close. */
+export async function decideOnCard(harness: Harness, card: Card, action: "keep" | "revert" | "accept") {
+  const { recordId } = card.payload as { recordId: number };
+  const { items } = await harness.callRpc("listSettingConfirmations", { recordId }) as { items: ListedSettingChange[] };
+  assert.equal(items.length, 1);
+  assert.deepEqual(await decideSettingChange(harness, items[0]!, action), { ok: true });
+  harness.submitInteraction(card.id, { action: "closed" });
+}
+
+export function assertCardClosed(harness: Harness, card: Card) {
+  assert.equal(harness.pendingInteractions.some((open) => open.id === card.id), false, "the replaced card must be closed");
 }
 
 export function criticalSettingCards(harness: Harness): Card[] {

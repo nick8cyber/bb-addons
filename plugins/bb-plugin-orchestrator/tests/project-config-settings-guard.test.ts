@@ -6,7 +6,7 @@
  * Synthetic fixtures only (Zero-Leak): `proj_alpha`, `proj_beta`, `thr_example1`.
  */
 import {
-  decideSettingChange, dismissAndConfirmSetting, settingChange,
+  decideSettingChange, assertCardClosed, decideOnCard, settingChange,
   criticalSettingCards, listSettingChanges,
 } from "./helpers/setting-confirmations.js";
 import assert from "node:assert/strict";
@@ -57,10 +57,14 @@ const GLOBAL_POLICY = JSON.stringify(GLOBAL_POLICY_OBJ);
 
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 
-function makeFakeCli(): BbCli {
+function makeFakeCli(pushes: string[][] = [], pushFails: () => boolean = () => false): BbCli {
   return {
     run: async (args) => {
       const key = args.join(" ");
+      if (key.startsWith("push-notifications send")) {
+        pushes.push([...args]);
+        return pushFails() ? { exitCode: 1, stdout: "", stderr: "push unavailable" } : ok();
+      }
       if (key.startsWith("tasks preset list")) {
         return ok(
           JSON.stringify({
@@ -87,6 +91,7 @@ async function createGuardHost(opts: {
   dataDir?: string;
   empty?: boolean;
   now?: () => number;
+  pushFails?: () => boolean;
   list?: () => unknown[];
   onExperimentalSet?: (patch: Record<string, unknown>, store: DelegationStore) => void;
   preSeedStore?: (store: DelegationStore) => void;
@@ -95,6 +100,7 @@ async function createGuardHost(opts: {
   const savedWrites: Record<string, unknown>[] = [];
   const warnings: string[] = [];
   const sends: unknown[] = [];
+  const pushes: string[][] = [];
   let requestInputCount = 0;
 
   const host = createFakePluginHost({
@@ -148,9 +154,9 @@ async function createGuardHost(opts: {
     return origWarn(msg);
   };
   const origReqInput = host.bb.ui.requestInput.bind(host.bb.ui);
-  host.bb.ui.requestInput = ((req: any) => {
+  host.bb.ui.requestInput = ((req: any, options?: { signal?: AbortSignal }) => {
     if (req.payload?.kind !== "exec") requestInputCount++;
-    return origReqInput(req);
+    return origReqInput(req, options);
   }) as typeof host.bb.ui.requestInput;
 
   let handleRef: any;
@@ -169,7 +175,7 @@ async function createGuardHost(opts: {
   }) as typeof host.bb.settings.define;
 
   await createPlugin(host.bb, {
-    bbCli: makeFakeCli(),
+    bbCli: makeFakeCli(pushes, opts.pushFails),
     cmd: createCmd(),
     now: opts.now,
   });
@@ -181,6 +187,7 @@ async function createGuardHost(opts: {
     savedWrites,
     warnings,
     sends,
+    pushes,
     getRequestInputCount: () => requestInputCount,
     getSettings: async () => handleRef.get(),
   };
@@ -229,7 +236,7 @@ test("PLUG-533 (W6a & W6b) CRITICAL_SETTINGS outside_menu card, Revert without r
 
   // Click Revert -> experimental_set({ projectConfigs: oldValue }), next change is source: "menu", NO repeat card
   savedWrites.length = 0;
-  await dismissAndConfirmSetting(host.harness, card1, "revert");
+  await decideOnCard(host.harness, card1, "revert");
   await flush();
   assert.equal(savedWrites.length, 1);
   assert.equal(savedWrites[0]!.projectConfigs, initialPc);
@@ -246,7 +253,7 @@ test("PLUG-533 (W6a & W6b) CRITICAL_SETTINGS outside_menu card, Revert without r
   assert.equal(criticalSettingCards(host.harness).length, 1);
   const card2 = criticalSettingCards(host.harness)[0]!;
   savedWrites.length = 0;
-  await dismissAndConfirmSetting(host.harness, card2, "keep");
+  await decideOnCard(host.harness, card2, "keep");
   await flush();
   assert.equal(savedWrites.length, 0);
   assert.equal((await host.harness.runCli(["project-config", "show", "--project", "proj_alpha", "--json"])).exitCode, 0);
@@ -261,7 +268,7 @@ test("PLUG-533 (W6a & W6b) CRITICAL_SETTINGS outside_menu card, Revert without r
   await host.harness.setSettings({ projectConfigs: edited4 });
   await flush();
   savedWrites.length = 0;
-  host.harness.submitInteraction(card3.id, { action: "dismiss" });
+  assertCardClosed(host.harness, card3);
   await assert.rejects(() => decideSettingChange(host.harness, card3Key, "revert"), { code: "forbidden" });
   await flush();
   assert.equal(savedWrites.length, 0);
@@ -272,7 +279,6 @@ test("PLUG-533 (W6a & W6b) CRITICAL_SETTINGS outside_menu card, Revert without r
   const prevThreadEnv = process.env.BB_THREAD_ID;
   delete process.env.BB_THREAD_ID;
   try {
-    const cardsBeforeCli = criticalSettingCards(host.harness).length;
     const cliRes = await host.harness.runCli([
       "project-config",
       "set",
@@ -284,7 +290,11 @@ test("PLUG-533 (W6a & W6b) CRITICAL_SETTINGS outside_menu card, Revert without r
     ]);
     assert.equal(cliRes.exitCode, 0, cliRes.stdout + cliRes.stderr);
     await flush();
-    assert.equal(criticalSettingCards(host.harness).length, cardsBeforeCli + 1);
+    // The card for the CLI edit replaces the one for the previous edit.
+    assert.deepEqual(
+      criticalSettingCards(host.harness).map((card) => (card.payload as { recordId: number }).recordId),
+      [(await settingChange(host.harness, "projectConfigs")).id],
+    );
     const cliEvts = store.listEvents("setting.changed").map((e) => JSON.parse(e.payload));
     assert.equal(cliEvts[cliEvts.length - 1].source, "outside_menu");
   } finally {
@@ -385,7 +395,7 @@ test("PLUG-533 (W6c) untrusted policy.checks.commands blocked until Keep, stale 
 
   // Clicking Revert on injectCard restores ["npm test"], all projects trusted -> NO repeat card!
   // Strictly ONE ui.requestInput for the entire inject+revert scenario!
-  await dismissAndConfirmSetting(host.harness, injectCard, "revert");
+  await decideOnCard(host.harness, injectCard, "revert");
   await flush();
   assert.equal(
     getRequestInputCount(),
@@ -402,7 +412,7 @@ test("PLUG-533 (W6c) untrusted policy.checks.commands blocked until Keep, stale 
   await host.harness.setSettings({ projectConfigs: injectedPc });
   await flush();
   const cardForKeep = criticalSettingCards(host.harness)[criticalSettingCards(host.harness).length - 1]!;
-  await dismissAndConfirmSetting(host.harness, cardForKeep, "keep");
+  await decideOnCard(host.harness, cardForKeep, "keep");
   await flush();
   assert.deepEqual(
     JSON.parse(store.metaGet("projectconfigs_accepted_checks")!),
@@ -445,7 +455,7 @@ test("PLUG-533 (W6c) untrusted policy.checks.commands blocked until Keep, stale 
   const staleKeepCardKey = await settingChange(host.harness, "projectConfigs");
   await host.harness.setSettings({ projectConfigs: inject3 });
   await flush();
-  host.harness.submitInteraction(staleKeepCard.id, { action: "dismiss" });
+  assertCardClosed(host.harness, staleKeepCard);
   await assert.rejects(() => decideSettingChange(host.harness, staleKeepCardKey, "keep"), { code: "forbidden" });
   await flush();
   assert.deepEqual(
@@ -477,8 +487,9 @@ test("PLUG-533 (W6c) untrusted policy.checks.commands blocked until Keep, stale 
     assert.equal(getCount2(), 2);
 
     // Click Revert on 2nd card -> restores edit1 (still untrusted!) -> raises ONE startup-style card
-    const c2 = criticalSettingCards(h2.harness)[1]!;
-    await dismissAndConfirmSetting(h2.harness, c2, "revert");
+    assert.equal(criticalSettingCards(h2.harness).length, 1);
+    const c2 = criticalSettingCards(h2.harness)[0]!;
+    await decideOnCard(h2.harness, c2, "revert");
     await flush();
     assert.equal(getCount2(), 3);
     const startupStyleCard = criticalSettingCards(h2.harness)[criticalSettingCards(h2.harness).length - 1]!;
@@ -487,7 +498,7 @@ test("PLUG-533 (W6c) untrusted policy.checks.commands blocked until Keep, stale 
     assert.deepEqual(revertedPayloadOld.proj_alpha.policy.checks.commands, ["npm test"]);
 
     // Clicking Revert on startup-style card restores accepted commands and raises NO further card
-    await dismissAndConfirmSetting(h2.harness, startupStyleCard, "revert");
+    await decideOnCard(h2.harness, startupStyleCard, "revert");
     await flush();
     assert.equal(getCount2(), 3);
     const afterFinal = JSON.parse(
@@ -638,7 +649,7 @@ test("PLUG-533 (W6d) startup without accepted copy fills silently; startup with 
     "proj_alpha",
     "proj_beta",
   ]);
-  await dismissAndConfirmSetting(hMismatch.harness, startCard, "revert");
+  await decideOnCard(hMismatch.harness, startCard, "revert");
   await flush();
 
   // proj_alpha keeps maxActiveTasks: 2 and restores ["npm test"]; proj_beta had no accepted copy so empty layer was removed
@@ -769,14 +780,17 @@ test("PLUG-533 (W6e) checkExecSettings: r34.55 silent migration, command change 
   assert.deepEqual(emptyFp, legacyFp);
 });
 
-test("PLUG-556: an empty stand preserves both forms and confirmation lines for reconciliation", async (ctx) => {
-  const { host, store, sends } = await createGuardHost({ empty: true, settings: { approvalMode: "manual" } });
+test("PLUG-556: an empty stand keeps the card for reconciliation; the confirmation push needs no thread", async (ctx) => {
+  const { host, store, sends, pushes } = await createGuardHost({ empty: true, settings: { approvalMode: "manual" } });
   await host.harness.setSettings({ approvalMode: "auto", workGraph: "shadow" });
   await flush();
   const approval = await settingChange(host.harness, "approvalMode");
   assert.equal(store.getSettingConfirmation(approval.id)?.card_delivered_at, null);
   assert.deepEqual(await decideSettingChange(host.harness, approval, "keep"), { ok: true });
-  assert.equal(store.getSettingConfirmation(approval.id)?.confirmed_line_at, null);
+  await flush();
+  assert.ok(store.getSettingConfirmation(approval.id)?.confirmed_line_at != null);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0]!.includes("--thread"), false);
   assert.equal(store.listEvents("setting.confirmed").length, 1);
   assert.equal(criticalSettingCards(host.harness).length, 0);
 
@@ -787,12 +801,11 @@ test("PLUG-556: an empty stand preserves both forms and confirmation lines for r
     ctx.mock.timers.tick(60_000);
     await flush();
     assert.equal(criticalSettingCards(host.harness).length, 1);
-    assert.ok(store.getSettingConfirmation(approval.id)?.confirmed_line_at != null);
-    assert.equal(sends.filter((send) => JSON.stringify(send).includes("подтверждено через окно")).length, 1);
     ctx.mock.timers.tick(60_000);
     await flush();
     assert.equal(criticalSettingCards(host.harness).length, 1);
-    assert.equal(sends.filter((send) => JSON.stringify(send).includes("подтверждено через окно")).length, 1);
+    assert.equal(pushes.length, 1);
+    assert.equal(sends.length, 0);
   } finally {
     controller.abort();
     await done;
@@ -803,7 +816,7 @@ test("PLUG-556: an empty stand preserves both forms and confirmation lines for r
 test("PLUG-556: confirmation RPC consumes keys, refuses plugin callers and audits every client decision", async () => {
   let now = Date.now();
   let listFails = false;
-  const { host, store, sends, getSettings } = await createGuardHost({
+  const { host, store, sends, pushes, getSettings } = await createGuardHost({
     now: () => now,
     list: () => {
       if (listFails) throw new Error("list unavailable");
@@ -831,7 +844,6 @@ test("PLUG-556: confirmation RPC consumes keys, refuses plugin callers and audit
   await refuse("caller", () => host.harness.callRpc("confirmSettingChange", {
     id: item.id, action: "keep", confirmToken: item.confirmToken,
   }, pluginCaller));
-  await refuse("token", () => decideSettingChange(host.harness, item, "keep"));
 
   item = await settingChange(host.harness, setting);
   await refuse("token", () => host.harness.callRpc("confirmSettingChange", { id: item.id, action: "keep" }));
@@ -846,7 +858,8 @@ test("PLUG-556: confirmation RPC consumes keys, refuses plugin callers and audit
   item = await settingChange(host.harness, setting);
 
   const firstCard = criticalSettingCards(host.harness)[0]!;
-  assert.equal((await firstCard.describeSubmission?.({ action: "keep" }))?.title, "Понятно");
+  assert.equal((await firstCard.describeSubmission?.({ action: "keep" }))?.title,
+    "workerPool: решение не принято — оно ждёт в окне настроек плагина");
   host.harness.submitInteraction(firstCard.id, { action: "keep" });
   await flush();
   assert.equal(lastRefusal().via, "thread-card");
@@ -862,13 +875,16 @@ test("PLUG-556: confirmation RPC consumes keys, refuses plugin callers and audit
     event: "setting.confirmed", version: 1, at: now,
     setting, kind: "critical", action: "keep", recordId: item.id, via: "rpc-client", activeAgentTurns: 2,
   }]);
-  assert.match(JSON.stringify(sends), /подтверждено через окно/);
+  await flush();
+  assert.equal(sends.length, 0);
+  assert.equal(pushes.length, 1);
+  assert.match(pushes[0]!.join(" "), /workerPool подтверждено в интерфейсе плагина: Оставить/);
   assert.ok(store.getSettingConfirmation(item.id)?.confirmed_line_at != null);
   assert.equal(host.harness.registrations.experimental_publishedRpcMethods.some(
     (method) => JSON.stringify(method).includes("SettingConfirm"),
   ), false);
   const status = await host.harness.runCli(["status", "--json"]);
-  assert.doesNotMatch(JSON.stringify([status, store.listEvents("setting.confirmed"), sends, host.harness.logEntries]),
+  assert.doesNotMatch(JSON.stringify([status, store.listEvents("setting.confirmed"), sends, pushes, host.harness.logEntries]),
     new RegExp(item.confirmToken));
 
   await host.harness.setSettings({ workerPool: JSON.stringify({ enabled: false, nodes: [], logLevel: "info" }) });

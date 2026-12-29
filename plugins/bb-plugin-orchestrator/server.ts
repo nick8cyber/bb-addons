@@ -383,6 +383,11 @@ import {
   rewriteWorkGraphProjects,
 } from "./src/workgraph-mode.js";
 import { runFastServiceTick } from "./src/service-ticks.js";
+import {
+  settingCardOutcome,
+  type SettingCardRecord,
+  type SettingCardRef,
+} from "./src/setting-card.js";
 
 /** §13.2 п.1: the new-chat window's role picker writes the project's
  * current selection through `setPendingRole`; `pendingRole` reads it back
@@ -390,19 +395,46 @@ import { runFastServiceTick } from "./src/service-ticks.js";
 const settingConfirmationKind = z.enum(["critical", "exec"]);
 const settingDecision = z.enum(["keep", "revert", "accept"]);
 type SettingDecision = z.infer<typeof settingDecision>;
+/** §51.4 п.2 (PLUG-581): a decided card normally closes itself; after this
+ * grace period the plugin closes it. */
+const SETTING_CARD_CLOSE_GRACE_MS = 5_000;
+/** §51.4 п.3: how long one delivery pass waits for the previous card to close. */
+const SETTING_CARD_REPLACE_WAIT_MS = 1_000;
+/** §51.6: an open form hides the chat composer, so the card is short-lived. */
+const SETTING_CARD_TIMEOUT_MS = 600_000;
+const SETTING_PUSH_RETRY_MS = 10 * 60_000;
+const SETTING_CONFIRMATION_KEY_TTL_MS = 120_000;
+const SETTING_CONFIRMATION_KEYS_PER_RECORD = 4;
 
 export const rpcContract = defineRpcContract({
+  // §51.3 п.1 (PLUG-581): `recordId` narrows the list to one record and adds
+  // its state; `peek` reads without issuing confirmation keys.
   listSettingConfirmations: {
-    input: z.object({}),
-    output: z.object({ items: z.array(z.object({
-      id: z.number(),
-      kind: settingConfirmationKind,
-      setting: z.string(),
-      oldDisplay: z.string(),
-      newDisplay: z.string(),
-      createdAt: z.number(),
-      confirmToken: z.string(),
-    })) }),
+    input: z.object({
+      recordId: z.number().int().optional(),
+      peek: z.boolean().optional(),
+    }),
+    output: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        kind: settingConfirmationKind,
+        setting: z.string(),
+        revision: z.number(),
+        newHash: z.string(),
+        oldDisplay: z.string(),
+        newDisplay: z.string(),
+        createdAt: z.number(),
+        confirmToken: z.string().optional(),
+      })),
+      record: z.object({
+        id: z.number(),
+        kind: settingConfirmationKind,
+        setting: z.string(),
+        revision: z.number(),
+        newHash: z.string(),
+        state: z.enum(["pending", "kept", "reverted", "superseded", "stale"]),
+      }).nullable().optional(),
+    }),
   },
   confirmSettingChange: {
     input: z.object({
@@ -2974,15 +3006,33 @@ export async function createPlugin(
     return Object.keys(dict).length ? JSON.stringify(dict, null, 2) : "";
   }
 
+  // §51.3 п.2: up to four live keys per record, oldest first, so the card and
+  // the settings window can be open at the same time.
   const confirmationKeys = new Map<number, {
     hash: Buffer;
     revision: number;
     newHash: string;
     checksHash: string | null;
     expiresAt: number;
-  }>();
+  }[]>();
   const settingDecisionsInFlight = new Set<number>();
-  const settingNoticesInFlight = new Set<number>();
+  const settingCardsInFlight = new Set<number>();
+  const settingPushesInFlight = new Set<string>();
+  const settingPushFailedAt = new Map<string, number>();
+  /** §51.4 п.1: cards currently open in a chat, by registry record id. */
+  interface SettingCardRequest {
+    controller: AbortController;
+    threadId: string;
+    settled: boolean;
+    kind: SettingConfirmationRow["kind"];
+    setting: string;
+    closed: Promise<void>;
+    markClosed: () => void;
+    graceTimer?: ReturnType<typeof setTimeout>;
+    /** A newer record of the same setting waits for this card to close. */
+    replacementWaiting: boolean;
+  }
+  const settingCardRequests = new Map<number, SettingCardRequest>();
   const confirmationKeyHash = (token: string) => createHash("sha256").update(token).digest();
   const confirmationRefusal = () => new experimental_PluginRpcRefusal({
     code: "forbidden", message: t("keepalive.settingCard.refused"),
@@ -3003,14 +3053,129 @@ export async function createPlugin(
     }, now());
   }
 
-  async function deliverSettingConfirmation(
+  const settingCardRecord = (row: SettingConfirmationRow): SettingCardRecord => ({
+    id: row.id, kind: row.kind, setting: row.setting,
+    revision: row.revision, newHash: row.new_hash, state: row.state,
+  });
+
+  /** §51.4 п.2–3: closes the card of a finished record after the grace
+   * period, unless the form has closed itself by then. */
+  function scheduleSettingCardClose(id: number): void {
+    const request = settingCardRequests.get(id);
+    if (!request || request.graceTimer) return;
+    request.graceTimer = setTimeout(() => request.controller.abort(), SETTING_CARD_CLOSE_GRACE_MS);
+    request.graceTimer.unref?.();
+  }
+
+  /** §51.4 п.3: compares open cards with the registry. A card whose decision
+   * is being applied, or is in its grace period, stays open. */
+  function sweepSettingCards(): void {
+    for (const [id, request] of [...settingCardRequests]) {
+      if (request.graceTimer || settingDecisionsInFlight.has(id)) continue;
+      const state = store.getSettingConfirmation(id)?.state;
+      if (state === "superseded") request.controller.abort();
+      else if (state !== "pending") scheduleSettingCardClose(id);
+    }
+  }
+
+  function settleSettingCard(id: number, request: SettingCardRequest): void {
+    request.settled = true;
+    clearTimeout(request.graceTimer);
+    settingCardRequests.delete(id);
+    request.markClosed();
+    if (!request.replacementWaiting) return;
+    const next = store.undeliveredSettingCard(request.kind, request.setting);
+    if (next) void deliverSettingCard(next);
+  }
+
+  /** Waits for the open card of an older record of the same setting. `false`
+   * means it is still open: its closing will trigger the delivery. */
+  async function previousSettingCardClosed(row: SettingConfirmationRow): Promise<boolean> {
+    const previous = [...settingCardRequests.values()].find(
+      (request) => request.kind === row.kind && request.setting === row.setting,
+    );
+    if (!previous) return true;
+    if (previous.replacementWaiting) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      previous.closed,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, SETTING_CARD_REPLACE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (previous.settled) return true;
+    previous.replacementWaiting = true;
+    return false;
+  }
+
+  /** §51.5–§51.6: one push per decision and one per expired card. It never
+   * writes to the thread, because `threads.send` would start an agent turn. */
+  async function pushSettingNotice(id: number): Promise<void> {
+    const pushable = () => {
+      const row = store.getSettingConfirmation(id);
+      if (!row) return null;
+      if (row.state === "kept" || row.state === "reverted") {
+        return row.confirmed_line_at === null ? { row, notice: "confirmed" as const } : null;
+      }
+      return row.state === "pending" && row.card_expired_at !== null &&
+          row.expired_push_at === null && !settingDecisionsInFlight.has(id)
+        ? { row, notice: "expired" as const }
+        : null;
+    };
+    let key: string | undefined;
+    try {
+      const due = pushable();
+      if (!due) return;
+      const dueKey = `${id}:${due.notice}`;
+      const failedAt = settingPushFailedAt.get(dueKey);
+      if (settingPushesInFlight.has(dueKey) ||
+          (failedAt !== undefined && now() - failedAt < SETTING_PUSH_RETRY_MS)) return;
+      key = dueKey;
+      settingPushesInFlight.add(key);
+      const threadId = due.row.card_thread_id ??
+        await resolveAlertThreadId().catch(() => undefined);
+      // The record may have been decided while the recipient was resolved.
+      if (pushable()?.notice !== due.notice) return;
+      const { setting, kind, state } = due.row;
+      const action = kind === "exec" ? "accept" : state === "reverted" ? "revert" : "keep";
+      const [title, body] = due.notice === "confirmed"
+        ? [
+            t("keepalive.settingCard.confirmedPushTitle"),
+            t("keepalive.settingCard.confirmedLine", { setting, action: t(`keepalive.settingCard.${action}`) }),
+          ]
+        : [
+            t("keepalive.settingCard.pendingPushTitle"),
+            t("keepalive.settingCard.pendingPush", { setting }),
+          ];
+      await runChecked(
+        bbCli,
+        ["push-notifications", "send", "--title", title, "--body", body,
+          ...(threadId ? ["--thread", threadId] : [])],
+        { timeoutMs: 10_000 },
+      );
+      settingPushFailedAt.delete(key);
+      if (due.notice === "confirmed") store.markSettingConfirmationLineDelivered(id, now());
+      else store.markSettingExpiredPushDelivered(id, now());
+    } catch (err) {
+      if (isPluginDisposedError(err)) return;
+      if (key) settingPushFailedAt.set(key, now());
+      bb.log.warn(`orchestrator: setting confirmation push failed: ${describeError(err)}`);
+    } finally {
+      if (key) settingPushesInFlight.delete(key);
+    }
+  }
+
+  async function deliverSettingCard(
     row: SettingConfirmationRow,
     target?: string,
     warnIfMissing = false,
   ): Promise<void> {
-    if (settingNoticesInFlight.has(row.id)) return;
-    settingNoticesInFlight.add(row.id);
+    if (settingCardsInFlight.has(row.id)) return;
+    settingCardsInFlight.add(row.id);
     try {
+      sweepSettingCards();
+      if (!await previousSettingCardClosed(row)) return;
       const threadId = target ?? await resolveAlertThreadId();
       if (!threadId || store.isRoleDetached(threadId)) {
         if (warnIfMissing) {
@@ -3021,22 +3186,7 @@ export async function createPlugin(
         return;
       }
       const current = store.getSettingConfirmation(row.id);
-      if (!current) return;
-      if (current.state === "kept" || current.state === "reverted") {
-        if (current.confirmed_line_at !== null) return;
-        const action = current.kind === "exec" ? "accept" : current.state === "reverted" ? "revert" : "keep";
-        await bb.sdk.threads.send({
-          threadId,
-          mode: "queue-if-active",
-          input: [{ type: "text", mentions: [], text: `[orchestrator] ${t("keepalive.settingCard.confirmedLine", {
-            setting: current.setting,
-            action: t(`keepalive.settingCard.${action}`),
-          })}` }],
-        });
-        store.markSettingConfirmationLineDelivered(row.id, now());
-        return;
-      }
-      if (current.state !== "pending" || current.card_delivered_at !== null) return;
+      if (!current || current.state !== "pending" || current.card_delivered_at !== null) return;
 
       const setting = current.setting;
       const criticalSetting = setting as CriticalSetting;
@@ -3053,58 +3203,95 @@ export async function createPlugin(
             : t("keepalive.settingCard.simpleTitle", {
                 setting, oldValue: display(current.old_display, 40), newValue: display(current.new_display, 40),
               });
-      const request = bb.ui.requestInput({
+      const ref: SettingCardRef = {
+        recordId: current.id, kind: current.kind, setting,
+        revision: current.revision, newValueHash: current.new_hash,
+      };
+      const controller = new AbortController();
+      const result = bb.ui.requestInput({
         threadId,
         rendererId: "orchestrator-settings-alert",
         title,
-        payload: current.kind === "exec" ? { setting, kind: "exec" } : {
-          setting, source: "outside_menu",
-          oldValue: display(current.old_display, 1200), newValue: display(current.new_display, 1200),
-          ...(versioned ? { revision: current.revision, newValueHash: current.new_hash } : {}),
+        payload: {
+          cardVersion: 2,
+          ...ref,
+          ...(current.kind === "exec" ? {} : {
+            source: "outside_menu",
+            oldValue: display(current.old_display, 1200), newValue: display(current.new_display, 1200),
+          }),
           ...(projectConfig ? {
             checksHash: current.checks_hash,
             untrustedProjects: JSON.parse(current.untrusted_projects ?? "[]") as string[],
           } : {}),
         },
-        timeoutMs: 3_600_000,
-        describeSubmission: () => ({ title: t("keepalive.settingCard.dismiss") }),
-      });
+        timeoutMs: SETTING_CARD_TIMEOUT_MS,
+        // §51.3 п.4: the timeline row states what the registry says. The
+        // submitted value has no effect on it.
+        describeSubmission: () => {
+          const record = store.getSettingConfirmation(ref.recordId);
+          const outcome = settingCardOutcome(ref, record ? settingCardRecord(record) : null);
+          return { title: t(`keepalive.settingCard.outcome.${outcome}`, { setting }) };
+        },
+      }, { signal: controller.signal });
+      let markClosed = () => {};
+      const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+      const request: SettingCardRequest = {
+        controller, threadId, settled: false, kind: current.kind, setting,
+        closed, markClosed, replacementWaiting: false,
+      };
+      settingCardRequests.set(current.id, request);
       const deliveredAt = now();
       store.markSettingCardDelivered(row.id, threadId, deliveredAt);
-      void request.then((result) => {
-        if (result.outcome === "cancelled") {
-          if (result.reason === "thread-deleted") store.retrySettingCard(row.id, threadId, deliveredAt);
+      void result.then((outcome) => {
+        if (outcome.outcome === "cancelled") {
+          if (outcome.reason === "thread-deleted") store.retrySettingCard(row.id, threadId, deliveredAt);
+          if (outcome.reason === "timeout") {
+            store.markSettingCardExpired(row.id, now());
+            void pushSettingNotice(row.id);
+          }
           return;
         }
-        const value = result.value;
+        const value = outcome.value;
         const action = value && typeof value === "object" && !Array.isArray(value) ? value.action : null;
         if (action === "keep" || action === "accepted" || action === "revert" || action === "reverted") {
           recordConfirmationRefusal(current, "thread-card", action);
+        } else if (action === "dismiss") {
+          // Only the card from before PLUG-581 sends this value: the window
+          // still runs the old UI bundle.
+          store.recordTaskEvent("setting.card_legacy_renderer", { setting, kind: current.kind }, now());
         }
       }).catch((e) => {
         if (isPluginDisposedError(e)) return;
-        try {
-          store.retrySettingCard(row.id, threadId, deliveredAt);
-        } catch (err) {
-          if (isPluginDisposedError(err)) return;
-          throw err;
-        }
+        store.retrySettingCard(row.id, threadId, deliveredAt);
         bb.log.warn(`orchestrator: settings alert interaction failed for ${setting}`);
+      }).finally(() => settleSettingCard(current.id, request)).catch((e) => {
+        if (isPluginDisposedError(e)) return;
+        bb.log.warn(`orchestrator: settings alert cleanup failed for ${setting}: ${describeError(e)}`);
       });
     } catch (err) {
       if (isPluginDisposedError(err)) return;
       bb.log.warn(`orchestrator: setting confirmation delivery failed for ${row.setting}: ${describeError(err)}`);
     } finally {
-      settingNoticesInFlight.delete(row.id);
+      settingCardsInFlight.delete(row.id);
     }
   }
 
   async function reconcileSettingConfirmations(): Promise<void> {
-    const rows = store.undeliveredSettingConfirmations();
-    if (!rows.length) return;
-    const target = await resolveAlertThreadId();
-    if (!target) return;
-    for (const row of rows) await deliverSettingConfirmation(row, target);
+    sweepSettingCards();
+    const pushes = store.undeliveredSettingPushes();
+    const cards = store.undeliveredSettingCards();
+    // Independent queues: a slow push must not delay a card.
+    await Promise.all([
+      (async () => {
+        for (const row of pushes) await pushSettingNotice(row.id);
+      })(),
+      (async () => {
+        if (!cards.length) return;
+        const target = await resolveAlertThreadId();
+        if (!target) return;
+        for (const row of cards) await deliverSettingCard(row, target);
+      })(),
+    ]);
   }
 
   async function createCriticalSettingAlertCard(
@@ -3130,7 +3317,7 @@ export async function createPlugin(
       } : {}),
       at: now(),
     });
-    await deliverSettingConfirmation(store.getSettingConfirmation(id)!, undefined, true);
+    await deliverSettingCard(store.getSettingConfirmation(id)!, undefined, true);
   }
 
   async function applySettingDecision(
@@ -8367,7 +8554,7 @@ export async function createPlugin(
     log: bb.log,
   });
   bb.rpc.register(rpcContract, {
-    listSettingConfirmations(_input, ctx) {
+    listSettingConfirmations({ recordId, peek }, ctx) {
       if (ctx?.experimental_caller?.kind !== "client") {
         recordConfirmationRefusal(undefined, "rpc", undefined, "caller");
         throw confirmationRefusal();
@@ -8375,21 +8562,30 @@ export async function createPlugin(
       const at = now();
       const pending = store.pendingSettingConfirmations();
       const pendingIds = new Set(pending.map((row) => row.id));
-      for (const [id, key] of confirmationKeys) {
-        if (key.expiresAt <= at || !pendingIds.has(id)) confirmationKeys.delete(id);
+      for (const [id, keys] of confirmationKeys) {
+        const live = pendingIds.has(id) ? keys.filter((key) => key.expiresAt > at) : [];
+        if (live.length) confirmationKeys.set(id, live);
+        else confirmationKeys.delete(id);
       }
-      return { items: pending.map((row) => {
+      const selected = recordId === undefined ? pending : pending.filter((row) => row.id === recordId);
+      const items = selected.map((row) => {
+        const item = {
+          id: row.id, kind: row.kind, setting: row.setting, createdAt: row.created_at,
+          revision: row.revision, newHash: row.new_hash,
+          oldDisplay: row.old_display, newDisplay: row.new_display,
+        };
+        if (peek) return item;
         const confirmToken = randomBytes(32).toString("base64url");
-        confirmationKeys.set(row.id, {
+        confirmationKeys.set(row.id, [...(confirmationKeys.get(row.id) ?? []), {
           hash: confirmationKeyHash(confirmToken),
           revision: row.revision, newHash: row.new_hash, checksHash: row.checks_hash,
-          expiresAt: at + 120_000,
-        });
-        return {
-          id: row.id, kind: row.kind, setting: row.setting, createdAt: row.created_at,
-          oldDisplay: row.old_display, newDisplay: row.new_display, confirmToken,
-        };
-      }) };
+          expiresAt: at + SETTING_CONFIRMATION_KEY_TTL_MS,
+        }].slice(-SETTING_CONFIRMATION_KEYS_PER_RECORD));
+        return { ...item, confirmToken };
+      });
+      if (recordId === undefined) return { items };
+      const record = store.getSettingConfirmation(recordId);
+      return { items, record: record ? settingCardRecord(record) : null };
     },
     async confirmSettingChange({ id, action, confirmToken }, ctx) {
       const row = store.getSettingConfirmation(id);
@@ -8397,11 +8593,15 @@ export async function createPlugin(
         recordConfirmationRefusal(row, "rpc", action, reason);
         throw confirmationRefusal();
       };
-      const key = confirmationKeys.get(id);
-      confirmationKeys.delete(id);
       if (ctx?.experimental_caller?.kind !== "client") return refuse("caller");
-      if (!key || typeof confirmToken !== "string" || confirmToken.length !== 43 ||
-          !timingSafeEqual(key.hash, confirmationKeyHash(confirmToken))) return refuse("token");
+      const keys = confirmationKeys.get(id) ?? [];
+      const presented = typeof confirmToken === "string" && confirmToken.length === 43
+        ? confirmationKeyHash(confirmToken)
+        : null;
+      const key = presented && keys.find((candidate) => timingSafeEqual(candidate.hash, presented));
+      if (!key) return refuse("token");
+      // A matching key is spent even if a later check refuses the decision.
+      confirmationKeys.set(id, keys.filter((candidate) => candidate !== key));
       if (key.expiresAt <= now()) return refuse("expired");
       if (!row || row.revision !== key.revision || row.new_hash !== key.newHash ||
           row.checks_hash !== key.checksHash) return refuse("binding");
@@ -8414,11 +8614,19 @@ export async function createPlugin(
       try {
         const activeAgentTurns = await countActiveAgentTurns();
         const result = await applySettingDecision(row, parsed.data, activeAgentTurns);
-        if (!result.ok) return result;
-        await deliverSettingConfirmation(row);
+        if (result.ok) confirmationKeys.delete(id);
         return result;
       } finally {
         settingDecisionsInFlight.delete(id);
+        try {
+          if (store.getSettingConfirmation(id)?.state !== "pending") scheduleSettingCardClose(id);
+          // Not awaited: the open card must not wait for the push to be sent.
+          void pushSettingNotice(id);
+        } catch (e) {
+          if (!isPluginDisposedError(e)) {
+            bb.log.warn(`orchestrator: closing the card of a decided setting failed: ${describeError(e)}`);
+          }
+        }
       }
     },
 
@@ -13099,6 +13307,7 @@ abandoned: ${res.reported
 
   bb.onDispose(() => {
     pluginDisposed = true;
+    for (const request of settingCardRequests.values()) clearTimeout(request.graceTimer);
     unsubscribeNodeHealthy();
     workerPoolHealth.stopPolling();
     void watchdog.stopAllRemoteLeases().catch(() => {});

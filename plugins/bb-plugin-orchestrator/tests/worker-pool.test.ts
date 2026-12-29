@@ -4,7 +4,7 @@
  * WorkerPoolHealth, anti-flap & pool CLI, streaming git bundle & quarantine ref.
  */
 import {
-  decideSettingChange, dismissAndConfirmSetting, settingChange,
+  decideSettingChange, assertCardClosed, decideOnCard, settingChange,
 } from "./helpers/setting-confirmations.js";
 import assert from "node:assert/strict";
 import test, { after, afterEach, beforeEach } from "node:test";
@@ -264,13 +264,13 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
 
     // Submitting stale card1 is rejected and leaves accepted copy untouched
     const staleDesc = await card1.describeSubmission?.({ action: "keep" });
-    assert.equal(staleDesc?.title, "Понятно");
-    host.harness.submitInteraction(card1.id, { action: "dismiss" });
+    assert.equal(staleDesc?.title, `${setting}: заменено более новой правкой — решение по ней`);
+    assertCardClosed(host.harness, card1);
     await assert.rejects(() => decideSettingChange(host.harness, firstItem, "keep"), { code: "forbidden" });
     assert.equal(accepted(), expectedInit, "stale keep must not update accepted copy");
 
     // Submitting revert on card2 restores oldValue (val1) with source=menu without changing accepted copy
-    await dismissAndConfirmSetting(host.harness, card2, "revert");
+    await decideOnCard(host.harness, card2, "revert");
     await waitUntil(
       async () =>
         String(((await host.getSettings()) as Record<string, unknown>)[setting] ?? "") === val1,
@@ -317,7 +317,7 @@ test("PLUG-485 (P1) workerPool and allowRemoteWorkers are CRITICAL_SETTINGS with
         (c.payload as Record<string, unknown>).setting === setting,
     );
     assert.ok(card3, `card3 created for ${setting}`);
-    await dismissAndConfirmSetting(host.harness, card3, "keep");
+    await decideOnCard(host.harness, card3, "keep");
     await waitUntil(() => accepted() === val3, `${setting} fresh keep updates accepted to val3`);
     assert.equal(accepted(), val3, "fresh keep updates accepted copy");
   }
