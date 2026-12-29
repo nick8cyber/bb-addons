@@ -59,6 +59,7 @@ export const EVENT_KINDS = [
   "keepalive.skip",
   "keepalive.handoff",
   "keepalive.overflow",
+  "keepalive.judge",
   "orchestrator.tell",
   "coordinator.failover",
   "coordinator.failover_blocked",

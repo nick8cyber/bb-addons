@@ -1118,3 +1118,67 @@ test("§4.5/Б7 stderr egress covers every exfiltration position for public and 
     assert.match(sanitized, /__BB_EGRESS_BLOCKED_ACTIVE_\d{3}__/);
   }
 });
+
+test("PLUG-630 (keepalive §36.15 п.4.3) outbound is a separate mode: the default result and the map stay the same", () => {
+  const input = [
+    `token=${DLP_TEST_SECRET}`,
+    `Authorization: Bearer ${LEAK_GHP_SECRET}`,
+    DLP_TEST_PEM,
+    `path ${SAFE_HOME_PATH} at ${LEAK_PRIVATE_IP}, see https://portal.example.test:8443/x`,
+  ].join("\n");
+  const plain = createDlpEngine({ knownSecrets: [DLP_REGISTRY_SECRET] });
+  const expected = [
+    "token=__BB_REDACTED_SECRET_003__",
+    "Authorization: Bearer __BB_REDACTED_SECRET_002__",
+    "__BB_REDACTED_SECRET_001__",
+    `path ${SAFE_HOME_PATH} at ${LEAK_PRIVATE_IP}, see https://portal.example.test:8443/x`,
+  ].join("\n");
+  assert.equal(plain.redactSecretsOnly(input), expected);
+  assert.equal(plain.redactSecretsOnly(input, "a.ts", {}), expected);
+
+  const engine = createDlpEngine({ knownSecrets: [DLP_REGISTRY_SECRET] });
+  const out = engine.redactSecretsOnly(input, undefined, { outbound: true });
+  assert.equal(out, [
+    "token=[REDACTED]",
+    "Authorization: Bearer [REDACTED]",
+    "[REDACTED]",
+    "path [REDACTED] at [REDACTED], see https://[REDACTED]/x",
+  ].join("\n"));
+  assert.deepEqual(engine.exportMap(), { entries: [] }, "nothing is written to the map");
+  assert.equal(engine.redactSecretsOnly(out, undefined, { outbound: true }), out);
+  assert.equal(engine.redactSecretsOnly(expected, undefined, { outbound: true }).includes("__BB_"), false);
+});
+
+test("PLUG-630 (keepalive §36.15 п.4.4) outbound: values, glued markers, harmless text", () => {
+  const redact = (text: string) => createDlpEngine().redactSecretsOnly(text, undefined, { outbound: true });
+  for (const [input, expected] of [
+    ["token: Authorization: Bearer abc", "token: [REDACTED]"],
+    ["Bearer token: abc", "Bearer [REDACTED] [REDACTED]"],
+    ["api key: token: abc", "api key: [REDACTED]"],
+    ["Cookie: token=abc; sid=xyz", "Cookie: [REDACTED]"],
+    ["**Password:** abc", "**Password:** [REDACTED]"],
+    ["пароль:\n- abc", "пароль:\n- [REDACTED]"],
+    ["токен: [REDACTED]", "токен: [REDACTED]"],
+    ["токен: [REDACTED]abc", "токен: [REDACTED]"],
+    ["Bearer [REDAC", "Bearer [REDACTED]"],
+    ["[10.0.0.1]", "[REDACTED]"],
+    ["addr:fe80::1.", "addr:[REDACTED]"],
+  ] as const) {
+    assert.equal(redact(input), expected);
+    assert.equal(redact(expected), expected);
+  }
+  for (const text of [
+    "Нужно решение: оставить вариант A или B? Ключевой вопрос: сроки.",
+    "std::vector at 12:34:56, v1.2.3, 42 tests, task-management-system",
+    "Shall I merge it now?",
+  ]) assert.equal(redact(text), text);
+});
+
+test("PLUG-630 outbound redaction stays fast on hostile input", () => {
+  const engine = createDlpEngine();
+  for (const unit of ["token ", "a.", "Server=x;", "a:", "--a", " ", "1 ", "password=", "eyJabcde", "cookie=a;", "x@", "-----BEGIN ", "authorization "]) {
+    const started = performance.now();
+    engine.redactSecretsOnly(unit.repeat(Math.ceil(65_536 / unit.length)), undefined, { outbound: true });
+    assert.ok(performance.now() - started < 5_000, unit);
+  }
+});

@@ -9849,11 +9849,13 @@ export class DelegationStore {
   keepAliveDelete(threadId: string): void {
     this.db.prepare(`DELETE FROM keepalive_state WHERE thread_id = ?`).run(threadId);
     this.db.prepare(`DELETE FROM plugin_meta WHERE key = ?`).run(`keepalive_compact_rids:${threadId}`);
+    this.db.prepare(`DELETE FROM plugin_meta WHERE key = ?`).run(`keepalive_judge:${threadId}`);
   }
 
   keepAliveResetAll(): void {
     this.db.prepare(`DELETE FROM keepalive_state`).run();
     this.db.prepare(`DELETE FROM plugin_meta WHERE key LIKE 'keepalive_compact_rids:%'`).run();
+    this.db.prepare(`DELETE FROM plugin_meta WHERE key LIKE 'keepalive_judge:%'`).run();
   }
 
   keepAliveUpsert(

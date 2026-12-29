@@ -151,6 +151,23 @@ test("release timing warnings are logged at startup and appear in both status fo
   assert.match(releaseWarnings[0].message, /20.*25.*30/);
 });
 
+test("PLUG-630 (keepalive §36.15 п.2) status --json: keepAlive.judge, a bad address by name only, no key", async () => {
+  const judgeKey = ["cli", "judge", "key"].join("-");
+  const read = async (settings: Record<string, string>) => {
+    const host = await hostWith(settings);
+    const json = await host.harness.runCli(["status", "--json"]);
+    const text = await host.harness.runCli(["status"]);
+    assert.equal(json.exitCode, 0);
+    const shown = json.stdout + text.stdout + JSON.stringify(host.harness.logEntries);
+    assert.ok(!shown.includes(judgeKey) && !shown.includes("gateway.example"), "neither the key nor the address");
+    return JSON.parse(json.stdout).keepAlive;
+  };
+  assert.deepEqual((await read({})).judge, { configured: false }, "the default address without a key");
+  assert.deepEqual((await read({ decisionApiKey: judgeKey })).judge, { configured: true });
+  const bad = await read({ decisionApiKey: judgeKey, decisionGatewayUrl: "http://gateway.example/v1/decisions" });
+  assert.deepEqual(bad.errors, ["decisionGatewayUrl: invalid"]);
+});
+
 test("PLUG-555 §44.3: omitted prepareMinutes with checksMinutes=25 produces no warnings in startup or status", async () => {
   const host = await hostWith({
     release: JSON.stringify({
