@@ -1,5 +1,8 @@
 # Договор приёмки — `orchestrator`: маршрутизация карточек настроек в активный тред владельца, прямое применение `keepAlive`/`cacheProfiles` и окно тишины `[due, cold)` для Л1 и живой сессии Класса А (PLUG-509)
 
+> [!NOTE]
+> **Изменено PLUG-581 ([orchestrator.md §51](../orchestrator.md), r34.79).** Договор принят и не переоткрывается. Что меняется в карточке `orchestrator-settings-alert`: решение «Оставить / Вернуть» — кнопками на карточке через RPC окна настроек (§45.2 r34.67 уже перенёс его в окно настроек), срок карточки — 10 минут вместо часа, строка о подтверждении — push, а не сообщение в тред.
+
 - **Вид работы:** изменение поведения маршрутизации глобальных уведомлений, модели применения настроек `keepAlive`/`cacheProfiles` и правил будильника `keepAlive` (нормативные документы обновлены до кода, ревизия `docs/specs/orchestrator.md` — `34.42`, `docs/specs/orchestrator-keepalive.md` — `36.2`).
 - **Нормативный текст:** `docs/specs/orchestrator.md` (шапка `34.42`, строка статуса, §32.3 п.6, §35.7, §36), `docs/specs/orchestrator-keepalive.md` (§36.1, §36.2, §36.3, §36.4, §36.5 п.3, §36.6–§36.12), `docs/adr/0057-orchestrator-keepalive.md` (п.2, п.6, п.8 и дополнение `PLUG-509`).
 - **Область кода:** `plugins/bb-plugin-orchestrator/server.ts`, `plugins/bb-plugin-orchestrator/src/store.ts`, `plugins/bb-plugin-orchestrator/src/keepalive.ts`, `plugins/bb-plugin-orchestrator/app.tsx`, `plugins/bb-plugin-orchestrator/src/i18n/ru.ts`, `plugins/bb-plugin-orchestrator/src/i18n/en.ts`, `plugins/bb-plugin-orchestrator/tests/keepalive.test.ts`, `plugins/bb-plugin-orchestrator/tests/workgraph-approval-mode.test.ts`, `plugins/bb-plugin-orchestrator/tests/migrations.test.ts`.
