@@ -1496,9 +1496,11 @@ scenario("V7.8", async () => {
   }
   {
     const h = await open("none", { startFailByLabel: { a2: ["generic"] } }, busy({ a1: parked("tos-disabled"), a3: parked("tos-disabled") }));
-    const [end] = await h.runTurn("move");
+    // The turn never opened, so the refusal is the answer to its request.
+    const end = await h.answered(h.turn("move"), "refusal");
+    await sleep(80);
     const s = h.states().at(-1);
-    check("V7.8/nobody-left", end.status === "failed" && end.error.message.includes("session/new failure") && s.preferredAccountLabel === null && h.replaced().length === 0 && noSwitch(s), [end, s]);
+    check("V7.8/nobody-left", end.error?.message.includes("session/new failure") && s.preferredAccountLabel === null && h.replaced().length === 0 && noSwitch(s), [end, s]);
     await h.close();
   }
   {
