@@ -895,6 +895,8 @@ async function runPrompt(id, text) {
 const replayed = [];
 const pendingPerm = new Map();
 let cancelled = false;
+let setModelDriftFail = null;
+let setModelDriftCalls = 0;
 // Lifecycle (spec §12.4): die with the owner — stdin EOF, a signal, or a
 // reparented ppid (owner died, init/systemd adopted us) all end the fake.
 const ownerPpid = process.ppid;
@@ -1006,6 +1008,22 @@ rlFake.on("line", (line) => {
       }
       const loadResult = { configOptions: configOptionsFor() };
       if (!omitModes()) loadResult.modes = modesPayload();
+      const driftFail = takeFail("setModelDriftFailByLabel", homeLabel);
+      if (driftFail !== null) {
+        setModelDriftFail = driftFail;
+        setModelDriftCalls = 0;
+        loadResult.configOptions = loadResult.configOptions.filter((o) => o.id !== "model");
+        loadResult.models = {
+          currentModelId: "drifted-model",
+          availableModels: catalogFor(homeLabel).map((e) => ({
+            modelId: e.id,
+            name: e.displayName,
+          })),
+        };
+      } else {
+        setModelDriftFail = null;
+        setModelDriftCalls = 0;
+      }
       out({ jsonrpc: "2.0", id: msg.id, result: loadResult });
       // Real agy answers session/load mid-replay: the stored history keeps
       // streaming as session/update notifications after the response.
@@ -1056,6 +1074,38 @@ rlFake.on("line", (line) => {
     }
     case "session/set_config_option":
     case "session/set_model": {
+      if (msg.method === "session/set_model" && setModelDriftFail !== null) {
+        setModelDriftCalls += 1;
+        if (setModelDriftCalls === 1) {
+          out({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              models: {
+                currentModelId: "drifted-model",
+                availableModels: catalogFor(homeLabel).map((e) => ({
+                  modelId: e.id,
+                  name: e.displayName,
+                })),
+              },
+            },
+          });
+          return;
+        }
+        const failSpec = setModelDriftFail;
+        setModelDriftFail = null;
+        const activeQuotaMsg = control().quotaMsg ?? quotaMsg;
+        if (failSpec === "quota") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: 429, message: activeQuotaMsg } });
+        } else if (failSpec === "err-generic") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "synthetic set_model failure" } });
+        } else if (typeof failSpec === "object" && failSpec !== null && typeof failSpec.error === "string") {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: failSpec.code ?? -32000, message: failSpec.error } });
+        } else {
+          out({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(failSpec) } });
+        }
+        return;
+      }
       const configId = msg.method === "session/set_config_option" ? p.configId : "model";
       const value =
         msg.method === "session/set_config_option"

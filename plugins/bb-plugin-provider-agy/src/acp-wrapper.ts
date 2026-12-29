@@ -975,6 +975,8 @@ interface WSession {
   lastTurnPrompt: string | null;
   /** Client request id of an open turn whose prompt has not yet been handed to `agy`. */
   unacceptedClientRequestId: string | null;
+  /** Client request id awaiting the SDK bridge's `input.accepted` after `session/prompt` is sent. */
+  pendingAcceptedClientRequestId: string | null;
   /** Wall-clock ms when `drainQueue` handed the active turn's prompt to `agy`. */
   turnStartedAtMs: number | null;
   /** The daemon turn a cooldown-triggered rotation replays as handoff. */
@@ -1060,6 +1062,7 @@ function newSession(threadId: string, cwd: string): WSession {
     suppressErrorNotify: false,
     lastTurnPrompt: null,
     unacceptedClientRequestId: null,
+    pendingAcceptedClientRequestId: null,
     turnStartedAtMs: null,
     pendingConsume: null,
     settledInternal: null,
@@ -4089,6 +4092,7 @@ function drainQueue(session: WSession): void {
         }
         session.suppressOpenNext = false;
         session.suppressAcceptedNext = false;
+        session.pendingAcceptedClientRequestId = null;
         session.armedError = {
           message: errMsg,
           atMs: Date.now(),
@@ -4120,13 +4124,8 @@ function drainQueue(session: WSession): void {
     if (head.consumeRequestId !== undefined) {
       sendResult(head.consumeRequestId, { threadId: session.threadId });
     }
-    if (head.consumeClientRequestId !== undefined) {
-      session.unacceptedClientRequestId = null;
-      emitDeltas(session.threadId, {
-        kind: "input.accepted",
-        clientRequestId: head.consumeClientRequestId,
-      });
-    }
+    session.pendingAcceptedClientRequestId =
+      head.consumeClientRequestId ?? null;
     log(
       `injecting internal turn ${head.tag} on ${session.threadId} (queue left ${session.queue.length})`,
     );
@@ -4643,6 +4642,7 @@ function failOut(
   const pending = session.pendingConsume;
   session.pendingConsume = null;
   session.unacceptedClientRequestId = null;
+  session.pendingAcceptedClientRequestId = null;
   const info =
     options.blockedUntilMs !== undefined
       ? RATE_LIMIT_ERROR_INFO
@@ -4971,6 +4971,7 @@ function skipKeepaliveWithWarning(
   const consumed = preOpenTurn ?? session.pendingConsume;
   session.pendingConsume = null;
   session.unacceptedClientRequestId = null;
+  session.pendingAcceptedClientRequestId = null;
   const ownerLabel = session.accountLabel ?? "direct";
   log(
     `thread ${session.threadId}: skipping [orchestrator:keepalive] ${logContext} on ${ownerLabel} to preserve session context`,
@@ -5133,7 +5134,6 @@ function schedulePreserveContextWait(
         }
         session.hasConversationHistory = true;
         const replayCreqId = session.unacceptedClientRequestId ?? undefined;
-        session.unacceptedClientRequestId = null;
         session.queue.unshift({
           kind: "internal",
           tag: "same-session-replay",
@@ -5352,7 +5352,7 @@ function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
     typeof consume?.params.clientRequestId === "string"
       ? consume.params.clientRequestId
       : (session.unacceptedClientRequestId ?? undefined);
-  session.unacceptedClientRequestId = null;
+  session.unacceptedClientRequestId = consumeClientRequestId ?? null;
   session.queue.unshift({
     kind: "internal",
     tag: "handoff",
@@ -5770,6 +5770,7 @@ function onValidationRefusalBoundary(session: WSession): void {
   session.bridgeTurnBusy = false;
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
+  session.pendingAcceptedClientRequestId = null;
   session.settledInternal = null;
   session.waitingSameSession = false;
   log(
@@ -5791,6 +5792,7 @@ function onQuotaRefusalBoundary(session: WSession, text: string): void {
   session.bridgeTurnBusy = false;
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
+  session.pendingAcceptedClientRequestId = null;
   session.settledInternal = null;
   session.waitingSameSession = false;
   log(
@@ -5809,6 +5811,7 @@ function onLicenseRefusalBoundary(session: WSession, text: string): void {
   session.bridgeTurnBusy = false;
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
+  session.pendingAcceptedClientRequestId = null;
   session.settledInternal = null;
   session.waitingSameSession = false;
   log(
@@ -5857,6 +5860,7 @@ function onProviderErrorDelta(
   session.bridgeTurnBusy = false;
   session.suppressOpenNext = false;
   session.suppressAcceptedNext = false;
+  session.pendingAcceptedClientRequestId = null;
   session.settledInternal = null;
   session.waitingSameSession = false;
   // Suppress the boundary error and run the automaton. When the plan is
@@ -6157,6 +6161,12 @@ function processDeltaLine(
       case "input.accepted": {
         if (session.suppressAcceptedNext) {
           session.suppressAcceptedNext = false;
+          if (session.pendingAcceptedClientRequestId !== null) {
+            const realCreqId = session.pendingAcceptedClientRequestId;
+            session.pendingAcceptedClientRequestId = null;
+            session.unacceptedClientRequestId = null;
+            out.push({ kind: "input.accepted", clientRequestId: realCreqId });
+          }
           continue;
         }
         out.push(delta);
@@ -7528,6 +7538,7 @@ function discardSession(session: WSession): void {
   session.waitingSameSession = false;
   session.offlineResumeError = null;
   session.unacceptedClientRequestId = null;
+  session.pendingAcceptedClientRequestId = null;
   session.turnStartedAtMs = null;
   if (session.pendingInitId !== null) {
     const initId = session.pendingInitId;
@@ -8517,6 +8528,7 @@ function handleThreadStop(id: JsonRpcId, params: Record<string, unknown>): void 
     typeof threadId === "string" ? sessions.get(threadId) : undefined;
   if (session !== undefined) {
     session.unacceptedClientRequestId = null;
+    session.pendingAcceptedClientRequestId = null;
   }
   if (session !== undefined && session.offlineResumeError !== null) {
     discardSession(session);

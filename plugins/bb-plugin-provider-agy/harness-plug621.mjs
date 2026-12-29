@@ -1446,6 +1446,173 @@ if (want("R10")) {
         h.perrors("thr_demo_r10c").length === 0,
       `bnds=${h.boundaries("thr_demo_r10c").length} status=${h.boundaries("thr_demo_r10c")[1]?.status} replaced=${h.replaced("thr_demo_r10c").length}`,
     );
+
+    // 10d: rejected internal turn/start (session/set_model quota) with free a2 ->
+    //      rotates to a2 inside the same open turn, EXACTLY ONE input.accepted
+    //      (emitted AFTER session/replaced, from a2, not from rejected a1!),
+    //      no session/prompt sent to a1 for the rejected turn, ONE completed boundary.
+    h.writeLedger({
+      accounts: {
+        a1: { cooldownUntilMs: 0, lastUsedMs: 1, lastError: null },
+        a2: { cooldownUntilMs: 0, lastUsedMs: 100, lastError: null },
+      },
+    });
+    h.setControl({ promptFailByLabel: {}, setModelDriftFailByLabel: {} });
+    const s10d = await h.startThread("thr_demo_r10d");
+    const ptid10d = s10d.result.providerThreadId;
+    h.sendTurn("thr_demo_r10d", ptid10d, "history 10d");
+    await waitFor(() => h.boundaries("thr_demo_r10d").length === 1, 15_000, "R10d init");
+    h.writeLedger({
+      accounts: {
+        a1: { cooldownUntilMs: Date.now() + 1_200, lastUsedMs: Date.now(), lastError: "Resets in 1s" },
+        a2: { cooldownUntilMs: 0, lastUsedMs: 100, lastError: null },
+      },
+    });
+    h.setControl({ setModelDriftFailByLabel: { a1: ["quota"] } });
+    const t10d = h.sendTurn("thr_demo_r10d", ptid10d, "replay set_model quota rotates");
+    await waitFor(() => h.boundaries("thr_demo_r10d").length === 2, 15_000, "R10d rotated");
+    const acc10d = h.accepted("thr_demo_r10d").filter((d) => d.clientRequestId === t10d.clientRequestId);
+    const a1Saw10d = h
+      .transcript()
+      .some(
+        (l) =>
+          l.home === "a1" &&
+          l.method === "session/prompt" &&
+          JSON.stringify(l.params?.prompt ?? []).includes("replay set_model quota rotates"),
+      );
+    const a1SetModelCount10d = h
+      .transcript()
+      .filter((l) => l.home === "a1" && l.method === "session/set_model").length;
+    const a2Saw10d = h
+      .transcript()
+      .some(
+        (l) =>
+          l.home === "a2" &&
+          l.method === "session/prompt" &&
+          JSON.stringify(l.params?.prompt ?? []).includes("replay set_model quota rotates"),
+      );
+    const replacedIdx10d = h.messages.findIndex(
+      (m) => m.method === "session/replaced" && m.params?.threadId === "thr_demo_r10d",
+    );
+    const acceptedIdx10d = h.messages.findIndex(
+      (m) =>
+        m.method === "thread/delta" &&
+        m.params?.threadId === "thr_demo_r10d" &&
+        (m.params?.deltas ?? []).some(
+          (d) => d.kind === "input.accepted" && d.clientRequestId === t10d.clientRequestId,
+        ),
+    );
+    check(
+      "R10/rejected-internal-turn-start-quota-rotates-single-late-accepted",
+      !a1Saw10d &&
+        a1SetModelCount10d >= 2 &&
+        a2Saw10d &&
+        acc10d.length === 1 &&
+        replacedIdx10d !== -1 &&
+        acceptedIdx10d > replacedIdx10d &&
+        h.opens("thr_demo_r10d").length === 2 &&
+        h.boundaries("thr_demo_r10d").length === 2 &&
+        h.boundaries("thr_demo_r10d")[1]?.status === "completed",
+      `a1Saw=${a1Saw10d} a1SetModel=${a1SetModelCount10d} a2Saw=${a2Saw10d} acc=${acc10d.length} repIdx=${replacedIdx10d} accIdx=${acceptedIdx10d} status=${h.boundaries("thr_demo_r10d")[1]?.status}`,
+    );
+
+    // 10e: rejected internal turn/start (session/set_model quota) with cooled a2 ->
+    //      closes with ONE failed boundary, NO rotation, STRICTLY NO input.accepted,
+    //      ordered provider.rateLimits (blocked) -> provider.error (settlesTurn: false) -> turn.boundary (failed).
+    h.writeLedger({
+      accounts: {
+        a1: { cooldownUntilMs: 0, lastUsedMs: 1, lastError: null },
+        a2: { cooldownUntilMs: 0, lastUsedMs: 100, lastError: null },
+      },
+    });
+    h.setControl({ promptFailByLabel: {}, setModelDriftFailByLabel: {} });
+    const s10e = await h.startThread("thr_demo_r10e");
+    const ptid10e = s10e.result.providerThreadId;
+    h.sendTurn("thr_demo_r10e", ptid10e, "history 10e");
+    await waitFor(() => h.boundaries("thr_demo_r10e").length === 1, 15_000, "R10e init");
+    h.writeLedger({
+      accounts: {
+        a1: { cooldownUntilMs: Date.now() + 1_200, lastUsedMs: Date.now(), lastError: "Resets in 1s" },
+        a2: { cooldownUntilMs: Date.now() + 5 * 3_600_000, lastUsedMs: 100, lastError: "Resets in 5h" },
+      },
+    });
+    h.setControl({ setModelDriftFailByLabel: { a1: ["quota"] } });
+    const t10e = h.sendTurn("thr_demo_r10e", ptid10e, "replay set_model quota exhausted");
+    await waitFor(() => h.boundaries("thr_demo_r10e").length === 2, 15_000, "R10e failed");
+    const acc10e = h.accepted("thr_demo_r10e").filter((d) => d.clientRequestId === t10e.clientRequestId);
+    const a1Saw10e = h
+      .transcript()
+      .some(
+        (l) =>
+          l.home === "a1" &&
+          l.method === "session/prompt" &&
+          JSON.stringify(l.params?.prompt ?? []).includes("replay set_model quota exhausted"),
+      );
+    const all10e = h.deltas("thr_demo_r10e");
+    const firstBndIdx10e = all10e.findIndex((d) => d.kind === "turn.boundary");
+    const tail10e = all10e.slice(firstBndIdx10e + 1);
+    const rlIdx10e = tail10e.findIndex((d) => d.kind === "provider.rateLimits" && d.rateLimits?.status === "blocked");
+    const errIdx10e = tail10e.findIndex((d) => d.kind === "provider.error");
+    const bndIdx10e = tail10e.findIndex((d) => d.kind === "turn.boundary" && d.status === "failed");
+    check(
+      "R10/rejected-internal-turn-start-quota-exhausted-no-accepted",
+      !a1Saw10e &&
+        acc10e.length === 0 &&
+        h.replaced("thr_demo_r10e").length === 0 &&
+        h.boundaries("thr_demo_r10e").length === 2 &&
+        rlIdx10e !== -1 &&
+        errIdx10e > rlIdx10e &&
+        bndIdx10e > errIdx10e &&
+        tail10e[errIdx10e]?.settlesTurn === false,
+      `a1Saw=${a1Saw10e} acc=${acc10e.length} replaced=${h.replaced("thr_demo_r10e").length} order=${rlIdx10e},${errIdx10e},${bndIdx10e} settles=${tail10e[errIdx10e]?.settlesTurn}`,
+    );
+
+    // 10f: rejected internal turn/start (non-quota session/set_model error) ->
+    //      closes with ONE failed boundary, NO rotation, STRICTLY NO input.accepted,
+    //      ONE provider.error (settlesTurn: false) with real error text.
+    h.writeLedger({
+      accounts: {
+        a1: { cooldownUntilMs: 0, lastUsedMs: 1, lastError: null },
+        a2: { cooldownUntilMs: 0, lastUsedMs: 100, lastError: null },
+      },
+    });
+    h.setControl({ promptFailByLabel: {}, setModelDriftFailByLabel: {} });
+    const s10f = await h.startThread("thr_demo_r10f");
+    const ptid10f = s10f.result.providerThreadId;
+    h.sendTurn("thr_demo_r10f", ptid10f, "history 10f");
+    await waitFor(() => h.boundaries("thr_demo_r10f").length === 1, 15_000, "R10f init");
+    h.writeLedger({
+      accounts: {
+        a1: { cooldownUntilMs: Date.now() + 1_200, lastUsedMs: Date.now(), lastError: "Resets in 1s" },
+        a2: { cooldownUntilMs: 0, lastUsedMs: 100, lastError: null },
+      },
+    });
+    h.setControl({ setModelDriftFailByLabel: { a1: ["err-generic"] } });
+    const t10f = h.sendTurn("thr_demo_r10f", ptid10f, "replay set_model non-quota fail");
+    await waitFor(() => h.boundaries("thr_demo_r10f").length === 2, 15_000, "R10f failed");
+    const acc10f = h.accepted("thr_demo_r10f").filter((d) => d.clientRequestId === t10f.clientRequestId);
+    const a1Saw10f = h
+      .transcript()
+      .some(
+        (l) =>
+          l.home === "a1" &&
+          l.method === "session/prompt" &&
+          JSON.stringify(l.params?.prompt ?? []).includes("replay set_model non-quota fail"),
+      );
+    const errs10f = h.perrors("thr_demo_r10f");
+    const bnd10f = h.boundaries("thr_demo_r10f")[1];
+    check(
+      "R10/rejected-internal-turn-start-non-quota-no-accepted",
+      !a1Saw10f &&
+        acc10f.length === 0 &&
+        h.replaced("thr_demo_r10f").length === 0 &&
+        errs10f.length === 1 &&
+        errs10f[0].settlesTurn === false &&
+        errs10f[0].message?.includes("synthetic set_model failure") &&
+        bnd10f?.status === "failed" &&
+        bnd10f?.error?.message?.includes("synthetic set_model failure"),
+      `a1Saw=${a1Saw10f} acc=${acc10f.length} replaced=${h.replaced("thr_demo_r10f").length} errs=${JSON.stringify(errs10f)} bnd=${JSON.stringify(bnd10f)}`,
+    );
   } finally {
     h.dispose();
   }
