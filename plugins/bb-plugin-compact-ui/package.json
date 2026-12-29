@@ -58,7 +58,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "NODE_ENV=test vitest run --testTimeout=60000",
-    "build": "tsc --noEmit && NODE_ENV=test vitest run --testTimeout=60000"
+    "build": "tsc --noEmit && NODE_ENV=test vitest run --testTimeout=60000",
+    "check:upstream": "node scripts/check-upstream-thread-list.mjs"
   },
   "description": "Набор компактных переработок интерфейса bb: список чатов порциями, навигация иконками в верхнем ряду, кеп композера, скрытие лишних элементов."
 }
