@@ -661,7 +661,9 @@ await Promise.all([head, follower]);
 const contextPrompts = userPrompts().slice(promptOffset);
 const contextReplacement = replacedFor("t-ineligible-context");
 check("ineligible/context-handoff", contextPrompts.length === 3 && contextPrompts[1].includes(HANDOFF_TAG) && contextPrompts[1].includes("continue file.txt") && contextPrompts[1].includes("answered 1") && contextPrompts[1].includes("file.txt"));
-check("ineligible/context-replacement-reason", contextReplacement.length === 1 && contextReplacement[0].params.contextLost === true && contextReplacement[0].params.reason === "this account failed Google's Antigravity eligibility check; the turn is being re-run on another account, so the conversation context does not carry over");
+const contextFrom = homeLabel(spawns()[spawnOffset - 1].__env.HOME);
+const contextTo = homeLabel(spawns()[spawnOffset].__env.HOME);
+check("ineligible/context-replacement-reason", contextFrom !== contextTo && contextReplacement.length === 1 && contextReplacement[0].params.contextLost === true && contextReplacement[0].params.reason === `Account switched ${contextFrom} → ${contextTo}: ${contextFrom} failed Google's Antigravity eligibility check and needs Google account verification; the turn is being re-run on ${contextTo}, so the conversation context does not carry over`);
 check("ineligible/queued-follower-order", contextPrompts[2] === "queued follower" && statuses("t-ineligible-context") === "completed,failed,completed,completed", statuses("t-ineligible-context"));
 check("ineligible/context-restart-fresh", spawns().length === spawnOffset + 1 && !spawns()[spawnOffset].__argv.includes("--conversation"));
 stop("t-ineligible-context");
@@ -928,9 +930,11 @@ const nextResume = await resumeThread("t-resume-next", resumeConversation);
 check("resume/next-attempt-skips-parked-account",
   !nextResume.error && spawns().length === spawnOffset + 2 && homeLabel(spawns().at(-1).__env.HOME) !== "a1" &&
   !spawns().at(-1).__argv.includes("--conversation") && replacedFor("t-resume-next")[0]?.params.contextLost === true);
+const nextResumeTo = homeLabel(spawns().at(-1).__env.HOME);
 check("resume/replacement-reason-names-eligibility",
-  replacedFor("t-resume-next")[0]?.params.reason.includes("a1 needs Google account verification") &&
-  !replacedFor("t-resume-next")[0]?.params.reason.includes("quota cooldown"));
+  nextResumeTo !== "a1" &&
+  replacedFor("t-resume-next")[0]?.params.reason ===
+    `Account switched a1 → ${nextResumeTo}: a1 failed Google's Antigravity eligibility check and needs Google account verification; resumed conversation ${resumeConversation} continues on ${nextResumeTo}, so the conversation context does not carry over`);
 stop("t-resume-next");
 
 // Parking without work must obey the same breaker and log URL on its own line.

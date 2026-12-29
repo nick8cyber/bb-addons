@@ -335,6 +335,8 @@ export function buildQuotaHandoffPrompt(args: {
   cwd: string;
   queuedFollowers: number;
   threadId?: string | null;
+  /** How much of the prompt to carry; a manual move passes it whole (§13.10). */
+  goalLimit?: number;
 }): string {
   // A cascaded rotation re-runs a turn whose prompt is already a handoff:
   // strip the previous marker prefix so tags never nest.
@@ -342,7 +344,7 @@ export function buildQuotaHandoffPrompt(args: {
   while (goalSource.startsWith(HANDOFF_TAG)) {
     goalSource = goalSource.slice(HANDOFF_TAG.length).trimStart();
   }
-  const goal = goalSource.slice(0, 2000);
+  const goal = goalSource.slice(0, args.goalLimit ?? 2000);
   const streamed =
     args.recentAssistantText.length > 0
       ? args.recentAssistantText.slice(-HANDOFF_STREAMED_TEXT_CAP)
