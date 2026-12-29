@@ -7,6 +7,7 @@ export const DEFAULT_CONFIG: HousekeepingConfig = {
     projects: [],
     automationTargets: true,
     orchestratorRescue: true,
+    orchestratorRescueColdStoreGraceDays: 7,
   },
   backupCheck: {
     enabled: true,
@@ -22,6 +23,17 @@ export const DEFAULT_CONFIG: HousekeepingConfig = {
       perProject: {},
       maxPerRun: 50,
       schedule: "0 * * * *",
+    },
+    "threads.coldStore": {
+      enabled: false,
+      mode: "report",
+      afterDays: 3,
+      hiddenAfterDays: 1,
+      perProject: {},
+      maxPerRun: 200,
+      maxMoving: 30,
+      coldDeleteAfterDays: null,
+      schedule: "15 * * * *",
     },
     "threads.archiveIdle": {
       enabled: false,
@@ -75,10 +87,17 @@ export const DEFAULT_CONFIG: HousekeepingConfig = {
 };
 
 const KNOWN_TOP_LEVEL_KEYS = new Set(["enabled", "protect", "backupCheck", "modules", "machines"]);
-const KNOWN_PROTECT_KEYS = new Set(["threads", "projects", "automationTargets", "orchestratorRescue"]);
+const KNOWN_PROTECT_KEYS = new Set([
+  "threads",
+  "projects",
+  "automationTargets",
+  "orchestratorRescue",
+  "orchestratorRescueColdStoreGraceDays",
+]);
 const KNOWN_BACKUP_CHECK_KEYS = new Set(["enabled", "maxAgeHours", "minFreeDiskGb", "service", "command"]);
 const KNOWN_MODULE_NAMES = new Set([
   "threads.deleteArchived",
+  "threads.coldStore",
   "threads.archiveIdle",
   "git.copies",
   "storage.native",
@@ -96,6 +115,17 @@ const KNOWN_MODULE_KEYS: Record<keyof ModulesConfig, ReadonlySet<string>> = {
     "hiddenAfterDays",
     "perProject",
     "maxPerRun",
+    "schedule",
+  ]),
+  "threads.coldStore": new Set([
+    "enabled",
+    "mode",
+    "afterDays",
+    "hiddenAfterDays",
+    "perProject",
+    "maxPerRun",
+    "maxMoving",
+    "coldDeleteAfterDays",
     "schedule",
   ]),
   "threads.archiveIdle": new Set([
@@ -214,6 +244,50 @@ function validateModuleConfig(
       (typeof moduleConfig.schedule !== "string" || moduleConfig.schedule.trim() === "")
     ) {
       errors.push(`"threads.deleteArchived.schedule" must be a non-empty string`);
+    }
+  }
+
+  if (moduleName === "threads.coldStore") {
+    if (moduleConfig.afterDays !== undefined && !isPositiveNumber(moduleConfig.afterDays)) {
+      errors.push(`"threads.coldStore.afterDays" must be a positive number`);
+    }
+    if (
+      moduleConfig.hiddenAfterDays !== undefined &&
+      !isPositiveNumber(moduleConfig.hiddenAfterDays)
+    ) {
+      errors.push(`"threads.coldStore.hiddenAfterDays" must be a positive number`);
+    }
+    if (moduleConfig.perProject !== undefined) {
+      if (!isPlainObject(moduleConfig.perProject)) {
+        errors.push(`"threads.coldStore.perProject" must be an object`);
+      } else {
+        for (const [projectId, days] of Object.entries(moduleConfig.perProject)) {
+          if (!isPositiveNumber(days)) {
+            errors.push(
+              `"threads.coldStore.perProject.${projectId}" must be a positive number`,
+            );
+          }
+        }
+      }
+    }
+    if (moduleConfig.maxPerRun !== undefined && !isPositiveInteger(moduleConfig.maxPerRun)) {
+      errors.push(`"threads.coldStore.maxPerRun" must be a positive integer`);
+    }
+    if (moduleConfig.maxMoving !== undefined && !isPositiveInteger(moduleConfig.maxMoving)) {
+      errors.push(`"threads.coldStore.maxMoving" must be a positive integer`);
+    }
+    if (
+      moduleConfig.coldDeleteAfterDays !== undefined &&
+      moduleConfig.coldDeleteAfterDays !== null &&
+      !isPositiveNumber(moduleConfig.coldDeleteAfterDays)
+    ) {
+      errors.push(`"threads.coldStore.coldDeleteAfterDays" must be null or a positive number`);
+    }
+    if (
+      moduleConfig.schedule !== undefined &&
+      (typeof moduleConfig.schedule !== "string" || moduleConfig.schedule.trim() === "")
+    ) {
+      errors.push(`"threads.coldStore.schedule" must be a non-empty string`);
     }
   }
 
@@ -417,6 +491,12 @@ export function validateConfig(raw: unknown): ValidationResult {
       if (p.orchestratorRescue !== undefined && typeof p.orchestratorRescue !== "boolean") {
         errors.push(`"protect.orchestratorRescue" must be a boolean`);
       }
+      if (
+        p.orchestratorRescueColdStoreGraceDays !== undefined &&
+        !isPositiveNumber(p.orchestratorRescueColdStoreGraceDays)
+      ) {
+        errors.push(`"protect.orchestratorRescueColdStoreGraceDays" must be a positive number`);
+      }
     }
   }
 
@@ -558,6 +638,19 @@ export function mergeWithDefaults(raw: Record<string, unknown>): HousekeepingCon
           : defArchive.archiveHiddenSubagents,
       } as ModulesConfig[K];
     }
+    if (name === "threads.coldStore") {
+      const defCold = def as ModulesConfig["threads.coldStore"];
+      const userCold = user as unknown as Partial<ModulesConfig["threads.coldStore"]>;
+      return {
+        ...defCold,
+        ...userCold,
+        perProject: userCold.perProject ? { ...userCold.perProject } : { ...defCold.perProject },
+        coldDeleteAfterDays:
+          userCold.coldDeleteAfterDays !== undefined
+            ? userCold.coldDeleteAfterDays
+            : defCold.coldDeleteAfterDays,
+      } as ModulesConfig[K];
+    }
     return { ...def, ...user } as ModulesConfig[K];
   };
 
@@ -570,10 +663,15 @@ export function mergeWithDefaults(raw: Record<string, unknown>): HousekeepingCon
         typeof protectRaw.automationTargets === "boolean" ? protectRaw.automationTargets : DEFAULT_CONFIG.protect.automationTargets,
       orchestratorRescue:
         typeof protectRaw.orchestratorRescue === "boolean" ? protectRaw.orchestratorRescue : DEFAULT_CONFIG.protect.orchestratorRescue,
+      orchestratorRescueColdStoreGraceDays:
+        typeof protectRaw.orchestratorRescueColdStoreGraceDays === "number"
+          ? protectRaw.orchestratorRescueColdStoreGraceDays
+          : DEFAULT_CONFIG.protect.orchestratorRescueColdStoreGraceDays ?? 7,
     },
     backupCheck,
     modules: {
       "threads.deleteArchived": getModule("threads.deleteArchived"),
+      "threads.coldStore": getModule("threads.coldStore"),
       "threads.archiveIdle": getModule("threads.archiveIdle"),
       "git.copies": getModule("git.copies"),
       "storage.native": getModule("storage.native"),

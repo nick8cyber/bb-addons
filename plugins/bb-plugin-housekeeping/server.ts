@@ -236,6 +236,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
+  bb.background.schedule("threads-cold-store", currentConfig.modules["threads.coldStore"]?.schedule || "15 * * * *", async () => {
+    try {
+      await engine.runModule("threads.coldStore");
+    } catch (err) {
+      bb.log.error(`[housekeeping] Scheduled threads.coldStore failed: ${String(err)}`);
+    }
+  });
+
   bb.background.schedule("storage-native-rescan", currentConfig.modules["storage.native"]?.rescan || "0 4 * * *", async () => {
     try {
       await engine.runModule("storage.native");

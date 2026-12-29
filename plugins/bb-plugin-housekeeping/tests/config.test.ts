@@ -217,3 +217,128 @@ test("§7: non-boolean threads.archiveIdle.archiveRootThreads fails validation",
   assert.equal(res.valid, false);
   assert.ok(res.errors.some((e) => e.includes("archiveRootThreads")));
 });
+
+test("D5: full pre-PLUG-628 config without new keys validates and populates §7 defaults", () => {
+  const legacyConfig = {
+    enabled: true,
+    protect: {
+      threads: ["t-veto"],
+      projects: ["proj_demo"],
+      automationTargets: true,
+      orchestratorRescue: true,
+    },
+    backupCheck: {
+      enabled: true,
+      maxAgeHours: 26,
+      minFreeDiskGb: 5,
+      service: "backup-bb.service",
+    },
+    modules: {
+      "threads.deleteArchived": {
+        enabled: true,
+        mode: "apply",
+        afterDays: 21,
+        hiddenAfterDays: 5,
+        perProject: { proj_demo: 30 },
+        maxPerRun: 40,
+        schedule: "0 * * * *",
+      },
+      "threads.archiveIdle": {
+        enabled: false,
+        idleDays: 30,
+        schedule: "0 2 * * *",
+        archiveRootThreads: false,
+        archiveHiddenSubagents: {
+          enabled: false,
+          afterDays: 2,
+          origins: ["tasks"],
+        },
+      },
+      "git.copies": { enabled: false, projects: {}, idleDays: 10 },
+      "storage.native": { enabled: true, mode: "report", deleteStorageOnArchive: true, rescan: "0 4 * * *" },
+      "storage.heavyArtifacts": { enabled: false, mode: "report", idleDays: 14, minFileMb: 50 },
+      "host.tmp": { enabled: false, mode: "report", ageDays: 7 },
+      "host.providerSessions": { enabled: false, mode: "report", ageDays: 14, providers: ["devin"] },
+      "report.health": { enabled: true, heavyThreadEvents: 25000, schedule: "0 8 * * *" },
+    },
+    machines: {},
+  };
+
+  const res = validateConfig(legacyConfig);
+  assert.equal(res.valid, true, JSON.stringify(res.errors));
+  assert.equal(res.config?.protect.orchestratorRescueColdStoreGraceDays, 7);
+  assert.deepEqual(res.config?.modules["threads.coldStore"], {
+    enabled: false,
+    mode: "report",
+    afterDays: 3,
+    hiddenAfterDays: 1,
+    perProject: {},
+    maxPerRun: 200,
+    maxMoving: 30,
+    coldDeleteAfterDays: null,
+    schedule: "15 * * * *",
+  });
+  assert.equal(res.config?.modules["threads.deleteArchived"].mode, "apply");
+  assert.equal(res.config?.modules["threads.deleteArchived"].afterDays, 21);
+  assert.equal(res.config?.modules["threads.deleteArchived"].maxPerRun, 40);
+});
+
+test("D6: invalid new config keys and values fail validation", () => {
+  const cases: Array<{ name: string; raw: unknown }> = [
+    {
+      name: "unknown key in threads.coldStore",
+      raw: {
+        ...DEFAULT_CONFIG,
+        modules: {
+          ...DEFAULT_CONFIG.modules,
+          "threads.coldStore": { ...DEFAULT_CONFIG.modules["threads.coldStore"], bogusKey: true },
+        },
+      },
+    },
+    {
+      name: "maxMoving: 0",
+      raw: {
+        ...DEFAULT_CONFIG,
+        modules: {
+          ...DEFAULT_CONFIG.modules,
+          "threads.coldStore": { ...DEFAULT_CONFIG.modules["threads.coldStore"], maxMoving: 0 },
+        },
+      },
+    },
+    {
+      name: "maxPerRun: 1.5",
+      raw: {
+        ...DEFAULT_CONFIG,
+        modules: {
+          ...DEFAULT_CONFIG.modules,
+          "threads.coldStore": { ...DEFAULT_CONFIG.modules["threads.coldStore"], maxPerRun: 1.5 },
+        },
+      },
+    },
+    {
+      name: "coldDeleteAfterDays: 0",
+      raw: {
+        ...DEFAULT_CONFIG,
+        modules: {
+          ...DEFAULT_CONFIG.modules,
+          "threads.coldStore": { ...DEFAULT_CONFIG.modules["threads.coldStore"], coldDeleteAfterDays: 0 },
+        },
+      },
+    },
+    {
+      name: "orchestratorRescueColdStoreGraceDays: '7'",
+      raw: {
+        ...DEFAULT_CONFIG,
+        protect: {
+          ...DEFAULT_CONFIG.protect,
+          orchestratorRescueColdStoreGraceDays: "7",
+        },
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const res = validateConfig(c.raw);
+    assert.equal(res.valid, false, `expected validation error for ${c.name}`);
+  }
+});

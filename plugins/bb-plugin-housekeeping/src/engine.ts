@@ -7,6 +7,7 @@ import type {
 } from "./types.js";
 import { JournalStore, type SqliteDb } from "./db.js";
 import { runThreadsDeleteArchived, type SdkThreadsApi } from "./modules/threads-delete-archived.js";
+import { runThreadsColdStore, type ColdStoreCliRunner } from "./modules/threads-cold-store.js";
 import { runThreadsArchiveIdle } from "./modules/threads-archive-idle.js";
 import { runReportHealth, type HealthReportOutput } from "./modules/report-health.js";
 import { runStorageNative, type StorageRetentionRpcApi } from "./modules/storage-native.js";
@@ -32,6 +33,7 @@ export interface HousekeepingEngineDeps {
     error(msg: string): void;
   };
   mockBackupCheck?: () => BackupCheckResult | Promise<BackupCheckResult>;
+  coldStoreCliRunner?: ColdStoreCliRunner;
   protectionProvider?: ThreadProtectionProvider;
   hasProcessInDir?: (dirPath: string) => boolean | null | Promise<boolean | null>;
   hasBbEnvironmentInDir?: (dirPath: string) => boolean | Promise<boolean>;
@@ -180,6 +182,24 @@ export class HousekeepingEngine {
         );
         break;
 
+      case "threads.coldStore":
+        result = await runThreadsColdStore(
+          this.config,
+          {
+            sdkThreads: this.deps.sdkThreads,
+            pluginsApi: this.deps.pluginsApi,
+            journal: this.journal,
+            nowMs: this.deps.nowMs,
+            log: this.deps.log,
+            dataDir: this.deps.dataDir,
+            mockBackupCheck: this.deps.mockBackupCheck,
+            protectionProvider: this.deps.protectionProvider,
+            cliRunner: this.deps.coldStoreCliRunner,
+          },
+          modeOverride,
+        );
+        break;
+
       case "threads.archiveIdle":
         result = await runThreadsArchiveIdle(
           this.config,
@@ -302,6 +322,7 @@ export class HousekeepingEngine {
       return results;
     }
     const orderedModules = [
+      "threads.coldStore",
       "threads.deleteArchived",
       "threads.archiveIdle",
       "report.health",

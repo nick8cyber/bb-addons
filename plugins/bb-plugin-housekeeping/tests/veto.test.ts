@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateThreadVeto, evaluateTreeForDeletion } from "../src/veto.js";
+import { runThreadsArchiveIdle } from "../src/modules/threads-archive-idle.js";
+import { DEFAULT_CONFIG } from "../src/config.js";
+import { JournalStore } from "../src/db.js";
+import { createTestDb } from "./mock-db.js";
+import { emptyProtectionSnapshot } from "../src/protection.js";
+import { MockThreadEventReader } from "../src/thread-events.js";
 import type { ProtectConfig, VetoCheckInput } from "../src/types.js";
 
 const DEFAULT_PROTECT: ProtectConfig = {
@@ -105,4 +111,125 @@ test("§11.3: Tree deletion requires ALL nodes in tree to be archived longer tha
   const eval4 = evaluateTreeForDeletion(rootOld, [childPinned], DEFAULT_PROTECT, thresholdDays, now);
   assert.equal(eval4.eligibleForDeletion, false);
   assert.ok(eval4.vetoReasons.some((r) => r.reason.includes("Thread is pinned")));
+});
+
+test("C1: orchestratorRescue is an unconditional VETO for delete regardless of record age", () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const dayMs = 24 * 3600 * 1000;
+  const protect: ProtectConfig = { ...DEFAULT_PROTECT, orchestratorRescueColdStoreGraceDays: 7 };
+
+  for (const ageDays of [1, 100]) {
+    const thread: VetoCheckInput = {
+      threadId: `t-veto-${ageDays}`,
+      hasOrchestratorRescue: true,
+      orchestratorRescueRecordedAt: now - ageDays * dayMs,
+    };
+    const res = evaluateThreadVeto(thread, protect, { action: "delete", nowMs: now });
+    assert.equal(res.allowed, false, `delete must veto rescue age ${ageDays}d`);
+  }
+});
+
+test("C2: orchestratorRescue for cold-store holds at 7d - 1ms and allows at exactly 7d", () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const dayMs = 24 * 3600 * 1000;
+  const protect: ProtectConfig = { ...DEFAULT_PROTECT, orchestratorRescueColdStoreGraceDays: 7 };
+
+  const justUnder: VetoCheckInput = {
+    threadId: "t-veto-under",
+    hasOrchestratorRescue: true,
+    orchestratorRescueRecordedAt: now - (7 * dayMs - 1),
+  };
+  assert.equal(
+    evaluateThreadVeto(justUnder, protect, { action: "cold-store", nowMs: now }).allowed,
+    false,
+  );
+
+  const exactGrace: VetoCheckInput = {
+    threadId: "t-veto-exact",
+    hasOrchestratorRescue: true,
+    orchestratorRescueRecordedAt: now - 7 * dayMs,
+  };
+  assert.equal(
+    evaluateThreadVeto(exactGrace, protect, { action: "cold-store", nowMs: now }).allowed,
+    true,
+  );
+});
+
+test("C3: orchestratorRescue for cold-store fails closed when timestamp is missing, NaN, 0, or in the future", () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const protect: ProtectConfig = { ...DEFAULT_PROTECT, orchestratorRescueColdStoreGraceDays: 7 };
+
+  for (const badTs of [undefined, null, Number.NaN, 0, -100, now + 1000]) {
+    const thread: VetoCheckInput = {
+      threadId: "t-veto-bad-ts",
+      hasOrchestratorRescue: true,
+      orchestratorRescueRecordedAt: badTs as number | null | undefined,
+    };
+    assert.equal(
+      evaluateThreadVeto(thread, protect, { action: "cold-store", nowMs: now }).allowed,
+      false,
+      `expected fail-closed for timestamp=${String(badTs)}`,
+    );
+  }
+});
+
+test("C5: threads.archiveIdle vetoes orchestratorRescue regardless of rescue record age", async () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const dayMs = 24 * 3600 * 1000;
+  const journal = new JournalStore(createTestDb());
+  journal.init();
+  const archived: string[] = [];
+
+  const sub = {
+    id: "t-veto-sub",
+    parentThreadId: "t-root",
+    visibility: "hidden",
+    status: "idle",
+    originPluginId: "tasks",
+    updatedAt: now - 10 * dayMs,
+    archivedAt: null,
+  };
+
+  const res = await runThreadsArchiveIdle(
+    {
+      ...DEFAULT_CONFIG,
+      enabled: true,
+      modules: {
+        ...DEFAULT_CONFIG.modules,
+        "threads.archiveIdle": {
+          ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+          enabled: true,
+          mode: "apply",
+          archiveHiddenSubagents: { enabled: true, afterDays: 2, origins: ["tasks"] },
+        },
+      },
+    },
+    {
+      sdkThreads: {
+        list: async () => [sub],
+        get: async () => sub,
+        archive: async ({ threadId }) => {
+          archived.push(threadId);
+        },
+        experimental_listDescendants: async ({ threadIds }) => ({
+          threads: threadIds.map((id) => ({ threadId: id, descendantIds: [] })),
+        }),
+      },
+      journal,
+      nowMs: () => now,
+      eventReader: new MockThreadEventReader({ "t-veto-sub": 5 }),
+      protectionProvider: async () => {
+        const snap = emptyProtectionSnapshot();
+        snap.orchestratorRescues.add("t-veto-sub");
+        snap.orchestratorRescueRecordedAt!.set("t-veto-sub", now - 100 * dayMs);
+        snap.checked = { automations: true, orchestrator: true };
+        return snap;
+      },
+    },
+    "apply",
+  );
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.itemsActioned, 0);
+  assert.deepEqual(archived, []);
 });
