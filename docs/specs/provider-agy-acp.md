@@ -498,7 +498,7 @@ Merge в `loadLedger` стирает происхождение меток: по
 18. Контракт ревизии 40 (PLUG-626; критерии — [договор приёмки](acceptance/PLUG-626.md)):
    - **живое состояние (§13.2–13.4):** старт, ожидание, ротация и успешный ход дают верные дельты `extension.state` и запись файла; одинаковое состояние повторно не шлётся; дельта идёт после `thread/identity` и вне пакета п. 19;
    - **история:** переход переживает перезапуск моста и успешный ход; цепочка через незапустившийся сиблинг даёт один переход; самоперехода нет;
-   - **`session/replaced` (§13.8):** оба аккаунта, причина и `resets at` на обоих транспортах; прежние диагностические подстроки на месте. Строгое ожидание `ineligible/context-replacement-reason` в `harness-rotation.mjs` обновлено, остальные проверки прежние;
+   - **`session/replaced` (§13.8):** оба аккаунта, причина и `resets at` на обоих транспортах; четыре строки сжатия совпадают целиком, на ACP уведомление уходит один раз и только после старта нового разговора; прежние диагностические подстроки на месте. Строгое ожидание `ineligible/context-replacement-reason` в `harness-rotation.mjs` обновлено, остальные проверки прежние;
    - **host RPC (§13.5):** верный каталог, аккаунт старых тредов, прогноз для `gemini` и `3p`, ни одной записи на диск, ни одного секрета или пути в ответе;
    - **показ (§13.7):** `mergeAccountStatus` и `accountPillView` проверяются как чистые функции.
 
@@ -632,7 +632,7 @@ Shim входит в orderly shutdown при любом из:
 
 Решение и отклонённые варианты — [ADR-0099](../adr/0099-provider-agy-account-pin-and-switch-visibility.md), критерии — [договор приёмки](acceptance/PLUG-626.md). Сигнатуры ниже сверены с `@get-bb/plugin-sdk@0.6.132`: пробный набросок контрактов, host entry, RPC и слотов прошёл `tsc --noEmit` и `bb plugin build`.
 
-Выбор аккаунта, кулдауны, парковка, ротация и ожидание не меняются. Меняются только показ и текст `session/replaced`.
+Выбор аккаунта, кулдауны, парковка, ротация и ожидание не меняются. Меняются только показ, текст `session/replaced` и — при сжатии на ACP — момент его отправки (§13.8).
 
 ### 13.1 Модули
 
@@ -675,6 +675,8 @@ Shim входит в orderly shutdown при любом из:
 
 **`waitUntilAtMs`** — `Date.now() + clampedWaitMs` в момент взвода таймера, отдельное поле `waitDeadlineAtMs` [new]. Поле `session.waitUntilMs` брать нельзя: несмотря на имя, в нём длительность.
 
+**Переход есть тогда и только тогда, когда `previousAccountLabel !== null`.** Это единственный признак перехода и в мосте, и в интерфейсе. По `switchReason` его определять нельзя: после неудачного сжатия на stream-json переход есть, а причина — `null` (§13.4 п. 8). При `previousAccountLabel === null` остальные три поля тоже `null`; при непустом `switchedAtMs` всегда задан.
+
 **`resetAtMs`** равен `null` при `parked`: срок `TOS_DISABLED_COOLDOWN_UNTIL_MS` — не время сброса.
 
 **Объявление в `server.ts`:** `bb.providers.register({ …, extensionKinds: { "account-state": { state: agyAccountStateSchema } } })`. Без него сервер сохранит событие как `provider/unhandled`.
@@ -683,7 +685,7 @@ Shim входит в orderly shutdown при любом из:
 
 1. **Одна функция** `publishAccountState(session)` [new] на каждом транспорте. Она собирает состояние, пишет файл и шлёт отдельную нотификацию `thread/delta` с одной дельтой `{ kind: "extension.state", extensionKind: "<pluginId>/account-state", payload }`. `<pluginId>` — `context.pluginId` из `start(context)`, при пустом значении `"provider-agy"`.
 2. **Повтор не шлётся.** Если состояние без `updatedAtMs` совпадает с последним отправленным этой сессией, функция ничего не делает. Каждая дельта — событие в базе bb. Первая публикация новой сессии уходит всегда.
-3. **Только после объявления сессии.** `onThreadIdentity` вызывается до того, как строка `thread/identity` уходит демону. Поэтому публикация стоит в ветке `case "thread/identity"` функции `interceptOutbound` после `rawWrite(line)`, а не внутри `onThreadIdentity`.
+3. **Только после объявления сессии.** `onThreadIdentity` вызывается до того, как строка `thread/identity` уходит демону. Поэтому публикация стоит в ветке `case "thread/identity"` функции `interceptOutbound` после `rawWrite(line)`, а не внутри `onThreadIdentity`. `session.reset` мост SDK шлёт следом, то есть уже после дельты. На ACP это допустимо: состояние относится к треду, а не к id хода.
 4. **Точки вызова на ACP:**
 
    | Событие | Где |
@@ -697,24 +699,48 @@ Shim входит в orderly shutdown при любом из:
    | Смена аккаунта у `deferredLaunch.kind === "start"` | `startRotation`, до `drainQueue` |
    | Успешный ход | `onTurnBoundary` при `completed`, после `clearAccountGroupQuotaCooldown` и отправки границы |
 
-5. **Точки вызова на stream-json:** `adoptIdentity` после `thread/identity` и `session.reset`; постановка повтора на том же аккаунте; отказ хода; успешный ход.
+5. **Точки вызова на stream-json:**
+   - `adoptIdentity`, ветка `announce` — строго **после** `emitDeltas(session, { kind: "session.reset" })` и записи владельца в `conversations-state.json`, но до `identityWaiters` и `drainPending`. Порядок на проводе: `thread/identity` → `session.reset` → `extension.state` → ходы;
+   - взвод повтора на том же аккаунте, отказ хода, успешный ход.
+
+   Между запуском нового процесса и его `session.reset` дельта не уходит никогда. Пока `session.identityAnnounced === false`, `publishAccountState` пишет только файл, а дельту отдаёт ближайший `adoptIdentity`. Смерть процесса без хода в полёте — не точка вызова, а перезапуск с тем же состоянием новой дельты не даёт (п. 2). Поэтому `rebuild/no-delta-from-the-new-child-before-the-reset` в `harness-rebuild.mjs` остаётся зелёной без правок.
+
+   **Проверено запуском на `@get-bb/plugin-sdk@0.6.132`:** `experimental_createBridgeDeltaEventCollector("agy")` из `@get-bb/plugin-sdk/provider-bridge/testing` принимает `{ kind: "extension.state", extensionKind: "provider-agy/account-state", payload }` без ошибки схемы — и отдельно, и после `session.reset`. Результат — одно событие `thread/extensionState/updated` с областью `thread`. `deltas/schema-valid` в `harness-rebuild.mjs` дельта не ломает. Ошибку `Invalid thread/delta notification` дают:
+   - вид без приставки плагина (`account-state`);
+   - пропущенный `payload`;
+   - поле со значением `undefined` внутри `payload`: пустое значение — всегда `null`.
+
+   Форму `payload` сборщик не проверяет, её проверяет харнесс через `agyAccountStateSchema`.
 6. **Пакет квотного отказа §2.3 п. 19 не меняется.** Дельта состояния идёт следующей нотификацией, внутрь пакета не попадает.
 7. **Остановленная, заменённая или снятая сессия не публикует** (`session.stopped` или `sessions.get(threadId) !== session`).
 8. **Файл:** `{ "threads": { "<threadId>": AgyAccountState } }` рядом с `threads-state.json`, без отступов. Запись — перечитать с диска, заменить только свой ключ, `tmp + rename`. Предел `MAX_RECORDS = 2_000`, лишние вытесняются по самому старому `updatedAtMs`. Ключи — через `Object.hasOwn` и `Object.defineProperty`, как в `src/accounts.ts`. Битая запись при чтении пропускается. Ошибка записи не срывает ход.
-9. **Удаление:** `forgetThreadRecord(threadId)` на `thread/discard` удаляет запись и здесь. Остановка треда запись не трогает.
+9. **Удаление — только на ACP:** `forgetThreadRecord(threadId)` на `thread/discard` удаляет запись и здесь. На stream-json обработчика `thread/discard` нет, запрос получает `METHOD_NOT_FOUND`; так и остаётся, `handlers` не расширяется. Там старую запись убирает вытеснение по `MAX_RECORDS = 2_000`. До вытеснения она безвредна: владельца по ней не определяют, а интерфейс удалённый тред не спрашивает. Остановка треда запись не трогает ни на одном транспорте.
 10. **Keeper файл не знает.** Закрепление по нему не определяется: `thread/resume` по-прежнему берёт владельца из `conversations-state.json`.
 
 ### 13.4 Когда записывается переход
 
-1. **Начало.** Каждая смена `accountLabel` с одного аккаунта пула на другой вызывает `beginAccountSwitch(session, from, reason)` [new]. Если переход уже начат, но не состоялся, прежние `from` и `reason` сохраняются: `a1 → a2 → a3`, где `a2` не поднялся, — это переход `a1 → a3` по первой причине.
+1. **Начало.** Каждая смена `accountLabel` с одного аккаунта пула на другой, кроме исключений пп. 7–8, вызывает `beginAccountSwitch(session, from, reason)` [new]. Если переход уже начат, но не состоялся, прежние `from` и `reason` сохраняются: `a1 → a2 → a3`, где `a2` не поднялся, — это переход `a1 → a3` по первой причине.
 2. **Завершение.** На `thread/identity` новой сессии `landAccountSwitch(session)` [new] заполняет четыре поля перехода. У отложенного `start` переход завершается сразу: временный id уже объявлен. До завершения показывается старый аккаунт.
+   На stream-json `session/replaced` уходит до запуска процесса, поэтому начатый переход хранит ещё `announcedTo` — на какой аккаунт он уже объявлен (§13.8).
 3. **Самоперехода нет.** Если к завершению `from === accountLabel`, начатый переход отбрасывается, прежняя история остаётся. Сравнение стоит в `landAccountSwitch`, поэтому действует и для `allowSameAccount = true`, и для цепочки `a1 → a2 → a1`. Сейчас `startRotation` с `allowSameAccount = true` никто не вызывает; живой путь к самопереходу — именно цепочка.
 4. **Отказ.** `failOut`, вернувший владельца отложенного `resume`, отбрасывает начатый переход.
 5. **`previousResetAtMs`** считается при завершении по свежему леджеру: `effectiveCooldownUntilMs(entry(from), model)`, если срок в будущем. Иначе `null`; всегда `null` при `parkedReason` и при причинах `model` и `install`.
 6. **`switchReason`** — `RotationCause` или `BridgeRotationCause`. Если отказ допуска поставил аккаунту `parkedReason: "validation-required"`, причина — `validation-required`.
-7. **Точки на ACP:** `startRotation` (обе ветки), `resumeOnSibling`, `retryDaemonSession`, `retryDaemonSessionParked`, `compactParked`, `handleCompactClassifiedError`.
-8. **Точки на stream-json:** смена `switchTo` перед `wakeAccountRetry`, `rotateCooldownAccount`, `restoreCompactConversation`. Возврат к владельцу старого разговора после неудачного сжатия — тоже переход, причина `null`.
-9. **Перезапуск.** Новая сессия читает свою запись файла. Если метка в записи совпадает с аккаунтом сессии, четыре поля перехода восстанавливаются. Не совпадает — истории нет: это новый выбор, а не переход.
+7. **Точки на ACP:** `startRotation` (обе ветки), `resumeOnSibling`, `compactParked`, `handleCompactClassifiedError`.
+
+   `retryDaemonSession` и `retryDaemonSessionParked` сами `beginAccountSwitch` не вызывают:
+
+   | Случай | Переход |
+   |---|---|
+   | `pending.kind === "resume"` | Есть. Обе функции уходят в `resumeOnSibling`, он и начинает переход |
+   | `pending.kind === "start"` | **Нет.** Клиент ещё не получил `thread/identity`, треда для него не было, разговора тоже. `a2` — первый аккаунт треда: четыре поля `null`, `session/replaced` нет, как и сейчас. Отказ `a1` остаётся в журнале |
+   | Отложенный `start` (`deferredLaunch.kind === "start"`) | Есть. Временный id уже объявлен, и тред виден на `a1`. Идёт через `startRotation`, а не через эти функции |
+
+8. **Точки на stream-json** — вызывающий код, а не сама `rotateCooldownAccount`: она возвращает `{ from, to, cause }`.
+   - Смена на `switchTo` перед `wakeAccountRetry` — при том же условии, при котором уходит `session/replaced`: `reason === "quota"` или разговор уже был. Отказ допуска до первого `init` перехода не даёт.
+   - `enqueueTurn` и `thread/resume` после `rotateCooldownAccount`.
+   - `restoreCompactConversation` — один вызов в конце, когда итоговый аккаунт известен. `from` — аккаунт до входа в функцию. Причина — `cause`, если `from` и есть владелец старого разговора и его пришлось сменить; иначе `null`. Возврат `a2 → a1` к старому разговору — тоже переход, причина `null`.
+9. **Перезапуск.** Новая сессия читает свою запись файла. Если метка в записи совпадает с аккаунтом сессии, четыре поля перехода восстанавливаются. Не совпадает — истории нет: это новый выбор, а не переход. Сравнение — при первой публикации, когда аккаунт сессии окончательный.
 10. **`turn.boundary (completed)` историю не сбрасывает.** Её заменяет только следующий переход.
 
 ### 13.5 Чтение на хосте
@@ -787,16 +813,19 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 
 `rpcContract.accountStatus`: вход `{ threadId, model, hostId, environmentId }` (каждое `string | null`), выход — выход §13.5 плюс `isAgyThread: boolean` и `hostAvailable: boolean`, `tags: () => ["agy:account-status"]`. В SDK `tags` — функция от входа и выхода, а не массив.
 
-1. **Чужой тред.** `bb.sdk.threads.get({ threadId, include: "environment" })`. `providerId !== "agy"` или тред не найден — `isAgyThread: false`, `hostAvailable: false`, остальное пусто. Хост не вызывается. При `threadId === null` `isAgyThread` равен `true`: фильтр по провайдеру уже сделал композер.
-2. **Хост**, по порядку:
+1. **Чужой тред.** `bb.sdk.threads.get({ threadId, include: "environment", signal: context.experimental_signal })`. `providerId !== "agy"` или тред не найден — `isAgyThread: false`, `hostAvailable: false`, остальное пусто. Хост не вызывается. При `threadId === null` `isAgyThread` равен `true`: фильтр по провайдеру уже сделал композер.
+2. **Модель.** Слоты вне композера присылают `model: null`. Тогда для своего треда сервер берёт модель следующего хода: `(await bb.sdk.threads.defaultExecutionOptions({ threadId, signal }))?.model ?? null`. Карточка, сегмент и Info сразу показывают срок нужной группы (`gemini` или `3p`) даже у треда без записи в `thread-accounts-state.json`. Ошибка этого вызова — `null`, дальше работает запись треда (`resolvedModel`, §13.5). При непустом `input.model` и у чужого треда вызова нет.
+
+   Одним запросом `include: "environment,executionOptions"` модель не получить: сервер отвечает `invalid_request`, `Invalid include` (проверено 29.12), а в типе ответа SDK 0.6.132 поля `executionOptions` нет. С таким `include` падал бы весь `accountStatus`.
+3. **Хост**, по порядку:
    1. `detail.environment?.hostId`;
    2. `input.hostId`;
    3. `(await bb.sdk.environments.get({ environmentId })).hostId`;
    4. первый в `bb.sdk.hosts.list()` с `type !== "ephemeral"` и `status === "connected"`.
 
    Шаг 4 — только когда хост неизвестен. Если известный хост не в сети, другой не подставляется: у него свой пул, ответ был бы ложным.
-3. **Вызов:** `bb.hosts.experimental_client({ contract: agyHostContract }).call("accountStatus", { threadId, model }, { hostId, timeoutMs: 5_000 })`. Хост не в сети, не найден или вызов упал — `hostAvailable: false` без исключения. Текст ошибки уходит только в `bb.log.warn`, без пути и меток.
-4. **Обновление.** `bb.events.on` для `thread.active`, `thread.idle`, `thread.failed` (только при `thread.providerId === "agy"`) и `turn.failed` (в событии есть лишь `threadId`, поэтому без фильтра) → `bb.rpc.experimental_invalidate(["agy:account-status"])`. Не чаще раза в 400 мс, последнее событие не теряется. Таймер снимается в `bb.onDispose`.
+4. **Вызов:** `bb.hosts.experimental_client({ contract: agyHostContract }).call("accountStatus", { threadId, model }, { hostId, timeoutMs: 5_000, signal: context.experimental_signal })`. `context` — второй аргумент обработчика RPC. Сигнал срабатывает, когда клиент перестал ждать или плагин перезагружен; такой отказ в журнал не пишется. Хост не в сети, не найден или вызов упал — `hostAvailable: false` без исключения. Текст ошибки уходит только в `bb.log.warn`, без пути и меток.
+5. **Обновление.** `bb.events.on` для `thread.active`, `thread.idle`, `thread.failed` (только при `thread.providerId === "agy"`) и `turn.failed` (в событии есть лишь `threadId`, поэтому без фильтра) → `bb.rpc.experimental_invalidate(["agy:account-status"])`. Не чаще раза в 400 мс, последнее событие не теряется. Таймер снимается в `bb.onDispose`.
 
 ### 13.7 Интерфейс
 
@@ -806,6 +835,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 - Метка: `live`, если `live.updatedAtMs >= (rpc.pinnedUpdatedAtMs ?? 0)`, иначе `pinnedAccountLabel`.
 - Статус и переход: более свежее из `live` и `rpc.threadState`, но только если его метка совпала с выбранной. Иначе статус берётся из строки аккаунта в `accounts`, перехода нет.
 - Список пула, `nextCandidateLabel` и сроки по группам — всегда из RPC.
+- Переход есть, только если `previousAccountLabel !== null` (§13.2). Плашка, поповер и строка `Last account switch` проверяют это поле, а не `switchReason`.
 - Прошедший срок не показывается: `cooling`, `deferred` и `waiting-preserve` после своего времени читаются как `active`.
 
 **Плашка — `accountPillView(merged, nowMs, preserveWaitMs)`** в контракте, первое подходящее:
@@ -830,7 +860,11 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 - **`formatCountdown`:** `45с`, `12м 05с`, `3ч 12м`, `2д 4ч`.
 - **Тикер:** раз в 1 с, если до срока меньше часа, иначе раз в 15 с. Работает, только пока есть будущий срок или открыт поповер. Когда срок прошёл — один `refetch()` на этот срок.
 
-**Композер.** `app.composer.customize({ id: "agy-account", scopes: ["thread", "new-thread", "queued-message"], actions: [{ id: "account-pill", component: AgyAccountComposerAction }] })`. Внешний компонент проверяет `useComposer().selection?.providerId !== "agy"` и возвращает `null`; хуки запроса стоят во внутреннем. Чужой провайдер — 0 запросов и 0 DOM. Для нового треда хост и окружение берутся из `selection.environment`:
+**Композер.** `app.composer.customize({ id: "agy-account", scopes: ["thread", "new-thread", "queued-message"], actions: [{ id: "account-pill", component: AgyAccountComposerAction }] })`. Внешний компонент проверяет `useComposer().selection?.providerId !== "agy"` и возвращает `null`; хуки запроса стоят во внутреннем. Чужой провайдер — 0 запросов и 0 DOM.
+
+`threadId` — из `useComposer().scope`: `thread` и `queued-message` → `scope.threadId` (у `queued-message` это тред, в очередь которого стоит сообщение, а не `queuedMessageId`), `new-thread` → `null`. `experimental_useThreadExtensionState` принимает только строку, поэтому внутренних компонентов два: для треда — с этим хуком, для нового треда — без него, `live = null`. Модель — `selection.model`.
+
+Для нового треда хост и окружение берутся из `selection.environment`:
 
 | `environment.type` | Вход RPC |
 |---|---|
@@ -845,7 +879,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 2. **Переключение,** если было: `<старый> → <новый>`, причина словами, время, текущий статус или срок старого аккаунта. Строка `Следующий при переключении` — если есть кандидат.
 3. **Пул для выбранной модели:** прокручиваемый список и кнопка `↻`. Хост недоступен — одна строка об этом вместо списка.
 
-**Причины словами:** `quota` — «кончилась квота»; `validation-required` — «нужна проверка аккаунта Google»; `tos-disabled` — «отключён Google за нарушение условий»; `ineligible` — «Google не допустил аккаунт»; `auth-dead` — «слетел вход Google»; `model` — «нет выбранной модели»; `install` — «установка agy недоступна»; `null` — «возврат к прежнему разговору».
+**Причины словами:** `quota` — «кончилась квота»; `validation-required` — «нужна проверка аккаунта Google»; `tos-disabled` — «отключён Google за нарушение условий»; `ineligible` — «Google не допустил аккаунт»; `auth-dead` — «слетел вход Google»; `model` — «нет выбранной модели»; `install` — «установка agy недоступна»; `null` при `previousAccountLabel !== null` — «не удалось сжать разговор».
 
 **Слоты вне композера:**
 
@@ -856,6 +890,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 | `experimental_threadInfoRow` | `id: "agy-account-info"`, `group: experimental_THREAD_INFO_ROW_GROUPS.environment`, `order: 45`, `component` | `experimental_DetailRow label="Antigravity account"` и, если был переход, `label="Last account switch"` |
 
 - Слоты не знают провайдера. Тред считается своим, если есть `live` или RPC вернул `isAgyThread: true`. До ответа и для чужих тредов — `null`, у сегмента `useVisible` — `false`.
+- **Чужой тред не спрашивает RPC,** если это видно на клиенте. `experimental_useRpcQuery` в слотах получает `enabled: false`, когда верно всё: `experimental_useSidebarThreads().status === "ready"`, строка треда найдена, `row.providerId !== "agy"`, `live === null`. Строки нет (скрытый, дочерний, архивный тред) или список ещё грузится — `enabled: true`, чужой тред отсеет сервер (§13.6 п. 1). При `enabled: false` слот возвращает `null`, `useVisible` — `false`.
 - `useVisible` дополнительно требует `experimental_useThreadContextKind() !== "card"`: где есть карточка, сегмент её не повторяет.
 - В компактном композере (`layout === "compact"`) действия плагинов скрыты, там аккаунт показывает сегмент. В обычном узком виде видны и плашка, и сегмент — это допустимо.
 
@@ -882,15 +917,60 @@ Account switched <from> → <to>: <причина>[ (resets at <ISO>)]; <про�
 - **Продолжение:**
   - ротация хода — `the turn is being re-run on <to>, so the conversation context does not carry over`;
   - возобновление — `resumed conversation <id> continues on <to>, so the conversation context does not carry over`;
-  - сжатие — прежнее предложение целиком. Подстроки `agent's own summary` и `account is parked` сохраняются.
-- **Где применяется.** ACP: `rotationReason`, `resumeOnSibling`, `runCompactSeed` после смены аккаунта. Stream-json: `wakeAccountRetry`, `enqueueTurn`, `thread/resume`, `wakeCompactFallback`.
-- `<from>` и срок берутся из завершённого перехода (§13.4 п. 2). `runCompactSeed` шлёт уведомление раньше `thread/identity`, поэтому берёт начатый переход и считает срок на месте.
+  - сжатие — таблица ниже.
+- **Где применяется.** ACP: `rotationReason`, `resumeOnSibling`, `runCompactSeed`. Stream-json: `wakeAccountRetry`, `enqueueTurn`, `thread/resume`, `wakeCompactFallback`.
 - `resumeOnSibling` получает причину вместо готовой строки, на втором шаге цепочки остаётся первая. Текст ошибки запуска с путём бинарника идёт только в журнал.
-- **Без смены аккаунта** приставки нет. Тексты сжатия и `the quota window reopened; …` остаются прежними. Если цепочка вернулась на тот же аккаунт: `the quota window closed on <from>; the turn is being re-run on a fresh conversation, so the conversation context does not carry over` (для других причин — своя строка таблицы).
-- Слов `this account`, `the session's account`, `another account` в `reason` больше нет. Строки журнала не меняются: на них опираются харнессы.
+
+**Сжатие со сменой аккаунта.** `<приставка>` — `Account switched <from> → <to>: <причина>[ (resets at <ISO>)]; `. При причине `null` она короче: `Account switched <from> → <to>: `.
+
+| Ветка | `reason` целиком | `contextLost` |
+|---|---|---|
+| (a) ACP, `runCompactSeed` после `compactParked` или `handleCompactClassifiedError` | `<приставка>agy could not compact this conversation; the thread continues on a fresh conversation that starts from the agent's own summary of the old one` | `true` |
+| (b) stream-json, `wakeAccountRetry`, `compactFallback === "seed"` | `<приставка>the compaction fallback's fresh conversation is being opened again after an account refusal; it starts from the agent's summary of the old one` | `true` |
+| (c) stream-json, `wakeCompactFallback`, `stage === "restore"` и `session.compactRestoreFresh` | `<приставка>the compaction fallback could not open a fresh conversation and the old conversation's account <owner> <состояние>; the thread continues on a fresh conversation on <to>` | `true` |
+| (d) stream-json, `wakeCompactFallback`, `stage === "restore"` без `compactRestoreFresh` | `<приставка>the compaction fallback could not open a fresh conversation; the thread goes back to its previous, uncompacted conversation` | `false` |
+
+- Текст после приставки в (a), (b) и (d) — нынешняя строка кода без изменений. Без смены аккаунта она уходит одна.
+- В (c) `<owner>` — `from` из ответа `rotateCooldownAccount`, владелец старого разговора. `<состояние>`: `is in quota cooldown` при `quota`, `cannot run on this host` при `install`, при остальных причинах `is parked`. Хвоста `on a free sibling` больше нет.
+- `<owner>` и `<from>` могут различаться: сид уже переехал на `a2`, а старый разговор остался у `a1`. Тогда причина перехода `null`. Если сиблингом выбран тот же `a2`, перехода нет: уходит строка (c) без приставки.
+- Пример (c): `Account switched a1 → a2: a1 was disabled by Google (Terms of Service); the compaction fallback could not open a fresh conversation and the old conversation's account a1 is parked; the thread continues on a fresh conversation on a2`.
+- Прежние проверки остаются зелёными без правок: `/parked/iu` в `parked/compact-restore-notice-honest`, `agent's own summary` в `compact-fallback/replaced-notices`, `goes back to its previous` в `compact-fallback/restore-notice`.
+
+**Когда уходит `session/replaced` на ACP.** Только когда новый разговор открылся:
+
+1. `runCompactSeed` больше не шлёт уведомление перед `synthThreadStart`. Она ставит `compact.replacedNoticeDue = true` [new].
+2. `onThreadIdentity` при `compact.stage === "seed"` и этом флаге сначала вызывает `landAccountSwitch`, потом шлёт одно `session/replaced` с новым `providerThreadId` и снимает флаг. Место то же, что у ротации: перед строкой `thread/identity`.
+3. Приставка есть, только если `landAccountSwitch` завершил переход именно сейчас. `from`, причина и срок — из него.
+
+| Случай на ACP | `session/replaced` |
+|---|---|
+| `a1 → a2`, `a2` поднялся | Одно, `Account switched a1 → a2: …` |
+| `a1 → a2 → a3`, `a2` не поднялся | Одно, `Account switched a1 → a3: …` по причине ухода с `a1`. Про `a2` — только в журнале |
+| Сид на поднявшемся `a2` упал, повтор на том же `a2` | Второе — без приставки: разговор снова новый, но аккаунт прежний |
+| Ни один сиблинг не поднялся | Ни одного, только честная ошибка |
+| Сид без смены аккаунта | Одно на каждый открытый разговор, нынешний текст |
+
+`compactRestore` не меняется: своё уведомление о возврате шлёт до `thread/resume` и без имён. Если к этому моменту есть начатый переход, его завершит `thread/identity`, и он будет виден в состоянии треда.
+
+**Когда уходит `session/replaced` на stream-json.** Как сейчас, до запуска процесса: порядок `session/replaced` → `thread/identity` → `session.reset` закреплён в `harness-rebuild.mjs`. `thread/resume` — исключение, там уведомление идёт после `init`.
+
+- До запуска `<from>`, причина и срок берутся из начатого перехода, срок считается на месте по правилу §13.4 п. 5. У `thread/resume` — из завершённого.
+- Приставка есть, если начатый переход существует, `from !== session.accountLabel` и `announcedTo !== session.accountLabel`. После отправки `announcedTo = session.accountLabel`. Повтор на том же аккаунте приставку не повторяет.
+- Если объявленный `a2` умер до `init` и ход ушёл на `a3`, в ленте два уведомления: `a1 → a2` и `a1 → a3`. Отозвать первое нельзя. В состоянии треда и в файле переход один — `a1 → a3`.
+
+**Без смены аккаунта** приставки нет. Тексты сжатия, `the quota window reopened; …` и `the agy process was gone and is being restarted` остаются прежними. Если цепочка вернулась на тот же аккаунт:
+
+- ротация хода — `the quota window closed on <from>; the turn is being re-run on a fresh conversation, so the conversation context does not carry over`;
+- возобновление — `the quota window closed on <from>; resumed conversation <id> continues on a fresh conversation, so the conversation context does not carry over`.
+
+Для других причин — своя строка таблицы.
+
+Слов `this account`, `the session's account`, `another account`, `free sibling` в `reason` больше нет. Строки журнала не меняются: на них опираются харнессы.
 
 ### 13.9 Границы
 
+- На stream-json незапустившийся сиблинг попадает в ленту (§13.8), но не в состояние треда.
+- На stream-json запись удалённого треда живёт до вытеснения (§13.3 п. 9).
 - Прогноз — не бронь: аккаунт может занять другой тред.
 - Прогноз считается по правилам ACP. Stream-json на `thread/start` каталоги моделей не учитывает и может выбрать другой аккаунт.
 - Отсчёт идёт по часам клиента, срок ставит хост. При расхождении часов отсчёт сдвинут на ту же величину.

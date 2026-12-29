@@ -21,7 +21,7 @@
 | `src/account-status-contract.ts` [new] | Схемы, контракты RPC, `mergeAccountStatus`, `accountPillView`, `shortAccountLabel`, `formatCountdown`, `formatAccountSwitchReason` |
 | `src/account-status-host.ts` [new] | `resolveBridgeDataDir`, `readHostAccountStatus`, чтение и запись `thread-accounts-state.json` |
 | `src/AgyAccountStatus.tsx` [new] | Плашка, поповер, строка карточки, сегмент, строки Info |
-| `src/acp-wrapper.ts` | `publishAccountState`, `beginAccountSwitch`, `landAccountSwitch`, текст `session/replaced` |
+| `src/acp-wrapper.ts` | `publishAccountState`, `beginAccountSwitch`, `landAccountSwitch`, текст `session/replaced`; при сжатии он уходит из `onThreadIdentity`, а не из `runCompactSeed` |
 | `src/provider-bridge.ts` | То же для stream-json |
 | `src/accounts.ts` | Только второй аргумент `loadLedger(dataDir, { readOnly })` |
 | `host.ts`, `server.ts`, `app.tsx` | Экспорт по умолчанию; `extensionKinds`, RPC, события; регистрация показа |
@@ -41,6 +41,18 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 
 Сравнение остаётся строгим. Срока сброса здесь нет: аккаунт припаркован бессрочно. Исполнитель показывает эту правку в отчёте отдельно. Если из-за новой дельты или текста падает любая другая старая проверка, это вопрос координатору, а не повод её ослабить.
 
+### Старые проверки, которые остаются зелёными без правок
+
+| Проверка | Чем обеспечено |
+|---|---|
+| `harness-rebuild.mjs`: `rebuild/no-delta-from-the-new-child-before-the-reset` | На stream-json `publishAccountState` стоит после `session.reset`, §13.3 п. 5 |
+| `harness-rebuild.mjs`: `deltas/schema-valid` | Сборщик `experimental_createBridgeDeltaEventCollector("agy")` из SDK 0.6.132 принимает `extension.state` вида `provider-agy/account-state` без ошибки схемы. Проверено запуском 29.12: одно событие `thread/extensionState/updated` |
+| `harness-rebuild.mjs`: `rebuild/order-replaced-identity-reset` | На stream-json `session/replaced` по-прежнему уходит до запуска процесса |
+| `harness-rotation.mjs`: `parked/compact-restore-notice-honest` (`/parked/iu`) | Строка (c) §13.8: `account <owner> is parked` |
+| `harness-rotation.mjs`: `compact-fallback/replaced-notices`, `compact-fallback/restore-notice` | Тексты сжатия без смены аккаунта не меняются |
+
+Сборщик отвергает вид без приставки плагина, пропущенный `payload` и `undefined` внутри него. Форму `payload` он не проверяет, поэтому `harness-plug626.mjs` прогоняет каждую дельту ещё и через `agyAccountStateSchema`.
+
 ## Критерии приёмки
 
 Харнесс офлайн, на `fake-agy-acp.mjs` и `fake-agy.mjs`, каталоги через `trackedMkdtemp`. Метки `a1`, `a2`, `a3`, `alpha@example.com`, `beta@example.com`, тред `thr_demo`. Настоящий `agy` не запускается.
@@ -56,8 +68,10 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 | V1.5 | Весь пул охлаждён | `cooling`, `resetAtMs` в будущем. Дельта — отдельной нотификацией после пакета §2.3 п. 19, сам пакет прежний |
 | V1.6 | Отложенный `thread/start`, затем открывается `a2` | Сначала `deferred` на `a1` после временного id, затем переход `a1 → a2`. `session/replaced` нет |
 | V1.7 | Отказ квоты на этапе сжатия, сид уходит на `a2` | Переход `a1 → a2`, `switchReason: "quota"` |
-| V1.8 | `thread/discard`; отдельно — 2 001 запись в файле | Запись треда удалена; осталось 2 000, вытеснена самая старая по `updatedAtMs` |
-| V1.9 | Stream-json: старт, ротация `a1 → a2`, успешный ход | То же, что в V1.1, V1.3 и V1.4 |
+| V1.8 | ACP: `thread/discard`; отдельно — 2 001 запись в файле | Запись треда удалена; осталось 2 000, вытеснена самая старая по `updatedAtMs` |
+| V1.9 | Stream-json: старт, ротация `a1 → a2`, успешный ход | То же, что в V1.1, V1.3 и V1.4. После каждого `thread/identity` дельта состояния, если она есть, идёт только за `session.reset` |
+| V1.10 | Stream-json: процесс умер после хода, следующий ход поднимает новый, между ними единственный аккаунт пула охлаждён | Между запуском нового процесса и его `session.reset` дельт состояния нет, новое состояние — сразу после. Все дельты принимает сборщик SDK |
+| V1.11 | Stream-json: `thread/discard` | Ответ `METHOD_NOT_FOUND`, как раньше; запись в файле цела |
 
 **V2. Перезапуск и самопереход**
 
@@ -68,6 +82,7 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 | V2.3 | Первый ход, на `a1` короткая квота, старт на `a2` падает после её сброса, ход возвращается на `a1` | Перехода нет ни в дельте, ни в файле; `reason` не содержит `Account switched` |
 | V2.4 | `a1 → a2 → a3`, `a2` не поднялся | Один переход `a1 → a3` с причиной ухода с `a1` |
 | V2.5 | Ротация отложенного `resume` не удалась | Показан владелец `a1`, перехода нет |
+| V2.6 | ACP: новый `thread/start`, `a1` отказал до `thread/identity` — по модели и отдельно по парковке, старт повторён на `a2` | Первая дельта: `a2`, четыре поля перехода `null`; `session/replaced` нет. Тот же отказ на `thread/resume` даёт переход `a1 → a2` |
 
 **V3. Текст `session/replaced`**
 
@@ -77,8 +92,15 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 | V3.2 | ACP, `thread/resume` через `resumeOnSibling`: те же причины и `install` | То же с продолжением `resumed conversation <id> continues on a2` |
 | V3.3 | Stream-json: ротация хода по `quota` и `ineligible`, возобновление на припаркованном и охлаждённом владельце, перезапуск пропавшего процесса | То же |
 | V3.4 | `quota` и `ineligible` с кулдауном 2 ч; отдельно бессрочные парковки и `model` | Есть `(resets at <ISO>)`, время равно `previousResetAtMs`; у вторых срока нет |
-| V3.5 | Все `reason` из V3.1–V3.3 | Нет `this account`, `the session's account`, `another account`, абсолютных путей. У причины `validation-required` без отказа допуска нет слова `eligibility` |
+| V3.5 | Все `reason` из V3.1–V3.3 и V3.7–V3.13 | Нет `this account`, `the session's account`, `another account`, `free sibling`, абсолютных путей. У причины `validation-required` без отказа допуска нет слова `eligibility` |
 | V3.6 | Сжатие без смены аккаунта; повтор на том же аккаунте | Прежние тексты без приставки |
+| V3.7 | ACP, сжатие: сид на `a1` отказал на старте (квота; парковка), поднялся `a2` | Ровно одно `session/replaced`, строка (a) §13.8 целиком. Идёт после ответа `a2` на `session/new` и до строки `thread/identity`, `providerThreadId` — новый |
+| V3.8 | ACP, сжатие: квота на пересказе у `a1`, `a2` отказал на старте, поднялся `a3` | Ровно одно `session/replaced`: `Account switched a1 → a3: …`. `a2` в ленте нет. Переход в состоянии тот же |
+| V3.9 | ACP, сжатие: квота на пересказе у `a1`, `a2` поднялся, его первый сид упал с обычной ошибкой, повтор на `a2` | Два `session/replaced`, приставка только у первого |
+| V3.10 | ACP, сжатие: сиблинг не поднялся, других нет | `session/replaced` с `Account switched` нет, есть честная ошибка |
+| V3.11 | Stream-json, сжатие со сменой аккаунта: `wakeAccountRetry` на сиде; возврат, когда владелец припаркован, охлаждён или его установка недоступна; возврат `a2 → a1` | Строки (b), (c) и (d) §13.8 целиком. Нет `free sibling`. При возврате `a2 → a1` `switchReason: null`, `previousAccountLabel: "a2"` |
+| V3.12 | Stream-json, сжатие: сид уже на `a2`, владелец `a1` припаркован, сиблингом снова выбран `a2` | Строка (c) без приставки, нового перехода нет |
+| V3.13 | Stream-json: объявленный `a2` умер до `init`, ход ушёл на `a3` | Два уведомления: `a1 → a2` и `a1 → a3`. В состоянии один переход `a1 → a3` |
 
 **V4. Host RPC** (вызов `default.handlers.accountStatus` из `dist/host.js` с подставленным `experimental_paths.dataDir`)
 
@@ -103,11 +125,12 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 | № | Проверка | Ожидание |
 |---|---|---|
 | V6.1 | `accountPillView` — каждая строка таблицы §13.7 | Текст совпадает. При остатке не больше `preserveWaitMs` `↻` нет |
-| V6.2 | `mergeAccountStatus`: `live` свежее; RPC свежее с той же меткой; RPC свежее с другой; срок прошёл | По правилам §13.7 |
+| V6.2 | `mergeAccountStatus`: `live` свежее; RPC свежее с той же меткой; RPC свежее с другой; срок прошёл; `previousAccountLabel: "a2"` при `switchReason: null` | По правилам §13.7. В последнем случае переход показан |
 | V6.3 | `shortAccountLabel`, `formatCountdown`: `alpha@example.com`; локальная часть в 30 символов; две метки с одной локальной частью; 45 с, 12 мин 5 с, 3 ч 12 мин, 2 дня 4 ч | Не длиннее 18 символов с `…`; одинаковые короткие формы не дают `alpha → alpha`; форматы §13.7 |
 | V6.4 | `dist/server.js` с поддельным `bb`: тред `codex`; известный хост не в сети; хост неизвестен; вызов хоста упал | Без вызова хоста; `hostAvailable: false` без подмены другим хостом; первый подключённый не `ephemeral`; `hostAvailable: false` без исключения |
 | V6.5 | Десять событий за 400 мс; затем `onDispose` | Не больше двух `experimental_invalidate(["agy:account-status"])`; после снятия — ни одного |
 | V6.6 | `dist/app.js` | Собран, нет `node:fs`, `node:path`, `node:os` |
+| V6.7 | `dist/server.js` с поддельным `bb`: `model: null` у треда `agy`; `defaultExecutionOptions` упал; `model` задан; тред `codex`; клиент прервал запрос | На хост уходит модель следующего хода; `null`; заданная модель без лишнего вызова; `defaultExecutionOptions` не вызван. `include` — ровно `environment`. `host.call` получил `signal`, после прерывания журнал чист |
 
 **Живая проверка координатором после выкладки** (офлайн не покрывается):
 
@@ -116,6 +139,7 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 3. Отсчёт идёт, поповер читается в светлой и тёмной теме, полная метка копируется.
 4. Во вкладке Info есть `Antigravity account`, а после переезда — `Last account switch`.
 5. Тред, начатый до выкладки, показывает аккаунт до первого нового хода.
+6. У треда другого провайдера из бокового списка слоты вне композера не шлют `accountStatus` (вкладка Network).
 
 **Красные на старом коде:** V1–V4 и V6 целиком, кроме V3.6. V3.6 ловит слишком широкую правку.
 
@@ -141,8 +165,13 @@ Account switched <from> → <to>: <from> failed Google's Antigravity eligibility
 | 14 | В ответ добавлены `lastError`, `proxy` или путь `bin` | V4.9 |
 | 15 | При известном хосте не в сети берётся первый подключённый | V6.4 |
 | 16 | Контракт импортирует `src/accounts.ts` | Сборка: `Could not resolve "node:fs"` |
+| 17 | Stream-json: `publishAccountState` между `thread/identity` и `session.reset` | V1.9, V1.10 |
+| 18 | `runCompactSeed` снова шлёт `session/replaced` до `synthThreadStart` | V3.8, V3.10 |
+| 19 | Приставка ставится и без завершённого сейчас перехода | V3.9 |
+| 20 | `beginAccountSwitch` вызван в `retryDaemonSession*` при `pending.kind === "start"` | V2.6 |
+| 21 | Наличие перехода определяется по `switchReason !== null` | V6.2 |
 
-Обязательны 1–6, остальные закрывают места, где ошибиться легче всего. Пропуск любой из 7–16 объясняется в отчёте.
+Обязательны 1–6, остальные закрывают места, где ошибиться легче всего. Пропуск любой из 7–21 объясняется в отчёте.
 
 ## Как проверять
 
@@ -185,6 +214,9 @@ gitleaks git --redact --log-opts="origin/main..HEAD"
 9. **Меньше 5 мс — только с кешем.** На рабочем объёме чтение пяти файлов без кеша заняло 8,7 мс по медиане. Норма относится к вызовам после первого.
 10. **`↻` не показывается перед коротким ожиданием.** До `preserveContextWaitMinutes` мост ждёт на том же аккаунте.
 11. **Не подтверждено типами SDK:** что действия плагинов скрыты в компактном композере. Взято из постановки, проверяется вживую.
+12. **`include: "environment,executionOptions"` не работает.** Сервер отвечает `invalid_request`, `Invalid include`, поля нет и в типах SDK 0.6.132. Модель для слотов вне композера берётся отдельным `bb.sdk.threads.defaultExecutionOptions`, §13.6 п. 2.
+13. **`thread/discard` есть только на ACP.** На stream-json записи убирает вытеснение, §13.3 п. 9.
+14. **`rotateCooldownAccount` срабатывает не только на парковку,** но и на квоту и недоступную установку. Поэтому строка (c) §13.8 называет настоящее состояние владельца, а не всегда `is parked`.
 
 ## Вне объёма
 
