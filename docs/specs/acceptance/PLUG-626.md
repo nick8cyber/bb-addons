@@ -1,0 +1,195 @@
+# Договор приёмки — `provider-agy`: закреплённый аккаунт, сброс лимитов и переход «старый → новый» в интерфейсе (PLUG-626)
+
+> [!WARNING]
+> Код по этому договору не начинается, пока спека не прошла `design_check` и `spec_review`.
+
+- **Вид работы:** правка плагина `plugins/bb-plugin-provider-agy/`, новый показ и новый текст `session/replaced`. Выбор аккаунта, ротация, ожидание и парковка не меняются.
+- **Нормативный текст:** [provider-agy-acp](../provider-agy-acp.md), ревизия 40 — §13, §2.1, §3, §11 п. 18; [provider-agy-recovery](../provider-agy-recovery.md), ревизия 17 — §2.2.
+- **ADR:** [ADR-0099](../../adr/0099-provider-agy-account-pin-and-switch-visibility.md) [new].
+- **База:** `12fce24b7ea2689152f829063850897398b0111c`, `@get-bb/plugin-sdk@0.6.132`.
+
+## Зачем
+
+- В интерфейсе не видно, на каком аккаунте тред и какой достанется новому.
+- Не видно, когда откроется квота, если тред ждёт или получил отказ.
+- О переезде лента говорит «this account» и «another account» — без имён, срока и пути назад.
+
+## Область кода
+
+| Файл в `plugins/bb-plugin-provider-agy/` | Что меняется |
+|---|---|
+| `src/account-status-contract.ts` [new] | Схемы, контракты RPC, `mergeAccountStatus`, `accountPillView`, `shortAccountLabel`, `formatCountdown`, `formatAccountSwitchReason` |
+| `src/account-status-host.ts` [new] | `resolveBridgeDataDir`, `readHostAccountStatus`, чтение и запись `thread-accounts-state.json` |
+| `src/AgyAccountStatus.tsx` [new] | Плашка, поповер, строка карточки, сегмент, строки Info |
+| `src/acp-wrapper.ts` | `publishAccountState`, `beginAccountSwitch`, `landAccountSwitch`, текст `session/replaced` |
+| `src/provider-bridge.ts` | То же для stream-json |
+| `src/accounts.ts` | Только второй аргумент `loadLedger(dataDir, { readOnly })` |
+| `host.ts`, `server.ts`, `app.tsx` | Экспорт по умолчанию; `extensionKinds`, RPC, события; регистрация показа |
+| `harness-plug626.mjs` [new] | Проверки V1–V6 |
+| `harness-rotation.mjs` | Одно ожидание, ниже |
+| `README.md` | Новые файлы, харнесс, что показывает плашка |
+
+**Не менять:** `pickAccount`, `planRotation`, `freeSibling`, `failOut` в части пакета §2.3 п. 19, `markAccount*`, форматы `accounts-state.json`, `accounts-overlay.json`, `conversations-state.json`, `threads-state.json`, строки журнала, `src/acp-shim.mjs`, зависимости в `package.json`, `scripts/test-harnesses.mjs` (новый харнесс подхватится сам).
+
+### Правка `harness-rotation.mjs`
+
+Меняется только `ineligible/context-replacement-reason` — единственное строгое `===` на текст `reason`. `<from>` и `<to>` харнесс берёт из `HOME` запусков до и после ротации, а не из константы:
+
+```text
+Account switched <from> → <to>: <from> failed Google's Antigravity eligibility check and needs Google account verification; the turn is being re-run on <to>, so the conversation context does not carry over
+```
+
+Сравнение остаётся строгим. Срока сброса здесь нет: аккаунт припаркован бессрочно. Исполнитель показывает эту правку в отчёте отдельно. Если из-за новой дельты или текста падает любая другая старая проверка, это вопрос координатору, а не повод её ослабить.
+
+## Критерии приёмки
+
+Харнесс офлайн, на `fake-agy-acp.mjs` и `fake-agy.mjs`, каталоги через `trackedMkdtemp`. Метки `a1`, `a2`, `a3`, `alpha@example.com`, `beta@example.com`, тред `thr_demo`. Настоящий `agy` не запускается.
+
+**V1. Живое состояние** (`extension.state` вида `provider-agy/account-state` и `thread-accounts-state.json`)
+
+| № | Проверка | Ожидание |
+|---|---|---|
+| V1.1 | Старт на `a1` | Дельта после строки `thread/identity`: `mode: "pool"`, `accountLabel: "a1"`, `status: "active"`, поля перехода `null`. В файле та же запись. Каждая дельта проходит `agyAccountStateSchema` |
+| V1.2 | Тред с историей, квота со сбросом через несколько секунд | `waiting-preserve`, `accountLabel: "a1"`; `waitUntilAtMs` — время в будущем, а не длительность. После повтора — `active`, перехода нет |
+| V1.3 | Квота с длинным сбросом, свободен `a2` | `a2`, `previousAccountLabel: "a1"`, `switchReason: "quota"`, `switchedAtMs` задан, `previousResetAtMs` равен кулдауну `a1` в леджере. До `thread/identity` на `a2` дельт с `a2` нет |
+| V1.4 | Продолжение V1.3: два успешных хода | История перехода в последней дельте и в файле цела. Второй ход с тем же состоянием новой дельты не даёт |
+| V1.5 | Весь пул охлаждён | `cooling`, `resetAtMs` в будущем. Дельта — отдельной нотификацией после пакета §2.3 п. 19, сам пакет прежний |
+| V1.6 | Отложенный `thread/start`, затем открывается `a2` | Сначала `deferred` на `a1` после временного id, затем переход `a1 → a2`. `session/replaced` нет |
+| V1.7 | Отказ квоты на этапе сжатия, сид уходит на `a2` | Переход `a1 → a2`, `switchReason: "quota"` |
+| V1.8 | `thread/discard`; отдельно — 2 001 запись в файле | Запись треда удалена; осталось 2 000, вытеснена самая старая по `updatedAtMs` |
+| V1.9 | Stream-json: старт, ротация `a1 → a2`, успешный ход | То же, что в V1.1, V1.3 и V1.4 |
+
+**V2. Перезапуск и самопереход**
+
+| № | Проверка | Ожидание |
+|---|---|---|
+| V2.1 | После V1.3 — новый процесс моста и `thread/resume` | Первая дельта: `a2` с прежними четырьмя полями перехода |
+| V2.2 | Запись файла говорит `a3`, владелец разговора — `a2` | Дельта: `a2`, поля перехода `null` |
+| V2.3 | Первый ход, на `a1` короткая квота, старт на `a2` падает после её сброса, ход возвращается на `a1` | Перехода нет ни в дельте, ни в файле; `reason` не содержит `Account switched` |
+| V2.4 | `a1 → a2 → a3`, `a2` не поднялся | Один переход `a1 → a3` с причиной ухода с `a1` |
+| V2.5 | Ротация отложенного `resume` не удалась | Показан владелец `a1`, перехода нет |
+
+**V3. Текст `session/replaced`**
+
+| № | Проверка | Ожидание |
+|---|---|---|
+| V3.1 | ACP, ротация хода: `quota`, `validation-required`, `tos-disabled`, `ineligible`, `auth-dead`, `model` | Начало `Account switched a1 → a2: `, причина по таблице §13.8, верное продолжение |
+| V3.2 | ACP, `thread/resume` через `resumeOnSibling`: те же причины и `install` | То же с продолжением `resumed conversation <id> continues on a2` |
+| V3.3 | Stream-json: ротация хода по `quota` и `ineligible`, возобновление на припаркованном и охлаждённом владельце, перезапуск пропавшего процесса | То же |
+| V3.4 | `quota` и `ineligible` с кулдауном 2 ч; отдельно бессрочные парковки и `model` | Есть `(resets at <ISO>)`, время равно `previousResetAtMs`; у вторых срока нет |
+| V3.5 | Все `reason` из V3.1–V3.3 | Нет `this account`, `the session's account`, `another account`, абсолютных путей. У причины `validation-required` без отказа допуска нет слова `eligibility` |
+| V3.6 | Сжатие без смены аккаунта; повтор на том же аккаунте | Прежние тексты без приставки |
+
+**V4. Host RPC** (вызов `default.handlers.accountStatus` из `dist/host.js` с подставленным `experimental_paths.dataDir`)
+
+| № | Проверка | Ожидание |
+|---|---|---|
+| V4.1 | `dataDir` — `…/host-data`, данные в соседнем `…/bridge-data`; `dataDir` — сам `…/bridge-data`; задан `AGY_BRIDGE_DATA_DIR` | Данные найдены во всех трёх случаях |
+| V4.2 | Каталога `bridge-data` нет | `poolConfigured: false`, `accounts: []`, ошибок нет, каталог не создан |
+| V4.3 | Старый тред: есть `threads-state.json` и `conversations-state.json`, нет `thread-accounts-state.json` | `pinnedAccountLabel` верен, `threadState: null` |
+| V4.4 | Есть только `thread-accounts-state.json`; отдельно — обе метки различаются | Метка из файла; во втором случае — более свежая |
+| V4.5 | Новый тред: `gemini-*` и `claude-*`, у `a1` охлаждена только группа `3p` | Для `gemini` — `a1`, для `claude` — `a2`. Результат равен `pickAccount` |
+| V4.6 | Шесть аккаунтов, по одному на статус; аккаунт с `priority: 0` и парковкой сразу | Статусы и их порядок по §13.5 |
+| V4.7 | `nextCandidateLabel`: сиблинг свободен; все охлаждены | Метка; `null`, а `earliestPoolResetAtMs` — ближайший срок |
+| V4.8 | Снимок каталога до и после 20 вызовов, в общем файле есть старые `conversations` | Список файлов, содержимое, `mtimeMs` и `lastUsedMs` прежние. Дочерних процессов нет |
+| V4.9 | В фикстуре токен, `proxy` с паролем, путь `bin`, `env` установки, `lastError` со ссылкой, `parkedReason: "/srv/demo"` | Ни одной из этих строк и ни одного абсолютного пути в JSON ответа. `parkedReason` — `other` |
+| V4.10 | 10 аккаунтов, 2 000 тредов, 100 вызовов после первого | Медиана меньше 5 мс |
+| V4.11 | Экспорты `dist/host.js` | `default`, `experimental_providerBridge`, `contextRecoveryHint`, `HANDOFF_FILES_HINT` |
+
+**V5. Мутации** — таблица ниже: падает каждая.
+
+**V6. Показ и сервер**
+
+| № | Проверка | Ожидание |
+|---|---|---|
+| V6.1 | `accountPillView` — каждая строка таблицы §13.7 | Текст совпадает. При остатке не больше `preserveWaitMs` `↻` нет |
+| V6.2 | `mergeAccountStatus`: `live` свежее; RPC свежее с той же меткой; RPC свежее с другой; срок прошёл | По правилам §13.7 |
+| V6.3 | `shortAccountLabel`, `formatCountdown`: `alpha@example.com`; локальная часть в 30 символов; две метки с одной локальной частью; 45 с, 12 мин 5 с, 3 ч 12 мин, 2 дня 4 ч | Не длиннее 18 символов с `…`; одинаковые короткие формы не дают `alpha → alpha`; форматы §13.7 |
+| V6.4 | `dist/server.js` с поддельным `bb`: тред `codex`; известный хост не в сети; хост неизвестен; вызов хоста упал | Без вызова хоста; `hostAvailable: false` без подмены другим хостом; первый подключённый не `ephemeral`; `hostAvailable: false` без исключения |
+| V6.5 | Десять событий за 400 мс; затем `onDispose` | Не больше двух `experimental_invalidate(["agy:account-status"])`; после снятия — ни одного |
+| V6.6 | `dist/app.js` | Собран, нет `node:fs`, `node:path`, `node:os` |
+
+**Живая проверка координатором после выкладки** (офлайн не покрывается):
+
+1. Плашка видна у треда `agy` и у нового треда и отсутствует у треда другого провайдера.
+2. В компактном композере над ним виден сегмент; в широкой панели есть строка карточки, а сегмента нет.
+3. Отсчёт идёт, поповер читается в светлой и тёмной теме, полная метка копируется.
+4. Во вкладке Info есть `Antigravity account`, а после переезда — `Last account switch`.
+5. Тред, начатый до выкладки, показывает аккаунт до первого нового хода.
+
+**Красные на старом коде:** V1–V4 и V6 целиком, кроме V3.6. V3.6 ловит слишком широкую правку.
+
+## Мутации
+
+Для каждой в отчёте — что изменено и вывод упавшей проверки; после проверки мутация убрана. Перед прогоном нужна пересборка.
+
+| № | Мутация | Падает |
+|---|---|---|
+| 1 | `resolveBridgeDataDir` возвращает `host-data` как есть | V4.1 |
+| 2 | Не читаются `threads-state.json` и `conversations-state.json` | V4.3 |
+| 3 | Нет сравнения `from === accountLabel` при завершении перехода | V2.3 |
+| 4 | История сбрасывается на `completed`; отдельно — не восстанавливается при старте сессии | V1.4; V2.1 |
+| 5 | В `rotationReason` возвращён текст с `this account` | V3.1, V3.5 |
+| 6 | `readHostAccountStatus` вызывает `markAccountUse` и `saveLedger` | V4.8 |
+| 7 | `loadLedger` без `readOnly` | V4.8 |
+| 8 | Публикация внутри `onThreadIdentity`, до строки `thread/identity` | V1.1 |
+| 9 | `waitUntilAtMs` берётся из `session.waitUntilMs` | V1.2 |
+| 10 | Каждый шаг цепочки записывается как отдельный переход | V2.4 |
+| 11 | Нет `beginAccountSwitch` в `handleCompactClassifiedError` | V1.7 |
+| 12 | Нет сравнения с последним отправленным состоянием | V1.4 |
+| 13 | Дельта состояния положена внутрь квотного пакета | V1.5 |
+| 14 | В ответ добавлены `lastError`, `proxy` или путь `bin` | V4.9 |
+| 15 | При известном хосте не в сети берётся первый подключённый | V6.4 |
+| 16 | Контракт импортирует `src/accounts.ts` | Сборка: `Could not resolve "node:fs"` |
+
+Обязательны 1–6, остальные закрывают места, где ошибиться легче всего. Пропуск любой из 7–16 объясняется в отчёте.
+
+## Как проверять
+
+Из `plugins/bb-plugin-provider-agy`:
+
+```text
+npx --no-install tsc --noEmit
+bb plugin build .
+node harness-plug626.mjs
+npm run test:harnesses
+```
+
+Сборка даёт `dist/server.js`, `dist/host.js` и `dist/app.js`. Полный прогон — 27 из 27: сейчас 26 запусков (25 файлов, `harness-installs.mjs` дважды), новый харнесс добавляет один.
+
+Из корня репозитория:
+
+```text
+NODE_ENV=test bash scripts/check-changed-plugins.sh
+node scripts/check-docs-emails.mjs
+git diff --check
+gitleaks git --redact --log-opts="origin/main..HEAD"
+```
+
+Харнесс импортирует `src/account-status-contract.ts` напрямую, поэтому нужен Node 22.18 или новее.
+
+**Zero-Leak.** В документах, коде, тестах, коммитах и карточке нет настоящих почтовых адресов, токенов, паролей, id тредов и имён хостов.
+
+## Уточнения к постановке
+
+Найдены при сверке с кодом и типами SDK. Спека следует им.
+
+1. **`tags` — функция,** а не массив: `tags: () => ["agy:account-status"]`.
+2. **`onThreadIdentity` срабатывает до отправки `thread/identity`.** Публикация внутри неё нарушила бы порядок из постановки, поэтому она стоит сразу после отправки строки.
+3. **`loadLedger` пишет на диск** при непокрытых старых пинах. Для чтения нужен режим `readOnly`.
+4. **`session.waitUntilMs` — длительность,** а не время. Для показа заведено отдельное поле.
+5. **`allowSameAccount = true` сейчас никто не передаёт.** Самопереход возможен через цепочку `a1 → a2 → a1`; её и проверяет V2.3.
+6. **Точек смены аккаунта больше, чем в постановке:** ещё `handleCompactClassifiedError`, а на stream-json — `rotateCooldownAccount` и `restoreCompactConversation`. Тексты без имён есть и в `enqueueTurn`.
+7. **В цепочке старый аккаунт — первый,** на котором тред работал, а не последний `movedFrom`.
+8. **`threads-state.json` пишет только ACP,** а при заново начатом треде он может отставать. Поэтому при расхождении с `thread-accounts-state.json` берётся более свежая запись.
+9. **Меньше 5 мс — только с кешем.** На рабочем объёме чтение пяти файлов без кеша заняло 8,7 мс по медиане. Норма относится к вызовам после первого.
+10. **`↻` не показывается перед коротким ожиданием.** До `preserveContextWaitMinutes` мост ждёт на том же аккаунте.
+11. **Не подтверждено типами SDK:** что действия плагинов скрыты в компактном композере. Взято из постановки, проверяется вживую.
+
+## Вне объёма
+
+- Ручное переключение аккаунта, снятие парковки и сброс кулдауна из интерфейса.
+- Остаток квоты в процентах: сверка `/usage` остаётся за §2.3 п. 16 и `bb-plugin-usage-pro`.
+- Полная история переходов: хранится только последний.
+- Уведомление владельцу о парковке (§2.4).
+- Перевод интерфейса и замена `experimental_*` на стабильные имена.
