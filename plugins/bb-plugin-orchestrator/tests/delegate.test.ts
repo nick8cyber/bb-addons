@@ -4317,3 +4317,68 @@ test("PLUG-539 (CR4) full cycle: hook → finishDispatchSteps → retrySetupStep
   const last = metadata[metadata.length - 1] as { threadId: string; set: Record<string, unknown> };
   assert.deepEqual(last, { threadId: "thr_exec", set: { role: "executor", rolePack: "syn-exec" } });
 });
+
+// ── PLUG-608 (§50.1, §50.6 п.5): the base is pinned once per chain ─────
+
+test("PLUG-608: the base ref is pinned as a full SHA, continue_from stays as typed", async () => {
+  const { repo } = makeClone();
+  gitR(repo, ["checkout", "-b", "spec-1"]);
+  const base = commitLocal(repo);
+  gitR(repo, ["checkout", "main"]);
+  const make = () =>
+    makeDeps({ cli: wtCli(repo), cmd: createCmd(), repoRoot: repo, localHostId: async () => "host_1" });
+  for (const from of [base, base.slice(0, 9), "spec-1"]) {
+    const { deps, store } = make();
+    const res = await runDelegate(
+      { taskKey: "PLUG-1", level: "simple", from, caller: COORDINATOR, instructions: "do it" },
+      deps,
+    );
+    const row = store.get(res.delegationId)!;
+    assert.equal(row.continue_from, from);
+    const attach = JSON.parse(row.attach!);
+    assert.equal(attach.continue_base_sha, base);
+    assert.equal(attach.dispatch_instructions, "do it", "the other keys stay");
+    // The branch moves on; the reissue keeps the SHA of the dispatch.
+    store.setStatus(row.id, "failed");
+    const next = store.reissue(row.id, { route: "simple", preset: "simple", provider: "acp-devin" })!;
+    assert.equal(JSON.parse(next.attach!).continue_base_sha, base);
+    assert.equal(next.continue_from, from);
+  }
+
+  const fresh = make();
+  const res = await runDelegate(
+    { taskKey: "PLUG-1", level: "simple", fresh: true, caller: COORDINATOR },
+    fresh.deps,
+  );
+  assert.equal(JSON.parse(fresh.store.get(res.delegationId)!.attach!).continue_base_sha, undefined);
+});
+
+test("PLUG-608: a review round gets no base key; an unresolved ref dispatches without one", async () => {
+  const { repo } = makeClone();
+  const tip = gitR(repo, ["rev-parse", "HEAD"]);
+  const review = makeDeps({
+    cli: wtCli(repo), cmd: createCmd(), repoRoot: repo, localHostId: async () => "host_1",
+    policyText: JSON.stringify({
+      ...JSON.parse(POLICY_TEXT),
+      levels: { simple: { chain: ["simple"] }, review: { role: "auditor", chain: ["simple"] } },
+    }),
+  });
+  const r = await runDelegate(
+    { taskKey: "PLUG-1", level: "review", from: tip, caller: COORDINATOR },
+    review.deps,
+  );
+  assert.equal(review.store.get(r.delegationId)!.continue_from, tip);
+  assert.equal(JSON.parse(review.store.get(r.delegationId)!.attach!).continue_base_sha, undefined);
+
+  const warns: string[] = [];
+  const blind = makeDeps();
+  blind.deps.log = { warn: (m: string) => warns.push(m) } as never;
+  const b = await runDelegate(
+    { taskKey: "PLUG-1", level: "simple", from: "spec-1", caller: COORDINATOR },
+    blind.deps,
+  );
+  const row = blind.store.get(b.delegationId)!;
+  assert.equal(row.status, "running");
+  assert.equal(JSON.parse(row.attach!).continue_base_sha, undefined);
+  assert.ok(warns.some((w) => w.includes("continue base spec-1 is not resolved")));
+});

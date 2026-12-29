@@ -2858,13 +2858,18 @@ export class DelegationStore {
       // §16.5: the next `done` re-opens BB's grace window — a stale
       // `result-window` marker would skip it and send over BB's notice.
       // A stale `coordinator-cancel` (PLUG-224) would keep «без отчёта»
-      // wrongly suppressed on the new round.
+      // wrongly suppressed on the new round. §50.2 п.9 (PLUG-608): a past
+      // base refusal must neither block the reissue after a new failure
+      // nor hide the comment about a new question.
       try {
         const errors = (
           JSON.parse(row.setup_errors) as { step?: string }[]
         ).filter(
           (e) =>
-            e?.step !== "result-window" && e?.step !== "coordinator-cancel",
+            e?.step !== "result-window" &&
+            e?.step !== "coordinator-cancel" &&
+            e?.step !== "result-base-missing" &&
+            e?.step !== "result-base-missing-opt-out",
         );
         this.db
           .prepare(

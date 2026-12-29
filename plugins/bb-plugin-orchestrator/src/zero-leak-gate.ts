@@ -530,6 +530,26 @@ export function withDispatchInstructions(
   return serializeDelegateAttach(obj);
 }
 
+/** §50.1 (r34.78, PLUG-608): the full SHA of the round's base, pinned at
+ * dispatch in `delegations.attach.continue_base_sha`. */
+export function attachContinueBase(
+  attach: string | null | undefined,
+): string | null {
+  const raw = parseDelegateAttach(attach).continue_base_sha;
+  return typeof raw === "string" && /^[0-9a-f]{40}$/.test(raw) ? raw : null;
+}
+
+/** §50.1: write `continue_base_sha`; anything but a full SHA creates no key. */
+export function withContinueBase(
+  attach: string | null | undefined,
+  sha: string | null | undefined,
+): string | null {
+  const obj = parseDelegateAttach(attach);
+  if (sha && /^[0-9a-f]{40}$/.test(sha)) obj.continue_base_sha = sha;
+  else delete obj.continue_base_sha;
+  return serializeDelegateAttach(obj);
+}
+
 /** `--privacy` values (§33.0 п.3, Zero-Leak §3.2 п.3). */
 export const ZERO_LEAK_PRIVACY_VALUES: readonly ZeroLeakPrivacy[] = ["normal", "strict"];
 

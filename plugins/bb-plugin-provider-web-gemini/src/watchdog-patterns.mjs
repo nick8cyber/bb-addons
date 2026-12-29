@@ -15,6 +15,7 @@ export const BUILTIN_UNAVAILABLE_PATTERNS = [
   "loopback: Failed RTM_NEWADDR",
   "bwrap: creating new namespace failed",
   "sandbox-unavailable:",
+  "you do not have a valid license of this product",
 ];
 
 export function escapeWatchdogPattern(pattern) {

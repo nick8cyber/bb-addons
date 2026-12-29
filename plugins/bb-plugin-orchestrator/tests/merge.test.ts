@@ -1629,3 +1629,49 @@ test("PLUG-539 (CR5) runMerge refuses a pinned round with a path violation befor
   assert.equal(gitR(coord, ["rev-parse", "HEAD"]), headBefore, "no merge step ran");
   assert.equal(store.get(row.id)!.merge_status ?? null, null);
 });
+
+// ── PLUG-608 (§50.5, §50.6 п.7): readers after a refused round ─────────
+
+test("PLUG-608: after a round refused for a missing base only the accepted one merges and continues", async () => {
+  for (const newest of ["running", "failed", "cancelled"] as const) {
+    const { coord, exec, resultSha } = makeRepos();
+    const { deps, store, row } = makeDeps({ coord, exec });
+    recordResult(store, row, resultSha);
+    const round = (status: DelegationRow["status"]) => {
+      const next = store.insert({
+        taskKey: "PLUG-1",
+        projectId: "proj_main",
+        coordinatorThreadId: "thr_coord",
+        level: "complex",
+        route: "r",
+        preset: "r",
+        provider: "p",
+        round: 2,
+        continueFrom: resultSha,
+      });
+      store.setStatus(next.id, status);
+      return next;
+    };
+    const refused = round(newest === "running" ? "reissued" : "failed");
+    store.addSetupError(refused.id, "result-base-missing", "mark");
+    if (newest !== "failed") round(newest);
+
+    assert.equal(await store.continuePoint("PLUG-1"), resultSha);
+    await assert.rejects(
+      runMerge({ ...PARAMS, ref: String(refused.id) }, deps),
+      (e: unknown) => (e as OrchestratorError).code === "not-done",
+    );
+    if (newest === "cancelled") {
+      const res = await runMerge(PARAMS, deps);
+      assert.ok("mergeStatus" in res && res.mergeStatus === "merged");
+    } else {
+      await assert.rejects(runMerge(PARAMS, deps), (e: unknown) => {
+        const err = e as OrchestratorError;
+        return err.code === "not-done" && `${err.message} ${err.hint}`.includes(`merge ${row.id}`);
+      });
+      const res = await runMerge({ ...PARAMS, ref: String(row.id) }, deps);
+      assert.ok("mergeStatus" in res && res.mergeStatus === "merged");
+    }
+    assert.equal(store.get(row.id)!.merge_status, "merged");
+  }
+});

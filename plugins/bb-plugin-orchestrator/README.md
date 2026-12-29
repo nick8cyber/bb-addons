@@ -81,6 +81,19 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   plugin actions (tools, CLI delegate|cancel|merge|release|helper|kb),
   user messages (excluding system notices and `bb thread tell` messages),
   or when all pending work is cleared.
+- **Round result (§50):** a round is accepted only when the executor's
+  branch contains the dispatch base — `--from` or the previous round's
+  tip, pinned as a full SHA at dispatch and inherited by every reissue.
+  Without the base the round is `failed`, not `done`: nothing is
+  recorded as its result, the task gets a comment with the branch, the
+  SHA and the executor's answer, and the chain goes to the next route.
+  If the answer has a line starting with `No commit:` (`Без коммита:`),
+  the executor stopped on a question — the failure is final and waits
+  for the coordinator. A round with no commits on its own base stays
+  `done`. If the task itself rewrites history (`--amend`, squash), pass
+  `--from` a commit that stays an ancestor. `result_commits` is counted
+  from the base. A provider license refusal (`#3501`), as the whole
+  answer or as a turn error, holds the route and reissues the round.
 - **`merge`** (agent tool `orchestrator_merge` + CLI, §14): merges a
   finished round's `result_sha` into the coordinator's worktree after the
   §14 checks (clean result, clean coordinator copy, non-protected target,
