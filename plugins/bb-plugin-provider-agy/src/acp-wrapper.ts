@@ -34,12 +34,14 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -1716,6 +1718,171 @@ function sweepStaleStderrLogs(): void {
       } catch {}
     }
   } catch {}
+}
+
+function addProtectedControlPath(protectedPaths: Set<string>, path: string): void {
+  if (!path) {
+    return;
+  }
+  protectedPaths.add(path);
+  protectedPaths.add(resolve(path));
+  try {
+    protectedPaths.add(realpathSync(path));
+  } catch {}
+}
+
+function isProtectedControlPath(
+  protectedPaths: Set<string>,
+  file: string,
+): boolean {
+  if (protectedPaths.has(file) || protectedPaths.has(resolve(file))) {
+    return true;
+  }
+  try {
+    if (protectedPaths.has(realpathSync(file))) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+/** Fail-closed scan of live shim control file references per spec §12.3 (rev 39, PLUG-624).
+ * Combines in-memory sessions/stoppingSessions with AGY_SHIM_CONTROL from /proc/<pid>/environ
+ * for all processes of our uid. Any ambiguity aborts the sweep with 0 control-file deletions. */
+function collectProtectedControlPaths():
+  | { ok: true; paths: Set<string> }
+  | { ok: false; reason: string } {
+  const myUid = typeof process.getuid === "function" ? process.getuid() : -1;
+  if (myUid < 0) {
+    return { ok: false, reason: "unable to determine process uid" };
+  }
+  const ourSession = procSession("self");
+  if (ourSession === null) {
+    return { ok: false, reason: "unable to determine own session from /proc/self/stat" };
+  }
+  let pids: string[];
+  try {
+    pids = readdirSync("/proc").filter((entry) => /^\d+$/.test(entry));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "error";
+    return { ok: false, reason: `failed to read /proc (${code})` };
+  }
+  const protectedPaths = new Set<string>();
+  for (const session of sessions.values()) {
+    if (session.controlFile) {
+      addProtectedControlPath(protectedPaths, session.controlFile);
+    }
+  }
+  for (const session of stoppingSessions.values()) {
+    if (session.controlFile) {
+      addProtectedControlPath(protectedPaths, session.controlFile);
+    }
+  }
+  for (const pid of pids) {
+    let st;
+    try {
+      st = statSync(`/proc/${pid}`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ESRCH") {
+        continue;
+      }
+      return {
+        ok: false,
+        reason: `failed to stat /proc/${pid} (${code ?? "error"})`,
+      };
+    }
+    if (st.uid !== myUid) {
+      continue;
+    }
+    let rawEnv: unknown;
+    try {
+      rawEnv = readFileSync(`/proc/${pid}/environ`, "utf8");
+    } catch (error) {
+      const outcome = classifyUnreadableProcess(pid, error, ourSession);
+      if (outcome === "dead" || outcome === "skipProcess") {
+        continue;
+      }
+      const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "error";
+      return {
+        ok: false,
+        reason: `unreadable /proc/${pid}/environ (${code})`,
+      };
+    }
+    const envText =
+      typeof rawEnv === "string"
+        ? rawEnv
+        : Buffer.isBuffer(rawEnv)
+          ? rawEnv.toString("utf8")
+          : "";
+    for (const entry of envText.split("\0")) {
+      if (!entry.startsWith("AGY_SHIM_CONTROL=")) {
+        continue;
+      }
+      const value = entry.slice("AGY_SHIM_CONTROL=".length);
+      if (value !== "") {
+        addProtectedControlPath(protectedPaths, value);
+      }
+    }
+  }
+  return { ok: true, paths: protectedPaths };
+}
+
+/** Fail-closed sweep of orphaned acp-shim/ctl-*.ndjson files older than
+ * STDERR_LOG_TTL_MS (48 h), per spec §12.3 (rev 39, PLUG-624).
+ * Never runs outside Linux; never throws into start()/onClose(). */
+function sweepStaleControlFiles(): void {
+  if (process.platform !== "linux") {
+    return;
+  }
+  try {
+    let names: string[];
+    try {
+      names = readdirSync(shimDir());
+    } catch {
+      return;
+    }
+    const candidates: Array<{ name: string; file: string }> = [];
+    for (const name of names) {
+      if (!name.startsWith("ctl-") || !name.endsWith(".ndjson")) {
+        continue;
+      }
+      const file = join(shimDir(), name);
+      try {
+        const st = lstatSync(file);
+        if (!st.isFile()) {
+          continue;
+        }
+        if (Date.now() - st.mtimeMs > STDERR_LOG_TTL_MS) {
+          candidates.push({ name, file });
+        }
+      } catch {}
+    }
+    if (candidates.length === 0) {
+      return;
+    }
+    const collected = collectProtectedControlPaths();
+    if (!collected.ok) {
+      log(`reaper: stale shim control sweep skipped: ${collected.reason}`);
+      return;
+    }
+    const { paths: protectedPaths } = collected;
+    for (const { name, file } of candidates) {
+      try {
+        if (isProtectedControlPath(protectedPaths, file)) {
+          continue;
+        }
+        const st = lstatSync(file);
+        if (st.isFile() && Date.now() - st.mtimeMs > STDERR_LOG_TTL_MS) {
+          unlinkSync(file);
+          log(`reaper: removed stale shim control file ${name}`);
+        }
+      } catch {}
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "error";
+    log(`reaper: stale shim control sweep skipped: unexpected error (${code})`);
+  }
 }
 
 /** Defense in depth: shims orphaned onto init/systemd are reaped here even
@@ -8999,6 +9166,7 @@ export const experimental_providerBridge = {
     // lets a scan failure break start.
     reapOrphanShims();
     sweepStaleStderrLogs();
+    sweepStaleControlFiles();
   },
   handleLine,
   onClose: () => {
@@ -9016,6 +9184,7 @@ export const experimental_providerBridge = {
     }
     reapOrphanShims();
     sweepStaleStderrLogs();
+    sweepStaleControlFiles();
     return acpBridge.onClose?.();
   },
   onSigterm: () => acpBridge.onSigterm?.(),

@@ -51,6 +51,7 @@ const fakeSrc =
 process.env.AGY_FAKE_TRANSCRIPT = transcript;
 process.env.AGY_FAKE_RECORD_ENV = "HOME,HTTPS_PROXY,XDG_CACHE_HOME";
 process.env.AGY_CLIPROXY = "0";
+process.env.AGY_PRESERVE_CONTEXT_MAX_WAIT_MS ??= "0";
 process.env.AGY_FAKE_CONTROL = join(root, "control.json");
 writeFileSync(process.env.AGY_FAKE_CONTROL, "{}\n");
 const setControl = (obj) => {

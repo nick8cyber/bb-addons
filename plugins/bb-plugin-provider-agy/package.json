@@ -21,7 +21,8 @@
     "bb-plugin"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:harnesses": "node scripts/test-harnesses.mjs"
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.132",

@@ -129,6 +129,8 @@ provider is configured and not only here.
 | `harness-errors.mjs`, `fake-agy-errors.mjs` | the error-surfacing suite: failed tool steps, stderr banners, turn-less rejects, the stale quota-residue replay, the immediate reject whose exit 1 must not add a raw banner, the native `provider/rateLimits/updated` blocked→allowed snapshot, and live named `tool` items with settle progress |
 | `harness-installs.mjs`, `harness-installs-commands.mjs` | the parallel-installs suites: strict per-install binary routing, live registry edits, `--rebind` under a running pool; the commands suite drives add-account/import staging, refusals and binding-write retries through `AGY_FAKE_CHECKPOINT_DIR` stop points |
 | `harness-quota-reconcile.mjs` | regression suite for live `agy -p /usage` quota cooldown reconciliation after subscription upgrade/renewal, sticky-owner preservation on `thread/resume`, and independent Gemini vs 3P (`claude-*`/`gpt-*`) bucket cooldowns |
+| `harness-plug624.mjs` | fail-closed sweep of orphaned `acp-shim/ctl-*.ndjson` files (§12.3) and `test:harnesses` runner checks |
+| `scripts/test-harnesses.mjs` | sequential runner for all offline `harness-*.mjs` suites (`npm run test:harnesses`) |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
 
@@ -942,6 +944,18 @@ The mark is original artwork — a double chevron for the upward pull the name
 claims, in four mid-tone hues that carry on both themes.
 
 ## Verification
+
+Run the full offline suite after building the host bundle:
+
+```bash
+bb plugin build . && npm run test:harnesses
+```
+
+`scripts/test-harnesses.mjs` checks for `dist/host.js`, then runs every
+`harness-*.mjs` sequentially (excluding `harness-teardown.mjs`, and running
+`harness-installs.mjs` in both `acp` and `stream-json` modes). `harness.mjs`
+requires a live signed-in `agy` account and is intentionally excluded from
+`npm run test:harnesses`.
 
 `node harness.mjs [model]` drives the **built** `dist/host.js` in-process and
 checks the public protocol-v2/thread-delta rules plus the agy-specific ones:
