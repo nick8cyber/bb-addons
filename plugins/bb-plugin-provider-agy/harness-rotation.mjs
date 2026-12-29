@@ -930,9 +930,11 @@ const nextResume = await resumeThread("t-resume-next", resumeConversation);
 check("resume/next-attempt-skips-parked-account",
   !nextResume.error && spawns().length === spawnOffset + 2 && homeLabel(spawns().at(-1).__env.HOME) !== "a1" &&
   !spawns().at(-1).__argv.includes("--conversation") && replacedFor("t-resume-next")[0]?.params.contextLost === true);
+const nextResumeTo = homeLabel(spawns().at(-1).__env.HOME);
 check("resume/replacement-reason-names-eligibility",
-  replacedFor("t-resume-next")[0]?.params.reason.includes("a1 needs Google account verification") &&
-  !replacedFor("t-resume-next")[0]?.params.reason.includes("quota cooldown"));
+  nextResumeTo !== "a1" &&
+  replacedFor("t-resume-next")[0]?.params.reason ===
+    `Account switched a1 → ${nextResumeTo}: a1 failed Google's Antigravity eligibility check and needs Google account verification; resumed conversation ${resumeConversation} continues on ${nextResumeTo}, so the conversation context does not carry over`);
 stop("t-resume-next");
 
 // Parking without work must obey the same breaker and log URL on its own line.
