@@ -1278,7 +1278,28 @@ export const BUILTIN_UNAVAILABLE_PATTERNS = [
   "loopback: Failed RTM_NEWADDR",
   "bwrap: creating new namespace failed",
   "sandbox-unavailable:",
+  // §50.4 п.5 (PLUG-608): the turn failed on a provider license refusal (#3501).
+  "you do not have a valid license of this product",
 ] as const;
+
+/**
+ * §50.4 п.1–2 (PLUG-608): provider refusals that arrive as the ANSWER of a
+ * clean turn. The model writes answers, so a pattern covers the whole text —
+ * a quote or a discussion of the refusal never matches. Never applied to
+ * error texts; `BUILTIN_UNAVAILABLE_PATTERNS` is never applied to answers.
+ */
+export const BUILTIN_UNAVAILABLE_ANSWER_PATTERNS: readonly RegExp[] = [
+  /^(?:⚠\uFE0F?\s*)?You do not have a valid license of this product\b[^\r\n]*\(#3501\)$/iu,
+];
+const PROVIDER_REFUSAL_ANSWER_MAX_LEN = 600;
+
+export function isProviderRefusalAnswer(text: string | null | undefined): boolean {
+  const answer = (text ?? "").trim();
+  return (
+    answer.length <= PROVIDER_REFUSAL_ANSWER_MAX_LEN &&
+    BUILTIN_UNAVAILABLE_ANSWER_PATTERNS.some((re) => re.test(answer))
+  );
+}
 
 /**
  * First usable route of a level chain: one whose preset exists and whose

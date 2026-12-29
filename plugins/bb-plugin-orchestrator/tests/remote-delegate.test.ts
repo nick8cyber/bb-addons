@@ -8,7 +8,7 @@
  * threads.output reporting & idempotent tracker bridge (P9).
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -1739,6 +1739,9 @@ test("PLUG-486 (P9) remote watchdog pulls and runs specRoundCodePaths before don
         git: async () => {
           throw new Error("local deps.round.git MUST NOT run for remote rows");
         },
+        gitResult: async () => {
+          throw new Error("local deps.round.gitResult MUST NOT run for remote rows");
+        },
       },
       threads: {
         get: async ({ threadId }) => ({ id: threadId, status: "idle" }),
@@ -2243,6 +2246,10 @@ test("PLUG-486 regression (B1): prepareDelegation failure clears delegations.rem
           };
         },
         git: async (cwd, args) => git(cwd, args),
+        gitResult: async (cwd, args) => {
+          const res = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+          return { exitCode: res.status, stdout: res.stdout, stderr: res.stderr };
+        },
       },
       threads: {
         get: async () => ({ id: "thr_l1", status: "idle", environmentId: "env_loc" }),
@@ -2791,6 +2798,119 @@ test("PLUG-486 regression (notes #1, #2, #4, #5): tracker DLP redaction, pullSna
     await stallWd.stopAllRemoteCheckpoints();
   } finally {
     await runtime.dispose();
+    db.close();
+  }
+});
+
+test("PLUG-608 (§50.6 п.6г): a remote reissue is built on the pinned base after the branch moved", async () => {
+  const tmp = makeTempDir("orch-608-");
+  const repo = join(tmp, "repo");
+  const baseSha = initRepo(repo);
+  git(repo, ["checkout", "-q", "-b", "prev-round"]);
+  const pinned = commitFile(repo, "src/prev.ts", "export const prev = 1;\n");
+  const moved = commitFile(repo, "src/later.ts", "export const later = 1;\n");
+  git(repo, ["checkout", "-q", "main"]);
+  const { db, store } = initStore();
+  const runtime = createWorkerHostRuntime({
+    kernelBootId: "k608",
+    daemonInstanceId: "d608",
+    probeBwrap: async () => true,
+    probeSandboxDetailed: async () => ({ available: true, stderr: "", loopbackIsolated: true }),
+  });
+  const ctx = makeFakeHostContext(join(tmp, "data"), join(tmp, "temp"));
+  try {
+    const prepared: Array<{ continueFromSha?: string }> = [];
+    const hostClient = makeWorkerHostClient(
+      { "worker-a": { runtime, ctx } },
+      {
+        onCall: (method, _hostId, input) => {
+          if (method === "worker-pool.prepareDelegation") prepared.push(input as { continueFromSha?: string });
+        },
+      },
+    );
+    const pool = new WorkerPoolHealth({
+      hostClient,
+      readAcceptedPoolRaw: () =>
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 4 }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    });
+    await pool.pingNode("worker-a");
+    const remoteProber = createRemoteSandboxProber(pool);
+    const probeRemoteSandbox = (t: { targetHostId: string; projectId: string | null; bypassCache: boolean }) =>
+      probeSandboxForTarget(t, "primary-host", undefined, { remoteProber });
+    const policy = parsePolicy(
+      JSON.stringify({
+        version: 1,
+        levels: {
+          simple: { chain: ["r1"], autoFallback: false },
+          review: { role: "auditor", chain: ["r1"], autoFallback: false },
+        },
+        routes: { r1: { preset: "p1", provider: "codex" } },
+      }),
+      new Set(["p1"]),
+    ).policy!;
+    const json = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const preset = {
+      name: "p1", providerId: "codex", permissionMode: "full_access", environmentKind: "project-default",
+    };
+    const bbCli: BbCli = {
+      run: async (args) => {
+        const key = args.join(" ");
+        if (key.startsWith("tasks preset list")) return json({ presets: [preset] });
+        if (key.startsWith("tasks preset show")) return json({ preset });
+        if (key.startsWith("tasks show")) {
+          return json({
+            task: { id: "t-608", key: args[2], title: "Pinned base", status: "in_progress" },
+            project: { name: "Demo", linkedBbProjectId: "proj_a" },
+            subtasks: [], attachments: [], comments: [],
+          });
+        }
+        return json({});
+      },
+    };
+    const dispatch = async (taskKey: string, level: string, attach: string | null) => {
+      const row = store.insert({
+        taskKey, projectId: "proj_a", coordinatorThreadId: "thr_c",
+        level, route: "r1", preset: "p1", provider: "codex",
+        continueFrom: "prev-round", attach,
+      });
+      // The watchdog's reissue passes the original ref in `from`.
+      await dispatchToRoute(row, { from: "prev-round" }, {
+        store, bbCli,
+        threads: {
+          spawn: async () => ({ id: `thr_${row.id}` }),
+          list: async () => [],
+          update: async () => ({}),
+          stop: async () => ({}),
+        },
+        primaryHostId: async () => "primary-host",
+        localHostId: async () => "primary-host",
+        policy: () => policy,
+        repoRoot: repo,
+        workerPoolHealth: pool,
+        probeRemoteSandbox,
+      });
+      const fresh = store.get(row.id)!;
+      assert.equal(fresh.remote_base_sha, baseSha, "the round went to the remote node");
+      return {
+        startedOn: prepared.at(-1)!.continueFromSha,
+        pinned: JSON.parse(fresh.attach!).continue_base_sha as string | undefined,
+        snapshot: JSON.parse(fresh.attach!).preset_snapshot as unknown,
+      };
+    };
+    const withKey = await dispatch("PLUG-608", "simple", JSON.stringify({ continue_base_sha: pinned }));
+    assert.equal(withKey.startedOn, pinned);
+    assert.equal(withKey.pinned, pinned);
+    // No key (an older row): what the capture resolved is pinned, and the
+    // rest of `attach` survives.
+    const withoutKey = await dispatch("PLUG-609", "simple", null);
+    assert.equal(withoutKey.startedOn, moved);
+    assert.equal(withoutKey.pinned, moved);
+    assert.ok(withoutKey.snapshot);
+    // A review has no result — no key.
+    const review = await dispatch("PLUG-610", "review", null);
+    assert.equal(review.pinned, undefined);
+  } finally {
     db.close();
   }
 });

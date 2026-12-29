@@ -1354,3 +1354,16 @@ test("PLUG-480 §31.9 п.5.2–5.3: specAmendNextStep enforces strict status gua
     assert.ok(!step.nextStep.includes("база цикла восстановлена"), step.nextStep);
   }
 });
+
+test("PLUG-608 (§50.6 п.7): a round refused for a missing base is not a verified code tip", async () => {
+  const fx = fixtureWithCode("PLUG-608-7");
+  addTask(fx.store, fx.key, { previous_spec_sha: fx.s1 }, { resultSha: null });
+  const accepted = addDoneDelegation(fx.store, fx.key, "complex", fx.c, 1000);
+  const refused = addDoneDelegation(fx.store, fx.key, "complex", fx.m, 2000);
+  fx.store.setStatus(refused, "failed");
+  (fx.store as any).db.prepare("UPDATE delegations SET result_sha = NULL WHERE id = ?").run(refused);
+  const tip = await findVerifiedCodeTip(fx.store, fx.cmd, fx.dir, fx.store.getTask(fx.key)!, POLICY);
+  assert.ok(tip.ok);
+  assert.equal(tip.sha, fx.c);
+  assert.equal(tip.delegationId, accepted);
+});

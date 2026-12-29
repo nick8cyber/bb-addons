@@ -1409,3 +1409,20 @@ test("EXT-TASKS-RPC (R7) error or deferral does not prevent merged-upstream", as
     assert.equal(h.store.get(row.id)?.merge_status, "merged-upstream");
   }
 });
+
+test("PLUG-608 (§50.6 п.7): the upstream pass never marks a round refused for a missing base", async () => {
+  // The refused tip IS on origin/main — that is how the defect showed up.
+  const up = fakeUpstream({ repo: makeTempDir("up-"), ancestors: [SHA_A] });
+  const h = makeHarness({ upstream: up.dep });
+  h.bbProjects.push(up.projectItem);
+  const c = h.coordinator("thr_c");
+  const landed = h.doneDelegation("thr_c", "PLUG-1", "done", { projectId: "proj_bb", resultSha: SHA_A });
+  const refused = h.doneDelegation("thr_c", "PLUG-2", "failed", { projectId: "proj_bb" });
+  h.db.prepare("UPDATE delegations SET result_sha = NULL, result_commits = NULL WHERE id = ?").run(refused.id);
+  h.store.addSetupError(refused.id, "result-base-missing", `base ${"b".repeat(40)}, tip ${SHA_A}`);
+  await h.watchdog.onThreadIdle(c);
+  await h.watchdog.checkTimers();
+  await h.warm();
+  assert.equal(h.store.get(landed.id)!.merge_status, "merged-upstream");
+  assert.equal(h.store.get(refused.id)!.merge_status, null);
+});

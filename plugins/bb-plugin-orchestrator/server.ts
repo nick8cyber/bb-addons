@@ -7618,6 +7618,18 @@ export async function createPlugin(
         }
         return res.stdout;
       },
+      // §50.2 п.1: the exit code is the answer. The runner reports a
+      // timeout, a signal and a failed spawn as code 1 — git's own «no» —
+      // so those become a code no git check reads as an answer.
+      gitResult: async (repo, args) => {
+        const res = await cmd.run("git", ["-C", repo, ...args]);
+        const broken = Boolean(res.timedOut || res.signal || res.spawnError);
+        return {
+          exitCode: broken ? 124 : res.exitCode,
+          stdout: res.stdout,
+          stderr: res.stderr,
+        };
+      },
     },
     // §5.6 (r34.1): upstream/tracker reconcile seams — bb projects for
     // `projectRepoPath`, the host id, the release config, non-throwing

@@ -44,6 +44,14 @@ import {
   type ProjectPolicyLoad,
 } from "./project-config.js";
 import { OrchestratorError, isThreadGoneError } from "./errors.js";
+import {
+  checkRoundBase,
+  continueBaseRef,
+  resolveContinueBase,
+  type GitResult,
+  type RoundBaseCheck,
+} from "./round-base.js";
+import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import {
   effectiveRouteTrust,
@@ -72,6 +80,7 @@ import {
   canonicalQuotaGroup,
   canonicalRouteName,
   coordinatorFailoverTrusted,
+  isProviderRefusalAnswer,
   findRoute,
   resolvePolicyRoute,
   levelRole,
@@ -184,6 +193,8 @@ const DEFAULT_COORDINATOR_IDLE_MINUTES = 5;
 const DEFAULT_COORDINATOR_MAX_NUDGES = 3;
 export const MAX_PREFINISH_NUDGES = 2;
 const PREFINISH_OPT_OUT_RE = /^(?:Без коммита|No commit):/m;
+/** §50.2 п.5: how much of the executor's answer the diagnostic comment carries. */
+const RESULT_BASE_ANSWER_CHARS = 1000;
 /** §5.6 (r34.1): a coordinator thread quiet (no owner turn, no
  * productive action) longer than this is never woken. */
 const DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS = 24;
@@ -539,6 +550,8 @@ export interface WatchdogDeps {
   round?: {
     environment(threadId: string): Promise<RoundEnvironment | null>;
     git(repo: string, args: string[]): Promise<string>;
+    /** §50.2 п.1: the same git without the throw — the exit code answers. */
+    gitResult(repo: string, args: string[]): Promise<GitResult>;
   };
   /**
    * §5.6 (r34.1): seams of `reconcileUpstreamPass`/`reconcileHistoryOnce`
@@ -1688,7 +1701,8 @@ export function createWatchdog(deps: WatchdogDeps) {
       info.level?.autoFallback &&
       info.policy &&
       !hasSetupError(row, "audit-input-lost") &&
-      !hasSetupError(row, "review-verdict-unreadable")
+      !hasSetupError(row, "review-verdict-unreadable") &&
+      !hasSetupError(row, "result-base-missing-opt-out")
     ) {
       context = await delegationAdmissionContext(
         row,
@@ -2164,6 +2178,8 @@ export function createWatchdog(deps: WatchdogDeps) {
         ? "excluded:audit-input-lost"
         : hasSetupError(row, "review-verdict-unreadable")
           ? "excluded:review-verdict-unreadable"
+          : hasSetupError(row, "result-base-missing-opt-out")
+          ? "excluded:result-base-missing-opt-out"
           : !nextName
             ? "no-next-route"
             : "not-reissuable";
@@ -3024,20 +3040,19 @@ export function createWatchdog(deps: WatchdogDeps) {
     return handle;
   };
 
+  /** §50.2 п.7: three answers — no base, its SHA, or a base that is set but
+   * not determined. The last one never falls back to `remote_base_sha`. */
   const resolveRemoteContinueFromSha = async (
     repoPath: string,
     row: DelegationRow,
-  ): Promise<string | null> => {
-    const raw = row.continue_from?.trim();
-    if (!raw) return null;
-    if (SHA40_RE.test(raw)) return raw;
-    const rev = await runRemoteGitAsync(repoPath, [
-      "rev-parse",
-      "--verify",
-      `${raw}^{commit}`,
-    ]);
-    const sha = rev.stdout.trim();
-    return rev.exitCode === 0 && SHA40_RE.test(sha) ? sha : null;
+  ): Promise<{ continueFromSha: string | null; continueBaseUnresolved: boolean }> => {
+    const ref = continueBaseRef(row);
+    if (!ref) return { continueFromSha: null, continueBaseUnresolved: false };
+    const sha = await resolveContinueBase(
+      (args) => runRemoteGitAsync(repoPath, args),
+      ref,
+    );
+    return { continueFromSha: sha, continueBaseUnresolved: sha === null };
   };
 
   const startRemoteCheckpoints = (
@@ -3095,8 +3110,10 @@ export function createWatchdog(deps: WatchdogDeps) {
         const isSpecOnly =
           isSpecLevel(policyNow, cur.level) || attachNow?.specOnly === true;
         // custom-roles §2 п.1: a pinned round never re-resolves continue_from.
-        const continueFromSha =
-          cur.role_pack_rev != null ? null : await resolveRemoteContinueFromSha(repoPath, cur);
+        const { continueFromSha, continueBaseUnresolved } =
+          cur.role_pack_rev != null
+            ? { continueFromSha: null, continueBaseUnresolved: false }
+            : await resolveRemoteContinueFromSha(repoPath, cur);
         const nodeLookup = pool.getNodeByHostId(cur.remote_host_id);
         return pullRemoteDelegationIntoQuarantine({
           store,
@@ -3110,6 +3127,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           epoch: cur.remote_epoch,
           baseSha: cur.remote_base_sha,
           continueFromSha,
+          continueBaseUnresolved,
           rolePack: rolePackPullInput(cur),
           rolePackGateDeps: rolePackGateDeps(),
           bundleMaxBytes: pool.getConfig().bundleMaxBytes,
@@ -3127,6 +3145,10 @@ export function createWatchdog(deps: WatchdogDeps) {
             `orchestrator: remote checkpoint #${delegationId}: role-path-violation: ` +
               rolePackViolationSummary(res.violations ?? []),
           );
+        }
+        if (!res.ok && (res.kind === "result-base-missing" || res.kind === "result-base-unknown")) {
+          // §50.2 п.7: a checkpoint advances nothing — the final decides.
+          log.warn?.(`orchestrator: remote checkpoint #${delegationId}: ${res.code}: ${res.message}`);
         }
         if (!res.ok && res.kind === "stale-epoch") {
           if (remoteCheckpointLoops.get(delegationId) === handle) {
@@ -3156,6 +3178,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       hasSetupError(fresh0, "review-verdict-unreadable") ||
       hasSetupError(fresh0, "spec-code-violation") ||
       hasSetupError(fresh0, "role-path-violation") ||
+      hasSetupError(fresh0, "result-base-missing-opt-out") ||
       hasSetupError(fresh0, "remote-pull-failed");
     if (isRemoteDelegationRow(fresh0) && !exclBeforeGate) {
       const gate = await gateRemoteDelegationForFailover(fresh0, {
@@ -3183,6 +3206,8 @@ export function createWatchdog(deps: WatchdogDeps) {
           ? "spec-code-violation"
           : hasSetupError(cur, "role-path-violation")
             ? "role-path-violation"
+          : hasSetupError(cur, "result-base-missing-opt-out")
+            ? "result-base-missing-opt-out"
           : hasSetupError(cur, "remote-pull-failed")
             ? "remote-pull-failed"
             : null;
@@ -3234,6 +3259,86 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (isRemoteDelegationRow(updated)) {
       await cleanupRemoteRowBestEffort(updated);
     }
+  };
+
+  /** The row left `running` or its cancellation is under way — the outcome
+   * belongs to whoever did that. */
+  const isCancelledOrInactive = (id: number): boolean => {
+    const current = store.get(id);
+    return (
+      !current ||
+      current.status !== "running" ||
+      hasSetupError(current, "coordinator-cancel") ||
+      hasSetupError(current, "coordinator-cancel-pending")
+    );
+  };
+
+  /** The executor's last answer; null — empty or unreadable. */
+  const readExecutorAnswer = async (row: DelegationRow): Promise<string | null> => {
+    if (!row.thread_id) return null;
+    try {
+      return (await deps.threads.output({ threadId: row.thread_id }))?.output ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * §50.2 п.5 (PLUG-608): the round's tip does not contain its base — not a
+   * result. One diagnostic comment on the task per tip, then the ordinary
+   * `failed`; with the opt-out marker the executor stopped on a question, so
+   * the failure is final and the question waits for the coordinator.
+   */
+  const rejectResultWithoutBase = async (
+    row: DelegationRow,
+    found: { baseSha: string; headSha: string; branch: string | null; dirty: boolean },
+    answer: string | null,
+  ): Promise<void> => {
+    if (isCancelledOrInactive(row.id)) return;
+    // The marker is searched in the raw, full answer; only the excerpt is
+    // redacted and cut.
+    const optOut = PREFINISH_OPT_OUT_RE.test(answer ?? "");
+    const mark = `base ${found.baseSha}, tip ${found.headSha}`;
+    let seen = false;
+    try {
+      seen = (JSON.parse(store.get(row.id)!.setup_errors) as SetupError[]).some(
+        (e) => e?.step === "result-base-missing" && e.message === mark,
+      );
+    } catch {
+      // Corrupt setup_errors remember nothing — comment again.
+    }
+    if (!seen) {
+      const full = (answer ?? "").trim();
+      const redacted = full
+        ? createDlpEngine({ knownSecrets: extractSecretCandidates(full) }).redactSecretsOnly(full)
+        : "";
+      const from = optOut ? Math.max(0, redacted.search(PREFINISH_OPT_OUT_RE)) : 0;
+      await commentOnTask(
+        row,
+        t("wd.resultBaseMissingComment", {
+          route: row.route,
+          branch: found.branch ?? "—",
+          sha: found.headSha,
+          base: found.baseSha,
+          dirty: t(found.dirty ? "wd.resultBaseDirtyYes" : "wd.resultBaseDirtyNo"),
+          answer:
+            redacted.slice(from, from + RESULT_BASE_ANSWER_CHARS) || t("wd.resultBaseNoAnswer"),
+        }),
+      );
+      if (isCancelledOrInactive(row.id)) return;
+    }
+    store.inTransaction(() => {
+      store.addSetupError(row.id, "result-base-missing", mark);
+      if (optOut) store.addSetupError(row.id, "result-base-missing-opt-out", mark);
+    });
+    await toFailed(
+      store.get(row.id) ?? row,
+      t("wd.resultBaseMissing", {
+        base7: found.baseSha.slice(0, 7),
+        sha7: found.headSha.slice(0, 7),
+      }),
+      { infrastructureFailover: false },
+    );
   };
 
   const toCancelled = async (row: DelegationRow, reason: string) => {
@@ -3545,10 +3650,10 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (row.level === "review") return null;
     // custom-roles §8 п.4: a pinned round classifies by its revision.
     const pinned = row.role_pack_rev != null;
-    const role = pinned
-      ? pinnedRoundRole(row, await monitoringPolicyForRow(row))
-      : store.threadRole(row.thread_id)?.role;
-    if (role === "auditor" || role === "release-auditor") return null;
+    const policy = await monitoringPolicyForRow(row);
+    // §50.2 п.3: an auditor round is known by its role, not the level name.
+    if (isAuditorDelegationRow(row, policy)) return null;
+    if (pinned && pinnedRoundRole(row, policy) === "release-auditor") return null;
     try {
       const env = await deps.round.environment(row.thread_id);
       if (!env?.path) {
@@ -3577,8 +3682,15 @@ export function createWatchdog(deps: WatchdogDeps) {
           const f = p.slice(3).replace(/\/$/, "");
           return f !== "node_modules" && !f.endsWith("/node_modules");
         });
+      // §50.2 п.2–3 (PLUG-608): the base is checked before anything is
+      // counted — `rev-list` on an absent commit would throw and lose the
+      // whole snapshot. A pinned round has its own gate (§50.2 п.10).
+      const baseRef = pinned ? null : continueBaseRef(row);
+      const base: RoundBaseCheck | null = baseRef
+        ? await checkRoundBase((args) => deps.round!.gitResult(env.path!, args), baseRef, sha)
+        : null;
       // §17.2 (мелко 1): the round's own commits are counted from the
-      // round's start — `continue_from` (заходы 2+) or the branch's
+      // round's start — the dispatch base (заходы 2+) or the branch's
       // reflog «branch: Created from <sha>» entry (заход 1, §16.3) —
       // never from `mergeBaseBranch`, whose drift made «коммитов нет»
       // unsound in later rounds.
@@ -3586,8 +3698,8 @@ export function createWatchdog(deps: WatchdogDeps) {
       // custom-roles §2 п.1: a pinned round counts from its immutable anchor.
       let start = pinned
         ? row.role_pack_base_sha?.trim() || null
-        : row.continue_from?.trim() || null;
-      if (!start && !pinned) {
+        : base?.state === "contained" ? base.sha : null;
+      if (!start && !pinned && !base) {
         const ref = (branch ?? env.branchName)?.trim();
         if (ref) {
           const reflog = await git([
@@ -3607,29 +3719,37 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
       }
       if (start) {
-        const out = await git(["rev-list", "--count", `${start}..${pinned ? sha : "HEAD"}`]);
+        const out = await git(["rev-list", "--count", `${start}..${sha}`]);
         const n = Number(out.trim());
         commits = Number.isFinite(n) ? n : 0;
       }
       // §17.2 r26 (PLUG-211 С3): no start anchor at all — «коммитов нет»
       // cannot be proven; `commits` stays null rather than a false alarm.
-      // (The continue_from/`branch: Created from` semantics are
-      // unchanged — the count is this round's own commits.)
-      return { env, git, branch, sha, commits, dirty, start };
+      // §50.3 п.2: neither does a base that is missing or undetermined —
+      // «Created from» never stands in for it.
+      return { env, git, branch, sha, commits, dirty, start, base };
     } catch (e) {
       opts?.onError?.(message(e));
       return null;
     }
   };
 
+  type RoundProbe = NonNullable<Awaited<ReturnType<typeof probeRoundResult>>>;
+
   const collectRoundResult = async (
     row: DelegationRow,
-    opts?: { verifiedSha?: string; prefinishExhausted?: number },
+    opts?: {
+      verifiedSha?: string;
+      prefinishExhausted?: number;
+      /** §50.2 п.3: the snapshot the idle evaluation already judged —
+       * recorded as is, HEAD is not read again. */
+      snapshot?: { probe: RoundProbe | null; error?: string };
+    },
   ) => {
     try {
-      let resultError: string | undefined;
+      let resultError: string | undefined = opts?.snapshot?.error;
       let pathViolation: string | undefined;
-      const probe = await probeRoundResult(row, {
+      const probe = opts?.snapshot ? opts.snapshot.probe : await probeRoundResult(row, {
         verifiedSha: opts?.verifiedSha,
         onError: (error) => { resultError = error; },
         verifyHead: async (repoPath, resultSha) => {
@@ -3647,6 +3767,22 @@ export function createWatchdog(deps: WatchdogDeps) {
       if (pathViolation !== undefined) store.addSetupError(row.id, "role-path-violation", pathViolation);
       if (!probe) return;
       const { env, git, branch, sha, commits, dirty, start } = probe;
+      // §50.2 п.4, п.8: a tip without the round's base is never recorded.
+      if (probe.base?.state === "unknown") {
+        store.addSetupError(
+          row.id,
+          "round-result",
+          t("wd.resultBaseUnknown", { base: probe.base.sha ?? probe.base.ref }),
+        );
+        return;
+      }
+      if (probe.base?.state === "missing") {
+        log.warn?.(
+          `orchestrator: round result #${row.id} (${row.status}) not recorded: ` +
+            `tip ${sha} does not contain base ${probe.base.sha}`,
+        );
+        return;
+      }
       store.setRoundResult(row.id, {
         envId: env.id ?? null,
         branch,
@@ -4335,7 +4471,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       const branch = await git(["symbolic-ref", "--short", "HEAD"])
         .then((x) => x.trim())
         .catch(() => null);
-      let start = row.continue_from?.trim() || null;
+      let start = continueBaseRef(row);
       if (!start) {
         const ref = (branch ?? envBranchName)?.trim();
         if (ref) {
@@ -4785,37 +4921,38 @@ ${specNextStep}` : "");
     }
   };
 
-  /** §45.1: keep the current worktree reachable while the executor finishes it. */
-  const prefinishNudge = async (row: DelegationRow) => {
-    const isCancelledOrInactive = (current: DelegationRow | undefined) =>
-      !current ||
-      current.status !== "running" ||
-      hasSetupError(current, "coordinator-cancel") ||
-      hasSetupError(current, "coordinator-cancel-pending");
+  /** §45.1 п.6 (1), §50.2 п.3: true — nothing is decided in this pass: the
+   * row is no longer running, its cancellation is under way, or the turn a
+   * reminder asked for has not started (or the journal is unreadable). */
+  const prefinishBarrier = async (row: DelegationRow): Promise<boolean> => {
     if (
       hasSetupError(row, "coordinator-cancel") ||
       hasSetupError(row, "coordinator-cancel-pending") ||
-      isCancelledOrInactive(store.get(row.id))
+      isCancelledOrInactive(row.id)
     ) {
-      return { wait: true };
+      return true;
     }
-
     const marker = store.findSetupError(row, "prefinish-nudge")?.message;
-    const [count, tip] = marker?.split(":").map(Number) ?? [0, 0];
-    if (marker) {
-      const started = await lastTurnStartedSeq(row);
-      if (started === null || started <= tip) return { wait: true };
-    }
+    if (!marker) return false;
+    const tip = Number(marker.split(":")[1]);
+    const started = await lastTurnStartedSeq(row);
+    return started === null || started <= tip;
+  };
 
-    const probe = await probeRoundResult(row);
-    if (!probe || (!probe.dirty && probe.commits !== 0)) return { wait: false, probe };
+  /** §45.1: keep the current worktree reachable while the executor finishes
+   * it. Runs after `prefinishBarrier`, on the snapshot of this pass. */
+  const prefinishNudge = async (row: DelegationRow, probe: RoundProbe) => {
+    if (!probe.dirty && probe.commits !== 0) return { wait: false };
+    const count = Number(
+      store.findSetupError(row, "prefinish-nudge")?.message.split(":")[0] ?? 0,
+    );
     try {
       const output = await deps.threads.output({ threadId: row.thread_id! });
       if (PREFINISH_OPT_OUT_RE.test(output?.output ?? "")) return { wait: false };
     } catch {
       return { wait: false };
     }
-    if (count >= MAX_PREFINISH_NUDGES) return { wait: false, exhausted: count, probe };
+    if (count >= MAX_PREFINISH_NUDGES) return { wait: false, exhausted: count };
 
     const seq = await journalTipSeq(row);
     if (seq === null) return { wait: true };
@@ -4823,13 +4960,13 @@ ${specNextStep}` : "");
       ...(probe.commits === 0 ? [t("wd.noCommits")] : []),
       ...(probe.dirty ? [t("wd.dirtyCopy")] : []),
     ].join("; ");
-    if (isCancelledOrInactive(store.get(row.id))) return { wait: true };
+    if (isCancelledOrInactive(row.id)) return { wait: true };
     const sent = await sendToExecutor(row, t("wd.prefinishNudge", {
       problems, n: count + 1, max: MAX_PREFINISH_NUDGES,
     }));
     if (!sent) return { wait: false };
     store.setSetupError(row.id, "prefinish-nudge", `${count + 1}:${seq}`);
-    if (count === 0 && !isCancelledOrInactive(store.get(row.id))) {
+    if (count === 0 && !isCancelledOrInactive(row.id)) {
       await notifyCoordinator(row, t("wd.prefinishNudgedCoordinator", {
         task: row.task_key, problems, max: MAX_PREFINISH_NUDGES,
       }));
@@ -5147,6 +5284,18 @@ ${specNextStep}` : "");
       ) {
         return;
       }
+      // §50.4 (PLUG-608): a clean turn whose whole answer is the provider's
+      // license refusal is an unavailable route, for every level — reminding
+      // a provider that refused is pointless. A cancelled row is closed by
+      // its cancellation instead.
+      if (
+        !isCancelledOrInactive(row.id) &&
+        isProviderRefusalAnswer(await readExecutorAnswer(row)) &&
+        !isCancelledOrInactive(row.id)
+      ) {
+        await toUnavailable(row, t("wd.licenseRefusal"));
+        return;
+      }
       // §17 r31 «Вердикт обязателен»: a reviewer or the release auditor
       // cannot go `done` without a verdict — the first miss keeps the
       // row running under ONE reminder; a second verdict-less turn that
@@ -5416,7 +5565,8 @@ ${specNextStep}` : "");
           return;
         }
 
-        const continueFromSha = await resolveRemoteContinueFromSha(repoPath, row);
+        const { continueFromSha, continueBaseUnresolved } =
+          await resolveRemoteContinueFromSha(repoPath, row);
         const nodeLookup = pool.getNodeByHostId(row.remote_host_id);
         const pullRes = await pullRemoteDelegationIntoQuarantine({
           store,
@@ -5430,6 +5580,7 @@ ${specNextStep}` : "");
           epoch: row.remote_epoch,
           baseSha: row.remote_base_sha,
           continueFromSha,
+          continueBaseUnresolved,
           bundleMaxBytes: pool.getConfig().bundleMaxBytes,
           cacheRoot: nodeLookup?.node.cacheRoot,
           final: true,
@@ -5501,6 +5652,27 @@ ${specNextStep}` : "");
             deps.workerPoolHealth?.releaseDelegateSlot(failed.id);
             await fenceRemoteRowBestEffort(failed, "remote-pull-failed");
             await cleanupRemoteRowBestEffort(failed);
+            return;
+          }
+          // §50.2 п.7: neither base refusal is the node's fault — no
+          // `reportNodeFailure`, no infrastructure failover.
+          if (pullRes.kind === "result-base-missing") {
+            await rejectResultWithoutBase(
+              row,
+              {
+                baseSha: pullRes.baseSha,
+                headSha: pullRes.headSha,
+                branch: pullRes.branchName,
+                dirty: pullRes.dirty,
+              },
+              agentOutput,
+            );
+            return;
+          }
+          if (pullRes.kind === "result-base-unknown") {
+            await toFailed(row, `${pullRes.code}: ${pullRes.message}`, {
+              infrastructureFailover: false,
+            });
             return;
           }
           // Transport / RPC failure: degrade only this node and invoke standard toFailed
@@ -5595,15 +5767,51 @@ ${specNextStep}` : "");
         return;
       }
 
-      // custom-roles §10.3 п.8: in a pinned local final HEAD is read ONCE
-      // here and serves both the spec-path check and the role-pack gate.
-      const prefinish = r31Role === "executor" && !row.no_code && !isRemoteDelegationRow(row)
-        ? await prefinishNudge(row)
-        : undefined;
-      if (prefinish?.wait) return;
-      const pinnedLocalHead = row.role_pack_rev != null
-        ? await readLocalRoundHead(row, prefinish?.probe ?? undefined)
-        : undefined;
+      // §50.2 п.3 (PLUG-608): barrier → one snapshot with the base check →
+      // reminder → spec paths, pack gate, `done`. HEAD is read ONCE here and
+      // the same snapshot serves every later step, the result included.
+      let probe: RoundProbe | null = null;
+      let probeError: string | undefined;
+      let prefinishExhausted: number | undefined;
+      const isLocalWorkRound =
+        r31Role !== "auditor" && r31Role !== "release-audit" && !isRemoteDelegationRow(row);
+      if (isLocalWorkRound) {
+        if (await prefinishBarrier(row)) return;
+        probe = await probeRoundResult(row, {
+          onError: (error) => { probeError = error; },
+        });
+        const baseState = probe?.base?.state;
+        // A researcher or an architect is never told to merge the base —
+        // their outcome is the report, only the tip stays unrecorded.
+        if (
+          probe?.base?.sha &&
+          baseState === "missing" &&
+          r31Role !== "researcher" &&
+          r31Role !== "architect"
+        ) {
+          await rejectResultWithoutBase(
+            row,
+            {
+              baseSha: probe.base.sha,
+              headSha: probe.sha,
+              branch: probe.branch,
+              dirty: probe.dirty,
+            },
+            await readExecutorAnswer(row),
+          );
+          return;
+        }
+        if (probe && r31Role === "executor" && !row.no_code && baseState !== "unknown") {
+          const nudge = await prefinishNudge(row, probe);
+          if (nudge.wait) return;
+          prefinishExhausted = nudge.exhausted;
+        }
+      }
+      const localHead: LocalRoundHead | null | undefined = row.role_pack_rev != null
+        ? await readLocalRoundHead(row, probe ?? undefined)
+        : probe
+          ? { envPath: probe.env.path!, headSha: probe.sha, branchName: probe.env.branchName ?? null }
+          : undefined;
 
       // §35.8 п.6: a spec writer never gets a code diff accepted. The
       // check runs before the conditional `done` transition, so neither
@@ -5611,7 +5819,7 @@ ${specNextStep}` : "");
       if (isSpecOnlyRound) {
         const specDiff = await specRoundCodePaths(
           row,
-          row.role_pack_rev != null ? { localHead: pinnedLocalHead ?? null } : undefined,
+          localHead !== undefined ? { localHead } : undefined,
         );
         if (specDiff.codePaths.length > 0) {
           const files = specDiff.codePaths.slice(0, 5).join(", ");
@@ -5644,7 +5852,7 @@ ${specNextStep}` : "");
       // read once, gated BEFORE `done` / verdict / result; that SHA is the
       // result (HEAD is not re-read afterwards).
       if (row.role_pack_rev != null) {
-        const gate = await localRolePackGate(row, pinnedLocalHead ?? null);
+        const gate = await localRolePackGate(row, localHead ?? null);
         if (!gate.ok) {
           await rolePathViolationFinal(row, gate.violations);
           return;
@@ -5699,7 +5907,14 @@ ${specNextStep}` : "");
           log.warn?.(`orchestrator: materialize spec contract ${finished.task_key}: ${message(e)}`),
         );
       }
-      await collectRoundResult(finished, { verifiedSha: pinnedVerifiedSha, prefinishExhausted: prefinish?.exhausted });
+      await collectRoundResult(finished, {
+        verifiedSha: pinnedVerifiedSha,
+        prefinishExhausted,
+        // A pinned round without a snapshot re-reads HEAD through its gate.
+        ...(isLocalWorkRound && (probe || row.role_pack_rev == null)
+          ? { snapshot: { probe, error: probeError } }
+          : {}),
+      });
       // §16.5: the §4.1 round result is collected — now the result
       // message goes out (or is recorded for the §7 resend pass).
       await deliverResult(finished);

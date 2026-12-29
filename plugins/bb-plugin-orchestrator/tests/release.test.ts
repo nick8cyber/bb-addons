@@ -13544,3 +13544,18 @@ test("PLUG-556: corrupt selfreload_pending marker warns, deletes marker, marks r
   assert.equal(r3.notice_kind, "published");
   assert.match(r3.notice_text!, /перезагружено: orchestrator/);
 });
+
+test("PLUG-608 (§50.6 п.7): release takes the accepted round, not the newer one refused for a missing base", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, exec } = makeDeps(repo);
+  const refused = store.insert({
+    taskKey: "PLUG-1", projectId: "proj_main", coordinatorThreadId: "thr_coord",
+    level: "complex", route: "c", preset: "c", provider: "p",
+    round: 2, continueFrom: store.get(exec.id)!.result_sha,
+  });
+  store.setStatus(refused.id, "failed");
+  store.addSetupError(refused.id, "result-base-missing", "mark");
+  const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+  assert.equal(res.status, "auditing");
+  assert.equal(store.getRelease(res.releaseId)!.head_sha, store.get(exec.id)!.result_sha);
+});
