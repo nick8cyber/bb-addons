@@ -5,6 +5,13 @@ export interface ThreadProtectionSnapshot {
   automationTargets: Set<string>;
   dutyThreads: Set<string>;
   orchestratorRescues: Set<string>;
+  /**
+   * Optional timestamp (ms since epoch) of the newest undelivered rescue record
+   * per thread (§8). Left empty by the RPC provider until the orchestrator
+   * contract exposes a documented timestamp field; never guessed from unknown
+   * response fields or thread metadata.
+   */
+  orchestratorRescueRecordedAt?: Map<string, number>;
   /** Reasons protection data is unavailable; any entry means fail-closed (§8). */
   unavailable: string[];
   /** Non-blocking issues, e.g. an extra unreadable script file (§8). */
@@ -31,6 +38,7 @@ export function emptyProtectionSnapshot(): ThreadProtectionSnapshot {
     automationTargets: new Set<string>(),
     dutyThreads: new Set<string>(),
     orchestratorRescues: new Set<string>(),
+    orchestratorRescueRecordedAt: new Map<string, number>(),
     unavailable: [],
     warnings: [],
     checked: { automations: false, orchestrator: false },
