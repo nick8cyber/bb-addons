@@ -3,7 +3,7 @@ title: provider-agy — миграция на ACP-транспорт
 status: in_progress
 owner: coordinator
 updated: 2026-12-29
-revision: 40 (2026-12-29 — PLUG-626, ADR-0099: §13 — закреплённый аккаунт, время сброса и переход старый → новый в композере, карточке контекста, сегменте и вкладке Info; живое состояние extension.state вида account-state и файл thread-accounts-state.json; host RPC accountStatus только на чтение и loadLedger с readOnly; session/replaced называет оба аккаунта; §2.1, §3, §11 п. 18); 39 (2026-12-29 — PLUG-624, без нового ADR: §12.3 — уборка осиротевших control-файлов ctl-*.ndjson старше 48 ч, только на Linux и только когда скан процессов подтвердил, что на файл никто не ссылается; §11 п. 17 — мягкий дефолт AGY_PRESERVE_CONTEXT_MAX_WAIT_MS в harness-installs.mjs и скрипт test:harnesses); 38 (2026-12-29 — PLUG-622, ADR-0072 «Дополнение 29.12 (2)», ADR-0030 «Дополнение 29.12»: §2.3 п. 20 — отложенная сессия deferredLaunch, на охлаждённом пуле agy acp не запускается до хода, который может выполниться; §2.3 п. 13 — однострочная форма отказа 5-hour third-party usage limit reached и посимвольный кандидат isAgentQuotaCandidate; §2.3 п. 11 — просьба проверки на горячем ходе и в пробнике queryAcpSessionModels паркуется через parkAccountPermanently, свой control-файл и снятие таймеров у каждого запуска пробника; §4 — один classifyError в src/recovery.ts, token, temporar и busy сужены; §7, §11 п. 16, §12.2); 37 (2026-12-29 — PLUG-621, ADR-0072 «Дополнение 29.12»: §2.3 п. 19 и правки пп. 13, 16, 17, §3, §4, §7, §11 п. 15 — квотный отказ одним пакетом rateLimits → turn.open → provider.error с settlesTurn false → turn.boundary failed и с непустым resetsAtMs; ответ sendResult вместо -32000 и без input.accepted, пока промпт не передан agy; ожидание всего пула в памяти убрано, повтор планирует provider-retry; кулдаун снимает только ход, начатый после его штампа; steer из очереди не уходит на охлаждённый или припаркованный аккаунт; повторный сбой после короткого ожидания доходит до ротации или честной ошибки); 36 (2026-12-26 — PLUG-614: §2.3 п. 16 — почтовый адрес аккаунта пула заменён меткой a1, поведение не меняется); 35 (2026-12-26 — PLUG-613, ADR-0030 «Дополнение 26.12»: §2.3 пп. 1, 7, 11 и 13, §2.4, §4, §11 п. 14 — отказ лицензии #3501 / SUBSCRIPTION_REQUIRED в ошибках и точной строкой в тексте ответа даёт кулдаун 2 ч и ротацию; внеочередная проба agy models после него; бессрочная парковка по явному тексту stderr пробы через parkAccountPermanently, с предохранителем без учёта самого аккаунта и пределом 2 бессрочные метки за 6 ч на инстанс до метки; причина и хвост stderr в журнале пробы; счётчик безымянных сбоев подряд probeFailure в accounts-models.json и одна строка в сутки, когда сбоев не меньше 3 и серии не меньше 30 мин); 34 (2026-12-19, выкачено на a1 22.12 — §2.3 пп. 1 и 5: пропуск опроса каталога по ближайшему концу кулдауна среди квотных групп soonestCooldownEndMs вместо сырого cooldownUntilMs, чтобы сиблинг на долгом кулдауне только Claude-группы 3p не считался устаревшим навсегда; перед ответом «not offered» на отказ модели при resume и повторе старта — однократное ожидание поставленных в очередь проб agy models не дольше MODEL_PICK_PROBE_WAIT_MS = 30 с с удержанием запроса через pendingInitId; harness-rotation фаза X); 33 (2026-12-16 — ADR-0082: §2.3 п. 18, §3, §7, §11 п. 13 — перехват auth-dead при старте и пробуждении сессии thread/start, thread/resume и внутренних стартах через internalRefusalCauseOf с ротацией на старший живой аккаунт по priority и чистой командой agy --gemini-dir ... login --no-browser без утечки acp-shim.mjs; распознавание сетевого сбоя обновления OAuth-токена по логу acp-server-*-<pid>.log с точной корреляцией childPid из acp-shim.mjs: без парковки и без ротации аккаунта, тихий пропуск [orchestrator:keepalive] через skipKeepaliveOnOfflineAuth и сохранение сессии для продолжения после возврата сети); 32 (2026-12-11 — ADR-0072: §2.3 п. 17, §3, §7, §11 п. 12 — подавление дельты session.reset внутри открытого хода daemonTurnOpen и сохранение recentAssistantText до формирования handoff-промпта; запрет ротации служебных пингов [orchestrator:keepalive] при квотном отказе и квотном кулдауне с завершением хода на месте; ожидание короткого сброса квоты ≤15 мин по умолчанию через preserveContextWaitMinutes / AGY_PRESERVE_CONTEXT_MAX_WAIT_MS на закреплённом аккаунте тредов с историей диалога hasConversationHistory с возобновлением той же providerThreadId без потери контекста и немедленной ротацией на первом ходе нового треда либо при сбросе >15 мин); 31 (2026-12-08 — PLUG-513, внешний Issue #37: §7, §8, §11 — маппинг режимов разрешений BB→agy по реальному каталогу agy 1.5.x default/accept-edits/plan и логический маркер full, выбор нативного modeId по availableModes/currentModeId с legacy-фоллбэком auto_edit/yolo и правилом --dangerously-skip-permissions / unsupported-mode, синхронизация launchEnv.AGY_SHIM_SET_MODE и launchSpec.env в rewriteOptions, повторное применение режима после успешного session/load и session/resume по req.sessionId, немедленный set_mode с удержанием session/prompt до подтверждения с потолком SET_MODE_ACK_TIMEOUT_MS=1500 вместо слепых 400 мс SET_MODE_SETTLE_MS, очистка таймера в shutdown, событие set-mode-result в AGY_SHIM_EVENTS + shimDiag + лог acp-wrapper.log, реальный каталог и Unknown mode в fake-agy-acp.mjs с AGY_FAKE_LEGACY_MODES=1); 30 (2026-12-08 — §12.2 п. 6, §11 п. 10: сброс непустой очереди `process.stdout` в `finishShutdown` в пределах общего монотонного бюджета `SHUTDOWN_DEADLINE_MS` (1.5 с) от входа в `shutdown()` и безусловный страховочный `process.exit` по истечении дедлайна, регрессионный харнесс `harness-shim-output.mjs`; PLUG-512, внешний PR #36); 29 (2026-12-06 — §6: защита `tool-refusal` и `artifact-nudge` от ложных срабатываний на чтении/выполнении команд и от бесконечного цикла при повторном отказе на самом nudge-ходе: шим эмитит `tool-refusal` только при `status === "failed"` для пишущих тулов по полному суффиксу `; artifacts must be in` с окном вокруг совпадения, а `artifactRetries` сохраняется на время внутреннего `artifact-nudge` и сбрасывается только после его завершения или на следующем daemon-ходе; 28: сквозной двухпроходный аудит: §2.1/§2.3 п. 16 — порог `< 1%` (`MIN_USABLE_BUCKET_FRACTION = 0.01`), `remaining_amount <= 0`, `disabled: true` и `omitempty`-бакеты с будущим `reset_time` в `parseAgyUsageQuota`; зажим `quotaCooldowns` сверху по `cooldownUntilMs` при ручном обнулении/укорочении кулдауна, композиция общеаккаунтного и погруппового кулдаунов без ложной эскалации соседней группы, защита 2-часового окна `ineligibleAtMs` от сброса через `/usage` и `cooldownUpdatedAtMs` владельца поверх старой спутниковой сверки; раздельные штампы `dirtyStringStamps` и `dirtyCooldownStamps` в `saveLedger`; §4 — расширенный парсер `quotaResetAtMs` (`d`/`h`/`m`/`s`, `hours`/`minutes`) и защита `acpUsageToBreakdown` от отсутствующего `thoughtTokens`; §3/§6/§7/§8 — сериализация очереди `bridgeTurnBusy` до `reconcileExecutionSettings`, перехват ошибок `turn/start` до `turn.open`, `pendingInitId` при `thread/stop` во время проб, защита от бесконечного цикла при открытом `checkIneligibleBreaker`, полные `rewriteOptions` на внутренних ходах, `xhigh` для `gemini-4-neon`/`hydrogen` и свёртывание к `high` на семействах с тремя уровнями, `insertAfterArgs: 1` в `server.ts`, изоляция relay `GEMINI_API_KEY` от аккаунтов пула; §12.3 — проверка `starttime` в реапере обёртки и `statSync(dir)`/fail-closed в `newestMtimeMs`; 27: §2.1/§2.3 п. 8, п. 16 — изоляция квотных кулдаунов по группам бакетов Antigravity `gemini` vs `3p` (`quotaCooldowns`) и автосверка устаревшего квотного кулдауна через родной `agy --output-format json -p /usage` на `thread/start`, `thread/resume` и `turn/start` при обновлении подписки/досрочном сбросе лимитов с приоритетной перезаписью `cooldownReconciledAtMs` в overlay; поддержка `xhigh` в `nativeReasoning` и `modelCarriesEffort`; 26: §11 п. 5 — синхронизация порогов с ревизиями 24/25: смерть дерева <2 с по дедлайну harness-shim-replay.mjs/harness-plug446.mjs и контракту приёмки §12.8, shutdown по SIGTERM ≤1.5 с по §12.2; release-аудит PLUG-446); 25 (§12.8 п. 5–6 — приватный каталог отклоняется и при вложенности в общий путь; кейсы reject-accounts/reject-cwd; ревью PLUG-446); 24 (§12.1, §12.2, §12.8 — гарантированная смерть дерева acp-shim вместе с хозяином: сторож ppid 50 мс; exit ребёнка ждёт close в ref-окне 300 мс, хвост stderr не теряется, код выхода = код ребёнка; starttime (поле 22 `/proc/<pid>/stat`) у `child.pid` и у каждого потомка, снимок дерева пока ребёнок жив, добивание только по снимку — PID-reuse не убивает чужих; лесенка SIGTERM → SIGKILL 400 мс; шим удаляет только свой приватный каталог (`AGY_SHIM_PRIVATE_TMP_DIR` или свой mkdtemp), общий каталог данных, чужие `/tmp/agy-acp-*` и stderr-постмортем не трогает — брошенные корни чистит только обёртка по §12.3; контракт приёмки §12.8 (в постановке PLUG-446 — «§31»); ревью #2850, PLUG-446); 22 (§12.7 — ответ моста в окне классифицируется в склейке с хвостом stderr события shim-shutdown: потеря последнего stderr шима на macOS не проскакивает парковку; stderr-файл не пересоздаётся после штатного удаления и не показывается в подсказке журнала; у пробы моделей уникальный nonce; пустой AGY_SHIM_EVENTS = не задан; потолок stderr-файла в байтах; PLUG-373); 21 (§12.7 — окно 4 с на ответ моста при ранней гибели agy: ответ моста выигрывает и классифицирует отказ, синтез только по истечении и тоже через классификацию; stderr-файлы: штатный shutdown удаляет свой, sweep старше 48 ч; дренаж без аллокации в простое; PLUG-373); 20 (§12.7 — закрытие слепой зоны пустых спавнов: строка журнала при получении запроса, ранняя гибель agy до session init → честная ошибка -32000 с хвостом stderr, stderr ребёнка в per-spawn файл, дренаж side-channel по таймеру; PLUG-373); 19 (§2.3 п. 15 — подавление служебного сообщения agy «⚠ The stream was interrupted» при steer, PLUG-354); 18 (§2.3 п. 11 — буферизация маркера `⚠ Verification Required` и детерминированная обработка отказов при компакции; §2.3 п. 13 — буферизация маркера квоты до конца сегмента и сброс при отмене prompt/steer, квота при компакции не блокирует очередь ходов, восстановление прямого ACP-режима после 429 по истечении resetsAt; §2.3 п. 14 — абсолютный приоритет SSH_CONNECTION над options.envVars и install.env на всех путях запуска аккаунтов пула, PLUG-357); 17 (§2.3 п. 14 — запуски аккаунтов пула хранят токен в файле аккаунта, а не в системном хранилище ключей: `SSH_CONNECTION` в окружении agy; отзыв с macOS 19.11); 16 (§2.3 п. 13 — квота, пришедшая текстом ответа `⚠ Individual quota reached…`, распознаётся и ведёт к тому же охлаждению и ротации, что `provider.error`; инцидент 19.11); 15 (§2.3 п. 11 — eligibility-отказ с просьбой или ссылкой проверки аккаунта приравнен к validation-required: бессрочная парковка без cooldownUntilMs, снятие вручную после проверки в браузере; отказ без просьбы/ссылки — кулдаун 2 ч; решение владельца 19.11, PLUG-332); 14.1 (§1 — бинарник шима из реестра установок, resolveAgyCommand только без реестра; §2.3 — фильтр локальной доступности установки при выборе; ссылки на provider-agy-installs, PLUG-331); 14: синхронизация с кодом после PLUG-301/PLUG-310 и контракт хвостов PLUG-306; 13.3 (§12.6 — шим всегда со своим окружением: steer через rewriteOptions, страховка, восстановление неизвестного треда, PLUG-310; 13.2: §2.3 п. 1 — проба `agy models` через HOME аккаунта, не через --gemini-dir; логирование неуспеха пробы — по E2E 18.11; 13.1: §2.3 п. 9 — ждать любой пробы неизвестного аккаунта; п. 11 — строгое распознавание текста agy, внутренние старты на сиблинге, eligibility-текст → validation-required; 13: §2.3 пп. 9–12 — каталоги до выбора на холодном старте, предел ротации по model, validation-required, журнал переходов; 12: §2.3 п. 1 — точные правила пропуска опроса при долгом кулдауне и троттла; 11: §2.3 — возможности аккаунта и выбор по модели, парковка tos-disabled, сводный каталог моделей, ADR-0030; 10.1 — §12: имена плагина/теста обновлены по переименованию provider-argon → provider-web-gemini (PLUG-298); 10 — §12.5 — рантайм шима в настольном bb: ELECTRON_RUN_AS_NODE; ранее 9: §12.3(c) — same-uid EPERM/EACCES разрешается по session: чужая сессия пропускается, наша — блокирует; «мёртв» только ENOENT/ESRCH в любой ветке чтения; аудит #121: номер поля session; аудит #125: readlink fd — только ENOENT/ESRCH не-ссылка)
+revision: 40 (2026-12-29 — PLUG-626, ADR-0099: §13 — закреплённый аккаунт, время сброса и переход старый → новый в композере, карточке контекста, сегменте и вкладке Info; живое состояние extension.state вида account-state и файл thread-accounts-state.json; host RPC accountStatus только на чтение и loadLedger с readOnly; session/replaced называет оба аккаунта; §13.10 — ручной выбор аккаунта или режим Авто в композере и кнопка Не ждать, host RPC selectAccount и skipPreserveWait пишут только thread-accounts-state.json; §2.1, §3, §7, §11 п. 18); 39 (2026-12-29 — PLUG-624, без нового ADR: §12.3 — уборка осиротевших control-файлов ctl-*.ndjson старше 48 ч, только на Linux и только когда скан процессов подтвердил, что на файл никто не ссылается; §11 п. 17 — мягкий дефолт AGY_PRESERVE_CONTEXT_MAX_WAIT_MS в harness-installs.mjs и скрипт test:harnesses); 38 (2026-12-29 — PLUG-622, ADR-0072 «Дополнение 29.12 (2)», ADR-0030 «Дополнение 29.12»: §2.3 п. 20 — отложенная сессия deferredLaunch, на охлаждённом пуле agy acp не запускается до хода, который может выполниться; §2.3 п. 13 — однострочная форма отказа 5-hour third-party usage limit reached и посимвольный кандидат isAgentQuotaCandidate; §2.3 п. 11 — просьба проверки на горячем ходе и в пробнике queryAcpSessionModels паркуется через parkAccountPermanently, свой control-файл и снятие таймеров у каждого запуска пробника; §4 — один classifyError в src/recovery.ts, token, temporar и busy сужены; §7, §11 п. 16, §12.2); 37 (2026-12-29 — PLUG-621, ADR-0072 «Дополнение 29.12»: §2.3 п. 19 и правки пп. 13, 16, 17, §3, §4, §7, §11 п. 15 — квотный отказ одним пакетом rateLimits → turn.open → provider.error с settlesTurn false → turn.boundary failed и с непустым resetsAtMs; ответ sendResult вместо -32000 и без input.accepted, пока промпт не передан agy; ожидание всего пула в памяти убрано, повтор планирует provider-retry; кулдаун снимает только ход, начатый после его штампа; steer из очереди не уходит на охлаждённый или припаркованный аккаунт; повторный сбой после короткого ожидания доходит до ротации или честной ошибки); 36 (2026-12-26 — PLUG-614: §2.3 п. 16 — почтовый адрес аккаунта пула заменён меткой a1, поведение не меняется); 35 (2026-12-26 — PLUG-613, ADR-0030 «Дополнение 26.12»: §2.3 пп. 1, 7, 11 и 13, §2.4, §4, §11 п. 14 — отказ лицензии #3501 / SUBSCRIPTION_REQUIRED в ошибках и точной строкой в тексте ответа даёт кулдаун 2 ч и ротацию; внеочередная проба agy models после него; бессрочная парковка по явному тексту stderr пробы через parkAccountPermanently, с предохранителем без учёта самого аккаунта и пределом 2 бессрочные метки за 6 ч на инстанс до метки; причина и хвост stderr в журнале пробы; счётчик безымянных сбоев подряд probeFailure в accounts-models.json и одна строка в сутки, когда сбоев не меньше 3 и серии не меньше 30 мин); 34 (2026-12-19, выкачено на a1 22.12 — §2.3 пп. 1 и 5: пропуск опроса каталога по ближайшему концу кулдауна среди квотных групп soonestCooldownEndMs вместо сырого cooldownUntilMs, чтобы сиблинг на долгом кулдауне только Claude-группы 3p не считался устаревшим навсегда; перед ответом «not offered» на отказ модели при resume и повторе старта — однократное ожидание поставленных в очередь проб agy models не дольше MODEL_PICK_PROBE_WAIT_MS = 30 с с удержанием запроса через pendingInitId; harness-rotation фаза X); 33 (2026-12-16 — ADR-0082: §2.3 п. 18, §3, §7, §11 п. 13 — перехват auth-dead при старте и пробуждении сессии thread/start, thread/resume и внутренних стартах через internalRefusalCauseOf с ротацией на старший живой аккаунт по priority и чистой командой agy --gemini-dir ... login --no-browser без утечки acp-shim.mjs; распознавание сетевого сбоя обновления OAuth-токена по логу acp-server-*-<pid>.log с точной корреляцией childPid из acp-shim.mjs: без парковки и без ротации аккаунта, тихий пропуск [orchestrator:keepalive] через skipKeepaliveOnOfflineAuth и сохранение сессии для продолжения после возврата сети); 32 (2026-12-11 — ADR-0072: §2.3 п. 17, §3, §7, §11 п. 12 — подавление дельты session.reset внутри открытого хода daemonTurnOpen и сохранение recentAssistantText до формирования handoff-промпта; запрет ротации служебных пингов [orchestrator:keepalive] при квотном отказе и квотном кулдауне с завершением хода на месте; ожидание короткого сброса квоты ≤15 мин по умолчанию через preserveContextWaitMinutes / AGY_PRESERVE_CONTEXT_MAX_WAIT_MS на закреплённом аккаунте тредов с историей диалога hasConversationHistory с возобновлением той же providerThreadId без потери контекста и немедленной ротацией на первом ходе нового треда либо при сбросе >15 мин); 31 (2026-12-08 — PLUG-513, внешний Issue #37: §7, §8, §11 — маппинг режимов разрешений BB→agy по реальному каталогу agy 1.5.x default/accept-edits/plan и логический маркер full, выбор нативного modeId по availableModes/currentModeId с legacy-фоллбэком auto_edit/yolo и правилом --dangerously-skip-permissions / unsupported-mode, синхронизация launchEnv.AGY_SHIM_SET_MODE и launchSpec.env в rewriteOptions, повторное применение режима после успешного session/load и session/resume по req.sessionId, немедленный set_mode с удержанием session/prompt до подтверждения с потолком SET_MODE_ACK_TIMEOUT_MS=1500 вместо слепых 400 мс SET_MODE_SETTLE_MS, очистка таймера в shutdown, событие set-mode-result в AGY_SHIM_EVENTS + shimDiag + лог acp-wrapper.log, реальный каталог и Unknown mode в fake-agy-acp.mjs с AGY_FAKE_LEGACY_MODES=1); 30 (2026-12-08 — §12.2 п. 6, §11 п. 10: сброс непустой очереди `process.stdout` в `finishShutdown` в пределах общего монотонного бюджета `SHUTDOWN_DEADLINE_MS` (1.5 с) от входа в `shutdown()` и безусловный страховочный `process.exit` по истечении дедлайна, регрессионный харнесс `harness-shim-output.mjs`; PLUG-512, внешний PR #36); 29 (2026-12-06 — §6: защита `tool-refusal` и `artifact-nudge` от ложных срабатываний на чтении/выполнении команд и от бесконечного цикла при повторном отказе на самом nudge-ходе: шим эмитит `tool-refusal` только при `status === "failed"` для пишущих тулов по полному суффиксу `; artifacts must be in` с окном вокруг совпадения, а `artifactRetries` сохраняется на время внутреннего `artifact-nudge` и сбрасывается только после его завершения или на следующем daemon-ходе; 28: сквозной двухпроходный аудит: §2.1/§2.3 п. 16 — порог `< 1%` (`MIN_USABLE_BUCKET_FRACTION = 0.01`), `remaining_amount <= 0`, `disabled: true` и `omitempty`-бакеты с будущим `reset_time` в `parseAgyUsageQuota`; зажим `quotaCooldowns` сверху по `cooldownUntilMs` при ручном обнулении/укорочении кулдауна, композиция общеаккаунтного и погруппового кулдаунов без ложной эскалации соседней группы, защита 2-часового окна `ineligibleAtMs` от сброса через `/usage` и `cooldownUpdatedAtMs` владельца поверх старой спутниковой сверки; раздельные штампы `dirtyStringStamps` и `dirtyCooldownStamps` в `saveLedger`; §4 — расширенный парсер `quotaResetAtMs` (`d`/`h`/`m`/`s`, `hours`/`minutes`) и защита `acpUsageToBreakdown` от отсутствующего `thoughtTokens`; §3/§6/§7/§8 — сериализация очереди `bridgeTurnBusy` до `reconcileExecutionSettings`, перехват ошибок `turn/start` до `turn.open`, `pendingInitId` при `thread/stop` во время проб, защита от бесконечного цикла при открытом `checkIneligibleBreaker`, полные `rewriteOptions` на внутренних ходах, `xhigh` для `gemini-4-neon`/`hydrogen` и свёртывание к `high` на семействах с тремя уровнями, `insertAfterArgs: 1` в `server.ts`, изоляция relay `GEMINI_API_KEY` от аккаунтов пула; §12.3 — проверка `starttime` в реапере обёртки и `statSync(dir)`/fail-closed в `newestMtimeMs`; 27: §2.1/§2.3 п. 8, п. 16 — изоляция квотных кулдаунов по группам бакетов Antigravity `gemini` vs `3p` (`quotaCooldowns`) и автосверка устаревшего квотного кулдауна через родной `agy --output-format json -p /usage` на `thread/start`, `thread/resume` и `turn/start` при обновлении подписки/досрочном сбросе лимитов с приоритетной перезаписью `cooldownReconciledAtMs` в overlay; поддержка `xhigh` в `nativeReasoning` и `modelCarriesEffort`; 26: §11 п. 5 — синхронизация порогов с ревизиями 24/25: смерть дерева <2 с по дедлайну harness-shim-replay.mjs/harness-plug446.mjs и контракту приёмки §12.8, shutdown по SIGTERM ≤1.5 с по §12.2; release-аудит PLUG-446); 25 (§12.8 п. 5–6 — приватный каталог отклоняется и при вложенности в общий путь; кейсы reject-accounts/reject-cwd; ревью PLUG-446); 24 (§12.1, §12.2, §12.8 — гарантированная смерть дерева acp-shim вместе с хозяином: сторож ppid 50 мс; exit ребёнка ждёт close в ref-окне 300 мс, хвост stderr не теряется, код выхода = код ребёнка; starttime (поле 22 `/proc/<pid>/stat`) у `child.pid` и у каждого потомка, снимок дерева пока ребёнок жив, добивание только по снимку — PID-reuse не убивает чужих; лесенка SIGTERM → SIGKILL 400 мс; шим удаляет только свой приватный каталог (`AGY_SHIM_PRIVATE_TMP_DIR` или свой mkdtemp), общий каталог данных, чужие `/tmp/agy-acp-*` и stderr-постмортем не трогает — брошенные корни чистит только обёртка по §12.3; контракт приёмки §12.8 (в постановке PLUG-446 — «§31»); ревью #2850, PLUG-446); 22 (§12.7 — ответ моста в окне классифицируется в склейке с хвостом stderr события shim-shutdown: потеря последнего stderr шима на macOS не проскакивает парковку; stderr-файл не пересоздаётся после штатного удаления и не показывается в подсказке журнала; у пробы моделей уникальный nonce; пустой AGY_SHIM_EVENTS = не задан; потолок stderr-файла в байтах; PLUG-373); 21 (§12.7 — окно 4 с на ответ моста при ранней гибели agy: ответ моста выигрывает и классифицирует отказ, синтез только по истечении и тоже через классификацию; stderr-файлы: штатный shutdown удаляет свой, sweep старше 48 ч; дренаж без аллокации в простое; PLUG-373); 20 (§12.7 — закрытие слепой зоны пустых спавнов: строка журнала при получении запроса, ранняя гибель agy до session init → честная ошибка -32000 с хвостом stderr, stderr ребёнка в per-spawn файл, дренаж side-channel по таймеру; PLUG-373); 19 (§2.3 п. 15 — подавление служебного сообщения agy «⚠ The stream was interrupted» при steer, PLUG-354); 18 (§2.3 п. 11 — буферизация маркера `⚠ Verification Required` и детерминированная обработка отказов при компакции; §2.3 п. 13 — буферизация маркера квоты до конца сегмента и сброс при отмене prompt/steer, квота при компакции не блокирует очередь ходов, восстановление прямого ACP-режима после 429 по истечении resetsAt; §2.3 п. 14 — абсолютный приоритет SSH_CONNECTION над options.envVars и install.env на всех путях запуска аккаунтов пула, PLUG-357); 17 (§2.3 п. 14 — запуски аккаунтов пула хранят токен в файле аккаунта, а не в системном хранилище ключей: `SSH_CONNECTION` в окружении agy; отзыв с macOS 19.11); 16 (§2.3 п. 13 — квота, пришедшая текстом ответа `⚠ Individual quota reached…`, распознаётся и ведёт к тому же охлаждению и ротации, что `provider.error`; инцидент 19.11); 15 (§2.3 п. 11 — eligibility-отказ с просьбой или ссылкой проверки аккаунта приравнен к validation-required: бессрочная парковка без cooldownUntilMs, снятие вручную после проверки в браузере; отказ без просьбы/ссылки — кулдаун 2 ч; решение владельца 19.11, PLUG-332); 14.1 (§1 — бинарник шима из реестра установок, resolveAgyCommand только без реестра; §2.3 — фильтр локальной доступности установки при выборе; ссылки на provider-agy-installs, PLUG-331); 14: синхронизация с кодом после PLUG-301/PLUG-310 и контракт хвостов PLUG-306; 13.3 (§12.6 — шим всегда со своим окружением: steer через rewriteOptions, страховка, восстановление неизвестного треда, PLUG-310; 13.2: §2.3 п. 1 — проба `agy models` через HOME аккаунта, не через --gemini-dir; логирование неуспеха пробы — по E2E 18.11; 13.1: §2.3 п. 9 — ждать любой пробы неизвестного аккаунта; п. 11 — строгое распознавание текста agy, внутренние старты на сиблинге, eligibility-текст → validation-required; 13: §2.3 пп. 9–12 — каталоги до выбора на холодном старте, предел ротации по model, validation-required, журнал переходов; 12: §2.3 п. 1 — точные правила пропуска опроса при долгом кулдауне и троттла; 11: §2.3 — возможности аккаунта и выбор по модели, парковка tos-disabled, сводный каталог моделей, ADR-0030; 10.1 — §12: имена плагина/теста обновлены по переименованию provider-argon → provider-web-gemini (PLUG-298); 10 — §12.5 — рантайм шима в настольном bb: ELECTRON_RUN_AS_NODE; ранее 9: §12.3(c) — same-uid EPERM/EACCES разрешается по session: чужая сессия пропускается, наша — блокирует; «мёртв» только ENOENT/ESRCH в любой ветке чтения; аудит #121: номер поля session; аудит #125: readlink fd — только ENOENT/ESRCH не-ссылка)
 tags: [bb, plugins, provider-agy, acp]
 ---
 
@@ -43,7 +43,7 @@ Generic-мост отвечает за: JSON-RPC, `session/new`/`load`/`prompt`/
 - `accounts-overlay.json` — `{ "accounts": { label: entry } }` + `writtenMs` на запись: тень меток, поставленных ЭТИМ инстансом (cooldown, lastUsed, ineligible, parkedReason). Каждая точка, где код мутирует метку аккаунта, дублирует её и в общий леджер (поведение одиночного инстанса не меняется), и в свой overlay — в overlay попадают только метки, выставленные локально, иначе снятие метки общей стороной никогда не доедет. `loadLedger` возвращает эффективные метки = merge(shared, overlay): `cooldownUntilMs`/`lastUsedMs`/`ineligibleAtMs` — max обеих сторон (breaker массовой парковки обязан видеть самый свежий штамп); `parkedReason`, `lastError` — со свежей стороны. Overlay-запись применяется, пока `overlay.writtenMs >= shared.lastUsedMs` по аккаунту; как только общая сторона видит более свежее использование или правку, тень снимается целиком — так и снятие парковки владельцем доезжает до спутника, а зазор между её 429-меткой и приездом общей метки самозаживляется (перегретый аккаунт сгорит и у владельца — его метка приедет синком).
 - `accounts-models.json` — каталоги моделей аккаунтов (§2.3 п. 1).
 - `threads-state.json` — соответствие threadId → { cwd, providerThreadId, atMs } для восстановления сессии после перезапуска обёртки (§12.6; поле `atMs` — ревизия 14, PLUG-306).
-- `thread-accounts-state.json` — последнее показанное состояние аккаунта по threadId: метка, статус, сроки, последний переход (§13.3, ревизия 40). Только для показа: владельца разговора по нему не определяют.
+- `thread-accounts-state.json` — последнее показанное состояние аккаунта по threadId: метка, статус, сроки, последний переход, а также ручной выбор аккаунта и просьба не ждать (§13.3, §13.10, ревизия 40). Владельца разговора по нему не определяют.
 
 Размер overlay ограничен числом аккаунтов пула; истёкшие кулдауны умирают сравнением с `now` при чтении — сборки мусора не нужно. Запись — тот же temp+rename в том же каталоге, пофайлово (cross-file атомарности нет: потерянная при креше метка восполняется следующей записью). API `accounts.ts` для вызывающих не меняется: `loadLedger`/`saveLedger`/`conversationAccount`/`rememberConversation` и метки возвращают уже слитое состояние — stream-json мост (`provider-bridge.ts`) получает то же поведение бесплатно. Handoff треда на другой инстанс теряет пин — поведение как при промахе сегодня (запуск на дефолтном HOME, честный `trajectory not found`), новых деградаций нет.
 
@@ -362,6 +362,8 @@ Merge в `loadLedger` стирает происхождение меток: по
 
 **Повторное применение режима разрешений после `session/load` и `session/resume` (ревизия 31, PLUG-513).** Ответ `session/load` (и `session/resume`) у реального `agy` и у `plugins/bb-plugin-provider-agy/fake-agy-acp.mjs:609` возвращает состояние конфигурации (`configOptions`, `modes`) или `null`, без поля `result.sessionId`. В `plugins/bb-plugin-provider-agy/src/acp-shim.mjs:681–694` при обработке ответа `session/new`, `session/load` и `session/resume` режим применяется **только при отсутствии `msg.error`** с подстановкой идентификатора сессии из исходного запроса: `if (!msg.error) maybeApplyInitialMode(msg.result?.sessionId ?? req.sessionId, msg.result);`. При каждом успешном `session/new|load|resume` шим обновляет `sessionId`, каталог `availableModes` и `currentModeId` из `msg.result` и без одноразовой блокировки (`modeApplied`/`modesApplied`) заново оценивает целевой режим по правилам §8: если целевой нативный `modeId` определён и отличается от `currentModeId`, `session/set_mode` отправляется немедленно и подтверждается до следующего `session/prompt`. При ошибке `msg.error` режим не применяется и `sessionId` не обновляется.
 
+**Ручной выбор (ревизия 40).** Если в композере выбран другой аккаунт и он свободен, проверка выбора стоит раньше проверок кулдауна: `thread/resume` и `turn/start` уходят на выбранный аккаунт (§13.10).
+
 Проверка: харнесс — resume с кулдаун-владельцем стартует сиблинга с handoff; resume с живым владельцем грузит ту же беседу; повторный turn/start на мёртвой сессии сначала ротирует; **фейковый `session/load` стримит историю после ответа — реплей не доходит до дельт нового хода**; после успешного `session/load` без `result.sessionId` режим разрешений применяется повторно по `req.sessionId`, а при ошибочном `session/load` `session/set_mode` не уходит.
 
 ## 8. Модели, режимы, permissions
@@ -500,7 +502,9 @@ Merge в `loadLedger` стирает происхождение меток: по
    - **история:** переход переживает перезапуск моста и успешный ход; цепочка через незапустившийся сиблинг даёт один переход; самоперехода нет;
    - **`session/replaced` (§13.8):** оба аккаунта, причина и `resets at` на обоих транспортах; четыре строки сжатия совпадают целиком, на ACP уведомление уходит один раз и только после старта нового разговора; прежние диагностические подстроки на месте. Строгое ожидание `ineligible/context-replacement-reason` в `harness-rotation.mjs` обновлено, остальные проверки прежние;
    - **host RPC (§13.5):** верный каталог, аккаунт старых тредов, прогноз для `gemini` и `3p`, ни одной записи на диск, ни одного секрета или пути в ответе;
-   - **показ (§13.7):** `mergeAccountStatus` и `accountPillView` проверяются как чистые функции.
+   - **показ (§13.7):** `mergeAccountStatus` и `accountPillView` проверяются как чистые функции;
+   - **ручной выбор (§13.10):** переезд со сводкой, возврат в «Авто», сброс выбора при вынужденной ротации; выбор нового треда не достаётся фоновым и давним тредам; host RPC меняет только `thread-accounts-state.json`;
+   - **«Не ждать» (§13.10):** ожидание прерывается за 1–2 с, а без свободного аккаунта продолжается.
 
 ## 12. Жизненный цикл acp-shim: смерть вместе с хозяином (PLUG-274)
 
@@ -630,16 +634,16 @@ Shim входит в orderly shutdown при любом из:
 
 ## 13. Видимость закреплённого аккаунта и переключений (PLUG-626, 29.12.2026; ревизия 40)
 
-Решение и отклонённые варианты — [ADR-0099](../adr/0099-provider-agy-account-pin-and-switch-visibility.md), критерии — [договор приёмки](acceptance/PLUG-626.md). Сигнатуры ниже сверены с `@get-bb/plugin-sdk@0.6.132`: пробный набросок контрактов, host entry, RPC и слотов прошёл `tsc --noEmit` и `bb plugin build`.
+Решение и отклонённые варианты — [ADR-0099](../adr/0099-provider-agy-account-pin-and-switch-visibility.md), критерии — [договор приёмки](acceptance/PLUG-626.md). Сигнатуры ниже сверены с `@get-bb/plugin-sdk@0.6.132`: пробный набросок контрактов, host entry, RPC и слотов прошёл `tsc --noEmit` и `bb plugin build`. Для §13.10 типы сверены отдельно: поля `thread.created`, `scope.projectId`, `experimental_useRpcMutation` (метод `mutate`, а не `mutateAsync`).
 
-Выбор аккаунта, кулдауны, парковка, ротация и ожидание не меняются. Меняются только показ, текст `session/replaced` и — при сжатии на ACP — момент его отправки (§13.8).
+В режиме «Авто» выбор аккаунта, кулдауны, парковка, ротация и ожидание не меняются. Меняются показ, текст `session/replaced` и — при сжатии на ACP — момент его отправки (§13.8). Новое поведение даёт только явное действие пользователя: ручной выбор аккаунта и кнопка «Не ждать» (§13.10).
 
 ### 13.1 Модули
 
 | Файл | Роль | Кто импортирует |
 |---|---|---|
 | `src/account-status-contract.ts` [new] | Схемы Zod 4, `defineRpcContract`, чистые функции §13.6 и §13.8 | `server.ts`, `host.ts`, `src/acp-wrapper.ts`, `src/provider-bridge.ts`, `src/account-status-host.ts`, `src/AgyAccountStatus.tsx` |
-| `src/account-status-host.ts` [new] | Чтение `bridge-data` и запись `thread-accounts-state.json` | только `host.ts`, `src/acp-wrapper.ts`, `src/provider-bridge.ts` |
+| `src/account-status-host.ts` [new] | Чтение `bridge-data`, запись `thread-accounts-state.json`, проверка выбранного аккаунта `checkPreferredAccount` (§13.10) | только `host.ts`, `src/acp-wrapper.ts`, `src/provider-bridge.ts` |
 | `src/AgyAccountStatus.tsx` [new] | Компоненты интерфейса | только `app.tsx` |
 
 1. В контракте запрещены импорты `node:*`, `src/accounts.ts` и любого модуля, который их тянет: `bb plugin build` падает с `Could not resolve "node:fs"`. Разрешены `zod` и `defineRpcContract` из `@get-bb/plugin-sdk`. Нужный тип из Node-модуля повторяется в контракте, а не импортируется.
@@ -661,8 +665,10 @@ Shim входит в orderly shutdown при любом из:
 | `waitUntilAtMs` | `number \| null` | Когда мост сам продолжит ход; только при `waiting-preserve` |
 | `previousAccountLabel` | `string \| null` | Старый аккаунт последнего перехода |
 | `previousResetAtMs` | `number \| null` | Когда старый аккаунт выйдет из кулдауна |
-| `switchReason` | `"quota" \| "validation-required" \| "tos-disabled" \| "ineligible" \| "auth-dead" \| "model" \| "install" \| null` | Причина |
+| `switchReason` | `"quota" \| "validation-required" \| "tos-disabled" \| "ineligible" \| "auth-dead" \| "model" \| "install" \| "manual" \| "manual-fallback" \| null` | Причина |
 | `switchedAtMs` | `number \| null` | Когда переход состоялся |
+| `preferredAccountLabel` | `string \| null` | Выбранный вручную аккаунт; `null` — «Авто» |
+| `preferredAccountUpdatedAtMs` | `number \| null` | Штамп выбора; `null` — выбора не было ни разу (§13.10) |
 | `updatedAtMs` | `number` | Когда состояние записано |
 
 **`status`** — первое подходящее:
@@ -697,11 +703,12 @@ Shim входит в orderly shutdown при любом из:
    | Отказ по квоте, парковке, входу | Последний шаг `failOut`, после возврата владельца у `deferredLaunch.kind === "resume"` |
    | Пропуск keepalive | Конец `skipKeepaliveWithWarning` |
    | Смена аккаунта у `deferredLaunch.kind === "start"` | `startRotation`, до `drainQueue` |
+   | Выбор прочитан или сброшен (§13.10) | После сверки, если состояние изменилось |
    | Успешный ход | `onTurnBoundary` при `completed`, после `clearAccountGroupQuotaCooldown` и отправки границы |
 
 5. **Точки вызова на stream-json:**
    - `adoptIdentity`, ветка `announce` — строго **после** `emitDeltas(session, { kind: "session.reset" })` и записи владельца в `conversations-state.json`, но до `identityWaiters` и `drainPending`. Порядок на проводе: `thread/identity` → `session.reset` → `extension.state` → ходы;
-   - взвод повтора на том же аккаунте, отказ хода, успешный ход.
+   - взвод повтора на том же аккаунте, отказ хода, успешный ход, изменение выбора (§13.10).
 
    Между запуском нового процесса и его `session.reset` дельта не уходит никогда. Пока `session.identityAnnounced === false`, `publishAccountState` пишет только файл, а дельту отдаёт ближайший `adoptIdentity`. Смерть процесса без хода в полёте — не точка вызова, а перезапуск с тем же состоянием новой дельты не даёт (п. 2). Поэтому `rebuild/no-delta-from-the-new-child-before-the-reset` в `harness-rebuild.mjs` остаётся зелёной без правок.
 
@@ -713,20 +720,20 @@ Shim входит в orderly shutdown при любом из:
    Форму `payload` сборщик не проверяет, её проверяет харнесс через `agyAccountStateSchema`.
 6. **Пакет квотного отказа §2.3 п. 19 не меняется.** Дельта состояния идёт следующей нотификацией, внутрь пакета не попадает.
 7. **Остановленная, заменённая или снятая сессия не публикует** (`session.stopped` или `sessions.get(threadId) !== session`).
-8. **Файл:** `{ "threads": { "<threadId>": AgyAccountState } }` рядом с `threads-state.json`, без отступов. Запись — перечитать с диска, заменить только свой ключ, `tmp + rename`. Предел `MAX_RECORDS = 2_000`, лишние вытесняются по самому старому `updatedAtMs`. Ключи — через `Object.hasOwn` и `Object.defineProperty`, как в `src/accounts.ts`. Битая запись при чтении пропускается. Ошибка записи не срывает ход.
+8. **Файл:** `{ "threads": { "<threadId>": AgyAccountState & { skipWaitRequestedAtMs?: number | null } } }` рядом с `threads-state.json`, без отступов. `skipWaitRequestedAtMs` — служебное поле: в дельту и в ответ RPC не попадает. Писателей два, мост и host RPC (§13.10), поэтому мост при записи берёт `skipWaitRequestedAtMs` с диска, а выбор — с большим штампом. Запись — перечитать с диска, заменить только свой ключ, `tmp + rename`. Предел `MAX_RECORDS = 2_000`, лишние вытесняются по самому старому `max(updatedAtMs, preferredAccountUpdatedAtMs ?? 0)`. Ключи — через `Object.hasOwn` и `Object.defineProperty`, как в `src/accounts.ts`. Битая запись при чтении пропускается. Ошибка записи не срывает ход.
 9. **Удаление — только на ACP:** `forgetThreadRecord(threadId)` на `thread/discard` удаляет запись и здесь. На stream-json обработчика `thread/discard` нет, запрос получает `METHOD_NOT_FOUND`; так и остаётся, `handlers` не расширяется. Там старую запись убирает вытеснение по `MAX_RECORDS = 2_000`. До вытеснения она безвредна: владельца по ней не определяют, а интерфейс удалённый тред не спрашивает. Остановка треда запись не трогает ни на одном транспорте.
-10. **Keeper файл не знает.** Закрепление по нему не определяется: `thread/resume` по-прежнему берёт владельца из `conversations-state.json`.
+10. **Keeper файл не знает.** Владелец разговора по нему не определяется: `thread/resume` по-прежнему берёт его из `conversations-state.json`. Ручной выбор из файла — это желаемый аккаунт, а не владелец.
 
 ### 13.4 Когда записывается переход
 
-1. **Начало.** Каждая смена `accountLabel` с одного аккаунта пула на другой, кроме исключений пп. 7–8, вызывает `beginAccountSwitch(session, from, reason)` [new]. Если переход уже начат, но не состоялся, прежние `from` и `reason` сохраняются: `a1 → a2 → a3`, где `a2` не поднялся, — это переход `a1 → a3` по первой причине.
+1. **Начало.** Каждая смена `accountLabel` с одного аккаунта пула на другой, кроме исключений пп. 7–8, вызывает `beginAccountSwitch(session, from, reason)` [new]. Если переход уже начат, но не состоялся, прежние `from` и `reason` сохраняются: `a1 → a2 → a3`, где `a2` не поднялся, — это переход `a1 → a3` по первой причине. Исключение — `manual`: если выбранный `a2` не поднялся, причина становится `manual-fallback`, иначе лента утверждала бы, что `a3` выбрал пользователь.
 2. **Завершение.** На `thread/identity` новой сессии `landAccountSwitch(session)` [new] заполняет четыре поля перехода. У отложенного `start` переход завершается сразу: временный id уже объявлен. До завершения показывается старый аккаунт.
    На stream-json `session/replaced` уходит до запуска процесса, поэтому начатый переход хранит ещё `announcedTo` — на какой аккаунт он уже объявлен (§13.8).
 3. **Самоперехода нет.** Если к завершению `from === accountLabel`, начатый переход отбрасывается, прежняя история остаётся. Сравнение стоит в `landAccountSwitch`, поэтому действует и для `allowSameAccount = true`, и для цепочки `a1 → a2 → a1`. Сейчас `startRotation` с `allowSameAccount = true` никто не вызывает; живой путь к самопереходу — именно цепочка.
 4. **Отказ.** `failOut`, вернувший владельца отложенного `resume`, отбрасывает начатый переход.
 5. **`previousResetAtMs`** считается при завершении по свежему леджеру: `effectiveCooldownUntilMs(entry(from), model)`, если срок в будущем. Иначе `null`; всегда `null` при `parkedReason` и при причинах `model` и `install`.
-6. **`switchReason`** — `RotationCause` или `BridgeRotationCause`. Если отказ допуска поставил аккаунту `parkedReason: "validation-required"`, причина — `validation-required`.
-7. **Точки на ACP:** `startRotation` (обе ветки), `resumeOnSibling`, `compactParked`, `handleCompactClassifiedError`.
+6. **`switchReason`** — `RotationCause` или `BridgeRotationCause`, в обе добавлены `manual` и `manual-fallback` (§13.10). Если отказ допуска поставил аккаунту `parkedReason: "validation-required"`, причина — `validation-required`.
+7. **Точки на ACP:** `startRotation` (обе ветки, в том числе с `targetAccountLabel`), `resumeOnSibling`, `compactParked`, `handleCompactClassifiedError`.
 
    `retryDaemonSession` и `retryDaemonSessionParked` сами `beginAccountSwitch` не вызывают:
 
@@ -738,7 +745,7 @@ Shim входит в orderly shutdown при любом из:
 
 8. **Точки на stream-json** — вызывающий код, а не сама `rotateCooldownAccount`: она возвращает `{ from, to, cause }`.
    - Смена на `switchTo` перед `wakeAccountRetry` — при том же условии, при котором уходит `session/replaced`: `reason === "quota"` или разговор уже был. Отказ допуска до первого `init` перехода не даёт.
-   - `enqueueTurn` и `thread/resume` после `rotateCooldownAccount`.
+   - `enqueueTurn` и `thread/resume` после `rotateCooldownAccount`, а также при ручном выборе (§13.10).
    - `restoreCompactConversation` — один вызов в конце, когда итоговый аккаунт известен. `from` — аккаунт до входа в функцию. Причина — `cause`, если `from` и есть владелец старого разговора и его пришлось сменить; иначе `null`. Возврат `a2 → a1` к старому разговору — тоже переход, причина `null`.
 9. **Перезапуск.** Новая сессия читает свою запись файла. Если метка в записи совпадает с аккаунтом сессии, четыре поля перехода восстанавливаются. Не совпадает — истории нет: это новый выбор, а не переход. Сравнение — при первой публикации, когда аккаунт сессии окончательный.
 10. **`turn.boundary (completed)` историю не сбрасывает.** Её заменяет только следующий переход.
@@ -753,7 +760,7 @@ Shim входит в orderly shutdown при любом из:
 
 Демон даёт мосту `…/bridge-data`, а host RPC — соседний `…/host-data`. Каталога нет — ничего не создаётся, ответ пустой: `poolConfigured: false`, `accounts: []`.
 
-**`host.ts`** сохраняет `experimental_providerBridge`, `contextRecoveryHint`, `HANDOFF_FILES_HINT` и добавляет экспорт по умолчанию. Процесс моста берёт именованный экспорт, процесс host RPC — `default`, друг другу они не мешают.
+**`host.ts`** сохраняет `experimental_providerBridge`, `contextRecoveryHint`, `HANDOFF_FILES_HINT` и добавляет экспорт по умолчанию. Процесс моста берёт именованный экспорт, процесс host RPC — `default`, друг другу они не мешают. Кроме `accountStatus` контракт содержит `selectAccount` и `skipPreserveWait` (§13.10); они единственные что-то пишут.
 
 ```ts
 export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
@@ -764,6 +771,8 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
         bridgeDataDir: resolveBridgeDataDir(context.experimental_paths.dataDir, process.env),
         ...input,
       }),
+    selectAccount: …,      // §13.10
+    skipPreserveWait: …,   // §13.10
   },
 });
 ```
@@ -778,7 +787,8 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 | `pinnedAccountLabel` | `string \| null` | Закреплённый аккаунт треда |
 | `pinnedUpdatedAtMs` | `number \| null` | Время источника, из которого взята метка |
 | `threadState` | `AgyAccountState \| null` | Запись треда, если её метка совпала с `pinnedAccountLabel` |
-| `predictedAccountLabel` | `string \| null` | Кого получит новый тред; только при `threadId === null` |
+| `preferredAccountLabel`, `preferredAccountUpdatedAtMs` | как в §13.2 | Ручной выбор из записи треда, даже если её `accountLabel` не совпал с `pinnedAccountLabel` |
+| `predictedAccountLabel` | `string \| null` | Кого получит новый тред в режиме «Авто»; только при `threadId === null` |
 | `nextCandidateLabel` | `string \| null` | Свободный сиблинг закреплённого аккаунта |
 | `earliestPoolResetAtMs` | `number \| null` | Ближайший конец кулдауна среди подходящих аккаунтов |
 | `accounts` | массив | Сводка пула, ниже |
@@ -800,7 +810,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 
 **Прогноз.** `predictedAccountLabel` — `pickAccount(ledger, accounts, null, { family, models, nowMs, locallyAvailable })`; охлаждённый кандидат допустим, его срок виден в сводке. `nextCandidateLabel` — тот же вызов с `excludeLabel = pinnedAccountLabel`, охлаждённый кандидат даёт `null`. `earliestPoolResetAtMs` считается, как `nearestCooldownEnd`.
 
-**Строго только чтение:**
+**`accountStatus` строго только читает:**
 
 - `loadLedger(dataDir, { readOnly: true })`: второй аргумент [new] отключает перенос старых пинов. Без него чтение создаёт `conversations-state.json`. Пины старого формата при этом всё равно видны в ответе.
 - Каталоги — `loadAccountModels`, а не `accountModelCatalog`: тот ставит пробы `agy models` в очередь. Доступность установки — `resolveInstall`.
@@ -811,7 +821,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 
 ### 13.6 RPC сервера
 
-`rpcContract.accountStatus`: вход `{ threadId, model, hostId, environmentId }` (каждое `string | null`), выход — выход §13.5 плюс `isAgyThread: boolean` и `hostAvailable: boolean`, `tags: () => ["agy:account-status"]`. В SDK `tags` — функция от входа и выхода, а не массив.
+`rpcContract.accountStatus`: вход `{ threadId, projectId, model, hostId, environmentId }` (каждое `string | null`, `projectId` нужен только новому треду), выход — выход §13.5 плюс `isAgyThread: boolean` и `hostAvailable: boolean`, `tags: () => ["agy:account-status"]`. В SDK `tags` — функция от входа и выхода, а не массив.
 
 1. **Чужой тред.** `bb.sdk.threads.get({ threadId, include: "environment", signal: context.experimental_signal })`. `providerId !== "agy"` или тред не найден — `isAgyThread: false`, `hostAvailable: false`, остальное пусто. Хост не вызывается. При `threadId === null` `isAgyThread` равен `true`: фильтр по провайдеру уже сделал композер.
 2. **Модель.** Слоты вне композера присылают `model: null`. Тогда для своего треда сервер берёт модель следующего хода: `(await bb.sdk.threads.defaultExecutionOptions({ threadId, signal }))?.model ?? null`. Карточка, сегмент и Info сразу показывают срок нужной группы (`gemini` или `3p`) даже у треда без записи в `thread-accounts-state.json`. Ошибка этого вызова — `null`, дальше работает запись треда (`resolvedModel`, §13.5). При непустом `input.model` и у чужого треда вызова нет.
@@ -826,6 +836,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
    Шаг 4 — только когда хост неизвестен. Если известный хост не в сети, другой не подставляется: у него свой пул, ответ был бы ложным.
 4. **Вызов:** `bb.hosts.experimental_client({ contract: agyHostContract }).call("accountStatus", { threadId, model }, { hostId, timeoutMs: 5_000, signal: context.experimental_signal })`. `context` — второй аргумент обработчика RPC. Сигнал срабатывает, когда клиент перестал ждать или плагин перезагружен; такой отказ в журнал не пишется. Хост не в сети, не найден или вызов упал — `hostAvailable: false` без исключения. Текст ошибки уходит только в `bb.log.warn`, без пути и меток.
 5. **Обновление.** `bb.events.on` для `thread.active`, `thread.idle`, `thread.failed` (только при `thread.providerId === "agy"`) и `turn.failed` (в событии есть лишь `threadId`, поэтому без фильтра) → `bb.rpc.experimental_invalidate(["agy:account-status"])`. Не чаще раза в 400 мс, последнее событие не теряется. Таймер снимается в `bb.onDispose`.
+6. **Ручной выбор.** Методы `selectAccount` и `skipPreserveWait`, память сервера и передача выбора мосту — §13.10. Ответ `accountStatus` сервер дополняет своим выбором: для треда — если его штамп больше, для нового треда — из `pendingNewThreadByProject`, если хост тот же.
 
 ### 13.7 Интерфейс
 
@@ -834,26 +845,30 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 - `live` — `experimental_useThreadExtensionState(threadId, "account-state")` (имя вида без id плагина), разобранное `agyAccountStateSchema.safeParse`; не прошло — `null`.
 - Метка: `live`, если `live.updatedAtMs >= (rpc.pinnedUpdatedAtMs ?? 0)`, иначе `pinnedAccountLabel`.
 - Статус и переход: более свежее из `live` и `rpc.threadState`, но только если его метка совпала с выбранной. Иначе статус берётся из строки аккаунта в `accounts`, перехода нет.
+- Ручной выбор — из `live` или RPC, у кого больше `preferredAccountUpdatedAtMs`, при равенстве — `live`. По `updatedAtMs` его сравнивать нельзя: host RPC меняет выбор, не трогая `updatedAtMs`.
 - Список пула, `nextCandidateLabel` и сроки по группам — всегда из RPC.
 - Переход есть, только если `previousAccountLabel !== null` (§13.2). Плашка, поповер и строка `Last account switch` проверяют это поле, а не `switchReason`.
 - Прошедший срок не показывается: `cooling`, `deferred` и `waiting-preserve` после своего времени читаются как `active`.
 
 **Плашка — `accountPillView(merged, nowMs, preserveWaitMs)`** в контракте, первое подходящее:
 
-| Условие | Текст |
-|---|---|
-| Пула нет и метки нет | Ничего |
-| Хост недоступен и метки нет | `● хост недоступен` |
-| Новый тред: кандидата нет | `⛔ нет аккаунта` |
-| Новый тред: кандидат охлаждён | `⏳ a1 · сброс 42м 10с` |
-| Новый тред: кандидат свободен | `● a1 · 3/5` (свободных из подходящих) |
-| `waiting-preserve` | `⏳ a1 · сброс 3м 12с`, отсчёт до `waitUntilAtMs` |
-| Нужна ротация, и есть `nextCandidateLabel` | `↻ a1 → a2 · сброс 1ч 12м`; без срока — без хвоста |
-| `parked`, сиблинга нет | `⛔ a1` |
-| `cooling` или `deferred` | `⏳ a1 · сброс 1ч 12м`; после перехода — `⏳ a1 → a2 · сброс 1ч 12м` |
-| Есть переход | `● a1 → a2` |
-| Остальное | `● a1` |
+| Условие | «Авто» | Выбран вручную |
+|---|---|---|
+| Пула нет и метки нет | Ничего | Ничего |
+| Хост недоступен и метки нет | `● хост недоступен` | `● хост недоступен` |
+| Новый тред: кандидата нет | `⛔ нет аккаунта` | как в «Авто» |
+| Новый тред: аккаунт охлаждён | `⏳ Авто → a1 · сброс 42м 10с` | `⏳ 📌 a1 · сброс 42м 10с` |
+| Новый тред: аккаунт свободен | `● Авто → a1 · 3/5` (свободных из подходящих) | `📌 a1` |
+| Выбран другой свободный аккаунт, тред ещё на `a1` | — | `📌 a1 → a2` |
+| `waiting-preserve` | `⏳ a1 · сброс 3м 12с`, отсчёт до `waitUntilAtMs` | `⏳ 📌 a1 · сброс 3м 12с` |
+| Нужна ротация, и есть `nextCandidateLabel` | `↻ a1 → a2 · сброс 1ч 12м`; без срока — без хвоста | то же |
+| `parked`, сиблинга нет | `⛔ a1` | то же |
+| `cooling` или `deferred` | `⏳ a1 · сброс 1ч 12м`; после перехода — `⏳ a1 → a2 · сброс 1ч 12м` | то же с `⏳ 📌` |
+| Есть переход | `● a1 → a2` | `📌 a1 → a2` |
+| Остальное | `● Авто: a1` | `📌 a1` |
 
+- **`📌 a1 → a2` бывает до и после переезда.** Различает их `title`: «перейдёт на a2 со следующим сообщением» или «переехал с a1 на a2».
+- **Выбор, который не сработает.** Выбранный аккаунт припаркован, недоступен, не умеет модель или пропал из пула — плашка показывает столбец «Авто», а поповер добавляет строку «Выбранный a2 недоступен». Для нового треда на охлаждённом выборе поповер предупреждает: если окно к старту не откроется, тред начнётся на свободном аккаунте.
 - **Нужна ротация:** аккаунт припаркован, не умеет выбранную модель, недоступен по установке или охлаждён дольше `preserveWaitMs`. Короткое окно мост переждёт на том же аккаунте (§2.3 п. 17), и обещать переезд нельзя. `preserveWaitMs` — `useSettings().values?.preserveContextWaitMinutes`, по умолчанию 15 минут. Переопределение через env хоста интерфейс не видит.
 - **Подходящий** аккаунт — со статусом `free` или `cooling`.
 - **`shortAccountLabel`:** часть до `@`, не длиннее 18 символов вместе с `…`. Если у двух меток перехода короткие формы совпали, показываются полные метки, обрезанные до 28 символов. Полная метка всегда в `title` и поповере.
@@ -862,7 +877,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 
 **Композер.** `app.composer.customize({ id: "agy-account", scopes: ["thread", "new-thread", "queued-message"], actions: [{ id: "account-pill", component: AgyAccountComposerAction }] })`. Внешний компонент проверяет `useComposer().selection?.providerId !== "agy"` и возвращает `null`; хуки запроса стоят во внутреннем. Чужой провайдер — 0 запросов и 0 DOM.
 
-`threadId` — из `useComposer().scope`: `thread` и `queued-message` → `scope.threadId` (у `queued-message` это тред, в очередь которого стоит сообщение, а не `queuedMessageId`), `new-thread` → `null`. `experimental_useThreadExtensionState` принимает только строку, поэтому внутренних компонентов два: для треда — с этим хуком, для нового треда — без него, `live = null`. Модель — `selection.model`.
+`threadId` — из `useComposer().scope`: `thread` и `queued-message` → `scope.threadId` (у `queued-message` это тред, в очередь которого стоит сообщение, а не `queuedMessageId`), `new-thread` → `null`. `experimental_useThreadExtensionState` принимает только строку, поэтому внутренних компонентов два: для треда — с этим хуком, для нового треда — без него, `live = null`. Модель — `selection.model`. Для нового треда в RPC идёт ещё `scope.projectId`.
 
 Для нового треда хост и окружение берутся из `selection.environment`:
 
@@ -875,11 +890,19 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 
 **Поповер** (`@radix-ui/react-popover`, только токены темы bb; контент в портале несёт `data-bb-plugin-root` и `data-bb-plugin`, как в `bb-plugin-server-switcher/lib/portal-scope.ts`, иначе стили плагина до него не дойдут):
 
-1. **Текущий аккаунт:** полная метка, кнопка копирования `experimental_copyToClipboard({ text })`, статус, приоритет, установка, сроки `Gemini` и `Claude / 3P` — отсчёт и точное время.
+1. **Текущий аккаунт:** полная метка, кнопка копирования `experimental_copyToClipboard({ text })`, режим («Режим Авто (пул)» или «Выбран вручную»), статус, приоритет, установка, сроки `Gemini` и `Claude / 3P` — отсчёт и точное время.
 2. **Переключение,** если было: `<старый> → <новый>`, причина словами, время, текущий статус или срок старого аккаунта. Строка `Следующий при переключении` — если есть кандидат.
-3. **Пул для выбранной модели:** прокручиваемый список и кнопка `↻`. Хост недоступен — одна строка об этом вместо списка.
+3. **Короткое ожидание** — только при `waiting-preserve` и непустом `nextCandidateLabel`: отсчёт и кнопка «Не ждать — переключить на свободный» (`skipPreserveWait`). Под кнопкой: «Разговор продолжится на другом аккаунте по краткой сводке».
+4. **Выбор аккаунта:** прокручиваемый список и кнопка `↻`. Хост недоступен — одна строка об этом вместо списка.
+   - Первая строка — `auto (пул по приоритету)`, рядом `Свободно под модель: X/Y`.
+   - Дальше все аккаунты: точка статуса под выбранную модель, метка, приоритет, отдельные бейджи `Gemini` и `Claude / 3P` либо причина парковки. Отмечен действующий выбор.
+   - Нажать можно на аккаунт со статусом `free` и на текущий, если он не припаркован. Статус считается под выбранную модель: аккаунт, охлаждённый только по `Claude`, при модели `Gemini` доступен.
+   - Нажатие вызывает `experimental_useRpcMutation({ contract: rpcContract, method: "selectAccount" }).mutate(…)`. Пока `isPending`, список заблокирован; `ok: false` — причина строкой под списком.
+   - У существующего треда при выборе другого аккаунта — подсказка: «Переедет со следующим сообщением, разговор продолжится по краткой сводке».
 
-**Причины словами:** `quota` — «кончилась квота»; `validation-required` — «нужна проверка аккаунта Google»; `tos-disabled` — «отключён Google за нарушение условий»; `ineligible` — «Google не допустил аккаунт»; `auth-dead` — «слетел вход Google»; `model` — «нет выбранной модели»; `install` — «установка agy недоступна»; `null` при `previousAccountLabel !== null` — «не удалось сжать разговор».
+В слотах вне композера поповер тот же. Там выбирать можно тоже: `threadId` известен.
+
+**Причины словами:** `quota` — «кончилась квота»; `validation-required` — «нужна проверка аккаунта Google»; `tos-disabled` — «отключён Google за нарушение условий»; `ineligible` — «Google не допустил аккаунт»; `auth-dead` — «слетел вход Google»; `model` — «нет выбранной модели»; `install` — «установка agy недоступна»; `manual` — «выбран вручную в композере»; `manual-fallback` — «выбранный вручную аккаунт не запустился»; `null` при `previousAccountLabel !== null` — «не удалось сжать разговор».
 
 **Слоты вне композера:**
 
@@ -896,7 +919,7 @@ export default experimental_defineHostEntry({   // "@get-bb/plugin-sdk/host"
 
 ### 13.8 Текст `session/replaced`
 
-`formatAccountSwitchReason({ from, to, reason, eligibilityRefusal, resetAtMs, tail })` — одна функция на оба транспорта:
+`formatAccountSwitchReason({ from, to, reason, requested, eligibilityRefusal, resetAtMs, tail })` — одна функция на оба транспорта:
 
 ```text
 Account switched <from> → <to>: <причина>[ (resets at <ISO>)]; <продолжение>
@@ -911,12 +934,16 @@ Account switched <from> → <to>: <причина>[ (resets at <ISO>)]; <про�
 | `auth-dead` | `<from> lost its Google sign-in (auth_required)` |
 | `model` | `<from> does not offer the selected model` |
 | `install` | `<from> cannot run on this host (its install is unavailable)` |
+| `manual` | `switched manually in composer` |
+| `manual-fallback` | `the account <requested> selected in composer could not start` |
 
 - `eligibilityRefusal: true` — отказ допуска, который поставил `validation-required`. Текст: `<from> failed Google's Antigravity eligibility check and needs Google account verification`.
 - `(resets at …)` — только при известном `previousResetAtMs`.
 - **Продолжение:**
   - ротация хода — `the turn is being re-run on <to>, so the conversation context does not carry over`;
   - возобновление — `resumed conversation <id> continues on <to>, so the conversation context does not carry over`;
+  - ротация хода при `manual` — `the turn continues on <to> with a summary handoff of the previous conversation`;
+  - возобновление при `manual` — `resumed conversation <id> continues on <to> with a summary handoff of the previous conversation`;
   - сжатие — таблица ниже.
 - **Где применяется.** ACP: `rotationReason`, `resumeOnSibling`, `runCompactSeed`. Stream-json: `wakeAccountRetry`, `enqueueTurn`, `thread/resume`, `wakeCompactFallback`.
 - `resumeOnSibling` получает причину вместо готовой строки, на втором шаге цепочки остаётся первая. Текст ошибки запуска с путём бинарника идёт только в журнал.
@@ -971,8 +998,124 @@ Account switched <from> → <to>: <причина>[ (resets at <ISO>)]; <про�
 
 - На stream-json незапустившийся сиблинг попадает в ленту (§13.8), но не в состояние треда.
 - На stream-json запись удалённого треда живёт до вытеснения (§13.3 п. 9).
+- Ручной переезд — это новый разговор по сводке, а не перенос истории: в родном виде `agy` её между аккаунтами не переносит.
+- Выбранный аккаунт на ACP не запустился — прежний разговор на старом аккаунте не возобновляется: ход идёт на свободном аккаунте со сводкой (§13.10).
+- Корневой тред, созданный командой `bb thread spawn` без родителя, для сервера неотличим от созданного в композере: поля `origin` нет ни в `thread.created`, ни в `bb.agents.configure`. Если он создан на `agy` в том же проекте между выбором и отправкой, выбор достанется ему.
+- Выбор для нового треда общий на проект: две вкладки перезаписывают его друг другу. Он живёт в памяти сервера и пропадает при перезагрузке плагина.
+- Композер нового треда, встроенный другим плагином, создаёт тред с его `originPluginId`, поэтому выбор там не действует.
 - Прогноз — не бронь: аккаунт может занять другой тред.
 - Прогноз считается по правилам ACP. Stream-json на `thread/start` каталоги моделей не учитывает и может выбрать другой аккаунт.
 - Отсчёт идёт по часам клиента, срок ставит хост. При расхождении часов отсчёт сдвинут на ту же величину.
 - `bridge-data` другого хоста не читается: у каждого хоста свой пул и свой ответ.
 - Тред, который не ходил после обновления, показывает аккаунт, но не прошлые переходы: их негде взять.
+
+### 13.10 Ручной выбор аккаунта и «Не ждать»
+
+Два режима. «Авто» (`preferredAccountLabel === null`) — прежнее поведение: липкое закрепление и ротация по пулу. Ручной — метка выбранного аккаунта. Возврат в «Авто» никуда не переселяет: тред остаётся на текущем аккаунте.
+
+**Годность — `checkPreferredAccount({ ledger, accounts, models, label, family, nowMs, locallyAvailable })`** в `src/account-status-host.ts`, одна на оба транспорта и host RPC. Первое подходящее: `unknown-account` (нет в пуле), `disabled` (`priority === 0`), `parked`, `install-unavailable`, `unsupported`, `cooling`, иначе аккаунт годен. Модель с состоянием `unknown` допустима. Каталоги — `loadAccountModels`, без проб.
+
+**Штамп — `preferredAccountUpdatedAtMs`.** Новый выбор и любой сброс получают `max(Date.now(), <наибольший известный штамп> + 1)`. Так сброс моста всегда новее выбора, который его вызвал, даже если часы сервера и хоста расходятся.
+
+#### Host RPC
+
+`agyHostContract` получает два метода. `experimental_retryable` у них не ставится: SDK разрешает его только чтению.
+
+| Метод | Вход | Выход |
+|---|---|---|
+| `selectAccount` | `{ threadId: string, accountLabel: string \| null }` | `{ ok, reason, preferredAccountLabel, preferredAccountUpdatedAtMs }` |
+| `skipPreserveWait` | `{ threadId: string }` | тот же |
+
+1. **Проверка `selectAccount`.** `null` допустим всегда. Метка — по `checkPreferredAccount` без модели и без отказа `cooling`: сервер не передаёт модель, а решает всё равно мост в момент хода. Пул выключен — `pool-off`.
+2. **Запись `selectAccount`:** `preferredAccountLabel` и штамп. Если `status` записи — `waiting-preserve`, а выбран другой аккаунт, который сейчас свободен для `model` записи, — ещё и `skipWaitRequestedAtMs = Date.now()`.
+3. **Запись `skipPreserveWait`:** `skipWaitRequestedAtMs = Date.now()`. Выбор сбрасывается в `null`, если он указывает на текущий аккаунт или на негодный. Выбор другого свободного сохраняется.
+4. **Меняется только `thread-accounts-state.json`.** Леджер читается через `loadLedger(dataDir, { readOnly: true })`. Файлы `accounts-state.json`, `accounts-overlay.json`, `accounts-models.json`, `conversations-state.json` и `threads-state.json` не пишутся, `agy` не запускается. `accountStatus` остаётся чтением: его обработчик функций записи не вызывает.
+5. **`updatedAtMs` не трогается:** по нему решают, чья метка аккаунта свежее. Записи ещё нет — создаётся с `accountLabel` закреплённого аккаунта (§13.5), `status: "active"`, `updatedAtMs = Date.now()`, остальное `null`. Каталога `bridge-data` нет — `pool-off`, ничего не создаётся.
+6. **Запись с проверкой.** `tmp + rename` не спасает от потери: мост мог прочитать файл раньше и записать поверх. Поэтому чтение и `rename` идут без `await` между ними, через 50 мс файл перечитывается, и если своего штампа нет, запись повторяется, всего до трёх раз. Не вышло — `ok: false`, `write-failed`.
+
+`reason` — закрытый список: `pool-off`, `unknown-account`, `disabled`, `parked`, `install-unavailable`, `write-failed`, а от сервера ещё `not-agy`, `host-unavailable`, `no-project`; при успехе `null`.
+
+#### Сервер
+
+| Метод `rpcContract` | Вход |
+|---|---|
+| `selectAccount` | `{ threadId, projectId, hostId, environmentId, accountLabel }`, каждое `string \| null` |
+| `skipPreserveWait` | `{ threadId: string }` |
+
+1. **Существующий тред.** Проверка `providerId === "agy"`, хост по §13.6 п. 3, вызов хоста. При успехе `serverThreadSelections.set(threadId, { accountLabel, updatedAtMs })`, где штамп — **из ответа хоста**. Он уходит мосту с каждым ходом и страхует от потерянной записи.
+2. **Новый тред** (`threadId === null`). Метка проверяется по `accountStatus` целевого хоста: `unknown-account`, `disabled`, `parked`, `install-unavailable`. Затем `pendingNewThreadByProject.set(projectId, { accountLabel, hostId, updatedAtMs })`, срок 30 минут. `accountLabel === null` удаляет запись. `projectId` — `useComposer().scope.projectId`; пока он `null`, список заблокирован, а сервер отвечает `no-project`.
+3. После любой удачной записи — `bb.rpc.experimental_invalidate(["agy:account-status"])`.
+4. **Передача мосту.** `deriveProviderOptions(ctx)` только читает `serverThreadSelections.get(ctx.threadId)` и добавляет `preferredAccountLabel` и `preferredAccountUpdatedAtMs`. Записи нет — полей нет: «сервер не знает» отличается от «Авто». Пустой `null` означает «Авто».
+5. `serverThreadSelections` хранит до 2 000 тредов, старые вытесняются. После перезагрузки плагина он пуст, выбор существующих тредов берётся из файла на хосте.
+
+**Кому достаётся выбор нового треда.** Его забирает обработчик `bb.events.on("thread.created")` в момент создания, если верно всё:
+
+- `thread.providerId === "agy"`;
+- `thread.parentThreadId === null`, `thread.originKind === null`, `thread.originPluginId === null`, `thread.visibility === "visible"`;
+- для `thread.projectId` есть непросроченная запись, и `thread.createdAt >= updatedAtMs`.
+
+Запись удаляется из `pendingNewThreadByProject` и переносится в `serverThreadSelections` с тем же штампом. Работники `orchestrator`, `advisor`, `handoff` и любые дочерние, скрытые и ответвлённые треды выбор не забирают. `side-chat` тоже: это ответвление, а не тред из композера нового треда.
+
+**Порядок вызовов проверен по ядру bb 0.52.0 и типам SDK 0.6.132:**
+
+| Что | Где в ядре | Вывод |
+|---|---|---|
+| `bb.agents.configure` раньше `deriveProviderOptions` | `buildThreadStartCommand` и `prepareTurnSubmitCommandPayload` сначала ждут `resolveThreadRuntimeCommandConfig`, там вызывается `configure`, и лишь потом синхронно зовут `toRuntimeExecutionOptions` | Внутри одной команды порядок строгий и для `thread.start`, и для `turn.submit` |
+| `thread.created` раньше обоих | `createThreadRecord` ставит событие в `setImmediate`; до `configure` команда ждёт сетевой ответ хоста `host.read_workspace_agent_context` | К первой команде обработчик уже отработал. Договором SDK это не обещано |
+
+**Почему не `configure`.** Забирать выбор в `deriveProviderOptions` по признаку из `configure` нельзя, хотя порядок между ними строгий. Первая команда уходит после подготовки окружения и очереди, иногда через минуты:
+
+- за это время пользователь выберет аккаунт для следующего треда, и первый тред получит чужой выбор, либо истекут 30 минут;
+- после перезагрузки плагина любой давний тред выглядит «впервые увиденным» и заберёт выбор: признака «тред новый» нет ни в `configure`, ни в `deriveProviderOptions`.
+
+`thread.created` привязывает выбор сразу и несёт все нужные поля. `bb.agents.configure` плагин не регистрирует.
+
+**Если событие опоздало,** первая команда уйдёт без выбора, а привязка сработает со следующим ходом. Давний, дочерний или фоновый тред выбор не получит ни при каком порядке; единственная лазейка — корневой тред из `bb thread spawn` (§13.9).
+
+#### Мост: какой выбор действует
+
+`syncPreferredAccount(session, options)` [new] берёт выбор с наибольшим штампом из трёх мест: `options.providerOptions`, запись файла, память сессии. Победитель идёт в память и, если на диске старее, в файл. Вызывается на `thread/start`, `thread/resume`, перед каждым ходом, в `planRotation` и на каждом такте ожидания.
+
+**Сброс в «Авто»** без нажатия `auto` делает мост, а при «Не ждать» — ещё `skipPreserveWait`:
+
+- тред приземлился не на выбранный аккаунт: `landAccountSwitch`, старт нового треда;
+- перед ходом выбран другой аккаунт, но он уже не годен: ход идёт на текущем или по обычной ротации.
+
+Пока тред стоит на выбранном аккаунте, выбор сохраняется, даже если аккаунт охлаждён, а свободных сиблингов нет.
+
+#### Мост: новый тред
+
+Выбранный аккаунт годен для модели — берётся он, с `markAccountUse`, как при обычном выборе. Не годен — `pickAccount` и сброс в «Авто». Перехода нет в обоих случаях, как и при отказе до первого `thread/identity` (§13.4 п. 7).
+
+#### Мост: существующий тред, ACP
+
+1. **Где проверка.** В `handleTurnStart` на свободной сессии — до проверок кулдауна, парковки и модели, и в `drainQueue` для ожидавшего хода. Работает, если выбран другой годный аккаунт.
+2. **Когда не переключает:** ход — `[orchestrator:keepalive]` или одиночный `/compact`. Пинг бережёт кеш разговора, а сжимать на новом аккаунте нечего. Выбор ждёт следующего обычного хода.
+3. **Запуск.** `session.pendingConsume = <ход>`, затем `startRotation(session, "manual", message, { targetAccountLabel })`. Вместо `freeSibling` берётся указанный аккаунт. Прежний `allowSameAccount` не меняется.
+4. **`needsHandoff` здесь не ставится.** Сводку строит сам путь ротации: `onThreadIdentity` при `rotating` и непустом `rotationCause` шлёт `session/replaced` и вызывает `queueHandoffTurn`, а тот — `buildQuotaHandoffPrompt` и сразу снимает `needsHandoff`. Лишний флаг завернул бы в сводку следующий ход, если ротация не удалась, и первый ход отложенного `start`, у которого разговора ещё нет.
+5. **Отложенный `start`** идёт первой веткой `startRotation`: без сводки и без `session/replaced`, переход записывается (§13.4 п. 7).
+6. **Выбранный аккаунт не запустился.** `startRotation` повторяется без `targetAccountLabel`, причина начатого перехода становится `manual-fallback`, `requested` — выбранная метка, `message` — текст отказа. Дальше обычный `freeSibling`, он может вернуть и прежний аккаунт: тогда перехода нет, а разговор новый. Свободных нет — `failOut` с текстом отказа.
+7. **`thread/resume`.** Выбор проверяется в начале `finishThreadResume`. Годен — `resumeOnSibling` с причиной `manual`; он сам ставит `needsHandoff = true`, и сводку получает первый ход. Не запустился — выбор сбрасывается, и `finishThreadResume` продолжает на владельце со старым разговором: он ещё не тронут.
+8. **Ротация по квоте при ожидающем выборе.** `planRotation` и `startRotation` сначала пробуют выбранный аккаунт, потом `freeSibling`. Годный выбор отменяет и короткое ожидание. Причина остаётся той, что вызвала ротацию. При отказе модели выбранный аккаунт годится только со свежим каталогом, где она есть, как при `freshModelOnly`.
+
+**Что попадает в сводку.** `buildQuotaHandoffPrompt`: сообщение пользователя, до 4 000 символов последнего текста агента из текущей сессии моста, `git diff --stat` и подсказка `CONTEXT RECOVERY`. После перезапуска моста текста агента нет. Сообщение сейчас обрезается до 2 000 символов. Для ручного выбора это потеря ввода, поэтому функция получает необязательный `goalLimit` [new]: при `manual` — без обрезки, в остальных случаях прежние 2 000. Остальной текст промпта не меняется.
+
+#### Мост: существующий тред, stream-json
+
+1. Проверка — в `turn/start`, до `enqueueTurn`, если сессия свободна: `turns` и `pending` пусты, `autoRetryTimer === null`, `identityAnnounced`. Ход, вставший в очередь, идёт на текущем аккаунте, а выбор ждёт следующего хода на свободной сессии. Исключения п. 2 те же.
+2. `session.accountLabel = target`, `markAccountUse`, `beginAccountSwitch(…, "manual")`, `session/replaced` с `contextLost: true`, промпт из местной `buildQuotaHandoffPrompt` с тем же `goalLimit`, `session.pending.push(turn)`, `startChild` без `conversationId`. `startChild` сам гасит прежний процесс, а его выход отсекает `generation`.
+3. `thread/resume` выбор не применяет: сводки при возобновлении на stream-json нет, и разговор пропал бы без следа. Его применит первый же ход, уже со сводкой. Если владелец охлаждён или припаркован, `rotateCooldownAccount` сначала пробует выбранный аккаунт, потом обычный выбор.
+4. Владельца пишет `adoptIdentity` в `conversations-state.json`, состояние — `publishAccountState`. **`threads-state.json` stream-json не ведёт** и здесь не начинает.
+5. Выбранный аккаунт не запустился — работает обычный путь отказа: по квоте и допуску `scheduleAccountRetry` уводит на сиблинга с причиной `manual-fallback`, прочие сбои честно закрывают ход. Выбор сбрасывается, когда тред приземлился на другой аккаунт.
+
+#### «Не ждать»
+
+1. Вместе с таймером ожидания запоминается `waitStartedAtMs` и взводится `setInterval` на 1 000 мс с `.unref()`: на ACP — рядом с `waitTimer`, на stream-json — рядом с `autoRetryTimer`, если аккаунт не менялся и ждущий ход не относится к сжатию.
+2. Такт сравнивает `(ino, mtimeMs, size)` файла. Не изменился и просьбы нет — больше ничего не делает.
+3. **Повод прервать:** `skipWaitRequestedAtMs > waitStartedAtMs` либо выбран другой годный аккаунт.
+4. **Сначала цель, потом отмена.** Цель — годный выбор, иначе свободный сиблинг. Цели нет — ожидание продолжается, следующий такт пробует снова. Иначе `startRotation` без сиблинга закрыл бы ход отказом, хотя окно вот-вот откроется.
+5. Цель есть — таймер и интервал снимаются, `waitingSameSession = false`:
+   - **ACP:** `startRotation` с этой целью. Ход уже открыт, исходный запрос лежит в `lastTurnPrompt`, поэтому сводку собирает `queueHandoffTurn`, второго `turn.open` нет;
+   - **stream-json:** цель становится аккаунтом сессии, промпт первого хода в `pending` заменяется сводкой, дальше `wakeAccountRetry` с `freshConversation = true`.
+6. Причина перехода — `manual`, если цель взята из выбора, иначе `quota` со сроком сброса старого аккаунта.
+7. Интервал снимается везде, где снимается таймер: срабатывание, `discardSession`, `onClose` и остановка треда; на stream-json — ещё и в `clearQuotaRetryTimer`.
