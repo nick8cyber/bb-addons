@@ -1,5 +1,17 @@
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import {
+  definePluginApp,
+  experimental_THREAD_CONTEXT_SEGMENT_GROUPS,
+  experimental_THREAD_INFO_ROW_GROUPS,
+} from "@get-bb/plugin-sdk/app";
 
+import {
+  AgyAccountCardRow,
+  AgyAccountComposerAction,
+  AgyAccountInfoRow,
+  AgyAccountSegment,
+  AgyAccountSegmentDetails,
+  useAgySegmentVisible,
+} from "./src/AgyAccountStatus.js";
 import { AgySafetySection } from "./src/AgySafetySection.js";
 
 /**
@@ -41,6 +53,35 @@ export default definePluginApp((app) => {
     providerKind: "agent",
     providerId: "agy",
     icon: AntigravityIcon,
+  });
+  // Which pool account the thread is on, when its quota reopens and where it
+  // moved from (provider-agy-acp §13.7). The composer pill is the main place;
+  // the three slots cover panes where plugin actions are hidden.
+  app.composer.customize({
+    id: "agy-account",
+    scopes: ["thread", "new-thread", "queued-message"],
+    actions: [{ id: "account-pill", component: AgyAccountComposerAction }],
+  });
+  app.slots.experimental_threadContextCardRow({
+    id: "agy-account-card",
+    group: experimental_THREAD_INFO_ROW_GROUPS.environment,
+    order: 45,
+    component: AgyAccountCardRow,
+  });
+  app.slots.experimental_threadContextSegment({
+    id: "agy-account-segment",
+    title: "Antigravity account",
+    group: experimental_THREAD_CONTEXT_SEGMENT_GROUPS.thread,
+    order: 45,
+    summary: AgyAccountSegment,
+    details: AgyAccountSegmentDetails,
+    useVisible: useAgySegmentVisible,
+  });
+  app.slots.experimental_threadInfoRow({
+    id: "agy-account-info",
+    group: experimental_THREAD_INFO_ROW_GROUPS.environment,
+    order: 45,
+    component: AgyAccountInfoRow,
   });
   // The provider's own page: the two setup steps bb cannot do for the user
   // (install the CLI, sign it in on the machine that runs the turn), then
