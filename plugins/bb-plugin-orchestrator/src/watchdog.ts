@@ -49,7 +49,9 @@ import {
   checkRoundBase,
   continueBaseRef,
   resolveContinueBase,
+  specRoundOwnCode,
   type GitResult,
+  type GitResultRunner,
   type RoundBaseCheck,
 } from "./round-base.js";
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
@@ -157,7 +159,6 @@ import {
 import { isPluginUiFile, pluginNameForPaths } from "./staged.js";
 import { T_RU, type T } from "./i18n/index.js";
 import {
-  isCodePath,
   isSpecBeforeCodeEnforced,
   isSpecGateExempt,
   materializeSpecReviewContractOnVerdict,
@@ -3327,6 +3328,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             ? { continueFromSha: null, continueBaseUnresolved: false }
             : await resolveRemoteContinueFromSha(repoPath, cur);
         const nodeLookup = pool.getNodeByHostId(cur.remote_host_id);
+        const targetBranch = await specTargetBranchFor(cur);
         return pullRemoteDelegationIntoQuarantine({
           store,
           hostClient,
@@ -3340,6 +3342,8 @@ export function createWatchdog(deps: WatchdogDeps) {
           baseSha: cur.remote_base_sha,
           continueFromSha,
           continueBaseUnresolved,
+          targetBranch,
+          log: deps.log,
           rolePack: rolePackPullInput(cur),
           rolePackGateDeps: rolePackGateDeps(),
           bundleMaxBytes: pool.getConfig().bundleMaxBytes,
@@ -4680,9 +4684,30 @@ export function createWatchdog(deps: WatchdogDeps) {
     });
   };
 
-  /** §35.8 п.6: positive proof of code paths in the round of a spec-only
-   * delegation. An unreadable environment/git is not treated as a violation;
-   * only a proven `isCodePath` blocks acceptance. */
+  /** §56.1 / §56.3 п.2 (PLUG-579): target branch for spec-round own-code check
+   * (`target.branch` → project `mergeBaseBranch` → `main`). Never uses the
+   * environment's `mergeBaseBranch` or `rolePack.targetBranch`. */
+  const specTargetBranchFor = async (row: DelegationRow): Promise<string> => {
+    const pid = rowEffectiveProjectId(row);
+    const proj = pid && deps.resolveProject
+      ? await Promise.resolve(deps.resolveProject(pid)).catch(() => null)
+      : (deps.project ?? null);
+    const targetBranch =
+      typeof proj?.target?.branch === "string" && proj.target.branch.trim()
+        ? proj.target.branch.trim()
+        : null;
+    const projectMergeBase =
+      typeof (proj as { mergeBaseBranch?: unknown } | null)?.mergeBaseBranch === "string" &&
+      (proj as { mergeBaseBranch: string }).mergeBaseBranch.trim()
+        ? (proj as { mergeBaseBranch: string }).mergeBaseBranch.trim()
+        : null;
+    const raw = targetBranch ?? projectMergeBase ?? "main";
+    return raw.replace(/^origin\//, "").trim() || "main";
+  };
+
+  /** §35.8 п.6 / §56.2–§56.3 (PLUG-579): positive proof of code paths authored
+   * by the spec writer, excluding files cleanly merged from `origin/<target>`.
+   * An unreadable environment/git or unresolved base is not treated as a violation. */
   const specRoundCodePaths = async (
     row: DelegationRow,
     opts?: { localHead?: LocalRoundHead | null },
@@ -4706,59 +4731,66 @@ export function createWatchdog(deps: WatchdogDeps) {
         envBranchName = env?.branchName;
       }
       if (!envPath) return { checked: false, codePaths: [] };
-      const git = (args: string[]) => deps.round!.git(envPath!, args);
-      const branch = await git(["symbolic-ref", "--short", "HEAD"])
-        .then((x) => x.trim())
-        .catch(() => null);
-      let start = continueBaseRef(row);
-      if (!start) {
+      const runGit: GitResultRunner = (args) => deps.round!.gitResult(envPath!, args);
+      const configuredBase = continueBaseRef(row);
+      let start: string | null = null;
+      if (configuredBase) {
+        // §56.3 п.4: base is set, but does not resolve (§50.2 `unknown`) — skip.
+        start = await resolveContinueBase(runGit, configuredBase);
+        if (!start) return { checked: false, codePaths: [] };
+      } else {
+        const symRes = await runGit(["symbolic-ref", "--short", "HEAD"]).catch(() => ({
+          exitCode: null,
+          stdout: "",
+          stderr: "",
+        }));
+        const branch = symRes.exitCode === 0 ? symRes.stdout.trim() || null : null;
         const ref = (branch ?? envBranchName)?.trim();
         if (ref) {
-          const reflog = await git([
+          const reflogRes = await runGit([
             "log",
             "-g",
             "--format=%H%x00%gs",
             `refs/heads/${ref}`,
-          ]).catch(() => "");
-          for (const line of reflog.split("\n")) {
-            const sep = line.indexOf("\0");
-            if (sep < 0) continue;
-            if (/^branch: Created from\b/.test(line.slice(sep + 1))) {
-              start = line.slice(0, sep);
-              break;
+          ]).catch(() => ({ exitCode: null, stdout: "", stderr: "" }));
+          if (reflogRes.exitCode === 0) {
+            for (const line of reflogRes.stdout.split("\n")) {
+              const sep = line.indexOf("\0");
+              if (sep < 0) continue;
+              if (/^branch: Created from\b/.test(line.slice(sep + 1))) {
+                start = line.slice(0, sep);
+                break;
+              }
             }
           }
         }
       }
-      const files = new Set<string>();
-      const addLines = (out: string) => {
-        for (const line of out.split("\n")) {
-          const clean = line.trim();
-          if (clean) files.add(clean);
+      const targetBranch = await specTargetBranchFor(row);
+      const refspec = `+refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`;
+      const fetchTarget = async (): Promise<GitResult> => {
+        if (deps.cmd) {
+          const res = await deps.cmd.run(
+            "git",
+            ["-C", envPath!, "fetch", "--no-tags", "origin", refspec],
+            { timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } },
+          );
+          return {
+            exitCode: res.timedOut ? 124 : res.signal || res.spawnError ? null : res.exitCode,
+            stdout: res.stdout,
+            stderr: res.stderr,
+          };
         }
+        return runGit(["fetch", "--no-tags", "origin", refspec]);
       };
-      if (start) {
-        addLines(await git(["diff", "--name-only", `${start}..${headRef}`]));
-        addLines(await git([
-          "log",
-          "--no-merges",
-          "--name-only",
-          "--pretty=format:",
-          `${start}..${headRef}`,
-        ]));
-      } else {
-        addLines(await git([
-          "diff-tree",
-          "--no-commit-id",
-          "--name-only",
-          "-r",
-          headRef,
-        ]));
-      }
-      return {
-        checked: true,
-        codePaths: [...files].filter((file) => isCodePath(file)),
-      };
+      return await specRoundOwnCode({
+        run: runGit,
+        start,
+        head: headRef,
+        targetBranch,
+        fetchTarget,
+        log: deps.log,
+        delegationId: row.id,
+      });
     } catch (e) {
       log.warn?.(`orchestrator: spec round diff #${row.id}: ${message(e)}`);
       return { checked: false, codePaths: [] };
@@ -5332,6 +5364,7 @@ ${specNextStep}` : "");
       }
     }
     const nodeLookup = pool.getNodeByHostId(row.remote_host_id);
+    const targetBranch = await specTargetBranchFor(row);
     const pullRes = await pullRemoteDelegationIntoQuarantine({
       store,
       hostClient,
@@ -5344,6 +5377,8 @@ ${specNextStep}` : "");
       epoch: row.remote_epoch,
       baseSha: anchor,
       continueFromSha: null,
+      targetBranch,
+      log: deps.log,
       bundleMaxBytes: pool.getConfig().bundleMaxBytes,
       cacheRoot: nodeLookup?.node.cacheRoot,
       final: true,
@@ -5861,6 +5896,7 @@ ${specNextStep}` : "");
         const { continueFromSha, continueBaseUnresolved } =
           await resolveRemoteContinueFromSha(repoPath, row);
         const nodeLookup = pool.getNodeByHostId(row.remote_host_id);
+        const targetBranch = await specTargetBranchFor(row);
         const pullRes = await pullRemoteDelegationIntoQuarantine({
           store,
           hostClient,
@@ -5874,6 +5910,8 @@ ${specNextStep}` : "");
           baseSha: row.remote_base_sha,
           continueFromSha,
           continueBaseUnresolved,
+          targetBranch,
+          log: deps.log,
           bundleMaxBytes: pool.getConfig().bundleMaxBytes,
           cacheRoot: nodeLookup?.node.cacheRoot,
           final: true,
@@ -6122,10 +6160,11 @@ ${specNextStep}` : "");
           ? { envPath: probe.env.path!, headSha: probe.sha, branchName: probe.env.branchName ?? null }
           : undefined;
 
-      // §35.8 п.6: a spec writer never gets a code diff accepted. The
-      // check runs before the conditional `done` transition, so neither
-      // `result_sha` nor the autoFallback chain can credit the round.
-      if (isSpecOnlyRound) {
+      // §35.8 п.6 / §56.3 п.4: a spec writer never gets a code diff accepted.
+      // The check runs before the conditional `done` transition, so neither
+      // `result_sha` nor the autoFallback chain can credit the round; an
+      // undetermined base (`unknown`) skips the check.
+      if (isSpecOnlyRound && probe?.base?.state !== "unknown") {
         const specDiff = await specRoundCodePaths(
           row,
           localHead !== undefined ? { localHead } : undefined,

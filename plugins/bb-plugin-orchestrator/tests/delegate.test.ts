@@ -4382,3 +4382,376 @@ test("PLUG-608: a review round gets no base key; an unresolved ref dispatches wi
   assert.equal(JSON.parse(row.attach!).continue_base_sha, undefined);
   assert.ok(warns.some((w) => w.includes("continue base spec-1 is not resolved")));
 });
+
+// ── §56.6 п.5 (PLUG-579): spec_review hints on merged target branch ───
+
+function setupPlug579SpecReviewRepo(targetBranch = "main") {
+  const root = makeTempDir("del-579-");
+  const origin = join(root, "origin.git");
+  const maint = join(root, "maint");
+  const repo = join(root, "repo");
+  execFileSync("git", ["init", "-q", "--bare", "-b", targetBranch, origin]);
+  execFileSync("git", ["clone", "-q", origin, maint]);
+  gitR(maint, ["config", "user.name", "Maint"]);
+  gitR(maint, ["config", "user.email", "maint@example.invalid"]);
+  mkdirSync(join(maint, "docs/specs"), { recursive: true });
+  mkdirSync(join(maint, "src"), { recursive: true });
+  writeFileSync(join(maint, "docs/specs/demo.md"), "# Demo v0\n");
+  writeFileSync(join(maint, "src/base.ts"), "export const base = 1;\n");
+  gitR(maint, ["add", "."]);
+  gitR(maint, ["commit", "-qm", "init"]);
+  gitR(maint, ["push", "-q", "origin", targetBranch]);
+
+  execFileSync("git", ["clone", "-q", origin, repo]);
+  gitR(repo, ["config", "user.name", "Agent"]);
+  gitR(repo, ["config", "user.email", "agent@example.invalid"]);
+  const m0 = gitR(repo, ["rev-parse", "HEAD"]);
+
+  // Advance target branch on origin with code
+  writeFileSync(join(maint, "src/main-new.ts"), "export const mainNew = 1;\n");
+  gitR(maint, ["add", "."]);
+  gitR(maint, ["commit", "-qm", "target branch code"]);
+  gitR(maint, ["push", "-q", "origin", targetBranch]);
+  gitR(repo, ["fetch", "-q", "origin"]);
+  const targetTip = gitR(repo, ["rev-parse", `origin/${targetBranch}`]);
+  return { root, origin, maint, repo, m0, targetTip, targetBranch };
+}
+
+test("PLUG-579 (R21, R22, R30): stale --base-sha after merging target branch suggests exact merge-base command that passes; writer code keeps old hint; target.branch outranks mergeBaseBranch", async () => {
+  // R21: stale --base-sha -> blocking-paths with exact command; running that command passes
+  {
+    const { repo, m0, targetTip } = setupPlug579SpecReviewRepo("main");
+    gitR(repo, ["checkout", "-qb", "demo-1-spec", m0]);
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# Demo v1\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "spec v1"]);
+    const staleBase = gitR(repo, ["rev-parse", "HEAD"]);
+    gitR(repo, ["merge", "-q", "--no-edit", "origin/main"]);
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# Demo v2\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "spec v2"]);
+    const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+
+    const { deps, store } = specReviewDeps(repo);
+    const err = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha: staleBase,
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+
+    assert.equal(err?.code, "spec-review-invalid-range");
+    assert.equal(err?.details?.reason, "blocking-paths");
+    assert.match(err!.message, new RegExp(`в диапазон попали коммиты основной ветки; верная база — ${targetTip}`));
+    const expectedCmd = `bb orchestrator delegate DEMO-1 --level review --kind spec_review --base-sha ${targetTip} --from ${headSha}`;
+    assert.equal(err!.hint, expectedCmd);
+    assert.equal(err!.details?.nextCommand, expectedCmd);
+
+    // Running the suggested command passes
+    const okRes = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha: targetTip,
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    );
+    assert.equal(okRes.status, "running");
+    assert.equal(attachOf(store.get(okRes.delegationId)!).kind, "spec_review");
+    assert.equal(attachOf(store.get(okRes.delegationId)!).baseSha, targetTip);
+  }
+
+  // R22: same merge + writer's own code file -> old blocking-paths hint, no nextCommand
+  {
+    const { repo, m0 } = setupPlug579SpecReviewRepo("main");
+    gitR(repo, ["checkout", "-qb", "demo-1-r22", m0]);
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# v1\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "v1"]);
+    const staleBase = gitR(repo, ["rev-parse", "HEAD"]);
+    gitR(repo, ["merge", "-q", "--no-edit", "origin/main"]);
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# v2\n");
+    writeFileSync(join(repo, "src/writer.ts"), "export const w = 1;\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "v2 with code"]);
+    const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+
+    const { deps } = specReviewDeps(repo);
+    const err = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha: staleBase,
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+
+    assert.equal(err?.code, "spec-review-invalid-range");
+    assert.equal(err?.details?.reason, "blocking-paths");
+    assert.doesNotMatch(err!.message, /верная база/);
+    assert.equal(err!.details?.nextCommand, undefined);
+    assert.match(err!.hint ?? "", /подготовь чистый документационный диапазон/);
+  }
+
+  // R30: target.branch ("dev") takes precedence over mergeBaseBranch ("other")
+  {
+    const { repo, m0, targetTip } = setupPlug579SpecReviewRepo("dev");
+    gitR(repo, ["checkout", "-qb", "other", m0]);
+    gitR(repo, ["update-ref", "refs/remotes/origin/other", m0]);
+    gitR(repo, ["checkout", "-qb", "demo-1-dev", m0]);
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# dev v1\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "dev v1"]);
+    const staleBase = gitR(repo, ["rev-parse", "HEAD"]);
+    gitR(repo, ["merge", "-q", "--no-edit", "origin/dev"]);
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# dev v2\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "dev v2"]);
+    const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+
+    const { deps } = specReviewDeps(repo);
+    deps.resolveProject = () => ({ target: { action: "pr", branch: "dev" }, mergeBaseBranch: "other" } as never);
+    const err = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha: staleBase,
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+
+    assert.equal(err?.code, "spec-review-invalid-range");
+    assert.equal(err?.details?.reason, "blocking-paths");
+    assert.equal(
+      err!.details?.nextCommand,
+      `bb orchestrator delegate DEMO-1 --level review --kind spec_review --base-sha ${targetTip} --from ${headSha}`,
+    );
+  }
+});
+
+test("PLUG-579 (R23, R27, R28, R29): post-code amend cycle blocking-paths hints per graph mode/node, amend-base-mismatch, and non-merged code", async () => {
+  const buildAmendFixture = (mergeMain: boolean) => {
+    const { repo, m0, targetTip } = setupPlug579SpecReviewRepo("main");
+    gitR(repo, ["checkout", "-qb", "demo-1-amend", m0]);
+    // Accepted initial spec S1
+    writeFileSync(join(repo, "docs/specs/demo.md"), "# Spec S1\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "S1"]);
+    const s1 = gitR(repo, ["rev-parse", "HEAD"]);
+    // Code commit C (pre_spec_amend_sha)
+    writeFileSync(join(repo, "src/feature.ts"), "export const feat = 1;\n");
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", "code C"]);
+    const pre = gitR(repo, ["rev-parse", "HEAD"]);
+    // Spec amend commit: either merges origin/main + docs, or adds writer code without merging main
+    let mergeSha = pre;
+    if (mergeMain) {
+      gitR(repo, ["merge", "-q", "--no-edit", "origin/main"]);
+      mergeSha = gitR(repo, ["rev-parse", "HEAD"]);
+      writeFileSync(join(repo, "docs/specs/demo.md"), "# Spec S2\n");
+      gitR(repo, ["add", "."]);
+      gitR(repo, ["commit", "-qm", "amend docs after merge"]);
+    } else {
+      writeFileSync(join(repo, "docs/specs/demo.md"), "# Spec S2\n");
+      writeFileSync(join(repo, "src/unmerged-own.ts"), "export const u = 1;\n");
+      gitR(repo, ["add", "."]);
+      gitR(repo, ["commit", "-qm", "amend with own code"]);
+    }
+    const headSha = gitR(repo, ["rev-parse", "HEAD"]);
+    return { repo, s1, pre, mergeSha, headSha, targetTip };
+  };
+
+  const seedAmendTask = (
+    store: DelegationStore,
+    key: string,
+    s1: string,
+    pre: string,
+    node: string,
+    status: string,
+  ) => {
+    const linkedProjectId = JSON.parse(taskShowJson(key)).project.linkedBbProjectId as string;
+    store.saveSpecContract({
+      taskKey: key,
+      projectId: linkedProjectId,
+      kind: "behavior_change",
+      specPath: "docs/specs/demo.md",
+      specSha: s1,
+      approvalId: `appr:${key}`,
+    });
+    const codeRow = store.insert({
+      taskKey: key,
+      projectId: linkedProjectId,
+      coordinatorThreadId: COORDINATOR.threadId,
+      level: "simple",
+      route: "simple",
+      preset: "simple",
+      provider: "acp-devin",
+    });
+    store.setStatus(codeRow.id, "done");
+    store.setRoundResult(codeRow.id, { branch: "demo-1-amend", sha: pre, commits: 1, dirty: false });
+    store.insertTask({
+      taskKey: key,
+      projectId: linkedProjectId,
+      coordinatorThreadId: COORDINATOR.threadId,
+      route: "feature",
+      level: "simple",
+    });
+    store.updateTask(key, {
+      node: node as any,
+      status: status as any,
+      spec_sha: s1,
+      result_sha: pre,
+      payload: JSON.stringify({
+        pre_spec_amend_sha: pre,
+        previous_spec_sha: s1,
+        spec_amend_started_at: Date.now() - 10_000,
+      }),
+    } as any);
+  };
+
+  // R23: off, shadow (any node), strict on spec/running — both without --base-sha and with --base-sha <pre>
+  const r23Cases: Array<{ mode: "off" | "shadow" | "strict"; node: string; status: string }> = [
+    { mode: "off", node: "spec_review", status: "running" },
+    { mode: "shadow", node: "spec_review", status: "running" },
+    { mode: "strict", node: "spec", status: "running" },
+  ];
+  for (const tc of r23Cases) {
+    const { repo, s1, pre, headSha } = buildAmendFixture(true);
+    for (const passBase of [false, true]) {
+      const { deps, store } = specReviewDeps(repo);
+      deps.workGraphMode = tc.mode;
+      seedAmendTask(store, "DEMO-1", s1, pre, tc.node, tc.status);
+      const err = await runDelegate(
+        {
+          taskKey: "DEMO-1",
+          level: "review",
+          kind: "spec_review",
+          ...(passBase ? { baseSha: pre } : {}),
+          from: headSha,
+          caller: COORDINATOR,
+        },
+        deps,
+      ).then(() => null, (e) => e as OrchestratorError);
+
+      assert.equal(err?.code, "spec-review-invalid-range", `${tc.mode} passBase=${passBase}`);
+      assert.equal(err?.details?.reason, "blocking-paths");
+      assert.match(err!.message, /в диапазон попали коммиты основной ветки; повтори правку без её влития/);
+      const expected = `bb orchestrator delegate DEMO-1 --level spec --from ${pre}`;
+      assert.equal(err!.hint, expected);
+      assert.equal(err!.details?.nextCommand, expected);
+    }
+  }
+
+  // R27: strict on spec_review (running and stalled)
+  for (const status of ["running", "stalled"] as const) {
+    const { repo, s1, pre, headSha } = buildAmendFixture(true);
+    for (const passBase of [false, true]) {
+      const { deps, store } = specReviewDeps(repo);
+      deps.workGraphMode = "strict";
+      seedAmendTask(store, "DEMO-1", s1, pre, "spec_review", status);
+      const err = await runDelegate(
+        {
+          taskKey: "DEMO-1",
+          level: "review",
+          kind: "spec_review",
+          ...(passBase ? { baseSha: pre } : {}),
+          from: headSha,
+          caller: COORDINATOR,
+        },
+        deps,
+      ).then(() => null, (e) => e as OrchestratorError);
+
+      assert.equal(err?.code, "spec-review-invalid-range", `strict spec_review/${status} passBase=${passBase}`);
+      assert.equal(err?.details?.reason, "blocking-paths");
+      assert.match(err!.message, /в диапазон попали коммиты основной ветки; повтори правку без её влития/);
+      assert.match(err!.message, new RegExp(`delegate DEMO-1 --level spec --from ${pre}`));
+      const expectedReject = "bb orchestrator reject DEMO-1 --target spec --reason spec-amend-base-recovered";
+      assert.equal(err!.hint, expectedReject);
+      assert.equal(err!.details?.nextCommand, expectedReject);
+    }
+  }
+
+  // §56.5 п.3(а) row 4: strict on other node/status (e.g. spec_review/blocked) -> no nextCommand, hint = nextStep
+  {
+    const { repo, s1, pre, headSha } = buildAmendFixture(true);
+    const { deps, store } = specReviewDeps(repo);
+    deps.workGraphMode = "strict";
+    seedAmendTask(store, "DEMO-1", s1, pre, "spec_review", "blocked");
+    const err = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+
+    assert.equal(err?.code, "spec-review-invalid-range");
+    assert.equal(err?.details?.reason, "blocking-paths");
+    assert.equal(err!.details?.nextCommand, undefined);
+    assert.match(err!.hint ?? "", /bb orchestrator status DEMO-1/);
+  }
+
+  // R28: post-code amend cycle, foreign --base-sha with clean range (mergeSha) -> amend-base-mismatch
+  {
+    const { repo, s1, pre, mergeSha, headSha } = buildAmendFixture(true);
+    const { deps, store } = specReviewDeps(repo);
+    deps.workGraphMode = "shadow";
+    seedAmendTask(store, "DEMO-1", s1, pre, "spec_review", "running");
+    const err = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha: mergeSha,
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+
+    assert.equal(err?.code, "spec-review-invalid-range");
+    assert.equal(err?.details?.reason, "amend-base-mismatch");
+    assert.equal(err!.details?.nextCommand, `bb orchestrator delegate DEMO-1 --level spec --from ${pre}`);
+  }
+
+  // R29: post-code amend cycle, main NOT merged, writer code in range -> blocking-paths with old hint
+  {
+    const { repo, s1, pre, headSha } = buildAmendFixture(false);
+    const { deps, store } = specReviewDeps(repo);
+    deps.workGraphMode = "shadow";
+    seedAmendTask(store, "DEMO-1", s1, pre, "spec_review", "running");
+    const err = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        from: headSha,
+        caller: COORDINATOR,
+      },
+      deps,
+    ).then(() => null, (e) => e as OrchestratorError);
+
+    assert.equal(err?.code, "spec-review-invalid-range");
+    assert.equal(err?.details?.reason, "blocking-paths");
+    assert.doesNotMatch(err!.message, /повтори правку без её влития/);
+    assert.equal(err!.details?.nextCommand, undefined);
+    assert.match(err!.hint ?? "", /подготовь чистый документационный диапазон/);
+  }
+});
