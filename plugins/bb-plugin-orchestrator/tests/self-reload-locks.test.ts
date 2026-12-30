@@ -187,6 +187,7 @@ function makeMinimalReleaseDeps(
           exitCode: 0,
           stdout: JSON.stringify({
             task: { key: args[2], title: "Task", status: "in_review" },
+            project: { id: "trk_1", linkedBbProjectId: "proj_main" },
             comments: [
               {
                 id: "c1",
