@@ -3090,7 +3090,7 @@ export async function dispatchToRoute(
         .filter(Boolean)
         .join("\n\n") || undefined;
     instructions = rowRolePackRev?.git_mode === "none"
-      ? mergeDispatchInstructions(undefined, extra, t("del.rolePackNoGit"), row.no_code === 1, t)
+      ? mergeDispatchInstructions(undefined, extra, t("del.rolePackNoGit"), row.no_code === 1, t, role === "executor")
       : mergeDispatchInstructions(
         role === "researcher" || role === "architect"
           ? undefined
@@ -3113,6 +3113,7 @@ export async function dispatchToRoute(
           : undefined,
         row.no_code === 1,
         t,
+        role === "executor",
       );
   }
   const innerOpts: DispatchOpts = {

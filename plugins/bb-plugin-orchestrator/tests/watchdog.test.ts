@@ -2675,6 +2675,9 @@ test("PLUG-556 (§45.8 п.1 д): no prefinish nudge for no_code, auditor/researc
     const h = makeHarness({ round: roundDeps(dirtyZeroRepo) });
     const row = h.insertActive({ threadId: "thr_e1", route: "simple", noCode: true });
     h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+    // §53.5: a no-code round answers to its report marker, never to the
+    // commits and the dirty copy.
+    h.outputs.set("thr_e1", "Итог без кода: проверил");
     h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
     h.eventLog.set("thr_e1", [
       ev(1, "turn/started", T0),
@@ -2883,6 +2886,7 @@ test("§4.1 r28: a no_code delegation with zero commits reports nothing", async 
   const repo = makeExecutorRepo({ commits: 0 });
   const h = makeHarness({ round: roundDeps(repo) });
   h.insertActive({ threadId: "thr_e1", route: "simple", noCode: true });
+  h.outputs.set("thr_e1", "Итог без кода: проверил");
   h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
   h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
   h.eventLog.set("thr_e1", [
@@ -2907,6 +2911,7 @@ test("§4.1 r28: a no_code delegation WITH commits reports them to the coordinat
   const repo = makeExecutorRepo({ commits: 2 });
   const h = makeHarness({ round: roundDeps(repo) });
   h.insertActive({ threadId: "thr_e1", route: "simple", noCode: true });
+  h.outputs.set("thr_e1", "Итог без кода: проверил");
   h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
   h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
   h.eventLog.set("thr_e1", [
@@ -2930,6 +2935,7 @@ test("§4.1 r28: a dirty copy and a foreign branch still report under no_code", 
   git(repo, ["checkout", "master"]); // executor left its branch
   const h = makeHarness({ round: roundDeps(repo) });
   h.insertActive({ threadId: "thr_e1", route: "simple", noCode: true });
+  h.outputs.set("thr_e1", "Итог без кода: проверил");
   h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
   h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
   h.eventLog.set("thr_e1", [
@@ -9568,7 +9574,7 @@ test("PLUG-608 (§50.6 п.2д): researcher and architect are done without a reco
 test("PLUG-608 (§50.6 п.2е): cancellation and revival never record a tip without the base", async () => {
   const { repo, base, tip } = makeBaseRepo({ onBase: true });
   const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo) });
-  const row = startBaseRound(h, { base, noCode: true, output: "ответ" });
+  const row = startBaseRound(h, { base, noCode: true, output: "Итог без кода: ответ" });
   await idleOnce(h, "thr_e1", 2);
   assert.equal(h.store.get(row.id)!.result_sha, tip);
   // The revived round loses the base: the accepted result stays.
@@ -10694,4 +10700,316 @@ test("PLUG-591 (§52.4): a hold set during the probe outlives its success", asyn
   await p.tick();
   assert.equal(ultra(p.h)!.reason, "fresh");
   assert.deepEqual(p.cleanup, CLEANUP_591, "the probe thread is still cleaned up");
+});
+
+// ── §53.5–53.6 (r34.81, PLUG-631): the no-code executor's final report ──
+
+const NO_CODE_POLICY_631 = JSON.stringify({
+  version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
+  levels: {
+    simple: { chain: ["simple"] },
+    review: { role: "auditor", chain: ["simple"] },
+    research: { role: "researcher", chain: ["simple"] },
+    architect: { role: "architect", chain: ["simple"] },
+  },
+  routes: { simple: { preset: "simple", provider: "acp-opencode" } },
+});
+const CUT_SHORT_631 = "Шаг 3 из 6 в работе, жду таймер.";
+const CLOSED_631 = /раздача закрыта окончательно.*новых сообщений и таймеров от него не будет.*Следующий шаг за тобой\./;
+
+const startNoCode = (
+  output: string | null,
+  opts: Parameters<typeof makeHarness>[0] = {},
+  level = "simple",
+) => {
+  const h = makeHarness({ policyText: NO_CODE_POLICY_631, ...opts });
+  return { h, row: startBaseRound(h, { level, noCode: true, output }) };
+};
+const nextTurn631 = async (h: Harness608, seq: number, output: string) => {
+  h.outputs.set("thr_e1", output);
+  await finishExecutorTurn(h, seq);
+};
+const textOf = (send: { input: unknown[] }) => (send.input[0] as { text: string }).text;
+const statusOf = (h: Harness608, id: number) => h.store.get(id)!.status;
+
+test("PLUG-631 §53.5 (N19, N20): a turn cut short goes back to the same thread, the marked report closes it", async () => {
+  const { h, row } = startNoCode(CUT_SHORT_631, { round: roundDeps(makeExecutorRepo({ commits: 0 })) });
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(statusOf(h, row.id), "running");
+  assert.equal(sendsTo(h, "thr_e1").length, 1);
+  const nudge = textOf(sendsTo(h, "thr_e1")[0]!);
+  assert.match(nudge, /итогового отчёта нет.*«Итог без кода:».*«Без коммита:».*Напоминание 1 из 2/);
+  assert.equal(sendsTo(h, "thr_coord").length, 1);
+  assert.match(textOf(sendsTo(h, "thr_coord")[0]!), /PLUG-1: исполнитель закончил ход без итогового отчёта.*Раздача ещё идёт/);
+  assert.equal(stepOf(h, row.id, "prefinish-nudge"), "1:2");
+
+  // The same turn seen again: nothing is decided twice.
+  await idleOnce(h, "thr_e1", 2);
+  await h.wd.reconcile();
+  assert.equal(sendsTo(h, "thr_e1").length, 1);
+  assert.equal(statusOf(h, row.id), "running");
+
+  await nextTurn631(h, 3, "Готово.\n\nИтог без кода: шесть шагов проверены");
+  assert.equal(statusOf(h, row.id), "done");
+  assert.equal(stepOf(h, row.id, "round-problems"), undefined);
+  await settleResults(h);
+  const lines = sendsTo(h, "thr_coord").slice(1).map(textOf);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, CLOSED_631);
+  assert.doesNotMatch(lines[0]!, /сомнителен/);
+});
+
+test("PLUG-631 §53.5 (N21): two reminders, then `done` with the doubt — whatever the snapshot", async () => {
+  const unknownBase = makeBaseRepo({ mainAhead: 1 });
+  const cases: [string, Parameters<typeof makeHarness>[0], string | null][] = [
+    ["clean copy", { round: roundDeps(makeExecutorRepo({ commits: 0 })) }, null],
+    ["dirty copy", { round: roundDeps(makeExecutorRepo({ commits: 0, dirty: true })) }, null],
+    ["no snapshot", {}, null],
+    ["base unknown", {
+      round: {
+        ...roundDeps(unknownBase.repo),
+        gitResult: async () => ({ exitCode: 128, stdout: "", stderr: "fatal" }),
+      },
+    }, unknownBase.base],
+  ];
+  for (const [name, opts, base] of cases) {
+    const h = makeHarness({ policyText: NO_CODE_POLICY_631, ...opts });
+    const row = startBaseRound(h, { base, noCode: true, output: CUT_SHORT_631 });
+    await idleOnce(h, "thr_e1", 2);
+    await nextTurn631(h, 3, CUT_SHORT_631);
+    assert.equal(statusOf(h, row.id), "running", name);
+    await nextTurn631(h, 5, CUT_SHORT_631);
+    assert.equal(statusOf(h, row.id), "done", name);
+    assert.deepEqual(
+      sendsTo(h, "thr_e1").map((s) => /Напоминание (\d) из 2/.exec(textOf(s))![1]), ["1", "2"], name,
+    );
+    assert.match(stepOf(h, row.id, "round-problems")!, /итогового отчёта нет; напоминаний исполнителю: 2$/, name);
+    assert.equal(stepOf(h, row.id, "round-problems")!.match(/напоминаний исполнителю/g)!.length, 1, name);
+    await settleResults(h);
+    const lines = sendsTo(h, "thr_coord").map(textOf);
+    assert.equal(lines.length, 2, `${name}: one «still running», one result`);
+    assert.match(lines[1]!, /итогового отчёта нет; напоминаний исполнителю: 2/, name);
+    assert.match(lines[1]!, CLOSED_631, name);
+  }
+});
+
+test("PLUG-631 §53.5 п.3 (N22): what counts as the final marker", async () => {
+  for (const report of [
+    "**Итог без кода:** всё проверено",
+    "**Итог без кода**: всё проверено",
+    "## Итог без кода: всё проверено",
+    "No-code result: all checked",
+    "Проверил шесть шагов.\n\n> Итог без кода: всё хорошо, жду дальнейших задач",
+    "Без коммита: какой стенд брать?",
+  ]) {
+    const { h, row } = startNoCode(report);
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(statusOf(h, row.id), "done", report);
+    assert.equal(sendsTo(h, "thr_e1").length, 0, report);
+    assert.equal(stepOf(h, row.id, "round-problems"), undefined, report);
+  }
+  for (const report of ["Скоро пришлю Итог без кода: ждите", "Итог без кода будет позже", null]) {
+    const { h, row } = startNoCode(report);
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(statusOf(h, row.id), "running", String(report));
+    assert.equal(sendsTo(h, "thr_e1").length, 1, String(report));
+  }
+});
+
+test("PLUG-631 §53.5 п.4 (N23, N24): an open background tool is a wait, not a missing report", async () => {
+  const background = ev(3, "item/started", T0 + 5, { item: { type: "backgroundTask", id: "bg_1" } });
+  const { h, row } = startNoCode(CUT_SHORT_631);
+  h.eventLog.get("thr_e1")!.push(background);
+  await idleOnce(h, "thr_e1", 3);
+  await h.wd.reconcile();
+  assert.equal(statusOf(h, row.id), "running");
+  assert.equal(h.sends.length, 0);
+  // Closed without a new turn: the ordinary pass takes it up.
+  h.eventLog.get("thr_e1")!.push(
+    ev(4, "item/completed", T0 + 50, { item: { type: "backgroundTask", id: "bg_1" } }),
+  );
+  await h.wd.reconcile();
+  assert.equal(statusOf(h, row.id), "running");
+  assert.equal(sendsTo(h, "thr_e1").length, 1);
+
+  // A forgotten server does not hold a finished report.
+  const done = startNoCode("Итог без кода: сервер поднят");
+  done.h.eventLog.get("thr_e1")!.push(background);
+  await idleOnce(done.h, "thr_e1", 3);
+  assert.equal(statusOf(done.h, done.row.id), "done");
+});
+
+test("PLUG-631 §53.5 п.4: an unreadable journal decides nothing, an unreadable answer is the old path", async () => {
+  let journalDown = true;
+  const { h, row } = startNoCode(CUT_SHORT_631, {
+    // The background check alone reads 100 untyped events.
+    eventsListFail: (a) => journalDown && a.threadId === "thr_e1" && a.limit === "100" && a.order === "desc" && !a.types,
+  });
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(statusOf(h, row.id), "running");
+  assert.equal(h.sends.length, 0);
+  journalDown = false;
+  await h.wd.reconcile();
+  assert.equal(sendsTo(h, "thr_e1").length, 1);
+
+  const mute = startNoCode(CUT_SHORT_631);
+  mute.h.threads.output = async () => { throw new Error("output failed (test)"); };
+  await idleOnce(mute.h, "thr_e1", 2);
+  assert.equal(statusOf(mute.h, mute.row.id), "done");
+  assert.equal(sendsTo(mute.h, "thr_e1").length, 0);
+});
+
+test("PLUG-631 §53.5 п.1 (N25, N26): reviewers, researchers, architects, code and older rounds keep the old path", async () => {
+  for (const level of ["review", "research", "architect"]) {
+    const { h, row } = startNoCode(
+      level === "review" ? '{"verdict":"OK","blockers":0}' : CUT_SHORT_631, {}, level,
+    );
+    await idleOnce(h, "thr_e1", 2);
+    assert.equal(statusOf(h, row.id), "done", level);
+    assert.equal(sendsTo(h, "thr_e1").length, 0, level);
+  }
+  const code = makeHarness({
+    policyText: NO_CODE_POLICY_631, round: roundDeps(makeExecutorRepo({ commits: 1 })),
+  });
+  const codeRow = startBaseRound(code, { output: CUT_SHORT_631 });
+  await idleOnce(code, "thr_e1", 2);
+  assert.equal(statusOf(code, codeRow.id), "done");
+
+  // Started before the epoch: its instructions never named the marker.
+  const old = startNoCode(CUT_SHORT_631);
+  old.h.db.prepare("UPDATE delegations SET created_at = ? WHERE id = ?").run(T0 - 1, old.row.id);
+  await idleOnce(old.h, "thr_e1", 2);
+  assert.equal(statusOf(old.h, old.row.id), "done");
+  const noEpoch = startNoCode(CUT_SHORT_631);
+  noEpoch.h.store.metaSet("step_guard_since", "soon");
+  await idleOnce(noEpoch.h, "thr_e1", 2);
+  assert.equal(statusOf(noEpoch.h, noEpoch.row.id), "done");
+});
+
+test("PLUG-631 §53.5 п.1 (N25 б): a remote no-code round has no such brake", async () => {
+  const repo = makeExecutorRepo({ commits: 0 });
+  const anchor = git(repo, ["rev-parse", "HEAD"]);
+  const host = fakeRemotePullHost({ headSha: anchor });
+  const { h, row } = startNoCode(CUT_SHORT_631, {
+    workerPoolHealth: fakeWorkerPool(host.client, makeTempDir("plug631-remote-")),
+    resolveRepoRoot: async () => repo,
+  });
+  h.store.allocateRemoteEpoch({
+    taskKey: row.task_key, delegationId: row.id, hostId: "host_w", nodeId: "node_w",
+    baseSha: anchor, workspacePath: "/remote/work", bootId: "boot-test",
+  });
+  await idleOnce(h, "thr_e1", 2);
+  assert.equal(statusOf(h, row.id), "done");
+  assert.equal(sendsTo(h, "thr_e1").length, 0);
+});
+
+test("PLUG-631 §53.5 п.4: a tip without the base is refused before the report is looked at", async () => {
+  const { repo, base } = makeBaseRepo({ mainAhead: 1 });
+  const h = makeHarness({ policyText: POLICY_608, round: roundDeps(repo), dispatchThreadId: "thr_e2" });
+  const row = startBaseRound(h, { base, noCode: true, output: CUT_SHORT_631 });
+  await idleOnce(h, "thr_e1", 2);
+  assert.notEqual(statusOf(h, row.id), "running");
+  assert.equal(h.store.get(row.id)!.result_sha, null);
+  assert.equal(sendsTo(h, "thr_e1").length, 0, "no reminder about the report");
+});
+
+test("PLUG-631 §53.5: a revived round's accepted report drops the earlier doubt", async () => {
+  const { h, row } = startNoCode(CUT_SHORT_631);
+  await idleOnce(h, "thr_e1", 2);
+  await nextTurn631(h, 3, CUT_SHORT_631);
+  await nextTurn631(h, 5, CUT_SHORT_631);
+  assert.ok(stepOf(h, row.id, "round-problems"));
+  h.eventLog.get("thr_e1")!.push(ev(7, "turn/started", T0 + 5000));
+  h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
+  await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 7 });
+  assert.equal(statusOf(h, row.id), "running");
+  h.outputs.set("thr_e1", "Итог без кода: доделал");
+  h.eventLog.get("thr_e1")!.push(ev(8, "turn/completed", T0 + 5100, { status: "completed" }));
+  h.threadDtos.set("thr_e1", dto("thr_e1", "idle"));
+  await idleOnce(h, "thr_e1", 8);
+  assert.equal(statusOf(h, row.id), "done");
+  assert.equal(stepOf(h, row.id, "round-problems"), undefined);
+});
+
+test("PLUG-631 §53.6 (N16): BB carried the report — exactly one closing line, no body", async () => {
+  const report = "Итог без кода: шесть шагов\nподробности отчёта";
+  const { h, row } = startNoCode(report);
+  h.eventLog.set("thr_coord", [childNotice(11, T0 + 20, "thr_e1")]);
+  await idleOnce(h, "thr_e1", 2);
+  await settleResults(h);
+  await h.wd.reconcile();
+  h.setNow(h.getNow() + 600_000);
+  await h.wd.reconcile();
+  const lines = sendsTo(h, "thr_coord").map(textOf);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /^\[orchestrator\] PLUG-1 \(simple, тред thr_e1\): done, /);
+  assert.match(lines[0]!, CLOSED_631);
+  assert.doesNotMatch(lines[0]!, /\n|шесть шагов|подробности/);
+  assert.equal(h.store.get(row.id)!.result_notice, "plugin");
+});
+
+test("PLUG-631 §53.6 (N17): no BB notice — the line with the body; a failed send is retried once", async () => {
+  const { h, row } = startNoCode("Итог без кода: шесть шагов", { sendFails: 1 });
+  await idleOnce(h, "thr_e1", 2);
+  await settleResults(h);
+  assert.equal(h.store.get(row.id)!.result_notice, null, "the failed send leaves the row pending");
+  await h.wd.reconcile();
+  await h.wd.reconcile();
+  const lines = sendsTo(h, "thr_coord").map(textOf);
+  assert.equal(lines.length, 1);
+  const [head, body] = lines[0]!.split("\n");
+  assert.match(head!, CLOSED_631);
+  assert.equal(body, "Итог без кода: шесть шагов");
+  assert.equal(h.store.get(row.id)!.result_notice, "plugin");
+});
+
+test("PLUG-631 §53.6 (N17): a restart before and after the send still gives one line", async () => {
+  const { h } = startNoCode("Итог без кода: шесть шагов");
+  h.eventLog.set("thr_coord", [childNotice(11, T0 + 20, "thr_e1")]);
+  await idleOnce(h, "thr_e1", 2);
+  await h.wd.reconcile();
+  const restart = () => {
+    const again = makeHarness({ policyText: NO_CODE_POLICY_631, db: h.db });
+    for (const [id, thread] of h.threadDtos) again.threadDtos.set(id, thread);
+    for (const [id, log] of h.eventLog) again.eventLog.set(id, log);
+    for (const [id, text] of h.outputs) again.outputs.set(id, text);
+    again.setNow(h.getNow() + 121_000);
+    return again;
+  };
+  const before = restart();
+  await before.wd.reconcile();
+  assert.equal(sendsTo(before, "thr_coord").length, 1);
+  const after = restart();
+  await after.wd.reconcile();
+  assert.equal(sendsTo(after, "thr_coord").length, 0);
+});
+
+test("PLUG-631 §53.6 п.5 (N18): code, review, research and a cancelled step keep `bb`", async () => {
+  for (const [level, noCode] of [["simple", false], ["review", true], ["research", true]] as const) {
+    const h = makeHarness({ policyText: NO_CODE_POLICY_631 });
+    const row = startBaseRound(h, { level, noCode, output: 'Отчёт\n{"verdict":"OK","blockers":0}' });
+    h.eventLog.set("thr_coord", [childNotice(11, T0 + 20, "thr_e1")]);
+    await idleOnce(h, "thr_e1", 2);
+    await settleResults(h);
+    assert.equal(statusOf(h, row.id), "done", level);
+    assert.equal(h.store.get(row.id)!.result_notice, "bb", level);
+    assert.equal(sendsTo(h, "thr_coord").length, 0, level);
+  }
+  const { h, row } = startNoCode(CUT_SHORT_631);
+  h.eventLog.get("thr_e1")!.push(ev(3, "system/thread/interrupted", T0 + 20, { reason: "manual-stop" }));
+  h.eventLog.set("thr_coord", [childNotice(11, T0 + 30, "thr_e1", "child-interrupted")]);
+  await idleOnce(h, "thr_e1", 3);
+  await settleResults(h);
+  assert.equal(statusOf(h, row.id), "cancelled");
+  assert.equal(sendsTo(h, "thr_coord").filter((s) => CLOSED_631.test(textOf(s))).length, 0);
+});
+
+test("PLUG-631 §53.6: the English catalog", async () => {
+  const { h } = startNoCode("still working, waiting for a timer", { t: createT("en") });
+  await idleOnce(h, "thr_e1", 2);
+  assert.match(textOf(sendsTo(h, "thr_e1")[0]!), /“No-code result:”.*“No commit:”.*Reminder 1 of 2/);
+  await nextTurn631(h, 3, "No-code result: done");
+  await settleResults(h);
+  assert.match(textOf(sendsTo(h, "thr_coord").at(-1)!), /closed for good.*The next step is yours\./);
 });

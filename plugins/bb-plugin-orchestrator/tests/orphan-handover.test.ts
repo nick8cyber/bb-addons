@@ -1188,3 +1188,24 @@ test("PLUG-558 §47.6 п.1: deferred after the in-transaction re-check or an exc
     assert.equal(e.mark(C), undefined);
   });
 });
+
+// ── §53.2 п.5 (PLUG-631) ────────────────────────────────────────────────
+
+test("PLUG-631 §53.2 п.5: unmerged code under a delivered review is orphan work, the review is not", (t) => {
+  const e = env(t);
+  const C = "thr_demo_gone";
+  e.threads.set(C, dto(C, X, "Gone"));
+  e.store.metaSet("step_guard_since", String(e.clock.now - 1));
+  const code = e.del(C, "DEMO-1", X, "done");
+  const review = e.del(C, "DEMO-1", X, "done");
+  const step = e.del(C, "DEMO-2", X, "done");
+  e.db.prepare("UPDATE delegations SET no_code = 1 WHERE id IN (?, ?)").run(review.id, step.id);
+  e.db.prepare("UPDATE delegations SET result_notified_at = 1").run();
+  e.detach(C);
+  assert.deepEqual(e.store.detachedOrphanIds(), [C]);
+  assert.deepEqual(e.store.orphanWorkRows(C).map((w) => w.id), [code.id]);
+
+  // Before the epoch the same pair shows no orphan (N27).
+  e.store.metaSet("step_guard_since", String(e.clock.now + 1));
+  assert.deepEqual(e.store.detachedOrphanIds(), []);
+});

@@ -13559,3 +13559,33 @@ test("PLUG-608 (§50.6 п.7): release takes the accepted round, not the newer on
   assert.equal(res.status, "auditing");
   assert.equal(store.getRelease(res.releaseId)!.head_sha, store.get(exec.id)!.result_sha);
 });
+
+// ── orchestrator §53.4 п.4 (PLUG-631): the «waiting for a human» mark ──
+
+test("PLUG-631 §53.4: a refused acceptance keeps the mark, an accepted release clears it", async () => {
+  const mark = (store: DelegationStore) =>
+    store.setCoordinatorWait("PLUG-1", {
+      reason: "ждём", set_at: 1,
+      delegation_id: store.newestDelegation("PLUG-1")!.id, coordinator_thread_id: "thr_coord",
+    });
+  const refused = makeDeps(makeRepo().repo, {
+    comments: [{
+      kind: "agent", threadId: "thr_rev",
+      body: 'ЕСТЬ ЗАМЕЧАНИЯ: …\n{"verdict":"CHANGES","blockers":2}', createdAt: "x",
+    }],
+  });
+  mark(refused.store);
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, refused.deps));
+  assert.equal(refused.store.clearCoordinatorWait("PLUG-1"), true, "acceptance refused");
+
+  const accepted = makeDeps(makeRepo().repo);
+  mark(accepted.store);
+  assert.equal((await runRelease({ taskKey: "PLUG-1", caller: COORD }, accepted.deps)).status, "auditing");
+  assert.equal(accepted.store.clearCoordinatorWait("PLUG-1"), false);
+  mark(accepted.store);
+  await assert.rejects(
+    runRelease({ taskKey: "PLUG-1", caller: COORD }, accepted.deps),
+    { code: "release-in-progress" },
+  );
+  assert.equal(accepted.store.clearCoordinatorWait("PLUG-1"), true, "a second release refused");
+});

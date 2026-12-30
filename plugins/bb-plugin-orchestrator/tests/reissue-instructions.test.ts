@@ -860,3 +860,20 @@ test("PLUG-594 unit: withDispatchInstructions and attachDispatchInstructions pre
   assert.equal(attachDispatchInstructions(cleared), undefined);
   assert.equal("dispatch_instructions" in JSON.parse(cleared!), false);
 });
+
+test("PLUG-631 §53.5 п.2 (N26): a no-code executor gets the final-report rule at dispatch and at reissue", async () => {
+  const h = makeHarness({ gitInstructions: "Работа с git:\n- коммить локально" });
+  const first = await runDelegate(
+    { taskKey: "DEMO-1", level: "medium", noCode: true, caller: COORDINATOR },
+    h.delegateDeps,
+  );
+  await h.wd.onThreadFailed(
+    { id: first.threadId!, status: "error" },
+    "provider/error: rate-limit quota exceeded",
+  );
+  assert.equal(h.spawnCalls.length, 2);
+  for (const call of h.spawnCalls) {
+    assert.equal(countOccurrences(call.prompt, T_RU("instr.noCodeFinal")), 1);
+    assert.equal(countOccurrences(call.prompt, "Работа с git:"), 0);
+  }
+});

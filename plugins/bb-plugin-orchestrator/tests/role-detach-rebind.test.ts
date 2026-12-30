@@ -2971,3 +2971,36 @@ test("PLUG-557 (§46.3 п.3/4): deleted candidate without thread_facts.project_i
     });
   }
 });
+
+// ── orchestrator §53.2 п.5 (PLUG-631) ──────────────────────────────────
+
+test("PLUG-631 §53.2 п.5: the code under a delivered review moves to the successor, the review stays", (t) => {
+  const { db, store } = makeDb(t);
+  store.metaSet("step_guard_since", "0");
+  const add = (taskKey: string, noCode: boolean, merge: string | null = null) => {
+    const row = store.insert({
+      taskKey, projectId: PROJECT, coordinatorThreadId: "thr_demo_old",
+      level: noCode ? "review" : "simple", route: "r", preset: "p", provider: "acp", noCode,
+    });
+    store.setStatus(row.id, "done");
+    store.setResultNotified(row.id, "plugin");
+    db.prepare("UPDATE delegations SET merge_status = ?, merged_at = 1 WHERE id = ?").run(merge, row.id);
+    return row.id;
+  };
+  const code = add("DEMO-1", false);
+  const review = add("DEMO-1", true);
+  const landed = add("DEMO-2", false, "merged");
+  const step = add("DEMO-2", true);
+  store.setThreadRole("thr_demo_old", "none", "owner");
+  assert.deepEqual(store.detachedCoordinatorIds(PROJECT), ["thr_demo_old"]);
+  assert.deepEqual(store.detachedCoordinatorIds(), [
+    { projectId: PROJECT, coordinatorThreadId: "thr_demo_old" },
+  ]);
+  const moved = store.rebindCoordinatorDetailed("thr_demo_old", "thr_demo_new", { projectId: PROJECT });
+  assert.equal(moved.delegations, 1);
+  assert.deepEqual(moved.taskKeys, ["DEMO-1"]);
+  const owner = (id: number) => store.get(id)!.coordinator_thread_id;
+  assert.equal(owner(code), "thr_demo_new");
+  for (const id of [review, landed, step]) assert.equal(owner(id), "thr_demo_old");
+  assert.deepEqual(store.detachedCoordinatorIds(), []);
+});

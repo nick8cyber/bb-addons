@@ -60,6 +60,8 @@ export const EN: Record<string, string> = {
   "instr.attachList": "Attached files (read them in the repo): {list}",
   "instr.noCode":
     "no-code task: do not change repository files, do not commit; the report is the result",
+  "instr.noCodeFinal":
+    "The end of your turn closes this delegation. A promise to come back on a timer will not work: wait inside the turn, or start a background tool and make sure it is running. Do not end the turn on an intermediate step. Start the finished report with the line “No-code result:”. If you stopped on a question to the coordinator, start with the line “No commit:” and ask it.",
 
   // ── commands.ts — journal outcome tails (§18.5, PLUG-245) ─────────
   "chk.ownCopy": "work in your own copy: {path}",
@@ -974,6 +976,17 @@ export const EN: Record<string, string> = {
   "cli.holdsNone": "no quota holds",
   "cli.holdNotFound": "no live quota hold on \"{group}\"",
   "cli.holdCleared": "quota hold on \"{group}\" lifted",
+  "cli.helpWaitS": "Mark a task as waiting for a human: its reminders go silent",
+  "cli.waitUsage": "a task key and exactly one of these are required: --reason <one line, 1–{max} characters> or --clear",
+  "cli.waitNoDelegation": "task {task} has no delegations — there is nothing to remind about",
+  "cli.waitNotCoordinator": "thread {thread} does not run task {task}",
+  "cli.waitNotCoordinatorHint": "only the task's acting coordinator sets and clears the mark",
+  "cli.waitGraph": "task {task} is driven by the graph — the mark does not apply to it",
+  "cli.waitActive": "delegation #{id} of task {task} is {status} — too early to wait for a human",
+  "cli.waitActiveHint": "wait for its result or cancel it: bb orchestrator cancel {id}",
+  "cli.waitSet": "{task}: reminders are silent, waiting for a human — {reason}",
+  "cli.waitCleared": "{task}: the “waiting for a human” mark is cleared",
+  "cli.waitLine": "{task}: waiting for a human since {since}: {reason}",
   "cli.helpReconcileS":
     "Force a reconciliation pass (watchdog stage)",
   "cli.helpReleaseS":
@@ -1087,6 +1100,10 @@ export const EN: Record<string, string> = {
   "wd.prefinishNudge": "The turn ended with an unfinished result: {problems}. Commit the work on your branch using the repository’s configured author (without `--no-verify`, `--author`, or `Co-Authored-By`) and end with your report. If there is nothing to commit or you are waiting for the coordinator, start a line with “No commit:” and give the reason. Reminder {n} of {max}.",
   "wd.prefinishNudgedCoordinator": "{task}: the executor finished the turn with {problems} and was asked to finish the commit (up to {max} reminders). The round result will arrive separately. Wait for it before merging or releasing.",
   "wd.prefinishExhausted": "executor reminders: {n}",
+  "wd.noCodeNudge": "The turn ended without a final report. If the work is not finished, continue in this turn: a timer alone will not wake you. If it is finished, send the full report starting with the line “No-code result:”. If you need the coordinator’s answer, start with the line “No commit:”. Reminder {n} of {max}.",
+  "wd.noCodeNudgedCoordinator": "{task}: the executor ended the turn without a final report and was sent back to finish (up to {max} reminders). The delegation is still running; the result will arrive separately.",
+  "wd.noFinalReport": "no final report",
+  "wd.noCodeClosed": " — the delegation is closed for good and the executor is no longer working: expect no new messages or timers from it, even if the report says “waiting” or “in progress”. The next step is yours.",
   "wd.dirtyCopy": "the copy is dirty (uncommitted changes)",
   "wd.revived": "{task}: executor {thread} started a new turn after the «{status}» outcome — {reason}: auto-retry cancelled, thread {action}",
   "wd.stopped": "stopped",
@@ -1130,7 +1147,7 @@ export const EN: Record<string, string> = {
   "wd.dispatchNotConfirmed": "dispatch unconfirmed: delegation #{id} removed (the dispatch thread was not found)",
   "wd.attachVerify": "{task}: executor {thread} attachment unconfirmed ({err}) — the reconcile retries",
   "wd.compactReminder": "[orchestrator] the context was compacted — §3 reminder: dispatch only via orchestrator_delegate; executor results arrive as [orchestrator] messages — foreground waiting is not allowed. Delegations: {parts}. Handoff: {handoff} — re-read it, check the files in $BB_THREAD_STORAGE, and if details are missing — bb thread messages --self --limit 10.",
-  "watchdog.coordinatorNudge": "Reminder ({nudge}/{max}): the coordinator has been idle for {idleMinutes} min. Tasks awaiting attention: {taskList}. Check the pipeline task states; if they are already closed or merged by an external PR, do nothing — reconciliation clears them itself (squash/rebase: close the tracker task or run `bb orchestrator merge <KEY> --mark-merged`); if they need work, continue the pipeline.",
+  "watchdog.coordinatorNudge": "Reminder ({nudge}/{max}): the coordinator has been idle for {idleMinutes} min. Tasks awaiting attention: {taskList}. Check the pipeline task states; if they are already closed or merged by an external PR, do nothing — reconciliation clears them itself (squash/rebase: close the tracker task or run `bb orchestrator merge <KEY> --mark-merged`); if they need work, continue the pipeline. If a step is finished but the task is open, start the next step or close the task. If you are waiting for a human, run `bb orchestrator wait <KEY> --reason <what you are waiting for>`.",
   "watchdog.coordinatorEscalation": "Attention: coordinator @thread:{thread} is not responding after {max} reminders (idle {idleMinutes} min). Tasks needing attention: {taskList}.",
   "watchdog.escalationTitle": "coordinator is not responding",
   "wd.none": "none",

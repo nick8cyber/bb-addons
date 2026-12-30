@@ -204,6 +204,7 @@ function makeHarness(
   return {
     db,
     store,
+    deps,
     watchdog,
     sends,
     cliCalls,
@@ -1425,4 +1426,527 @@ test("PLUG-608 (§50.6 п.7): the upstream pass never marks a round refused for 
   await h.warm();
   assert.equal(h.store.get(landed.id)!.merge_status, "merged-upstream");
   assert.equal(h.store.get(refused.id)!.merge_status, null);
+});
+
+// ── §53 (r34.81, PLUG-631): reviews and no-code steps stay supervised ──
+
+const C1 = "thr_demo_c1";
+const C2 = "thr_demo_c2";
+const DAY_MS = 24 * 3_600_000;
+type Harness53 = ReturnType<typeof makeHarness>;
+
+/** One settled (or live) round; `noCode` rows model reviews and
+ * `--no-code` steps alike — the dispatcher writes both the same way. */
+function round53(
+  h: Harness53,
+  coordinator: string,
+  taskKey: string,
+  opts: {
+    noCode?: boolean;
+    status?: "running" | "done" | "failed" | "stalled" | "quota" | "cancelled";
+    merge?: string;
+    mergedAt?: number;
+    finishedAt?: number;
+    sha?: string;
+    projectId?: string;
+  } = {},
+) {
+  const row = h.store.insert({
+    taskKey,
+    projectId: opts.projectId,
+    coordinatorThreadId: coordinator,
+    level: opts.noCode ? "review" : "simple",
+    route: "r",
+    preset: "p",
+    provider: "acp",
+    noCode: opts.noCode,
+  });
+  h.store.setStatus(row.id, opts.status ?? "done");
+  if (opts.sha) {
+    h.store.setRoundResult(row.id, {
+      envId: null, branch: "bb/result", sha: opts.sha, commits: 1, dirty: false,
+    });
+  }
+  if (opts.merge) {
+    h.db
+      .prepare("UPDATE delegations SET merge_status = ?, merged_at = ? WHERE id = ?")
+      .run(opts.merge, opts.mergedAt ?? null, row.id);
+  }
+  if (opts.finishedAt !== undefined) {
+    h.db.prepare("UPDATE delegations SET finished_at = ? WHERE id = ?").run(opts.finishedAt, row.id);
+  }
+  return h.store.get(row.id)!;
+}
+
+function release53(h: Harness53, taskKey: string, status: string, terminalAt: number | null) {
+  h.db
+    .prepare(
+      `INSERT INTO releases (
+        task_key, project_id, coordinator_thread_id, repo_path, branch,
+        target_action, target_branch, status, pr_error_count,
+        terminal_at, created_at, updated_at
+      ) VALUES (?, 'proj_bb', ?, '/r', 'b', 'push', 'main', ?, 0, ?, 1, 1)`,
+    )
+    .run(taskKey, C1, status, terminalAt);
+}
+
+/** Minutes (from now) at which a message left, the 60 s fact check running
+ * alongside; the coordinator stays silent — each woken turn just ends. */
+async function quietMinutes(
+  h: Harness53,
+  minutes: number,
+  opts: { tracker?: boolean; onMinute?: (minute: number) => void } = {},
+) {
+  const sent: { minute: number; threadId: string; text: string }[] = [];
+  for (let minute = 0; minute <= minutes; minute++) {
+    opts.onMinute?.(minute);
+    if (opts.tracker !== false) await h.watchdog.reconcileUpstream();
+    for (const dto of h.threadDtos.values()) dto.status = "idle";
+    const before = h.sends.length;
+    await h.watchdog.checkTimers();
+    for (const s of h.sends.slice(before)) {
+      sent.push({ minute, threadId: s.threadId, text: s.input[0]!.text! });
+    }
+    h.advance(60_000);
+  }
+  return sent;
+}
+
+const pendingIds = (h: Harness53, coordinator = C1) =>
+  h.store.coordinatorPendingDelegations(coordinator, 0).map((r) => r.id);
+const openStepKeys = (h: Harness53, coordinator = C1, now = Date.now()) =>
+  h.store.coordinatorOpenSteps(coordinator, { installedAt: 0, now }).map((r) => r.task_key);
+const mark53 = (h: Harness53, taskKey: string, coordinator = C1, setAt = T0) =>
+  h.store.setCoordinatorWait(taskKey, {
+    reason: "ждём ответа",
+    set_at: setAt,
+    delegation_id: h.store.newestDelegation(taskKey)!.id,
+    coordinator_thread_id: coordinator,
+  });
+
+test("PLUG-631 §53.2 (N1–N3): a settled row without a result never hides the unmerged code", () => {
+  for (const merge of [undefined, "conflict", "failed"]) {
+    for (const status of ["done", "cancelled"] as const) {
+      const h = makeHarness();
+      const code = round53(h, C1, "DEMO-1", { merge });
+      round53(h, C1, "DEMO-1", { noCode: true, status });
+      assert.deepEqual(pendingIds(h), [code.id], `${merge} / ${status}`);
+      assert.deepEqual(openStepKeys(h), [], "the code is pending, the step is not a second reason");
+    }
+  }
+  // Two reviews in a row hide it no better.
+  const two = makeHarness();
+  const code = round53(two, C1, "DEMO-1");
+  round53(two, C1, "DEMO-1", { noCode: true, status: "cancelled" });
+  round53(two, C1, "DEMO-1", { noCode: true });
+  assert.deepEqual(pendingIds(two), [code.id]);
+
+  // A failed review is the pending row itself — one row per task.
+  for (const status of ["failed", "stalled", "quota"] as const) {
+    const h = makeHarness();
+    round53(h, C1, "DEMO-1");
+    const review = round53(h, C1, "DEMO-1", { noCode: true, status });
+    assert.deepEqual(pendingIds(h), [review.id], status);
+  }
+
+  const merged = makeHarness();
+  round53(merged, C1, "DEMO-1", { merge: "merged", mergedAt: Date.now() });
+  round53(merged, C1, "DEMO-1", { noCode: true });
+  assert.deepEqual(pendingIds(merged), []);
+
+  const live = makeHarness();
+  round53(live, C1, "DEMO-1");
+  round53(live, C1, "DEMO-1", { noCode: true, status: "running" });
+  assert.deepEqual(pendingIds(live), [], "the review is still running");
+
+  // A cancelled RESULT row becomes the newest result itself.
+  const dropped = makeHarness();
+  round53(dropped, C1, "DEMO-1");
+  round53(dropped, C1, "DEMO-1", { status: "cancelled" });
+  assert.deepEqual(pendingIds(dropped), []);
+  round53(dropped, C1, "DEMO-1", { noCode: true });
+  assert.deepEqual(pendingIds(dropped), []);
+
+  // `--no-code` WITH commits is a result row.
+  const surprise = makeHarness();
+  const withCommits = round53(surprise, C1, "DEMO-1", { noCode: true, sha: SHA_A });
+  round53(surprise, C1, "DEMO-1", { noCode: true });
+  assert.deepEqual(pendingIds(surprise), [withCommits.id]);
+});
+
+test("PLUG-631 §53.1 п.3: without a usable epoch, or before it, the old rule stands", () => {
+  const h = makeHarness();
+  assert.equal(h.store.stepGuardSince(), T0, "the watchdog's own clock");
+  round53(h, C1, "DEMO-1");
+  round53(h, C1, "DEMO-1", { noCode: true, finishedAt: T0 - 1 });
+  round53(h, C1, "DEMO-2", { noCode: true, finishedAt: T0 - 1 });
+  assert.deepEqual(pendingIds(h), [], "the review ended before the epoch");
+  assert.deepEqual(openStepKeys(h, C1, T0), []);
+
+  const fresh = makeHarness();
+  const code = round53(fresh, C1, "DEMO-1");
+  round53(fresh, C1, "DEMO-1", { noCode: true });
+  round53(fresh, C1, "DEMO-2", { noCode: true });
+  const alone = round53(fresh, C1, "DEMO-3");
+  assert.deepEqual(pendingIds(fresh).sort(), [code.id, alone.id].sort());
+  for (const value of ["1.5", "", "abc", "1e400", "0; DROP TABLE releases"]) {
+    fresh.store.metaSet("step_guard_since", value);
+    assert.deepEqual(pendingIds(fresh), [alone.id], `epoch ${JSON.stringify(value)}`);
+    assert.deepEqual(openStepKeys(fresh), []);
+  }
+  fresh.db.prepare("DELETE FROM plugin_meta WHERE key = 'step_guard_since'").run();
+  assert.deepEqual(pendingIds(fresh), [alone.id]);
+  assert.deepEqual(openStepKeys(fresh), []);
+});
+
+test("PLUG-631 §53.1 п.3: the epoch is written once, whatever the watchdog setting", () => {
+  const h = makeHarness({ timing: { coordinatorWatchdogEnabled: false } });
+  assert.equal(h.store.metaGet("step_guard_since"), String(T0));
+  createWatchdog({ ...h.deps, now: () => T0 + DAY_MS });
+  assert.equal(h.store.metaGet("step_guard_since"), String(T0), "a restart keeps it");
+});
+
+test("PLUG-631 §53.2 пп.5–6: one `?`, and both MAX(id) read the task index", () => {
+  const h = makeHarness();
+  const sql = (h.store as unknown as {
+    coordinatorPendingCondition(alias?: string): string;
+  }).coordinatorPendingCondition("d");
+  assert.equal(sql.split("?").length - 1, 1);
+  const plan = (h.db
+    .prepare(`EXPLAIN QUERY PLAN SELECT d.id FROM delegations d WHERE d.task_key = 'DEMO-1' AND ${sql}`)
+    .all(0) as { detail: string }[]).map((r) => r.detail);
+  const reads = plan.filter((d) => /delegations|\br\b|\bd\b|newest/.test(d) && /^(SCAN|SEARCH)/.test(d));
+  assert.ok(reads.length >= 4, plan.join("\n"));
+  assert.deepEqual(reads.filter((d) => /^SCAN/.test(d)), [], plan.join("\n"));
+  assert.ok(reads.filter((d) => /delegations_task_id_idx/.test(d)).length >= 3, plan.join("\n"));
+});
+
+test("PLUG-631 §53.2 (N1): a silent coordinator with code under a finished review is reminded at 5, 15, 35", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1");
+  round53(h, C1, "DEMO-1", { noCode: true });
+  const sent = await quietMinutes(h, 60);
+  assert.deepEqual(sent.map((s) => s.minute), [5, 15, 35]);
+  assert.equal(sent[0]!.text.match(/DEMO-1/g)!.length, 1, "listed once");
+  assert.match(sent[0]!.text, /bb orchestrator wait <KEY> --reason <что ждёшь>/);
+  assert.equal(h.cliCalls.filter((a) => a[0] === "push-notifications").length, 1, "then the escalation");
+});
+
+test("PLUG-631 §53.2 (N4): code under a review found upstream takes the task out of both lists", async () => {
+  const up = fakeUpstream({ repo: makeTempDir("up-"), ancestors: [SHA_A] });
+  const h = makeHarness({ upstream: up.dep });
+  h.bbProjects.push(up.projectItem);
+  h.coordinator(C1);
+  const code = round53(h, C1, "DEMO-1", { sha: SHA_A, projectId: "proj_bb" });
+  round53(h, C1, "DEMO-1", { noCode: true, projectId: "proj_bb" });
+  await h.warm();
+  assert.equal(h.store.get(code.id)!.merge_status, "merged-upstream");
+  assert.deepEqual(pendingIds(h), []);
+  assert.deepEqual(openStepKeys(h), [], "the review does not turn into a finished step");
+  assert.deepEqual(await quietMinutes(h, 40), []);
+});
+
+test("PLUG-631 §53.3 (N6, N7): a finished step is supervised only while the tracker confirms the task open", async () => {
+  for (const status of ["in_progress", "in_review"]) {
+    const h = makeHarness();
+    h.coordinator(C1);
+    round53(h, C1, "DEMO-1", { noCode: true });
+    h.taskStatuses.set("DEMO-1", status);
+    const sent = await quietMinutes(h, 60);
+    assert.deepEqual(sent.map((s) => s.minute), [5, 15, 35], status);
+    assert.equal(h.cliCalls.filter((a) => a[0] === "push-notifications").length, 1);
+  }
+  for (const outcome of [
+    { kind: "found", status: "todo" },
+    { kind: "found", status: "backlog" },
+    { kind: "found", status: "done" },
+    { kind: "found", status: "canceled" },
+    { kind: "missing" },
+  ] satisfies TrackerLookup[]) {
+    const h = makeHarness();
+    h.coordinator(C1);
+    round53(h, C1, "DEMO-1", { noCode: true });
+    h.trackerOutcomes.set("DEMO-1", outcome);
+    assert.deepEqual(await quietMinutes(h, 40), [], JSON.stringify(outcome));
+  }
+});
+
+test("PLUG-631 §53.3 п.4 (N8): a tracker outage neither reminds nor restarts the count", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  // Down for minutes 10–14: the error stays cached for 10 minutes, so the
+  // first good read is the one at minute 20 — not at the recovery.
+  const sent = await quietMinutes(h, 36, {
+    onMinute: (m) => { h.trackerDown.v = m >= 10 && m < 15; },
+  });
+  assert.deepEqual(sent.map((s) => s.minute), [5, 20, 35], "15 is late, 35 is on time");
+  assert.match(sent[1]!.text, /\(2\/3\)/, "the count went on");
+});
+
+test("PLUG-631 §53.3 п.4: a confirmed parked task does restart the count", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  const sent = await quietMinutes(h, 20, {
+    onMinute: (m) => { h.taskStatuses.set("DEMO-1", m >= 8 && m < 10 ? "todo" : "in_progress"); },
+  });
+  assert.deepEqual(sent.map((s) => s.minute), [5, 15]);
+  assert.match(sent[1]!.text, /\(1\/3\)/, "10 + 5: a new first reminder");
+});
+
+test("PLUG-631 §53.3 п.1 (N9, N10): what came after the step ends its supervision, what came before does not", () => {
+  const at = Date.now();
+  const cases: [string, (h: Harness53) => void, boolean][] = [
+    ["nothing after", () => {}, true],
+    ["released before", (h) => release53(h, "DEMO-1", "published", at - 1), true],
+    ["released after", (h) => release53(h, "DEMO-1", "published", at), false],
+    ["being audited", (h) => release53(h, "DEMO-1", "auditing", null), false],
+    ["being published", (h) => release53(h, "DEMO-1", "publishing", null), false],
+    ["failed release", (h) => release53(h, "DEMO-1", "failed", at + 5), true],
+  ];
+  for (const [name, setup, open] of cases) {
+    const h = makeHarness();
+    round53(h, C1, "DEMO-1", { noCode: true, finishedAt: at });
+    setup(h);
+    assert.deepEqual(openStepKeys(h, C1, at), open ? ["DEMO-1"] : [], name);
+  }
+  for (const merge of ["merged", "merged-upstream"]) {
+    for (const [mergedAt, open] of [[at - 1, true], [at, false], [at + 1, false]] as const) {
+      const h = makeHarness();
+      round53(h, C1, "DEMO-1", { merge, mergedAt });
+      round53(h, C1, "DEMO-1", { noCode: true, finishedAt: at });
+      assert.deepEqual(openStepKeys(h, C1, at), open ? ["DEMO-1"] : [], `${merge} ${mergedAt - at}`);
+    }
+  }
+  const next = makeHarness();
+  round53(next, C1, "DEMO-1", { noCode: true });
+  round53(next, C1, "DEMO-1", { status: "running" });
+  assert.deepEqual(openStepKeys(next), [], "a newer round");
+
+  const old = makeHarness();
+  round53(old, C1, "DEMO-1", { noCode: true, finishedAt: at });
+  assert.deepEqual(openStepKeys(old, C1, at + 7 * DAY_MS), ["DEMO-1"]);
+  assert.deepEqual(openStepKeys(old, C1, at + 7 * DAY_MS + 1), [], "older than 7 days");
+  assert.deepEqual(
+    old.store.coordinatorOpenSteps(C1, { installedAt: at + 1, now: at }), [], "before the watchdog's epoch",
+  );
+});
+
+test("PLUG-631 §53.3 п.1: code and review of different coordinators — only the code's one is reminded", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  h.coordinator(C2);
+  round53(h, C1, "DEMO-1");
+  round53(h, C2, "DEMO-1", { noCode: true });
+  const sent = await quietMinutes(h, 16);
+  assert.deepEqual(sent.map((s) => [s.minute, s.threadId]), [[5, C1], [15, C1]]);
+});
+
+test("PLUG-631 §53.3 п.3: finished steps are read after ALL unmerged code; the 5 s tick reads nothing", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  h.coordinator(C2);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  round53(h, C2, "DEMO-2");
+  assert.equal((await h.warm()).trackerChecked, 2);
+  assert.deepEqual(h.trackerCalls, [["DEMO-2", "DEMO-1"]]);
+  const cli = h.cliCalls.length;
+  await h.watchdog.checkTimers();
+  h.advance(5 * 60_000);
+  await h.watchdog.checkTimers();
+  assert.equal(h.sends.length, 2);
+  assert.equal(h.trackerCalls.length, 1);
+  assert.equal(h.cliCalls.length, cli);
+});
+
+test("PLUG-631 §53.3 п.6 (N27): old rows and finished steps wake nobody and are nobody's orphan work", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  for (let i = 0; i < 150; i++) {
+    round53(h, C1, `DEMO-${i}`, { finishedAt: T0 - 1000 });
+    round53(h, C1, `DEMO-${i}`, { noCode: true, finishedAt: T0 - 500 });
+  }
+  h.db.prepare("UPDATE delegations SET result_notified_at = 1").run();
+  assert.deepEqual(await quietMinutes(h, 40), []);
+  assert.equal(h.cliCalls.filter((a) => a[0] === "push-notifications").length, 0);
+  assert.deepEqual(h.store.undetachedCoordinatorIdsWithWork(), []);
+
+  const step = round53(h, C1, "DEMO-999", { noCode: true });
+  h.store.setResultNotified(step.id, "plugin");
+  assert.deepEqual(openStepKeys(h), ["DEMO-999"]);
+  assert.deepEqual(h.store.undetachedCoordinatorIdsWithWork(), [], "a finished step is not work");
+  assert.deepEqual(h.store.orphanWorkRows(C1), []);
+  assert.deepEqual(h.store.coordinatorPendingTasks(C1, 0), [], "the keepalive reads this list");
+});
+
+test("PLUG-631 §53.3 п.4: a graph-driven task's step is the graph's business", async () => {
+  const h = makeHarness({ workGraphMode: "strict" });
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  h.db
+    .prepare(
+      `INSERT INTO task_queue (
+        task_key, project_id, coordinator_thread_id, route, level,
+        node, status, entered_at, created_at, updated_at
+      ) VALUES ('DEMO-1', 'proj_bb', ?, 'feature', 'complex', 'code', 'running', 1, 1, 1)`,
+    )
+    .run(C1);
+  assert.deepEqual(await quietMinutes(h, 20), []);
+});
+
+test("PLUG-631 §53.4 (N11): a mark silences the whole task and only it; a restart keeps it", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  round53(h, C1, "DEMO-2");
+  round53(h, C1, "DEMO-2", { noCode: true });
+  round53(h, C1, "DEMO-3", { noCode: true });
+  mark53(h, "DEMO-1");
+  mark53(h, "DEMO-2");
+  const [first] = await quietMinutes(h, 6);
+  assert.match(first!.text, /DEMO-3/);
+  assert.doesNotMatch(first!.text, /DEMO-[12]/);
+  mark53(h, "DEMO-3");
+  h.watchdog = createWatchdog(h.deps);
+  assert.deepEqual(await quietMinutes(h, 60), []);
+  assert.equal(h.cliCalls.filter((a) => a[0] === "push-notifications").length, 0);
+
+  // Lifted — the count starts anew.
+  assert.equal(h.store.clearCoordinatorWait("demo-3"), true);
+  assert.equal(h.store.clearCoordinatorWait("DEMO-3"), false);
+  const again = await quietMinutes(h, 5);
+  assert.deepEqual(again.map((s) => s.minute), [5]);
+  assert.match(again[0]!.text, /\(1\/3\).*DEMO-3/);
+});
+
+test("PLUG-631 §53.4 п.2: `taskQueueWatchKeys` are not silenced by a mark", async () => {
+  const h = makeHarness({ workGraphMode: "strict" });
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  mark53(h, "DEMO-1");
+  h.db
+    .prepare(
+      `INSERT INTO task_queue (
+        task_key, project_id, coordinator_thread_id, route, level,
+        node, status, entered_at, created_at, updated_at
+      ) VALUES ('DEMO-1', 'proj_bb', ?, 'feature', 'complex', 'code', 'blocked', 1, 1, 1)`,
+    )
+    .run(C1);
+  assert.deepEqual((await quietMinutes(h, 6)).map((s) => s.minute), [5]);
+});
+
+test("PLUG-631 §53.4 п.3 (N12, N5): a new round and a handover void the mark; the successor sets its own", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  h.coordinator(C2);
+  round53(h, C1, "DEMO-1");
+  const review = round53(h, C1, "DEMO-1", { noCode: true });
+  h.store.setResultNotified(review.id, "plugin");
+  mark53(h, "DEMO-1");
+  assert.equal(h.store.coordinatorWait("DEMO-1", 0)?.reason, "ждём ответа");
+  assert.equal(h.store.taskWaitCoordinator("DEMO-1", 0), C1);
+
+  h.store.rebindCoordinator(C1, C2);
+  assert.equal(h.store.get(review.id)!.coordinator_thread_id, C1, "a delivered review stays");
+  assert.equal(h.store.taskWaitCoordinator("DEMO-1", 0), C2, "the code moved");
+  assert.equal(h.store.coordinatorWait("DEMO-1", 0), null);
+  assert.deepEqual((await quietMinutes(h, 6)).map((s) => s.threadId), [C2]);
+  mark53(h, "DEMO-1", C2);
+  assert.ok(h.store.coordinatorWait("DEMO-1", 0));
+  assert.deepEqual(await quietMinutes(h, 30), []);
+
+  round53(h, C2, "DEMO-1", { noCode: true });
+  assert.equal(h.store.coordinatorWait("DEMO-1", 0), null, "a newer round");
+  assert.equal(h.store.taskWaitCoordinator("DEMO-9", 0), null, "no rounds at all");
+});
+
+test("PLUG-631 §53.4 п.5 (N12): an owner turn after the mark lifts every mark of the coordinator", async () => {
+  // No state row, nothing else waiting: the turn is found by the back-scan
+  // when it is already there, by the forward read when it comes later.
+  for (const late of [false, true]) {
+    const h = makeHarness();
+    h.coordinator(C1);
+    h.coordinator(C2);
+    round53(h, C1, "DEMO-1", { noCode: true });
+    round53(h, C1, "DEMO-2");
+    round53(h, C2, "DEMO-3", { noCode: true });
+    for (const [key, thread] of [["DEMO-1", C1], ["DEMO-2", C1], ["DEMO-3", C2]] as const) {
+      mark53(h, key, thread);
+    }
+    const answer = request(7, T0 + 1000, "делай дальше");
+    h.eventLog.set(C1, [request(3, T0 - 5000, "старая реплика"), ...(late ? [] : [answer])]);
+    assert.equal(h.store.coordinatorWatchdogGet(C1), undefined);
+    await quietMinutes(h, 0);
+    if (late) {
+      assert.ok(h.store.coordinatorWait("DEMO-1", 0), "a turn before the mark does not lift it");
+      h.eventLog.get(C1)!.push(answer);
+      await quietMinutes(h, 1);
+    }
+    assert.equal(h.store.coordinatorWait("DEMO-1", 0), null, `late=${late}`);
+    assert.equal(h.store.coordinatorWait("DEMO-2", 0), null);
+    assert.ok(h.store.coordinatorWait("DEMO-3", 0), "another coordinator's mark stays");
+    const sent = await quietMinutes(h, 6);
+    assert.deepEqual([...new Set(sent.map((s) => s.threadId))], [C1]);
+    assert.match(sent[0]!.text, /DEMO-/);
+  }
+});
+
+test("PLUG-631 §53.4 п.5 (N13): system lines, tells and tracker comments do not lift a mark", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  mark53(h, "DEMO-1");
+  await quietMinutes(h, 0);
+  h.eventLog.set(C1, [
+    request(10, T0 + 10, "New comment on task DEMO-1: готово"),
+    request(11, T0 + 11, "[bb message from thread:thr_demo_x] привет"),
+    request(12, T0 + 12, "[orchestrator:keepalive] ping"),
+    request(13, T0 + 13, "[bb system] child completed", "child-completed"),
+    ev(14, "client/turn/requested", T0 + 14, {
+      systemMessageKind: "unlabeled", source: "tell", input: [{ type: "text", text: "сделай" }],
+    }),
+  ]);
+  await quietMinutes(h, 3);
+  assert.ok(h.store.coordinatorWait("DEMO-1", 0));
+  assert.equal(h.store.metaGet(`coordwd:jseq:${C1}`), "14", "they were read");
+});
+
+test("PLUG-631 §53.4 п.5: the journal is read once a minute, the cursor set once at the tip", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  mark53(h, "DEMO-1");
+  h.eventLog.set(C1, [request(41, T0 - 9, "[bb system] a"), request(42, T0 - 8, "[bb system] b")]);
+  const forward: string[] = [];
+  let backward = 0;
+  const list = h.deps.threads.events.list;
+  h.deps.threads.events.list = async (args) => {
+    if (args.order === "desc") backward++;
+    else forward.push(args.afterSeq!);
+    return list(args);
+  };
+  await h.warm();
+  for (let s = 0; s < 120; s += 5) {
+    await h.watchdog.checkTimers();
+    h.advance(5000);
+  }
+  assert.deepEqual(forward, ["42", "42"], "two reads in two minutes, no history replay");
+  assert.equal(backward, 2, "one back-scan and one tip read");
+});
+
+test("PLUG-631 §53.4 п.5: a mark is served on the next tick, without the 60 s discovery beat", async () => {
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { noCode: true });
+  h.taskStatuses.set("DEMO-1", "todo");
+  await h.warm();
+  await h.watchdog.checkTimers();
+  assert.equal(h.store.coordinatorWatchdogGet(C1), undefined, "nothing to watch");
+  mark53(h, "DEMO-1");
+  h.eventLog.set(C1, [request(5, T0 + 1000, "готово, продолжай")]);
+  h.advance(5000);
+  await h.watchdog.checkTimers();
+  assert.equal(h.store.coordinatorWait("DEMO-1", 0), null);
 });

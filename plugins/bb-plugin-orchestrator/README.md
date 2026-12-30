@@ -26,7 +26,14 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   `delegate` without the flag is an ordinary dispatch), shows as
   `no-code` in `status`/`show`, and makes `merge`/`release` refuse
   "a no-code task: nothing to merge" when the last round produced no
-  commits (r28.1).
+  commits (r28.1). The end of the turn closes a no-code round, so its
+  executor starts the finished report with `No-code result:` (`Итог без
+  кода:`). Without that line or `No commit:`, and with no background
+  tool open, the watchdog sends the executor back to the same thread, up
+  to two times, then closes the round with the doubt "no final report"
+  (§53.5; local rounds only). For a closed no-code round the coordinator
+  always gets the plugin's line saying that no more messages or timers
+  will come — without the report when BB already delivered it (§53.6).
   **Delegation base (§22.2):** a managed-worktree dispatch runs
   `git fetch` on the target repo and bases the executor copy on
   `origin/<baseBranch>` (the remote's default branch when the preset
@@ -73,15 +80,23 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   UI, cascade, archive — still gets its one line).
 - **Coordinator watchdog** (§5.6): supervises idle coordinator threads
   when work is pending (backlog below `maxActive`, done unmerged
-  without an active release (settled no-code rounds and dropped staged
-  features excepted), failed, or stalled/quota delegations). Sends
+  without an active release (dropped staged features excepted), failed,
+  or stalled/quota delegations). A finished review or another round
+  without commits does not hide the task's unmerged code (§53.2), and a
+  finished no-code step itself counts for 7 days while the tracker shows
+  the task `in_progress` or `in_review` (§53.3). Sends
   reminders at cumulative $N$, $3N$, $7N$ of silent idle; after
   `coordinatorMaxNudges` reminders (+4N) escalates to the parent
   thread or sends a push notification to the owner for root coordinators.
   Active executors pause the timer. The schedule resets on productive
-  plugin actions (tools, CLI delegate|cancel|merge|release|helper|kb),
+  plugin actions (tools, CLI delegate|cancel|merge|release|helper|kb|wait),
   user messages (excluding system notices and `bb thread tell` messages),
   or when all pending work is cleared.
+  `bb orchestrator wait <KEY> --reason <text>` marks a task as waiting
+  for a human: its reminders go silent until the next delegation, `merge`,
+  `release`, `cancel`, an owner message in the coordinator thread, or
+  `wait <KEY> --clear` (§53.4). Only the task's acting coordinator or the
+  owner sets it; `status` and `show` display the reason and the time.
 - **Round result (§50):** a round is accepted only when the executor's
   branch contains the dispatch base — `--from` or the previous round's
   tip, pinned as a full SHA at dispatch and inherited by every reissue.

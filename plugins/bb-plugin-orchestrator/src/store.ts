@@ -15,6 +15,7 @@ import type { EventHookSetting } from "./events.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
 import {
+  COORDINATOR_WAITS_MIGRATION,
   ROUTE_HOLDS_PROBE_MIGRATION,
   ROUTE_HOLDS_SCOPE_MIGRATION,
   type RouteHoldScope,
@@ -849,6 +850,8 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
    ALTER TABLE setting_confirmations ADD COLUMN expired_push_at INTEGER;`,
   // §52.3 п.1 (r34.80, PLUG-591): hold kind, owner token and probe state.
   ROUTE_HOLDS_PROBE_MIGRATION,
+  // §53.4 (r34.81, PLUG-631): «waiting for a human» marks.
+  COORDINATOR_WAITS_MIGRATION,
 ];
 
 /**
@@ -878,6 +881,25 @@ WHERE r.status IN ('failed', 'rejected', 'published')
       )
   )
 ORDER BY r.id`;
+
+/** §53.1 п.3 (r34.81, PLUG-631): `plugin_meta` key — the first start with
+ * the §53 rules; nothing finished or created before it falls under them. */
+export const STEP_GUARD_META = "step_guard_since";
+/** §53.3 п.1: a finished step older than this is no longer supervised. */
+export const OPEN_STEP_MAX_AGE_MS = 7 * 24 * 3_600_000;
+
+/** §53.4: a «waiting for a human» mark. */
+export interface CoordinatorWait {
+  reason: string;
+  set_at: number;
+  delegation_id: number;
+  coordinator_thread_id: string;
+}
+
+/** §53.1 п.1: a row without a result — a review, a research, `--no-code`
+ * without commits, in any status. */
+const rowWithoutResult = (alias: string): string =>
+  `(${alias}.no_code = 1 AND COALESCE(${alias}.result_commits, 0) = 0)`;
 
 export type CommandRunStatus =
   | "queued"
@@ -6078,28 +6100,62 @@ export class DelegationStore {
       .run(coordinatorThreadId);
   }
 
+  /** §53.1 п.3: the §53 epoch; null — no key or not an integer, the
+   * rules that depend on it are off. */
+  stepGuardSince(): number | null {
+    const raw = this.metaGet(STEP_GUARD_META);
+    if (raw === undefined || raw.trim() === "") return null;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) ? value : null;
+  }
+
   /**
-   * §5.6 п.1а–б: tasks waiting on THIS coordinator — per task, its NEWEST
-   * delegation is `done` and not landed (`merge_status IS NULL` or a
-   * failed `conflict`/`failed` merge), or sits in a terminal
-   * `failed`/`stalled`/`quota` without a later round. Rows whose staged
-   * feature the owner explicitly dropped (`--force-drop-unmerged`) are
-   * settled and skipped.
-   * §5.6 (r34.1): only rows finished at or after `installedAt`
-   * (`coordinator_watchdog_installed_at`) count — history before the
-   * watchdog's epoch never enters the pending list; `merged`/
-   * `merged-upstream` rows never qualify (the merge_status filters).
+   * §5.6 п.1а–б, §53.2 (PLUG-631): tasks waiting on a coordinator. Of one
+   * task the condition selects at most one row:
+   *   (а) the NEWEST row, when it is `failed`/`stalled`/`quota`;
+   *   (б) otherwise the newest RESULT row (§53.1 п.2), when it is `done`
+   *       and not landed. Rows without a result above it — reviews,
+   *       research, `--no-code` — must be settled at or after the §53
+   *       epoch.
+   * Rows whose staged feature the owner explicitly dropped
+   * (`--force-drop-unmerged`) are settled and skipped. §5.6 (r34.1): only
+   * rows finished at or after `installedAt`
+   * (`coordinator_watchdog_installed_at`) count. Exactly one `?` —
+   * `installedAt`; the §53 epoch goes into the text as an integer.
    */
   private coordinatorPendingCondition(alias = "d"): string {
-    return `${alias}.id = (
-             SELECT MAX(id) FROM delegations WHERE task_key = ${alias}.task_key
-           )
-           AND (
-             (${alias}.status = 'done' AND (
-               ${alias}.merge_status IS NULL
-               OR ${alias}.merge_status IN ('conflict', 'failed')
-             ) AND NOT (${alias}.no_code = 1 AND COALESCE(${alias}.result_commits, 0) = 0))
-             OR ${alias}.status IN ('failed', 'stalled', 'quota')
+    const since = this.stepGuardSince();
+    const settledAbove =
+      since === null
+        ? "0"
+        : `EXISTS (
+                 SELECT 1 FROM delegations newest
+                 WHERE newest.id = (
+                     SELECT MAX(id) FROM delegations WHERE task_key = ${alias}.task_key
+                   )
+                   AND newest.status IN ('done', 'cancelled')
+                   AND newest.finished_at >= ${since}
+               )`;
+    return `(
+             (${alias}.status IN ('failed', 'stalled', 'quota')
+               AND ${alias}.id = (
+                 SELECT MAX(id) FROM delegations WHERE task_key = ${alias}.task_key
+               ))
+             OR (${alias}.status = 'done'
+               AND (
+                 ${alias}.merge_status IS NULL
+                 OR ${alias}.merge_status IN ('conflict', 'failed')
+               )
+               AND ${alias}.id = (
+                 SELECT MAX(r.id) FROM delegations r
+                 WHERE r.task_key = ${alias}.task_key AND NOT ${rowWithoutResult("r")}
+               )
+               AND (
+                 ${alias}.id = (
+                   SELECT MAX(id) FROM delegations WHERE task_key = ${alias}.task_key
+                 )
+                 OR ${settledAbove}
+               ))
            )
            AND ${alias}.finished_at >= ?
            AND ${alias}.task_key NOT IN (
@@ -6143,6 +6199,152 @@ export class DelegationStore {
     return this.db
       .prepare(this.coordinatorPendingSelect("d.*"))
       .all(coordinatorThreadId, installedAt) as DelegationRow[];
+  }
+
+  /**
+   * §53.3 (PLUG-631): finished steps without a result this coordinator may
+   * still owe a next move for — the task's NEWEST row, `done`, inside the
+   * epochs and the age limit, with no landing or release after it and no
+   * §53.2 row of the task at ANY coordinator. The tracker status is the
+   * caller's part (`trackerTaskState`).
+   */
+  coordinatorOpenSteps(
+    coordinatorThreadId: string,
+    opts: { installedAt: number; now: number },
+  ): DelegationRow[] {
+    const since = this.stepGuardSince();
+    if (since === null) return [];
+    const notBefore = Math.max(
+      since,
+      opts.installedAt,
+      opts.now - OPEN_STEP_MAX_AGE_MS,
+    );
+    return this.db
+      .prepare(
+        `SELECT d.* FROM delegations d
+         WHERE d.coordinator_thread_id = ?
+           AND d.status = 'done'
+           AND ${rowWithoutResult("d")}
+           AND d.finished_at >= ?
+           AND d.id = (
+             SELECT MAX(id) FROM delegations WHERE task_key = d.task_key
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM delegations m
+             WHERE m.task_key = d.task_key
+               AND m.merge_status IN ('merged', 'merged-upstream')
+               AND m.merged_at >= d.finished_at
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM releases r
+             WHERE r.task_key = d.task_key
+               AND (r.status IN ('auditing', 'publishing')
+                 OR (r.status = 'published' AND r.terminal_at >= d.finished_at))
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM delegations p
+             WHERE p.task_key = d.task_key
+               AND ${this.coordinatorPendingCondition("p")}
+           )
+         ORDER BY d.updated_at`,
+      )
+      .all(coordinatorThreadId, notBefore, opts.installedAt) as DelegationRow[];
+  }
+
+  // ── «Waiting for a human» marks (§53.4, PLUG-631) ───────────────
+
+  /** §53.4 п.2: the coordinator acting for the task — of the row §53.2
+   * selects, else of the newest row; null — the task has no rows. */
+  taskWaitCoordinator(taskKey: string, installedAt: number): string | null {
+    const key = normalizeTaskKey(taskKey);
+    const pending = this.db
+      .prepare(
+        `SELECT d.coordinator_thread_id AS tid FROM delegations d
+         WHERE d.task_key = ? AND ${this.coordinatorPendingCondition("d")}`,
+      )
+      .get(key, installedAt) as { tid: string } | undefined;
+    return pending?.tid ?? this.newestDelegation(key)?.coordinator_thread_id ?? null;
+  }
+
+  /** §53.1 п.2: the task's newest row, `L`. */
+  newestDelegation(taskKey: string): DelegationRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM delegations WHERE task_key = ? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(normalizeTaskKey(taskKey)) as DelegationRow | undefined;
+  }
+
+  setCoordinatorWait(taskKey: string, wait: CoordinatorWait): void {
+    this.db
+      .prepare(
+        `INSERT INTO coordinator_waits
+           (task_key, coordinator_thread_id, delegation_id, reason, set_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(task_key) DO UPDATE SET
+           coordinator_thread_id = excluded.coordinator_thread_id,
+           delegation_id = excluded.delegation_id,
+           reason = excluded.reason,
+           set_at = excluded.set_at`,
+      )
+      .run(
+        normalizeTaskKey(taskKey),
+        wait.coordinator_thread_id,
+        wait.delegation_id,
+        wait.reason,
+        wait.set_at,
+      );
+  }
+
+  /** §53.4 п.3: the mark still in force — the newest row and the acting
+   * coordinator are the ones it was set for. */
+  coordinatorWait(taskKey: string, installedAt: number): CoordinatorWait | null {
+    const key = normalizeTaskKey(taskKey);
+    const wait = this.db
+      .prepare(
+        `SELECT reason, set_at, delegation_id, coordinator_thread_id
+         FROM coordinator_waits WHERE task_key = ?`,
+      )
+      .get(key) as CoordinatorWait | undefined;
+    if (!wait) return null;
+    if (this.newestDelegation(key)?.id !== wait.delegation_id) return null;
+    return this.taskWaitCoordinator(key, installedAt) === wait.coordinator_thread_id
+      ? wait
+      : null;
+  }
+
+  /** Keys of the marks in force this coordinator holds. */
+  coordinatorWaitKeys(coordinatorThreadId: string, installedAt: number): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT task_key FROM coordinator_waits WHERE coordinator_thread_id = ?`,
+      )
+      .all(coordinatorThreadId) as { task_key: string }[];
+    return new Set(
+      rows
+        .map((r) => r.task_key)
+        .filter((key) => this.coordinatorWait(key, installedAt) !== null),
+    );
+  }
+
+  /** §53.4 п.4: `--clear`, `merge`, `release`, `cancel` of the task. */
+  clearCoordinatorWait(taskKey: string): boolean {
+    return (
+      this.db
+        .prepare(`DELETE FROM coordinator_waits WHERE task_key = ?`)
+        .run(normalizeTaskKey(taskKey)).changes > 0
+    );
+  }
+
+  /** §53.4 п.4: an owner turn at `turnAt` answers every earlier mark of the
+   * coordinator — which task it was about is unknown. */
+  clearCoordinatorWaitsBefore(coordinatorThreadId: string, turnAt: number): number {
+    return this.db
+      .prepare(
+        `DELETE FROM coordinator_waits
+         WHERE coordinator_thread_id = ? AND set_at < ?`,
+      )
+      .run(coordinatorThreadId, turnAt).changes;
   }
 
   /** §5.6 п.9 (r34.1): `reconcileHistoryOnce` — every `done` row with a

@@ -3822,6 +3822,9 @@ export async function runRelease(
       t("rel.taskDelegatedHint", { id: activeDelegation.id }),
     );
   }
+  // orchestrator §53.4 п.4 (PLUG-631): the release ends the task's
+  // «waiting for a human» mark.
+  deps.store.clearCoordinatorWait(taskKey);
   // §2 п.0.2 (r11.9) + orchestrator §5.6 (r34.1): the result is already
   // on `origin/<target>` (external PR, squash, manual merge + the
   // `--mark-merged` mark). No copy, branch switch, local merge, project

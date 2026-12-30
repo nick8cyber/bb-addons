@@ -21,6 +21,7 @@ import {
   mergeDispatchInstructions,
   NO_CODE_LINE,
 } from "../src/instructions.js";
+import { createT, T_RU } from "../src/i18n/index.js";
 import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import type { ThreadFacts } from "../src/agent-config.js";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -645,11 +646,56 @@ test("§4.1 r28: dispatchToRoute adds the no-code line for a marked row", async 
     noCode: true,
   });
   await dispatchToRoute(row, {}, deps);
-  // r28.1: the §2.2 memo is dropped — the no-code line goes out alone.
+  // r28.1: the §2.2 memo is dropped — the no-code line goes out without
+  // it; §53.5 п.2: the executor's final-report rule follows right after.
   assert.equal(
     dispatchedInstructions(spawnCalls),
-    "задача без кода: файлы репозитория не менять, не коммитить; итог — отчёт",
+    "задача без кода: файлы репозитория не менять, не коммитить; итог — отчёт\n\n" +
+      T_RU("instr.noCodeFinal"),
   );
+});
+
+test("PLUG-631 §53.5 п.2: the final-report rule goes to the no-code executor only", async () => {
+  for (const lang of ["ru", "en"] as const) {
+    const t = createT(lang);
+    for (const [level, noCode, expected] of [
+      ["simple", true, true],
+      ["simple", false, false],
+      ["review", true, false],
+      ["research", true, false],
+      ["architect", true, false],
+    ] as const) {
+      const { deps, store, spawnCalls } = makeDeps({ gitInstructions: "GIT-RULES" });
+      deps.t = t;
+      const row = store.insert({
+        taskKey: "DEMO-1",
+        coordinatorThreadId: "thr_coord",
+        projectId: "proj_main",
+        level,
+        route: "simple",
+        preset: "simple",
+        provider: "acp-opencode",
+        noCode,
+      });
+      await dispatchToRoute(row, {}, deps);
+      const prompt = spawnCalls.at(-1)!.prompt!;
+      const name = `${lang} ${level} noCode=${noCode}`;
+      assert.equal(prompt.includes(t("instr.noCodeFinal")), expected, name);
+      assert.equal(prompt.includes(t("instr.noCode")), noCode, name);
+      if (expected) {
+        assert.ok(
+          prompt.includes(`${t("instr.noCode")}\n\n${t("instr.noCodeFinal")}`), `${name}: right after`,
+        );
+      }
+    }
+  }
+  // The rule quotes exactly the markers the watchdog accepts.
+  for (const marker of ["«Итог без кода:»", "«Без коммита:»"]) {
+    assert.ok(createT("ru")("instr.noCodeFinal").includes(marker));
+  }
+  for (const marker of ["“No-code result:”", "“No commit:”"]) {
+    assert.ok(createT("en")("instr.noCodeFinal").includes(marker));
+  }
 });
 
 test("§4.1 r28: a reissue of a no_code row dispatches the line too", async () => {

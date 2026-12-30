@@ -93,6 +93,7 @@ import {
   normalizeRepoRoot,
   normalizeWorktreePath,
   normalizeTaskKey,
+  type CoordinatorWait,
   type CoordinatorWorktreeBind,
   type HandoffRoleMark,
   type OrphanWorkRow,
@@ -163,8 +164,10 @@ import {
   type ConfirmedTaskProject,
 } from "./src/task-project.js";
 import {
+  META_INSTALLED_AT,
   cancelProviderRetries,
   createWatchdog,
+  isGraphDrivenTask,
   noteCoordinatorFailoverPolicy,
   findDelegatedThreadId,
   providerRetryCli,
@@ -9510,6 +9513,91 @@ export async function createPlugin(
     },
   });
 
+  // ── «Waiting for a human» marks (§53.4, PLUG-631) ───────────────────
+  const WAIT_REASON_MAX = 300;
+  const coordinatorInstalledAt = () =>
+    Number(store.metaGet(META_INSTALLED_AT) ?? 0) || 0;
+  /** The mark in force, or null. */
+  const taskWait = (taskKey: string) =>
+    store.coordinatorWait(taskKey, coordinatorInstalledAt());
+  const renderWait = (taskKey: string, wait: CoordinatorWait) =>
+    t("cli.waitLine", {
+      task: taskKey,
+      since: new Date(wait.set_at).toISOString(),
+      reason: wait.reason,
+    }) + "\n";
+  /** One line per marked task among `rows`. */
+  const renderWaits = (
+    rows: readonly { task_key: string; wait: CoordinatorWait | null }[],
+  ): string =>
+    [...new Map(rows.map((r) => [r.task_key, r.wait]))]
+      .map(([key, wait]) => (wait ? renderWait(key, wait) : ""))
+      .join("");
+
+  /** §53.4 п.2: `bb orchestrator wait` — the refusals in their fixed order,
+   * then the mark is set or cleared. */
+  const updateTaskWait = (input: {
+    taskKey: string | undefined;
+    /** `undefined` — no `--reason`; `""` — given without a value. */
+    reason: string | undefined;
+    clear: boolean;
+    callerThreadId: string | undefined;
+  }): { ok: true; task_key: string; wait: CoordinatorWait | null } => {
+    const reason = input.reason?.trim();
+    if (
+      !input.taskKey ||
+      (reason !== undefined) === input.clear ||
+      (reason !== undefined &&
+        (reason === "" ||
+          [...reason].length > WAIT_REASON_MAX ||
+          /[\r\n\u2028\u2029]/.test(reason)))
+    ) {
+      throw new OrchestratorError(
+        "invalid-arguments",
+        t("cli.waitUsage", { max: WAIT_REASON_MAX }),
+        "bb orchestrator wait <KEY> --reason <text> | --clear [--json]",
+      );
+    }
+    const key = normalizeTaskKey(input.taskKey);
+    const newest = store.newestDelegation(key);
+    const coordinator = store.taskWaitCoordinator(key, coordinatorInstalledAt());
+    if (!newest || !coordinator) {
+      throw new OrchestratorError(
+        "no-delegation",
+        t("cli.waitNoDelegation", { task: key }),
+      );
+    }
+    if (input.callerThreadId && input.callerThreadId !== coordinator) {
+      throw new OrchestratorError(
+        "caller-not-allowed",
+        t("cli.waitNotCoordinator", { thread: input.callerThreadId, task: key }),
+        t("cli.waitNotCoordinatorHint"),
+      );
+    }
+    if (reason === undefined) {
+      store.clearCoordinatorWait(key);
+      return { ok: true, task_key: key, wait: null };
+    }
+    if (isGraphDrivenTask(store, getWorkGraphMode, key)) {
+      throw new OrchestratorError("graph-managed", t("cli.waitGraph", { task: key }));
+    }
+    if (newest.status === "dispatching" || newest.status === "running") {
+      throw new OrchestratorError(
+        "task-active",
+        t("cli.waitActive", { task: key, id: newest.id, status: newest.status }),
+        t("cli.waitActiveHint", { id: newest.id }),
+      );
+    }
+    const wait: CoordinatorWait = {
+      reason,
+      set_at: now(),
+      delegation_id: newest.id,
+      coordinator_thread_id: coordinator,
+    };
+    store.setCoordinatorWait(key, wait);
+    return { ok: true, task_key: key, wait };
+  };
+
   const delegationStatus = (row: DelegationRow) => ({
     id: row.id,
     task_key: row.task_key,
@@ -9543,6 +9631,8 @@ export async function createPlugin(
     created_at: row.created_at,
     updated_at: row.updated_at,
     finished_at: row.finished_at,
+    /** §53.4 п.6: the TASK's mark — every delegation of the task has it. */
+    wait: taskWait(row.task_key),
   });
 
   const statusReport = (filter: { coordinatorThreadId?: string }) => {
@@ -9609,6 +9699,7 @@ export async function createPlugin(
       task,
       activeDelegation: activeDelegation ? delegationStatus(activeDelegation) : null,
       delegations: delegations.map(delegationStatus),
+      wait: taskWait(key),
       releases: store.releasesByTask(key),
     };
   };
@@ -9670,6 +9761,9 @@ export async function createPlugin(
         `delegation ${row.id} is already ${row.status}`,
       );
     }
+    // §53.4 п.4 (PLUG-631): cancelling a round ends the task's «waiting for
+    // a human» mark, whoever cancels.
+    store.clearCoordinatorWait(row.task_key);
     const actor = callerThreadId ?? "cli";
     // ADR-0049: a busy-route row that still carries `queue-waiting` is
     // proven pre-spawn. Winning this CAS is the whole cancellation —
@@ -9993,6 +10087,11 @@ export async function createPlugin(
         name: "cancel",
         summary: t("cli.helpCancelS"),
         usage: "bb orchestrator cancel <delegationId|threadId> [--json]",
+      },
+      {
+        name: "wait",
+        summary: t("cli.helpWaitS"),
+        usage: "bb orchestrator wait <KEY> --reason <text> | --clear [--json]",
       },
       {
         name: "merge",
@@ -11692,6 +11791,7 @@ export async function createPlugin(
               out += `active delegation: #${res.activeDelegation.id} ${res.activeDelegation.level} ${res.activeDelegation.status}\n`;
             }
             for (const d of res.delegations) out += renderDelegation(d) + "\n";
+            out += renderWaits(res.delegations);
             for (const release of res.releases) {
               out += `release#${release.id} ${release.task_key} status=${release.status}` +
                 (release.stage ? ` stage=${release.stage}` : "") + "\n";
@@ -11751,6 +11851,7 @@ export async function createPlugin(
             if (release.error) out += `  error: ${release.error}\n`;
           }
           for (const d of res.delegations) out += renderDelegation(d) + "\n";
+          out += renderWaits(res.delegations);
           if (!res.delegations.length)
             out += t("status.noDelegations") + "\n";
           // §19.6: the helpers block — id, caller, preset, status, age.
@@ -11788,9 +11889,37 @@ export async function createPlugin(
               t("cli.noDelegationHint"),
             );
           }
+          const shown = delegationStatus(row);
           return json
-            ? jsonOk({ ok: true, delegation: delegationStatus(row) })
-            : { exitCode: 0, stdout: renderDelegation(row) + "\n" };
+            ? jsonOk({ ok: true, delegation: shown })
+            : {
+                exitCode: 0,
+                stdout: renderDelegation(shown) + "\n" + renderWaits([shown]),
+              };
+        }
+
+        if (cmd === "wait") {
+          const value = flag("--reason");
+          const res = updateTaskWait({
+            // An unquoted reason would lose its tail silently.
+            taskKey: positional.length === 2 ? positional[1] : undefined,
+            reason: argv.includes("--reason")
+              ? value === undefined || value.startsWith("--") ? "" : value
+              : undefined,
+            clear: argv.includes("--clear"),
+            callerThreadId: ctx.threadId,
+          });
+          // §53.4 п.6: only a successful call is a productive action.
+          watchdog.markCoordinatorAction(ctx.threadId);
+          return json
+            ? jsonOk(res)
+            : {
+                exitCode: 0,
+                stdout:
+                  (res.wait
+                    ? t("cli.waitSet", { task: res.task_key, reason: res.wait.reason })
+                    : t("cli.waitCleared", { task: res.task_key })) + "\n",
+              };
         }
 
         if (cmd === "cancel") {

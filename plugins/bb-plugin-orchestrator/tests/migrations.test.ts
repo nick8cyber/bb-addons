@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import Database from "better-sqlite3";
+import { COORDINATOR_WAITS_MIGRATION } from "../src/migrations.js";
 import { CoordinatorWorktreeStore, DelegationStore, MIGRATIONS } from "../src/store.js";
 
 test("migrations create the §7 schema", () => {
@@ -1035,5 +1036,35 @@ test("PLUG-552 migration 83 adds helpers.first_response_at and stamps running he
     { thread_id: "thr_demo04", first_response_at: null },
     { thread_id: "thr_demo05", first_response_at: null },
   ]);
+  db.close();
+});
+
+test("PLUG-631 (§53.4) the last migration adds coordinator_waits and leaves the epoch to the watchdog", () => {
+  assert.equal(MIGRATIONS.at(-1), COORDINATOR_WAITS_MIGRATION);
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS.slice(0, -1)) db.exec(m);
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO delegations (task_key, coordinator_thread_id, level, route, preset, provider, status, created_at, updated_at)
+     VALUES ('DEMO-1', 'thr_demo_c1', 'simple', 'r', 'p', 'acp', 'done', ?, ?)`,
+  ).run(now, now);
+  db.exec(MIGRATIONS.at(-1)!);
+  const cols = (db.prepare(`PRAGMA table_info(coordinator_waits)`).all() as Array<{
+    name: string; type: string; notnull: number; pk: number;
+  }>).map((c) => [c.name, c.type, c.notnull, c.pk]);
+  assert.deepEqual(cols, [
+    ["task_key", "TEXT", 0, 1],
+    ["coordinator_thread_id", "TEXT", 1, 0],
+    ["delegation_id", "INTEGER", 1, 0],
+    ["reason", "TEXT", 1, 0],
+    ["set_at", "INTEGER", 1, 0],
+  ]);
+  const store = new DelegationStore(db);
+  assert.equal(store.stepGuardSince(), null, "written by createWatchdog, not by SQL");
+  assert.equal(store.delegationsByTask("DEMO-1").length, 1);
+  const wait = { reason: "ждём", set_at: now, delegation_id: 1, coordinator_thread_id: "thr_demo_c1" };
+  store.setCoordinatorWait("demo-1", wait);
+  store.setCoordinatorWait("DEMO-1", { ...wait, reason: "ждём другого" });
+  assert.deepEqual(store.coordinatorWait("DEMO-1", 0), { ...wait, reason: "ждём другого" });
   db.close();
 });

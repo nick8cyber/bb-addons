@@ -37,3 +37,14 @@ export const ROUTE_HOLDS_PROBE_MIGRATION = `ALTER TABLE route_holds ADD COLUMN k
   ALTER TABLE route_holds ADD COLUMN probe_route TEXT;
   ALTER TABLE route_holds ADD COLUMN probe_started_at INTEGER;
   ALTER TABLE route_holds ADD COLUMN probe_thread_id TEXT`;
+
+/** orchestrator §53.4 (PLUG-631): the coordinator's «waiting for a human»
+ * mark, one per task. `delegation_id` is the task's newest delegation at
+ * the time of the mark: a newer round makes the mark void by itself. */
+export const COORDINATOR_WAITS_MIGRATION = `CREATE TABLE coordinator_waits (
+    task_key TEXT PRIMARY KEY,
+    coordinator_thread_id TEXT NOT NULL,
+    delegation_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    set_at INTEGER NOT NULL
+  )`;

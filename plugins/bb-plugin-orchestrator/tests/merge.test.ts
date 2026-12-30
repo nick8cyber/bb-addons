@@ -1675,3 +1675,39 @@ test("PLUG-608: after a round refused for a missing base only the accepted one m
     assert.equal(store.get(row.id)!.merge_status, "merged");
   }
 });
+
+// ── §53.4 п.4 (PLUG-631): the «waiting for a human» mark ──────────────
+
+test("PLUG-631 §53.4: merge clears the task's mark after the role check, a dry run and a refusal keep it", async () => {
+  const { coord, exec, resultSha } = makeRepos();
+  const { deps, store, row } = makeDeps({ coord, exec });
+  recordResult(store, row, resultSha);
+  const place = () =>
+    store.setCoordinatorWait("PLUG-1", {
+      reason: "ждём", set_at: 1, delegation_id: row.id, coordinator_thread_id: "thr_coord",
+    });
+  const marked = () => store.coordinatorWait("PLUG-1", 0) !== null;
+  place();
+  await runMerge({ ...PARAMS, dryRun: true }, deps);
+  assert.ok(marked(), "dry run");
+  await assert.rejects(
+    runMerge({ ...PARAMS, callerThreadId: "thr_demo_other" }, deps),
+    { code: "not-a-coordinator" },
+  );
+  assert.ok(marked(), "no role");
+  // By the delegation number: the mark is found by the row's own task.
+  const res = await runMerge({ ...PARAMS, ref: String(row.id) }, deps);
+  assert.ok("mergeStatus" in res && res.mergeStatus === "merged");
+  assert.equal(store.clearCoordinatorWait("PLUG-1"), false, "the row is gone, not only void");
+});
+
+test("PLUG-631 §53.4: `--mark-merged` clears the mark too", async () => {
+  const { coord, exec, resultSha } = makeRepos();
+  const { deps, store, row } = makeDeps({ coord, exec });
+  recordResult(store, row, resultSha);
+  store.setCoordinatorWait("PLUG-1", {
+    reason: "ждём", set_at: 1, delegation_id: row.id, coordinator_thread_id: "thr_coord",
+  });
+  await runMerge({ ...PARAMS, markMerged: true }, deps).catch(() => {});
+  assert.equal(store.clearCoordinatorWait("PLUG-1"), false);
+});

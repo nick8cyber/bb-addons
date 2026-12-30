@@ -549,6 +549,8 @@ export async function runMerge(
       "only a thread with the orchestrator role may merge results",
     );
   }
+  // §53.4 п.4 (PLUG-631): merging the task ends its «waiting for a human».
+  if (!params.dryRun) store.clearCoordinatorWait(row.task_key);
   // §5.6 п.4а (r34.1): merge marks both caller and task coordinator active
   if (row.coordinator_thread_id) {
     deps.markCoordinatorAction?.(row.coordinator_thread_id);

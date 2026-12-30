@@ -161,12 +161,13 @@ const makeStore = (db = new Database(":memory:")) => {
   return { db, store: new DelegationStore(db) };
 };
 
-test("§52.3 п.1: the migration is the last one and keeps the old rows as `short`", () => {
-  assert.match(MIGRATIONS.at(-1)!, /ADD COLUMN probe_thread_id/);
+test("§52.3 п.1: the migration keeps the old rows as `short`", () => {
+  const index = MIGRATIONS.findIndex((m) => /ADD COLUMN probe_thread_id/.test(m));
+  assert.ok(index > 0);
   const db = new Database(":memory:");
-  for (const m of MIGRATIONS.slice(0, -1)) db.exec(m);
+  for (const m of MIGRATIONS.slice(0, index)) db.exec(m);
   db.exec(`INSERT INTO route_holds VALUES ('zen', 'quota', ${NOW + HOUR}, 'old')`);
-  db.exec(MIGRATIONS.at(-1)!);
+  for (const m of MIGRATIONS.slice(index)) db.exec(m);
   const row = new DelegationStore(db).getHold("zen", NOW)!;
   assert.equal(row.kind, "short");
   assert.equal(row.until, NOW + HOUR);

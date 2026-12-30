@@ -3491,3 +3491,172 @@ test("PLUG-591 (§52.5 п.4–5): `holds` lists and clears quota holds only", as
     if (savedThread !== undefined) process.env.BB_THREAD_ID = savedThread;
   }
 });
+
+// ── §53.4 (PLUG-631): `bb orchestrator wait` ──────────────────────────
+
+async function waitHost(settings: Record<string, string | boolean> = {}) {
+  const host = await hostWith(settings);
+  const db = host.bb.storage.database();
+  const store = new DelegationStore(db);
+  const add = (
+    taskKey: string,
+    opts: { noCode?: boolean; status?: "running" | "done" | "failed" } = {},
+  ) => {
+    const row = store.insert({
+      taskKey, projectId: "proj_main", coordinatorThreadId: "thr_demo_c1",
+      level: "simple", route: "simple", preset: "simple", provider: "acp-opencode", noCode: opts.noCode,
+    });
+    store.setStatus(row.id, opts.status ?? "done");
+    return row.id;
+  };
+  const run = (args: string[], threadId?: string) =>
+    host.harness.runCli(args, threadId ? { threadId } : undefined);
+  const json = async (args: string[], threadId?: string) =>
+    JSON.parse((await run([...args, "--json"], threadId)).stdout);
+  /** `ok` or the refusal's code. */
+  const code = async (args: string[], threadId?: string): Promise<string> => {
+    const body = await json(args, threadId);
+    return body.ok ? "ok" : body.error.code;
+  };
+  return { store, add, run, json, code };
+}
+
+test("PLUG-631 §53.4 п.2 (N14): the refusals of `wait` and their order", () => asOwner(async () => {
+  const h = await waitHost({ workGraph: "strict" });
+  h.add("DEMO-1", { noCode: true });
+  h.add("DEMO-2", { status: "running" });
+  h.add("DEMO-3");
+  h.add("DEMO-4", { status: "running" });
+  for (const key of ["DEMO-3", "DEMO-4"]) {
+    h.store.insertTask({
+      taskKey: key, projectId: "proj_main", coordinatorThreadId: "thr_demo_c1",
+      route: "simple", level: "simple", confirmationMode: "auto",
+    });
+  }
+  const C = "thr_demo_c1";
+  const X = "thr_demo_exec";
+  const why = ["--reason", "ждём ответа"];
+  const cases: [string[], string | undefined, string][] = [
+    [["wait"], C, "invalid-arguments"],
+    [["wait", ...why], C, "invalid-arguments"],
+    [["wait", "DEMO-1"], C, "invalid-arguments"],
+    [["wait", "DEMO-1", ...why, "--clear"], C, "invalid-arguments"],
+    [["wait", "DEMO-1", "--reason"], C, "invalid-arguments"],
+    [["wait", "DEMO-1", "--reason", "   "], C, "invalid-arguments"],
+    [["wait", "DEMO-1", "--reason", "a\nb"], C, "invalid-arguments"],
+    [["wait", "DEMO-1", "--reason", "я".repeat(301)], C, "invalid-arguments"],
+    [["wait", "DEMO-1", "--reason", "ждём", "ответа"], C, "invalid-arguments"],
+    [["wait", "DEMO-9", ...why], C, "no-delegation"],
+    [["wait", "DEMO-9", "--clear"], C, "no-delegation"],
+    [["wait", "DEMO-1", ...why], X, "caller-not-allowed"],
+    [["wait", "DEMO-1", "--clear"], X, "caller-not-allowed"],
+    [["wait", "DEMO-3", ...why], C, "graph-managed"],
+    [["wait", "DEMO-2", ...why], C, "task-active"],
+    // Several reasons at once — the first in the order answers.
+    [["wait", "DEMO-9", "--reason", ""], X, "invalid-arguments"],
+    [["wait", "DEMO-9", ...why], X, "no-delegation"],
+    [["wait", "DEMO-4", ...why], X, "caller-not-allowed"],
+    [["wait", "DEMO-4", ...why], C, "graph-managed"],
+    // `--clear` is not stopped by the graph or a live round.
+    [["wait", "DEMO-2", "--clear"], C, "ok"],
+    [["wait", "DEMO-4", "--clear"], C, "ok"],
+    // Outside `task_queue` the task is not the graph's, strict or not.
+    [["wait", "DEMO-1", "--reason", "я".repeat(300)], C, "ok"],
+    [["wait", "demo-1", ...why], undefined, "ok"],
+  ];
+  for (const [args, thread, expected] of cases) {
+    assert.equal(await h.code(args, thread), expected, `${args.join(" ").slice(0, 60)} (${thread})`);
+  }
+  assert.equal((await h.run(["wait", "DEMO-2", ...why], C)).exitCode, 1);
+}));
+
+test("PLUG-631 §53.4 п.6 (N15): the mark is seen in status and show of every row of the task", () => asOwner(async () => {
+  const h = await waitHost();
+  const code = h.add("DEMO-1");
+  const review = h.add("DEMO-1", { noCode: true });
+  h.add("DEMO-2", { noCode: true });
+  h.store.setThreadRole("thr_demo_c1", "orchestrator", "owner");
+  const views = async () => ({
+    status: await h.json(["status"]),
+    key: await h.json(["status", "DEMO-1"]),
+    code: await h.json(["show", String(code)]),
+    review: await h.json(["show", String(review)]),
+  });
+  const before = await views();
+  assert.deepEqual(before.status.delegations.map((d: { wait: unknown }) => d.wait), [null, null, null]);
+  assert.equal(before.key.wait, null);
+  assert.equal(before.code.delegation.wait, null);
+  assert.doesNotMatch((await h.run(["status"])).stdout, /ждёт человека/);
+
+  const t0 = Date.now();
+  const set = await h.json(["wait", "DEMO-1", "--reason", " владелец смотрит спеку "], "thr_demo_c1");
+  assert.deepEqual(Object.keys(set).sort(), ["ok", "task_key", "wait"]);
+  assert.equal(set.task_key, "DEMO-1");
+  assert.ok(set.wait.set_at >= t0);
+  assert.deepEqual(set.wait, {
+    reason: "владелец смотрит спеку", set_at: set.wait.set_at,
+    delegation_id: review, coordinator_thread_id: "thr_demo_c1",
+  });
+  assert.ok(h.store.coordinatorWatchdogGet("thr_demo_c1")!.last_activity_at >= t0, "a productive action");
+
+  const after = await views();
+  for (const d of after.status.delegations as { task_key: string; wait: unknown }[]) {
+    assert.deepEqual(d.wait, d.task_key === "DEMO-1" ? set.wait : null);
+  }
+  assert.deepEqual(after.key.wait, set.wait);
+  for (const d of after.key.delegations) assert.deepEqual(d.wait, set.wait);
+  assert.deepEqual(after.code.delegation.wait, set.wait, "the code row too");
+  assert.deepEqual(after.review.delegation.wait, set.wait);
+  const line = `DEMO-1: ждёт человека с ${new Date(set.wait.set_at).toISOString()}: владелец смотрит спеку`;
+  for (const args of [["status"], ["status", "DEMO-1"], ["show", String(code)], ["show", String(review)]]) {
+    assert.equal((await h.run(args)).stdout.split(line).length - 1, 1, args.join(" "));
+  }
+
+  // A repeat replaces, `--clear` removes and is fine without a mark.
+  assert.equal((await h.json(["wait", "DEMO-1", "--reason", "другое"])).wait.reason, "другое");
+  assert.equal((await h.run(["wait", "DEMO-1", "--clear"])).exitCode, 0);
+  assert.deepEqual(await h.json(["wait", "DEMO-1", "--clear"]), { ok: true, task_key: "DEMO-1", wait: null });
+  assert.equal((await h.json(["status", "DEMO-1"])).wait, null);
+}));
+
+test("PLUG-631 §53.4 п.6: a refused `wait` is not a productive action", () => asOwner(async () => {
+  const h = await waitHost();
+  h.add("DEMO-1", { status: "running" });
+  h.store.setThreadRole("thr_demo_c1", "orchestrator", "owner");
+  assert.equal(await h.code(["wait", "DEMO-1", "--reason", "рано"], "thr_demo_c1"), "task-active");
+  assert.equal(h.store.coordinatorWatchdogGet("thr_demo_c1"), undefined);
+}));
+
+test("PLUG-631 §53.4 (N5): after a handover the successor marks, the old coordinator may not", () => asOwner(async () => {
+  const h = await waitHost();
+  for (const id of [h.add("DEMO-1"), h.add("DEMO-1", { noCode: true })]) {
+    h.store.setResultNotified(id, "plugin");
+  }
+  const why = ["wait", "DEMO-1", "--reason", "ждём"];
+  assert.equal(await h.code(why, "thr_demo_c1"), "ok");
+  h.store.rebindCoordinator("thr_demo_c1", "thr_demo_c2");
+  assert.equal((await h.json(["status", "DEMO-1"])).wait, null, "the old mark is void");
+  assert.equal(await h.code(why, "thr_demo_c1"), "caller-not-allowed");
+  assert.equal(await h.code(why, "thr_demo_c2"), "ok");
+  const owner = await h.json(["wait", "DEMO-1", "--reason", "ждём владельца"]);
+  assert.equal(owner.wait.coordinator_thread_id, "thr_demo_c2", "a call without a thread records the successor");
+}));
+
+test("PLUG-631 §53.4 п.4 (N12, N13): `cancel` clears the mark by any reference and caller, its refusals do not", () => asOwner(async () => {
+  const h = await waitHost();
+  const settled = h.add("DEMO-1", { noCode: true });
+  const failed = h.add("DEMO-2", { status: "failed" });
+  const other = h.add("DEMO-3", { status: "failed" });
+  for (const key of ["DEMO-1", "DEMO-2", "DEMO-3"]) {
+    assert.equal(await h.code(["wait", key, "--reason", "ждём"], "thr_demo_c1"), "ok");
+  }
+  const marked = async (key: string) => (await h.json(["status", key])).wait !== null;
+  assert.equal(await h.code(["cancel", String(settled)]), "not-active");
+  assert.ok(await marked("DEMO-1"), "nothing to cancel");
+  assert.equal(await h.code(["cancel", String(failed)], "thr_demo_c2"), "not-a-coordinator");
+  assert.ok(await marked("DEMO-2"), "a foreign thread");
+  assert.equal(await h.code(["cancel", String(failed)]), "ok");
+  assert.equal(h.store.clearCoordinatorWait("DEMO-2"), false, "the owner, without a thread");
+  assert.equal(await h.code(["cancel", String(other)], "thr_demo_c1"), "ok");
+  assert.equal(h.store.clearCoordinatorWait("DEMO-3"), false);
+}));

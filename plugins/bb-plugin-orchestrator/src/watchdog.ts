@@ -100,7 +100,12 @@ import {
   firstResponseWindowSeconds,
 } from "./first-response.js";
 import type { CmdRunner } from "./cmd.js";
-import type { CoordinatorWorktreeStore, DelegationRow, DelegationStore } from "./store.js";
+import {
+  STEP_GUARD_META,
+  type CoordinatorWorktreeStore,
+  type DelegationRow,
+  type DelegationStore,
+} from "./store.js";
 import {
   handoffHistory,
   presetModelMap,
@@ -215,6 +220,10 @@ const DEFAULT_COORDINATOR_IDLE_MINUTES = 5;
 const DEFAULT_COORDINATOR_MAX_NUDGES = 3;
 export const MAX_PREFINISH_NUDGES = 2;
 const PREFINISH_OPT_OUT_RE = /^(?:Без коммита|No commit):/m;
+/** §53.5 п.3 (PLUG-631): the finished no-code report's marker — at the start
+ * of any line, in either language, markup around it allowed. */
+export const NO_CODE_FINAL_RE =
+  /^[\s>#*_-]{0,8}(?:Итог без кода|No-code result)[*_]{0,2}:/m;
 /** §50.2 п.5: how much of the executor's answer the diagnostic comment carries. */
 const RESULT_BASE_ANSWER_CHARS = 1000;
 /** §5.6 (r34.1): a coordinator thread quiet (no owner turn, no
@@ -223,7 +232,7 @@ const DEFAULT_COORDINATOR_MAX_THREAD_AGE_HOURS = 24;
 /** §5.6 (r34.1): `plugin_meta` keys — the watchdog's epoch (refreshed
  * whenever the setting flips off→on), the setting's last seen state,
  * and the one-time historical reconcile mark. */
-const META_INSTALLED_AT = "coordinator_watchdog_installed_at";
+export const META_INSTALLED_AT = "coordinator_watchdog_installed_at";
 const META_ENABLED_LAST = "coordinator_watchdog_enabled_last";
 const META_HISTORY_RECONCILED = "coordinator_history_reconciled_at";
 /** §5.6 (r34.1): tracker task statuses cached by the 60 s
@@ -232,12 +241,18 @@ const META_HISTORY_RECONCILED = "coordinator_history_reconciled_at";
 const TRACKER_CACHE_TTL_MS = 10 * 60_000;
 /** §2 r11.16 / §7: удаление пакетов аудита через 24ч после terminal_at. */
 const AUDIT_PACKET_RETENTION_MS = 24 * 3600 * 1000;
+/** §53.3 п.1 (PLUG-631): the age limit of a supervised finished step —
+ * defined next to the query that applies it. */
+export { OPEN_STEP_MAX_AGE_MS } from "./store.js";
 /** §5.6 (r34.1): journal back-scans of uninitialized coordinators per
  * tick — a storm of restored rows must not stall the pass. */
 const COORD_BACKSCAN_PER_TICK = 5;
 /** Coordinators without a state row get a DTO probe only on this beat —
  * the per-row pass itself runs with checkTimers. */
 const COORD_DISCOVERY_MS = 60_000;
+/** §53.4 п.5 (PLUG-631): how often the journal of an idle coordinator with
+ * a «waiting for a human» mark is read for the owner's answer. */
+const COORD_WAIT_SCAN_MS = 60_000;
 /** §16.5 `routes.*.startSeconds` — no turn for this long → one message. */
 const DEFAULT_START_SECONDS = 600;
 /** §16.5 `routes.*.idleSeconds` — response silence → one message. */
@@ -1058,6 +1073,26 @@ export function isCoordinatorQuotaError(
 const COORD_FAILOVER_PREFIX = "coord_failover:";
 const COORD_FAILOVER_EPOCH = "coord_failover_epoch";
 
+/** §5.6 п.1 (r34.24, PLUG-447), §53.4 п.2: does the graph drive the task — a
+ * `task_queue` row whose OWN project's effective mode is `strict`. A NULL
+ * `project_id` or an unresolvable mode is never `strict`: no borrowing of a
+ * project from the payload or the task's delegations, and no falling back
+ * to the global `workGraph` setting. */
+export function isGraphDrivenTask(
+  store: Pick<DelegationStore, "getTask">,
+  workGraphMode: ((projectId?: string | null) => string) | undefined,
+  taskKey: string,
+): boolean {
+  if (!workGraphMode) return false;
+  const pid = store.getTask(taskKey)?.project_id ?? null;
+  if (!pid) return false;
+  try {
+    return workGraphMode(pid) === "strict";
+  } catch {
+    return false;
+  }
+}
+
 export function noteCoordinatorFailoverPolicy(
   store: DelegationStore,
   policy: Policy | null,
@@ -1099,6 +1134,9 @@ export function createWatchdog(deps: WatchdogDeps) {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? {};
   const t = deps.t ?? T_RU;
+  // §53.1 п.3 (PLUG-631): the epoch of the §53 rules, once per database —
+  // by the watchdog's clock and regardless of `coordinatorWatchdogEnabled`.
+  store.metaSetIfAbsent(STEP_GUARD_META, String(now()));
   /** `system/thread/interrupted` seen in the stream since the latest turn. */
   const interrupted = new Set<number>();
   /** Latest provider/system error per delegation, for `failed` reports;
@@ -2641,6 +2679,15 @@ export function createWatchdog(deps: WatchdogDeps) {
     return b.role;
   };
 
+  /** The role a round works under: its pinned pack's, else its level's. */
+  const roundRole = (
+    row: DelegationRow,
+    policy: Policy | null | undefined,
+  ): string =>
+    row.level === RELEASE_AUDIT_LEVEL
+      ? "release-audit"
+      : (pinnedRoundRole(row, policy) ?? levelRole(policy, row.level));
+
   const rolePackGateDeps = (): RolePackGateDeps => ({
     ...deps.rolePackGate,
     log: (m) => log.warn?.(m),
@@ -3913,11 +3960,25 @@ export function createWatchdog(deps: WatchdogDeps) {
     opts?: {
       verifiedSha?: string;
       prefinishExhausted?: number;
+      /** §53.5 п.6 (PLUG-631): a no-code round closed without its final
+       * report after this many reminders — recorded on every exit. */
+      noFinalReport?: number;
       /** §50.2 п.3: the snapshot the idle evaluation already judged —
        * recorded as is, HEAD is not read again. */
       snapshot?: { probe: RoundProbe | null; error?: string };
     },
   ) => {
+    const finalReportDoubts = opts?.noFinalReport
+      ? [
+          t("wd.noFinalReport"),
+          t("wd.prefinishExhausted", { n: opts.noFinalReport }),
+        ]
+      : [];
+    const recordFinalReportDoubts = () => {
+      if (finalReportDoubts.length) {
+        store.setSetupError(row.id, "round-problems", finalReportDoubts.join("; "));
+      }
+    };
     try {
       let resultError: string | undefined = opts?.snapshot?.error;
       let pathViolation: string | undefined;
@@ -3937,7 +3998,10 @@ export function createWatchdog(deps: WatchdogDeps) {
       });
       if (resultError !== undefined) store.addSetupError(row.id, "round-result", resultError);
       if (pathViolation !== undefined) store.addSetupError(row.id, "role-path-violation", pathViolation);
-      if (!probe) return;
+      if (!probe) {
+        recordFinalReportDoubts();
+        return;
+      }
       const { env, git, branch, sha, commits, dirty, start } = probe;
       // §50.2 п.4, п.8: a tip without the round's base is never recorded.
       if (probe.base?.state === "unknown") {
@@ -3946,6 +4010,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           "round-result",
           t("wd.resultBaseUnknown", { base: probe.base.sha ?? probe.base.ref }),
         );
+        recordFinalReportDoubts();
         return;
       }
       if (probe.base?.state === "missing") {
@@ -4035,6 +4100,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       if (opts?.prefinishExhausted && (dirty || commits === 0)) {
         problems.push(t("wd.prefinishExhausted", { n: opts.prefinishExhausted }));
       }
+      problems.push(...finalReportDoubts);
       if (problems.length) {
         store.addSetupError(row.id, "round-problems", problems.join("; "));
       } else {
@@ -4042,6 +4108,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
     } catch (e) {
       store.addSetupError(row.id, "round-result", message(e));
+      recordFinalReportDoubts();
     }
   };
 
@@ -4714,6 +4781,9 @@ export function createWatchdog(deps: WatchdogDeps) {
    * coordinator records the delivery with a NULL `result_notice` so the
    * row never rescans. §25.6: a coordinator's own `cancel` skips the
    * whole delivery — `result_notice = self-cancel`, nothing is sent.
+   * §53.6 (PLUG-631): a no-code executor's `done` always gets the plugin
+   * line saying the round is closed — BB's notice alone reads like a
+   * message from a thread that is still working.
    */
   const deliverResult = async (row: DelegationRow) => {
     // §16.2 hedge: a revived thread voids the outcome — check first.
@@ -4828,6 +4898,10 @@ export function createWatchdog(deps: WatchdogDeps) {
     const specNextStep = await specReviewNextStep(fresh);
     // §16.5 one channel: the round's doubts ride the result message.
     const doubt = store.findSetupError(fresh, "round-problems")?.message;
+    const noCodeClosed =
+      fresh.status === "done" &&
+      fresh.no_code === 1 &&
+      roundRole(fresh, await monitoringPolicyForRow(fresh)) === "executor";
     // §16.5: BB's own notice about this thread in the coordinator's
     // journal satisfies the delivery (`result_notice = bb`). A doubtful
     // result is journal-checked too: when BB already carried the report
@@ -4850,7 +4924,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           store.releaseResultClaim(fresh.id);
           return;
         }
-      } else if (seen && !doubt && !specNextStep) {
+      } else if (seen && !doubt && !specNextStep && !noCodeClosed) {
         store.setResultNotified(fresh.id, "bb");
         store.resetRetry(fresh.id);
         return;
@@ -4885,6 +4959,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         copy,
       }) +
       (doubt ? t("wd.doubtSuffix", { doubt }) : "") +
+      (noCodeClosed ? t("wd.noCodeClosed") : "") +
       (bbCarried ? "" : `
 ${body}`) +
       (specNextStep ? `
@@ -5111,9 +5186,30 @@ ${specNextStep}` : "");
     return started === null || started <= tip;
   };
 
+  /** §45.1 пп.6, 8: reminder number `count + 1` into the executor's thread
+   * under the `prefinish-nudge` mark; the coordinator hears of the first. */
+  const returnToExecutor = async (
+    row: DelegationRow,
+    count: number,
+    text: { executor: string; coordinator: string },
+  ): Promise<{ wait: boolean }> => {
+    const seq = await journalTipSeq(row);
+    if (seq === null) return { wait: true };
+    if (isCancelledOrInactive(row.id)) return { wait: true };
+    if (!(await sendToExecutor(row, text.executor))) return { wait: false };
+    store.setSetupError(row.id, "prefinish-nudge", `${count + 1}:${seq}`);
+    if (count === 0 && !isCancelledOrInactive(row.id)) {
+      await notifyCoordinator(row, text.coordinator);
+    }
+    return { wait: true };
+  };
+
   /** §45.1: keep the current worktree reachable while the executor finishes
    * it. Runs after `prefinishBarrier`, on the snapshot of this pass. */
-  const prefinishNudge = async (row: DelegationRow, probe: RoundProbe) => {
+  const prefinishNudge = async (
+    row: DelegationRow,
+    probe: RoundProbe,
+  ): Promise<{ wait: boolean; exhausted?: number }> => {
     if (!probe.dirty && probe.commits !== 0) return { wait: false };
     const count = Number(
       store.findSetupError(row, "prefinish-nudge")?.message.split(":")[0] ?? 0,
@@ -5125,25 +5221,53 @@ ${specNextStep}` : "");
       return { wait: false };
     }
     if (count >= MAX_PREFINISH_NUDGES) return { wait: false, exhausted: count };
-
-    const seq = await journalTipSeq(row);
-    if (seq === null) return { wait: true };
     const problems = [
       ...(probe.commits === 0 ? [t("wd.noCommits")] : []),
       ...(probe.dirty ? [t("wd.dirtyCopy")] : []),
     ].join("; ");
-    if (isCancelledOrInactive(row.id)) return { wait: true };
-    const sent = await sendToExecutor(row, t("wd.prefinishNudge", {
-      problems, n: count + 1, max: MAX_PREFINISH_NUDGES,
-    }));
-    if (!sent) return { wait: false };
-    store.setSetupError(row.id, "prefinish-nudge", `${count + 1}:${seq}`);
-    if (count === 0 && !isCancelledOrInactive(row.id)) {
-      await notifyCoordinator(row, t("wd.prefinishNudgedCoordinator", {
+    return await returnToExecutor(row, count, {
+      executor: t("wd.prefinishNudge", {
+        problems, n: count + 1, max: MAX_PREFINISH_NUDGES,
+      }),
+      coordinator: t("wd.prefinishNudgedCoordinator", {
         task: row.task_key, problems, max: MAX_PREFINISH_NUDGES,
-      }));
+      }),
+    });
+  };
+
+  /**
+   * §53.5 (PLUG-631): a no-code executor's turn is its result only with the
+   * final marker. Without it the executor goes back to the same thread, up
+   * to `MAX_PREFINISH_NUDGES` times; an open background tool is a wait.
+   * Independent of the worktree snapshot.
+   */
+  const noCodeFinalNudge = async (
+    row: DelegationRow,
+  ): Promise<{ wait: boolean; exhausted?: number }> => {
+    let answer: string;
+    try {
+      const output = await deps.threads.output({ threadId: row.thread_id! });
+      answer = output?.output ?? "";
+    } catch {
+      return { wait: false };
     }
-    return { wait: true };
+    if (NO_CODE_FINAL_RE.test(answer) || PREFINISH_OPT_OUT_RE.test(answer)) {
+      return { wait: false };
+    }
+    // `null` — an unreadable journal: decided on the next pass.
+    if ((await openBackgroundItem(row)) !== false) return { wait: true };
+    const count = Number(
+      store.findSetupError(row, "prefinish-nudge")?.message.split(":")[0] ?? 0,
+    );
+    if (count >= MAX_PREFINISH_NUDGES) return { wait: false, exhausted: count };
+    return await returnToExecutor(row, count, {
+      executor: t("wd.noCodeNudge", {
+        n: count + 1, max: MAX_PREFINISH_NUDGES,
+      }),
+      coordinator: t("wd.noCodeNudgedCoordinator", {
+        task: row.task_key, max: MAX_PREFINISH_NUDGES,
+      }),
+    });
   };
 
   /**
@@ -5476,10 +5600,7 @@ ${specNextStep}` : "");
       // auditor's release is rejected «аудит без вердикта»).
       const r31Policy = await monitoringPolicyForRow(row);
       // custom-roles §8 п.4: a pinned pack classifies by its extends.
-      const r31Role =
-        row.level === RELEASE_AUDIT_LEVEL
-          ? "release-audit"
-          : (pinnedRoundRole(row, r31Policy) ?? levelRole(r31Policy, row.level));
+      const r31Role = roundRole(row, r31Policy);
       let pinnedVerifiedSha: string | undefined;
       // §18.5: вердикт ревьюера — в событие review.verdict той же
       // транзакцией, что и переход в done (у release-audit исход —
@@ -5945,6 +6066,7 @@ ${specNextStep}` : "");
       let probe: RoundProbe | null = null;
       let probeError: string | undefined;
       let prefinishExhausted: number | undefined;
+      let noFinalReport: number | undefined;
       const isLocalWorkRound =
         r31Role !== "auditor" && r31Role !== "release-audit" && !isRemoteDelegationRow(row);
       if (isLocalWorkRound) {
@@ -5977,6 +6099,21 @@ ${specNextStep}` : "");
           const nudge = await prefinishNudge(row, probe);
           if (nudge.wait) return;
           prefinishExhausted = nudge.exhausted;
+        }
+        // §53.5 п.1: rounds started before the epoch know no marker.
+        const guardSince = store.stepGuardSince();
+        if (
+          r31Role === "executor" &&
+          row.no_code === 1 &&
+          guardSince !== null &&
+          row.created_at >= guardSince
+        ) {
+          const nudge = await noCodeFinalNudge(row);
+          if (nudge.wait) return;
+          noFinalReport = nudge.exhausted;
+          // A revived round is judged anew — an earlier doubt must not
+          // outlive the report that answers it.
+          store.clearSetupError(row.id, "round-problems");
         }
       }
       const localHead: LocalRoundHead | null | undefined = row.role_pack_rev != null
@@ -6082,6 +6219,7 @@ ${specNextStep}` : "");
       await collectRoundResult(finished, {
         verifiedSha: pinnedVerifiedSha,
         prefinishExhausted,
+        noFinalReport,
         // A pinned round without a snapshot re-reads HEAD through its gate.
         ...(isLocalWorkRound && (probe || row.role_pack_rev == null)
           ? { snapshot: { probe, error: probeError } }
@@ -7260,6 +7398,9 @@ ${specNextStep}` : "");
         for (const e of chunk) {
           if (isOwnerTurnEvent(e)) latest = Math.max(latest, e.createdAt);
         }
+        // §53.4 п.5: the owner's turn answers the «waiting for a human»
+        // marks — before the cursor passes it, with or without a state row.
+        if (latest > 0) store.clearCoordinatorWaitsBefore(threadId, latest);
         after = Math.max(...chunk.map((e) => e.seq));
         store.metaSet(key, String(after));
         if (chunk.length < 50) break;
@@ -7286,6 +7427,42 @@ ${specNextStep}` : "");
     return latest;
   };
 
+  /**
+   * §5.6 (r34.1): the one-time setup of a state row with
+   * `last_activity_at = 0` — the owner's last turn (or the thread's
+   * creation time) becomes the last activity, and the forward-scan cursor
+   * starts at that turn or at the journal tip, so history is not replayed.
+   */
+  const initCoordinatorCursor = async (
+    threadId: string,
+    fallbackActivityAt: number,
+  ): Promise<void> => {
+    const turn = await coordinatorFindLastUserTurn(threadId);
+    // §53.4 п.5: the cursor lands ON this turn — a forward read will never
+    // return it, so the marks are checked against it here.
+    if (turn) store.clearCoordinatorWaitsBefore(threadId, turn.createdAt);
+    store.coordinatorWatchdogPatch(threadId, {
+      last_activity_at: turn?.createdAt ?? fallbackActivityAt,
+    });
+    const cursor = turn
+      ? turn.seq
+      : Number(
+          (
+            await deps.threads.events
+              .list({
+                threadId,
+                order: "desc",
+                limit: "1",
+                types: ["client/turn/requested"],
+              })
+              .catch(() => [])
+          )[0]?.seq ?? 0,
+        );
+    store.metaSet(coordSeqKey(threadId), String(cursor));
+  };
+  /** §53.4 п.5: the last journal read made for a mark, per coordinator. */
+  const lastWaitScanAt = new Map<string, number>();
+
   // ── §5.6 (r34.1): upstream/tracker reconcile (60 s, off-queue) ─────
 
   /**
@@ -7307,6 +7484,20 @@ ${specNextStep}` : "");
     const hit = trackerTaskStatusCache.get(taskKey);
     if (!hit || now() - hit.at >= TRACKER_CACHE_TTL_MS) return false;
     return hit.status === "done" || hit.status === "canceled";
+  };
+
+  /** §53.3 п.2 (PLUG-631): the CONFIRMED tracker state of a task, from the
+   * cache only. `parked` — the coordinator put the task off (`todo`,
+   * `backlog`) or it does not exist; `unknown` — nothing fresh was read. */
+  const trackerTaskState = (
+    taskKey: string,
+  ): "open" | "closed" | "parked" | "unknown" => {
+    const hit = trackerTaskStatusCache.get(taskKey);
+    if (!hit || now() - hit.at >= TRACKER_CACHE_TTL_MS) return "unknown";
+    if (hit.status === null && hit.error) return "unknown";
+    if (hit.status === "in_progress" || hit.status === "in_review") return "open";
+    if (hit.status === "done" || hit.status === "canceled") return "closed";
+    return "parked";
   };
 
   const trackerStatusClient = deps.trackerStatusClient ??
@@ -7536,20 +7727,33 @@ ${specNextStep}` : "");
       const taskKeys: string[] = [];
       const isTerminal = (status: string | null | undefined) =>
         status === "done" || status === "canceled";
-      for (const threadId of store.orchestratorThreadIds()) {
+      const addTaskKey = (taskKey: string) => {
+        if (seenTaskKeys.has(taskKey)) return;
+        seenTaskKeys.add(taskKey);
+        const cached = trackerTaskStatusCache.get(taskKey);
+        if (cached && now() - cached.at < TRACKER_CACHE_TTL_MS &&
+            (isTerminal(cached.status) || cached.error)) return;
+        taskKeys.push(taskKey);
+      };
+      const coordinatorIds = store.orchestratorThreadIds();
+      for (const threadId of coordinatorIds) {
         for (const row of store.coordinatorPendingDelegations(threadId, installedAt)) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
           rows.push(row);
-          if (seenTaskKeys.has(row.task_key)) continue;
-          seenTaskKeys.add(row.task_key);
-          const cached = trackerTaskStatusCache.get(row.task_key);
-          if (cached && now() - cached.at < TRACKER_CACHE_TTL_MS &&
-              (isTerminal(cached.status) || cached.error)) continue;
-          taskKeys.push(row.task_key);
+          addTaskKey(row.task_key);
         }
       }
       trackerChecked = rows.length;
+      // §53.3 п.3 (PLUG-631): finished steps come after ALL unmerged code —
+      // the client's per-pass key limit serves the code first. They have no
+      // commits, so git never sees them.
+      for (const threadId of coordinatorIds) {
+        for (const step of store.coordinatorOpenSteps(threadId, { installedAt, now: nowMs })) {
+          trackerChecked++;
+          addTaskKey(step.task_key);
+        }
+      }
 
       if (taskKeys.length) {
         let outcomes: Map<string, TrackerLookup>;
@@ -7631,7 +7835,9 @@ ${specNextStep}` : "");
    * 60 s `reconcileUpstreamPass`). Per orchestrator thread: archived/
    * deleted threads are ignored; pending own delegations finished
    * after `coordinator_watchdog_installed_at` (minus tracker-closed
-   * tasks) or graph intervention states → journal maintenance
+   * tasks), finished no-code steps of tasks the tracker confirms open
+   * (§53.3) or graph intervention states, all minus the tasks marked
+   * «waiting for a human» (§53.4) → journal maintenance
    * (`last_activity_at` back-scan + forward scan) → a thread quiet
    * longer than `coordinatorMaxThreadAgeHours` is never woken →
    * nudges at cumulative N/3N/7N of quiet idle, escalation to the
@@ -7671,21 +7877,8 @@ ${specNextStep}` : "");
       }
       return (coordPolicyCache.get(projectId) ?? globalPolicy)?.timing;
     };
-    // §5.6 п. 1 (r34.24, PLUG-447): a queue row leaves the wait list only
-    // when ITS project's effective mode is `strict`. `project_id IS NULL`
-    // (or an unresolvable mode) is never `strict` — no borrowing of a
-    // project from the payload or the task's delegations, and no falling
-    // back to the global `workGraph` setting.
-    const isStrictForTask = (taskKey: string): boolean => {
-      if (!deps.workGraphMode) return false;
-      const pid = store.getTask(taskKey)?.project_id ?? null;
-      if (!pid) return false;
-      try {
-        return deps.workGraphMode(pid) === "strict";
-      } catch {
-        return false;
-      }
-    };
+    const isStrictForTask = (taskKey: string): boolean =>
+      isGraphDrivenTask(store, deps.workGraphMode, taskKey);
     const fullDiscovery = nowMs - lastCoordDiscovery >= COORD_DISCOVERY_MS;
     if (fullDiscovery) lastCoordDiscovery = nowMs;
     let backScans = 0;
@@ -7710,7 +7903,22 @@ ${specNextStep}` : "");
               !strictQueuedKeys.has(p.task_key) &&
               !trackerTaskClosed(p.task_key),
           );
-        const taskList = pending.map((p) => p.task_key);
+        // §53.4 п.1 (PLUG-631): a «waiting for a human» mark silences the
+        // whole task — its unmerged code and its finished step alike.
+        const waitKeys = store.coordinatorWaitKeys(threadId, installedAt);
+        const taskList = pending
+          .map((p) => p.task_key)
+          .filter((key) => !waitKeys.has(key));
+        // §53.3 п.4: a finished step counts while the tracker CONFIRMS the
+        // task open. An unknown status neither nudges nor resets.
+        let unknownSteps = false;
+        for (const step of store.coordinatorOpenSteps(threadId, { installedAt, now: nowMs })) {
+          const key = step.task_key;
+          if (strictQueuedKeys.has(key) || waitKeys.has(key)) continue;
+          const state = trackerTaskState(key);
+          if (state === "unknown") unknownSteps = true;
+          else if (state === "open" && !taskList.includes(key)) taskList.push(key);
+        }
         for (const key of store.taskQueueWatchKeys(threadId)) {
           if (
             isStrictForTask(key) &&
@@ -7728,7 +7936,7 @@ ${specNextStep}` : "");
           }
           continue;
         }
-        if (!w && !taskList.length && !fullDiscovery) continue;
+        if (!w && !taskList.length && !waitKeys.size && !fullDiscovery) continue;
         const thread = await getThread(threadId);
         if (!thread || thread.deletedAt != null) {
           // §5.6 (r34.1): deleted and gone threads leave no watch row.
@@ -7763,11 +7971,29 @@ ${specNextStep}` : "");
           }
           continue;
         }
+        // §53.4 п.5 (PLUG-631): the owner's answer lifts the marks, so an
+        // idle coordinator with a mark has its journal read even when
+        // nothing else is waiting; a lifted task is back on the next tick.
+        if (waitKeys.size) {
+          w ??= store.coordinatorWatchdogEnsure(threadId);
+          if (w.last_activity_at === 0) {
+            if (backScans >= COORD_BACKSCAN_PER_TICK) continue;
+            backScans++;
+            await initCoordinatorCursor(threadId, thread.createdAt ?? nowMs);
+          }
+          if (nowMs - (lastWaitScanAt.get(threadId) ?? 0) >= COORD_WAIT_SCAN_MS) {
+            lastWaitScanAt.set(threadId, nowMs);
+            await coordinatorScanJournal(threadId, w.last_nudge_at);
+          }
+          w = store.coordinatorWatchdogGet(threadId)!;
+        }
         if (!taskList.length) {
           // §5.6 п.4в: every deal is settled — the schedule resets and
           // the anchor clears (work appearing later re-anchors it).
+          // §53.3 п.4: a tracker outage is not a settled deal.
           if (
             w &&
+            !unknownSteps &&
             (w.idle_since != null ||
               w.nudge_count > 0 ||
               w.escalated_at != null)
@@ -7783,31 +8009,7 @@ ${specNextStep}` : "");
         if (w.last_activity_at === 0) {
           if (backScans >= COORD_BACKSCAN_PER_TICK) continue;
           backScans++;
-          const turn = await coordinatorFindLastUserTurn(threadId);
-          // No owner turn inside 100 pages → the thread's creation
-          // time stands as its last activity.
-          const activity = turn?.createdAt ?? thread.createdAt ?? nowMs;
-          store.coordinatorWatchdogPatch(threadId, {
-            last_activity_at: activity,
-          });
-          // The forward-scan cursor starts at the found turn (or the
-          // journal tip when there was none) — history is not
-          // replayed on every tick.
-          const cursor = turn
-            ? turn.seq
-            : Number(
-                (
-                  await deps.threads.events
-                    .list({
-                      threadId,
-                      order: "desc",
-                      limit: "1",
-                      types: ["client/turn/requested"],
-                    })
-                    .catch(() => [])
-                )[0]?.seq ?? 0,
-              );
-          store.metaSet(coordSeqKey(threadId), String(cursor));
+          await initCoordinatorCursor(threadId, thread.createdAt ?? nowMs);
           w = store.coordinatorWatchdogGet(threadId)!;
         }
         const anchor = w.idle_since ?? nowMs;

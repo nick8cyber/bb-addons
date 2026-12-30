@@ -242,7 +242,8 @@ export const NO_CODE_LINE = RU["instr.noCode"]!;
 /**
  * §2.2: the git-rules text becomes the first section of `--instructions`,
  * then the «Заход N» section when the dispatch continues a previous round,
- * then the §4.1 r28 «задача без кода» line for a `no_code` row, then this
+ * then the §4.1 r28 «задача без кода» line for a `no_code` row — followed,
+ * for its executor (`noCodeExecutor`), by the §53.5 final-report rule — then this
  * call's extra instructions; an empty or over-limit value adds no section
  * (an over-limit value is also flagged needs-configuration so it is never
  * silently dropped). No text at all — no `--instructions` flag.
@@ -259,6 +260,9 @@ export function mergeDispatchInstructions(
   round?: string | undefined,
   noCode?: boolean,
   t: T = T_RU,
+  /** §53.5 п.2 (PLUG-631): the row is `no_code` AND its role is `executor`
+   * — reviewers, researchers and architects get `instr.noCode` alone. */
+  noCodeExecutor = false,
 ): string | undefined {
   const git =
     gitInstructionsError(gitInstructions) === null
@@ -270,6 +274,7 @@ export function mergeDispatchInstructions(
     ...(git && !noCode ? [git] : []),
     ...(r ? [r] : []),
     ...(noCode ? [t("instr.noCode")] : []),
+    ...(noCode && noCodeExecutor ? [t("instr.noCodeFinal")] : []),
     ...(x ? [x] : []),
   ];
   return parts.length ? parts.join("\n\n") : undefined;
