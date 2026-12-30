@@ -15,6 +15,10 @@ import { pcmToWav } from "./wav.js";
 export const UNAUTHORIZED_CLOSE_CODE = 4401;
 export const BUSY_CLOSE_CODE = 4009;
 export const HELLO_TIMEOUT_MS = 3_000;
+/** Таймаут молчания открытой live-сессии до `end` (§4.3е). */
+export const LIVE_IDLE_TIMEOUT_MS = 45_000;
+/** Порог тишины старого соединения, при котором новый `hello` вытесняет его (§4.3е). */
+export const STALE_CONN_IDLE_MS = 12_000;
 /** Серверный cap накопленного PCM (§4.2): превышение → принудительный end. */
 export const LIVE_PCM_CAP_BYTES = 10 * 1024 * 1024;
 /**
@@ -80,6 +84,8 @@ export interface LiveVoiceDeps {
   log?: (message: string) => void;
   helloTimeoutMs?: number;
   pcmCapBytes?: number;
+  liveIdleTimeoutMs?: number;
+  staleConnIdleMs?: number;
 }
 
 type ServerFrame =
@@ -92,6 +98,7 @@ interface ConnState {
   sock: LiveSock;
   authed: boolean;
   helloTimer: ReturnType<typeof setTimeout> | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
   session: LiveVoiceSessionLike | null;
   /** Вся запись (фоллбэк WAV §4.5 и RMS-тишина §4.4). */
   pcm: Buffer[];
@@ -103,6 +110,8 @@ interface ConnState {
   hadSessionActivity: boolean;
   /** Время hello — для диагностики длительности в логе. */
   startedAt: number;
+  /** Время последнего входящего кадра клиента (§4.3е). */
+  lastFrameAt: number;
   finishing: boolean;
   torn: boolean;
   /** Снос состояния соединения — доступен и соседнему hello (takeover). */
@@ -125,6 +134,8 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
   const log = deps.log ?? (() => {});
   const helloTimeoutMs = deps.helloTimeoutMs ?? HELLO_TIMEOUT_MS;
   const pcmCapBytes = deps.pcmCapBytes ?? LIVE_PCM_CAP_BYTES;
+  const liveIdleTimeoutMs = deps.liveIdleTimeoutMs ?? LIVE_IDLE_TIMEOUT_MS;
+  const staleConnIdleMs = deps.staleConnIdleMs ?? STALE_CONN_IDLE_MS;
   /** Одна живая сессия на сервер (§4.1, §4.6): второй hello → 4009 busy. */
   let active: ConnState | null = null;
 
@@ -133,6 +144,7 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
       sock: null as unknown as LiveSock,
       authed: false,
       helloTimer: null,
+      idleTimer: null,
       session: null,
       pcm: [],
       pcmBytes: 0,
@@ -141,6 +153,7 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
       ready: false,
       hadSessionActivity: false,
       startedAt: 0,
+      lastFrameAt: 0,
       finishing: false,
       torn: false,
       teardown: () => {},
@@ -162,6 +175,30 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
     const describe = (): string =>
       `after ${((Date.now() - state.startedAt) / 1000).toFixed(1)}s, audio ${Math.round(state.pcmBytes / 1024)} KB, ready=${state.ready}`;
 
+    const clearIdleTimer = (): void => {
+      if (state.idleTimer !== null) {
+        clearTimeout(state.idleTimer);
+        state.idleTimer = null;
+      }
+    };
+
+    const armIdleTimer = (): void => {
+      clearIdleTimer();
+      if (state.torn || state.finishing || !state.authed) return;
+      state.idleTimer = setTimeout(() => {
+        state.idleTimer = null;
+        if (state.torn || state.finishing || !state.authed) return;
+        log(`live-voice: idle timeout ${describe()}`);
+        const sock = state.sock;
+        teardown();
+        try {
+          sock.close(BUSY_CLOSE_CODE, "idle timeout");
+        } catch {
+          // уже закрыт
+        }
+      }, liveIdleTimeoutMs);
+    };
+
     const teardown = (): void => {
       if (state.torn) return;
       state.torn = true;
@@ -169,6 +206,7 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
         clearTimeout(state.helloTimer);
         state.helloTimer = null;
       }
+      clearIdleTimer();
       state.session?.cancel();
       state.session = null;
       state.pcm = [];
@@ -230,6 +268,7 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
     const finish = async (): Promise<void> => {
       if (state.finishing || state.torn) return;
       state.finishing = true;
+      clearIdleTimer();
       const pcm = Buffer.concat(state.pcm);
       const silent =
         !state.hadSessionActivity &&
@@ -296,19 +335,35 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
       }
       if (active !== null) {
         const rs = active.sock.readyState;
-        if (rs === undefined || rs < 2) {
+        const dead = rs !== undefined && rs >= 2;
+        const stale = !active.finishing && Date.now() - active.lastFrameAt >= staleConnIdleMs;
+        if (!dead && !stale) {
           sendError("busy", "another live dictation is in progress");
           state.sock.close(BUSY_CLOSE_CODE, "busy");
           return;
         }
-        // Старый сокет уже dead (CLOSING/CLOSED), а клиентский реплей пришёл
-        // раньше onClose — разрешаем takeover, иначе 4009-гонка (§4.3а).
-        log("live-voice: taking over a dead connection");
-        active.teardown();
+        if (dead) {
+          // Старый сокет уже dead (CLOSING/CLOSED), а клиентский реплей пришёл
+          // раньше onClose — разрешаем takeover, иначе 4009-гонка (§4.3а).
+          log("live-voice: taking over a dead connection");
+          active.teardown();
+        } else {
+          // Старый сокет молчит ≥ STALE_CONN_IDLE_MS и не в finishing — вытесняем (§4.3е).
+          log("live-voice: taking over a stale connection");
+          const oldSock = active.sock;
+          active.teardown();
+          try {
+            oldSock.close(BUSY_CLOSE_CODE, "taken over");
+          } catch {
+            // уже закрыт
+          }
+        }
       }
       state.authed = true;
       state.startedAt = Date.now();
+      state.lastFrameAt = state.startedAt;
       active = state;
+      armIdleTimer();
       try {
         state.config = await deps.readConfig();
       } catch (e) {
@@ -343,6 +398,10 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
 
       onMessage: (sock, data) => {
         if (state.torn) return;
+        if (state.authed && !state.finishing) {
+          state.lastFrameAt = Date.now();
+          armIdleTimer();
+        }
         if (typeof data === "string") {
           let msg: unknown;
           try {

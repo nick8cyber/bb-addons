@@ -188,6 +188,12 @@
 .vsl-fab:active {
   transform: scale(0.94);
 }
+.vsl-fab--warming {
+  background: var(--warning, #f59e0b);
+  color: #111827;
+  border-color: transparent;
+  animation: none;
+}
 .vsl-fab--active {
   background: var(--destructive, #ef4444);
   color: #fff;

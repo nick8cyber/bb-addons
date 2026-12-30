@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { AiServiceFailure } from "../src/contract.js";
-import { groqResponseFormat, transcribeGroq, GROQ_TRANSCRIBE_URL } from "../src/groq.js";
+import {
+  groqResponseFormat,
+  stripWhisperSilenceHallucination,
+  transcribeGroq,
+  GROQ_TRANSCRIBE_URL,
+} from "../src/groq.js";
 import { fakeResponse, recordingFetch } from "./helpers.js";
 
 const baseInput = () => ({
@@ -62,5 +67,46 @@ describe("transcribeGroq (§8)", () => {
       const error = await transcribeGroq({ ...baseInput(), fetchImpl }).catch((e: unknown) => e);
       expect((error as AiServiceFailure).code).toBe("invalid_response");
     }
+  });
+
+  it("S8: stripWhisperSilenceHallucination matches both tables of voice-stt.md §8 and transcribeGroq returns empty string on stamp", async () => {
+    const shouldStrip = [
+      "Продолжение следует...",
+      "Продолжение следует... Продолжение следует...",
+      "продолжение следует!",
+      "Спасибо за просмотр!",
+      "Спасибо за просмотр. Продолжение следует...",
+      "Thank you for watching!",
+      "Thanks for watching.",
+      "Субтитры сделал ExampleAuthor",
+      "Субтитры сделала Анна",
+      "Субтитры сделали Иван Петров",
+      "Субтитры создавал ExampleAuthor",
+      "Субтитры подготовил А. Б. В.",
+      "Субтитры подготовила",
+      "Редактор субтитров А.Семкин Корректор А.Егорова",
+      "Редактор субтитров И. Петров, корректор П. Сидоров.",
+      "  \nПродолжение следует…\nСпасибо за просмотр!\n ",
+    ];
+    for (const s of shouldStrip) {
+      expect(stripWhisperSilenceHallucination(s), s).toBe("");
+    }
+
+    const shouldKeep = [
+      "Субтитры сделал и отправил на проверку",
+      "Спасибо за просмотр, жду ответа до пятницы",
+      "Напиши: продолжение следует",
+      "Привет! Thank you for watching",
+      "Субтитры сделал Иван Петров Сидоров Четвёртый",
+    ];
+    for (const s of shouldKeep) {
+      expect(stripWhisperSilenceHallucination(s), s).toBe(s);
+    }
+
+    const { fetchImpl } = recordingFetch(() =>
+      fakeResponse('{"text":"Продолжение следует... Продолжение следует..."}'),
+    );
+    const result = await transcribeGroq({ ...baseInput(), fetchImpl });
+    expect(result).toBe("");
   });
 });

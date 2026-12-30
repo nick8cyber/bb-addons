@@ -29,9 +29,14 @@ import {
   type LiveGeminiSessionOptions,
 } from "./live-session.js";
 import type { LiveVoiceSessionLike } from "./live-ws.js";
+import {
+  GEMINI_BURST_BYTES,
+  GEMINI_PACE_BATCH_BYTES,
+  GEMINI_PACE_INTERVAL_MS,
+} from "./pace.js";
 
 /** Версия протокола сообщений и скрипта воркера (§4.3в, тест сборки §9). */
-export const WORKER_PROTOCOL_VERSION = 1;
+export const WORKER_PROTOCOL_VERSION = 2;
 
 const DEFAULT_SETUP_TIMEOUT_MS = 5_000;
 
@@ -89,6 +94,9 @@ const LIVE_FINISH_CAP_MS = ${JSON.stringify(LIVE_FINISH_CAP_MS)};
 const LIVE_FINISH_POLL_MS = ${JSON.stringify(LIVE_FINISH_POLL_MS)};
 const AUDIO_STREAM_END_MESSAGE = ${JSON.stringify(AUDIO_STREAM_END_MESSAGE)};
 const PRE_SETUP_FAILURE_MESSAGE = ${JSON.stringify(PRE_SETUP_FAILURE_MESSAGE)};
+const GEMINI_BURST_BYTES = ${JSON.stringify(GEMINI_BURST_BYTES)};
+const GEMINI_PACE_BATCH_BYTES = ${JSON.stringify(GEMINI_PACE_BATCH_BYTES)};
+const GEMINI_PACE_INTERVAL_MS = ${JSON.stringify(GEMINI_PACE_INTERVAL_MS)};
 
 const textDecoder = new TextDecoder("utf-8");
 
@@ -221,6 +229,7 @@ class WorkerSession {
     this.streamEndedAt = 0;
     this.setupTimer = null;
     this.finishTimer = null;
+    this.paceTimer = null;
   }
 
   emitLog(message) {
@@ -269,7 +278,7 @@ class WorkerSession {
   push(pcm) {
     if (this.settled || this.endRequested) return;
     const buf = Buffer.from(pcm);
-    if (!this.setupCompleted) {
+    if (!this.setupCompleted || this.pending.length > 0 || this.paceTimer !== null) {
       this.pending.push(buf);
       return;
     }
@@ -279,12 +288,13 @@ class WorkerSession {
   end() {
     if (this.settled || this.endRequested) return;
     this.endRequested = true;
-    if (this.setupCompleted) this.finishStream();
+    if (this.setupCompleted && this.pending.length === 0) this.finishStream();
   }
 
   cancel() {
     if (this.settled) return;
     this.settled = true;
+    this.pending = [];
     sessions.delete(this.sessionId);
     this.clearTimers();
     this.closeSocket();
@@ -293,8 +303,10 @@ class WorkerSession {
   clearTimers() {
     if (this.setupTimer !== null) clearTimeout(this.setupTimer);
     if (this.finishTimer !== null) clearTimeout(this.finishTimer);
+    if (this.paceTimer !== null) clearTimeout(this.paceTimer);
     this.setupTimer = null;
     this.finishTimer = null;
+    this.paceTimer = null;
   }
 
   closeSocket() {
@@ -309,6 +321,7 @@ class WorkerSession {
   failWith(code, detailCode, rawMessage) {
     if (this.settled) return;
     this.settled = true;
+    this.pending = [];
     sessions.delete(this.sessionId);
     this.clearTimers();
     this.closeSocket();
@@ -326,6 +339,7 @@ class WorkerSession {
   done() {
     if (this.settled) return;
     this.settled = true;
+    this.pending = [];
     sessions.delete(this.sessionId);
     this.clearTimers();
     this.closeSocket();
@@ -357,11 +371,44 @@ class WorkerSession {
   }
 
   flushPending() {
-    for (const chunk of this.pending) {
+    let sent = 0;
+    let index = 0;
+    while (index < this.pending.length) {
+      const chunk = this.pending[index];
+      if (sent + chunk.byteLength > GEMINI_BURST_BYTES) break;
       if (!this.sendAudio(chunk)) return;
+      sent += chunk.byteLength;
+      index += 1;
     }
-    this.pending = [];
-    if (this.endRequested && !this.streamEnded) this.finishStream();
+    this.pending.splice(0, index);
+    if (this.pending.length === 0) {
+      if (this.endRequested && !this.streamEnded) this.finishStream();
+      return;
+    }
+    this.schedulePaceFlush();
+  }
+
+  schedulePaceFlush() {
+    if (this.settled || this.paceTimer !== null || this.pending.length === 0) return;
+    this.paceTimer = setTimeout(() => {
+      this.paceTimer = null;
+      if (this.settled) return;
+      let batchBytes = 0;
+      let index = 0;
+      while (index < this.pending.length) {
+        const chunk = this.pending[index];
+        if (index > 0 && batchBytes + chunk.byteLength > GEMINI_PACE_BATCH_BYTES) break;
+        if (!this.sendAudio(chunk)) return;
+        batchBytes += chunk.byteLength;
+        index += 1;
+      }
+      this.pending.splice(0, index);
+      if (this.pending.length === 0) {
+        if (this.endRequested && !this.streamEnded) this.finishStream();
+        return;
+      }
+      this.schedulePaceFlush();
+    }, GEMINI_PACE_INTERVAL_MS);
   }
 
   finishStream() {

@@ -8,6 +8,8 @@ import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as
 import { useComposers, useSettings } from "@get-bb/plugin-sdk/app";
 
 import { MicGlyph } from "./MicGlyph.js";
+import { isDesktop } from "./capture.js";
+import { fabMoveAction, fabStateClass, type FabGestureMode } from "./fabGesture.js";
 import {
   FAB_MARGIN,
   FAB_SIZE,
@@ -49,14 +51,6 @@ function ComposersBridge() {
   return null;
 }
 
-/** Сдвиг пальца/курсора, после которого жест — перенос кнопки, а не тап. */
-const DRAG_PX = 10;
-/**
- * Сдвиг во время push-to-talk, после которого это перенос, а не дрожь
- * пальца при разговоре: запись отменяется, кнопка едет (палец постоял
- * 300 мс и только потом поехал — частый старт переноса на iPhone).
- */
-const HOLD_DRAG_PX = 24;
 /** Удержание без сдвига дольше этого — push-to-talk. */
 const HOLD_START_MS = 300;
 /**
@@ -82,7 +76,7 @@ interface FabGesture {
    * stop — нажали во время записи (стоп на отпускании);
    * drag — переносим кнопку.
    */
-  mode: "pending" | "start" | "hold" | "stop" | "drag";
+  mode: FabGestureMode;
   timer: ReturnType<typeof setTimeout> | null;
   primeTimer: ReturnType<typeof setTimeout> | null;
   last: { left: number; top: number } | null;
@@ -202,6 +196,7 @@ function FloatingMic() {
   const [dragging, setDragging] = useState(false);
   const gesture = useRef<FabGesture | null>(null);
   const active = view.phase === "recording" || view.phase === "reconnecting";
+  const stateClass = fabStateClass(view);
 
   const local = ratioToPx(ratio ?? DEFAULT_RATIO, area.w, area.h);
   const style = { left: area.x + local.left, top: area.y + local.top, right: "auto" };
@@ -250,11 +245,13 @@ function FloatingMic() {
   return (
     <button
       type="button"
-      className={`vsl-fab${active ? " vsl-fab--active" : ""}${pressed && !active ? " vsl-fab--pressed" : ""}${view.phase === "finishing" ? " vsl-fab--busy" : ""}${dragging ? " vsl-fab--drag" : ""}`}
+      className={`vsl-fab${stateClass !== "" ? ` ${stateClass}` : ""}${pressed && !active ? " vsl-fab--pressed" : ""}${view.phase === "finishing" ? " vsl-fab--busy" : ""}${dragging ? " vsl-fab--drag" : ""}`}
       style={style}
       title={
         active
-          ? "Завершить диктовку (перетащите, чтобы сдвинуть)"
+          ? view.micLive
+            ? "Завершить диктовку"
+            : "Включаю микрофон — нажмите, чтобы завершить"
           : "Живой ввод: нажмите или удерживайте; перетащите, чтобы сдвинуть"
       }
       aria-label="Живой ввод"
@@ -304,20 +301,25 @@ function FloatingMic() {
       onPointerMove={(e) => {
         const g = gesture.current;
         if (g === null || g.pointerId !== e.pointerId) return;
-        if (g.mode !== "drag") {
-          const moved = Math.hypot(e.clientX - g.x0, e.clientY - g.y0);
-          if (moved < (g.mode === "hold" ? HOLD_DRAG_PX : DRAG_PX)) return;
-          if (g.mode === "hold" || g.mode === "start") {
-            voiceRecorder.cancel("drag"); // перенос, а не диктовка — без вставки
+        const moved = Math.hypot(e.clientX - g.x0, e.clientY - g.y0);
+        const action = fabMoveAction({
+          mode: g.mode,
+          pointerType: e.pointerType,
+          moved,
+          holdArmed: voiceRecorder.getSnapshot().holdArmed,
+        });
+        if (action === "ignore") return;
+        if (action === "cancel-drag") {
+          voiceRecorder.cancel("drag"); // перенос мышью в первые 400 мс — без вставки
+          g.mode = "drag";
+          setDragging(true);
+        } else if (action === "drag") {
+          clearTimer(g);
+          voiceRecorder.unprime();
+          if (dragDiscardsRetry(voiceRecorder.getSnapshot())) {
+            voiceRecorder.dismiss();
           }
-          if (g.mode === "pending") {
-            clearTimer(g);
-            voiceRecorder.unprime();
-            if (dragDiscardsRetry(voiceRecorder.getSnapshot())) {
-              voiceRecorder.dismiss();
-            }
-            setPressed(false);
-          }
+          setPressed(false);
           g.mode = "drag";
           setDragging(true);
         }
@@ -356,6 +358,10 @@ function SettingsBridge() {
   }, [enabled]);
   const warm = values?.micWarmSeconds;
   useEffect(() => {
+    if (!isDesktop()) {
+      voiceRecorder.setWarmMs(0);
+      return;
+    }
     voiceRecorder.setWarmMs(typeof warm === "number" ? warm * 1000 : DEFAULT_WARM_MS);
   }, [warm]);
   return null;

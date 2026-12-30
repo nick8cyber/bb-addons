@@ -61,8 +61,15 @@ export type CaptureEvent =
  */
 let webAudioBroken = false;
 
+/** Сброс признака «Web Audio мёртв» (вызывается на visibilitychange → visible в idle, §8.0). */
+export function resetWebAudioBroken(): void {
+  webAudioBroken = false;
+}
+
 /** Потоковый запасной режим: кусок MediaRecorder, хвост и размер отдачи (16 кГц). */
 const STREAM_SLICE_MS = 400;
+/** Мобильный таймаут ожидания первого кадра Web Audio до промоута теневого MediaRecorder (§8.0). */
+export const MOBILE_WORKLET_STALL_MS = 600;
 const STREAM_HOLDBACK_SAMPLES = 1024; // ~64 мс
 const STREAM_EMIT_SAMPLES = 800; // 50 мс, как кадр worklet
 const STREAM_MAX_DECODE_FAILS = 3;
@@ -188,10 +195,11 @@ const BUILTIN_RE = /built-in|builtin|macbook|встроенн/i;
 const VIRTUAL_RE = /blackhole|soundflower|loopback|zoomaudio|zoom audio|teams audio|virtual|aggregate|background music|krisp/i;
 const LAST_GOOD_KEY = "voice-stt:mic-device";
 
-/** Мак/ПК, а не сам телефон: на iPhone его микрофон — свой, не чужой. */
-function isDesktop(): boolean {
+/** Мак/ПК, а не сам телефон: на iPhone его микрофон — свой, не чужой. Без navigator — true (§8.0). */
+export function isDesktop(): boolean {
+  if (typeof navigator === "undefined") return true;
   const touch = (navigator.maxTouchPoints ?? 0) > 1;
-  return !touch && !/iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+  return !touch && !/iPhone|iPad|iPod|Android/i.test(navigator.userAgent ?? "");
 }
 
 function loadLastGood(): string | null {
@@ -338,6 +346,10 @@ export class MicCapture implements MicCaptureLike {
   private mr: MediaRecorder | null = null;
   private mrChunks: Blob[] = [];
   private mrMime = "";
+  private shadowMr: MediaRecorder | null = null;
+  private shadowChunks: Blob[] = [];
+  private shadowMime = "";
+  private mobileStallTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Потоковый запасной режим: MediaRecorder режет запись кусками, весь
    * накопленный файл раскодируется decodeAudioData (OfflineAudioContext
@@ -484,23 +496,87 @@ export class MicCapture implements MicCaptureLike {
     const track = stream.getAudioTracks()[0];
     this.currentDeviceId = track?.getSettings().deviceId ?? choice.deviceId;
     this.soundSeen = false;
+    const label = track?.label ? track.label.slice(0, 60) : "?";
     if (webAudioBroken && recorderSupported()) {
       // Web Audio уже признан мёртвым на этой странице — сразу запасной режим.
-      const label = track?.label ? track.label.slice(0, 60) : "?";
       this.startRecorder(`web audio broken earlier; device="${label}" (${choice.why})`);
       return `recorder mode; device="${label}" (${choice.why})`;
     }
     this.mode = "webaudio";
     const trackRate = track?.getSettings().sampleRate;
+    const deviceInfo = `device="${label}" (${choice.why})`;
+
+    // На телефоне с 0 мс поднимаем теневой MediaRecorder на том же потоке (§8.0),
+    // чтобы не потерять начало речи, если Web Audio молчит 600 мс.
+    if (!isDesktop() && recorderSupported()) {
+      this.stopShadowRecorder();
+      const shadowOwned: Blob[] = [];
+      const pickedMime = pickRecorderMime();
+      let smr: MediaRecorder | null = null;
+      try {
+        smr =
+          pickedMime !== ""
+            ? new MediaRecorder(stream, { mimeType: pickedMime })
+            : new MediaRecorder(stream);
+        smr.ondataavailable = (e: BlobEvent) => {
+          if (e.data && e.data.size > 0) shadowOwned.push(e.data);
+        };
+        smr.start(STREAM_SLICE_MS);
+        this.shadowMr = smr;
+        this.shadowChunks = shadowOwned;
+        this.shadowMime = smr.mimeType || pickedMime || "audio/mp4";
+      } catch {
+        this.shadowMr = null;
+        this.shadowChunks = [];
+        this.shadowMime = "";
+        smr = null;
+      }
+      const expectedShadow = smr;
+      this.mobileStallTimer = setTimeout(() => {
+        this.mobileStallTimer = null;
+        if (gen !== this.generation || this.mode === "recorder" || this.stream !== stream) return;
+        const reason = `no audio frames ${MOBILE_WORKLET_STALL_MS}ms (ctx ${this.ctx?.state ?? "none"})`;
+        if (
+          expectedShadow !== null &&
+          this.shadowMr === expectedShadow &&
+          this.streamAlive() &&
+          expectedShadow.state !== "inactive"
+        ) {
+          this.promoteShadowRecorder(gen, reason, `shadow; ${deviceInfo}`);
+          return;
+        }
+        void this.fallbackToRecorderOnly(gen, reason);
+      }, MOBILE_WORKLET_STALL_MS);
+    }
+
+    const takenOver = (): boolean => this.stream !== stream || this.mode === "recorder";
+    const abandonOpen = (localCtx: AudioContext | null): null => {
+      if (localCtx !== null) {
+        try {
+          localCtx.onstatechange = null;
+          void localCtx.close();
+        } catch {
+          // контекст уже закрыт
+        }
+        if (this.ctx === localCtx) this.ctx = null;
+      }
+      if (!takenOver() && stale()) {
+        this.stopShadowRecorder();
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      return null;
+    };
 
     let ctx = this.ctx;
     const Ctor = audioContextCtor();
     if (!Ctor) {
+      this.stopShadowRecorder();
       stream.getTracks().forEach((t) => t.stop());
       throw new Error("AudioContext недоступен");
     }
     if (ctx !== null && ctx.state !== "closed") {
       await ctx.resume().catch(() => {});
+      if (stale() || takenOver()) return abandonOpen(ctx);
       // Пересоздаём только не запустившийся контекст. Разница частот дорожки
       // и контекста — не повод: MediaStreamSource ресемплит сам, а новый
       // контекст вне жеста на iOS может остаться suspended (ревью 0.1.14).
@@ -514,12 +590,9 @@ export class MicCapture implements MicCaptureLike {
     if (ctx === null) {
       ctx = new Ctor();
       await ctx.resume().catch(() => {});
+      if (stale() || takenOver()) return abandonOpen(ctx);
     }
     this.ctx = ctx;
-    if (stale()) {
-      stream.getTracks().forEach((t) => t.stop());
-      return null;
-    }
     const capCtx = ctx;
     capCtx.onstatechange = () => {
       if (capCtx !== this.ctx) return;
@@ -540,6 +613,12 @@ export class MicCapture implements MicCaptureLike {
     }
 
     const emit = (f32: Float32Array): void => {
+      // Поздний кадр уже отключённого узла после переключения на MediaRecorder (§8.0 п. 7).
+      if (this.mode === "recorder" || this.stream !== stream) return;
+      // Первый кадр Web Audio немедленно останавливает и отбрасывает теневой MediaRecorder (§8.0 п. 3).
+      if (this.shadowMr !== null || this.mobileStallTimer !== null) {
+        this.stopShadowRecorder();
+      }
       const i16 = new Int16Array(f32.length);
       let peak = 0;
       for (let i = 0; i < f32.length; i++) {
@@ -581,18 +660,12 @@ export class MicCapture implements MicCaptureLike {
       } else {
         await ctx.audioWorklet.addModule(getWorkletUrl());
       }
-      if (stale()) {
-        stream.getTracks().forEach((t) => t.stop());
-        return null;
-      }
+      if (stale() || takenOver()) return abandonOpen(ctx);
       const worklet = new AudioWorkletNode(ctx, "voice-stt-capture");
       worklet.port.onmessage = (e: MessageEvent<Float32Array>) => emit(e.data);
       node = worklet;
     } catch {
-      if (stale()) {
-        stream.getTracks().forEach((t) => t.stop());
-        return null;
-      }
+      if (stale() || takenOver()) return abandonOpen(ctx);
       // Запасной путь (старый WebKit): ScriptProcessor + то же прореживание.
       path = "script-processor";
       const proc = ctx.createScriptProcessor(4096, 1, 1);
@@ -620,8 +693,7 @@ export class MicCapture implements MicCaptureLike {
     const t = performance.now();
     this.lastFrameAt = t;
     this.lastSoundAt = t;
-    const label = track?.label ? track.label.slice(0, 60) : "?";
-    return `device="${label}" (${choice.why}) track=${trackRate ?? "?"}Hz ctx=${ctx.sampleRate}Hz state=${ctx.state} path=${path}`;
+    return `${deviceInfo} track=${trackRate ?? "?"}Hz ctx=${ctx.sampleRate}Hz state=${ctx.state} path=${path}`;
   }
 
   /** Новый поток + MediaRecorder без Web Audio (запасной режим). */
@@ -649,15 +721,42 @@ export class MicCapture implements MicCaptureLike {
     return { mimeType: raw.split(";")[0], filename: `live-dictation.${ext}` };
   }
 
-  private startRecorder(info: string): void {
-    const stream = this.stream;
-    if (stream === null) throw new Error("нет потока для MediaRecorder");
+  private clearMobileStallTimer(): void {
+    if (this.mobileStallTimer !== null) {
+      clearTimeout(this.mobileStallTimer);
+      this.mobileStallTimer = null;
+    }
+  }
+
+  /** Остановить и отбросить теневой MediaRecorder, не трогая this.stream (§8.0 п. 3). */
+  private stopShadowRecorder(): void {
+    this.clearMobileStallTimer();
+    const mr = this.shadowMr;
+    this.shadowMr = null;
+    this.shadowChunks = [];
+    this.shadowMime = "";
+    if (mr !== null) {
+      try {
+        mr.ondataavailable = null;
+      } catch {
+        // ignore
+      }
+      if (mr.state !== "inactive") {
+        try {
+          mr.stop();
+        } catch {
+          // уже остановлен
+        }
+      }
+    }
+  }
+
+  /** Общая привязка потокового/файлового конвейера MediaRecorder к `mr` и `owned` (§8.0 п. 4). */
+  private attachRecorderPipeline(mr: MediaRecorder, owned: Blob[], rawMime: string): void {
     this.mode = "recorder";
-    this.mrMime = pickRecorderMime();
-    const owned: Blob[] = [];
+    this.mr = mr;
     this.mrChunks = owned;
-    const mr = this.mrMime !== "" ? new MediaRecorder(stream, { mimeType: this.mrMime }) : new MediaRecorder(stream);
-    this.mrMime = mr.mimeType || this.mrMime || "audio/mp4";
+    this.mrMime = mr.mimeType || rawMime || "audio/mp4";
     this.sentSamples = 0;
     this.decodeFails = 0;
     this.decodedChunkCount = 0;
@@ -674,7 +773,10 @@ export class MicCapture implements MicCaptureLike {
         this.decodeCtx = new OfflineAudioContext(1, 1, 16000);
       } catch {
         this.streaming = false;
+        this.decodeCtx = null;
       }
+    } else {
+      this.decodeCtx = null;
     }
     mr.ondataavailable = (e: BlobEvent) => {
       if (e.data && e.data.size > 0) {
@@ -696,8 +798,83 @@ export class MicCapture implements MicCaptureLike {
         }
       }
     };
+  }
+
+  /**
+   * Промоут теневого MediaRecorder на месте (§8.0 п. 4): без track.stop(),
+   * без повторного getUserMedia и без перезапуска Web Audio; куски с 0 мс сохраняются.
+   */
+  private promoteShadowRecorder(gen: number, reason: string, info: string): void {
+    const mr = this.shadowMr;
+    if (mr === null) return;
+    const owned = this.shadowChunks;
+    const rawMime = this.shadowMime;
+    this.clearMobileStallTimer();
+    this.shadowMr = null;
+    this.shadowChunks = [];
+    this.shadowMime = "";
+    // Закрываем только узлы Web Audio, поток оставляем живым.
+    try {
+      this.captureNode?.disconnect();
+      this.source?.disconnect();
+    } catch {
+      // уже отсоединены
+    }
+    try {
+      if (this.ctx) this.ctx.onstatechange = null;
+      void this.ctx?.close();
+    } catch {
+      // контекст уже закрыт
+    }
+    this.captureNode = null;
+    this.source = null;
+    this.ctx = null;
+
+    webAudioBroken = true;
+    this.attachRecorderPipeline(mr, owned, rawMime);
+    this.info = `recorder ${this.mrMime}; ${info}`;
+    const t = performance.now();
+    this.lastFrameAt = t;
+    this.lastDataAt = t;
+    this.armWatch(gen);
+    this.onEvent({ kind: "stall", reason: `${reason} → shadow MediaRecorder` });
+    if (this.streaming) this.onEvent({ kind: "stream", info: this.info });
+    else this.onEvent({ kind: "fallback", info: this.info });
+    if (this.streaming && owned.length > 0) {
+      void this.scheduleDecode(false);
+    }
+  }
+
+  private async fallbackToRecorderOnly(gen: number, reason: string): Promise<void> {
+    if (gen !== this.generation || this.restarting || this.mode === "recorder") return;
+    this.clearWatch();
+    this.stopShadowRecorder();
+    this.restarting = true;
+    try {
+      if (!isDesktop()) webAudioBroken = true;
+      this.closePipeline(true);
+      this.onEvent({ kind: "stall", reason: `${reason} → MediaRecorder` });
+      const info = await this.openRecorderOnly(gen);
+      if (info === null) return;
+    } catch (e) {
+      this.onEvent({
+        kind: "failed",
+        reason: `recorder fallback failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      this.restarting = false;
+    }
+  }
+
+  private startRecorder(info: string): void {
+    this.stopShadowRecorder();
+    const stream = this.stream;
+    if (stream === null) throw new Error("нет потока для MediaRecorder");
+    const pickedMime = pickRecorderMime();
+    const owned: Blob[] = [];
+    const mr = pickedMime !== "" ? new MediaRecorder(stream, { mimeType: pickedMime }) : new MediaRecorder(stream);
+    this.attachRecorderPipeline(mr, owned, pickedMime);
     mr.start(this.streaming ? STREAM_SLICE_MS : 1000);
-    this.mr = mr;
     this.info = `recorder ${this.mrMime}; ${info}`;
     const t = performance.now();
     this.lastFrameAt = t;
@@ -1055,25 +1232,14 @@ export class MicCapture implements MicCaptureLike {
 
   private async stall(gen: number, reason: string): Promise<void> {
     if (gen !== this.generation || this.restarting || this.mode === "recorder") return;
-    // Touch (iOS): один перезапуск со свежим AudioContext, дальше — запасной
-    // режим (типовая причина — мёртвый Web Audio, смена устройства не поможет).
+    // Touch (iOS, 0.1.31): при поддержке MediaRecorder любой сбой сторожа сразу
+    // уходит в запасной режим без перезапуска Web Audio; без MediaRecorder — один перезапуск.
     // Десктоп: до MAX_RESTARTS смен устройства, потом запасной режим.
-    const limit = isDesktop() ? MAX_RESTARTS : 1;
+    const limit = isDesktop() ? MAX_RESTARTS : recorderSupported() ? 0 : 1;
     if (this.restarts >= limit) {
       this.clearWatch();
       if (recorderSupported()) {
-        this.restarting = true;
-        try {
-          if (!isDesktop()) webAudioBroken = true;
-          this.closePipeline(true);
-          this.onEvent({ kind: "stall", reason: `${reason} → MediaRecorder` });
-          const info = await this.openRecorderOnly(gen);
-          if (info === null) return;
-        } catch (e) {
-          this.onEvent({ kind: "failed", reason: `recorder fallback failed: ${e instanceof Error ? e.message : String(e)}` });
-        } finally {
-          this.restarting = false;
-        }
+        await this.fallbackToRecorderOnly(gen, reason);
         return;
       }
       this.onEvent({ kind: "failed", reason });
@@ -1127,6 +1293,7 @@ export class MicCapture implements MicCaptureLike {
 
   /** Разобрать цепочку и поток; closeCtx — закрыть и контекст. */
   private closePipeline(closeCtx: boolean): void {
+    this.stopShadowRecorder();
     this.discardRecorder();
     try {
       this.captureNode?.disconnect();
@@ -1161,6 +1328,7 @@ export class MicCapture implements MicCaptureLike {
   park(ms: number): void {
     this.clearWatch();
     this.clearParkTimer();
+    this.stopShadowRecorder();
     if (this.mode === "recorder") {
       // Запасной режим: незавершённую запись выбрасываем, поток держим тёплым.
       this.discardRecorder();
@@ -1218,6 +1386,7 @@ export class MicCapture implements MicCaptureLike {
     this.ring = [];
     this.ringBytes = 0;
     this.clearWatch();
+    this.stopShadowRecorder();
     this.clearDecodeThrottle();
     this.streamFlushing = false;
     this.restarting = false;

@@ -12,6 +12,7 @@ import {
 import { LiveGeminiSession } from "../src/live-session.js";
 import {
   LiveSessionWorkerHost,
+  WORKER_PROTOCOL_VERSION,
   WORKER_SOURCE,
   WorkerLiveGeminiSession,
 } from "../src/live-session-worker.js";
@@ -622,5 +623,75 @@ parentPort.on("message", (m) => {
       code: "service_unavailable",
       detailCode: "gemini_live_worker_exit",
     });
+  });
+
+  it("P6 & P7: WORKER_PROTOCOL_VERSION is 2 and worker pacing matches LiveGeminiSession on 32s recording", async () => {
+    expect(WORKER_PROTOCOL_VERSION).toBe(2);
+
+    // 32 с = 320 чанков по 3 200 Б (300 burst + 4 порции по 5 чанков).
+    const chunks: Buffer[] = [];
+    for (let i = 0; i < 320; i += 1) {
+      chunks.push(Buffer.alloc(3200, (i + 1) & 0xff));
+    }
+
+    // 1. Эталонный LiveGeminiSession на FakeWebSocket с фейковыми таймерами.
+    vi.useFakeTimers();
+    const refSession = new LiveGeminiSession({
+      apiKey: API_KEY,
+      model: "gemini-3.5-transcribe-live",
+      language: "ru",
+      transcriptionMode: "smart",
+      vocabulary: [],
+      wsFactory: FakeWebSocket.factory,
+    });
+    refSession.open();
+    const refWs = FakeWebSocket.latest();
+    refWs.simulateOpen();
+    for (const c of chunks) refSession.push(c);
+    const refEnd = refSession.end();
+    refWs.simulateMessage({ setupComplete: {} });
+    await vi.advanceTimersByTimeAsync(2_000);
+    refWs.simulateMessage({ serverContent: { inputTranscription: { text: "32s ok" }, turnComplete: true } });
+    await expect(refEnd).resolves.toBe("32s ok");
+    const refSent = [...refWs.sent];
+    vi.useRealTimers();
+
+    // 2. WorkerLiveGeminiSession в настоящем worker_threads против WsTestServer.
+    const srv = await startServer();
+    const host = createHost();
+    const session = new WorkerLiveGeminiSession({
+      host,
+      wsUrl: `${srv.url}?key=${encodeURIComponent(API_KEY)}`,
+      apiKey: API_KEY,
+      model: "gemini-3.5-transcribe-live",
+      language: "ru",
+      transcriptionMode: "smart",
+      vocabulary: [],
+    });
+    session.open();
+    // Кладём все 320 чанков и end в очередь воркера ДО setupComplete (как в refSession).
+    for (const c of chunks) session.push(c);
+    const endP = session.end();
+
+    const conn = await srv.nextConnection();
+    await conn.waitForMessage(0); // setup — к этому моменту push-кадры уже в очереди воркера
+    await new Promise((r) => setTimeout(r, 50));
+
+    const setupSentAt = Date.now();
+    conn.sendJson({ setupComplete: {} });
+
+    // Ждём 300-й аудиокадр (индекс 300 после setup), затем 301-й (индекс 301 = первая порция пейсинга).
+    await conn.waitForMessage(300);
+    await conn.waitForMessage(301);
+    const secondBatchElapsedMs = Date.now() - setupSentAt;
+    expect(secondBatchElapsedMs).toBeGreaterThanOrEqual(350);
+
+    // Ждём все 320 аудиокадров + audioStreamEnd (индекс 321).
+    await conn.waitForMessage(321);
+    conn.sendJson({ serverContent: { inputTranscription: { text: "32s ok" }, turnComplete: true } });
+    await expect(endP).resolves.toBe("32s ok");
+
+    expect(conn.received).toEqual(refSent);
+    expect(conn.received[321]).toBe(AUDIO_STREAM_END_MESSAGE);
   });
 });

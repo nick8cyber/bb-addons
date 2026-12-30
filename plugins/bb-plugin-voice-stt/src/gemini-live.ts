@@ -18,6 +18,13 @@ import {
   type FailureCode,
   type TranscriptionMode,
 } from "./contract.js";
+import {
+  GEMINI_BURST_BYTES,
+  GEMINI_PACE_BATCH_BYTES,
+  GEMINI_PACE_INTERVAL_MS,
+} from "./pace.js";
+
+export { GEMINI_BURST_BYTES, GEMINI_PACE_BATCH_BYTES, GEMINI_PACE_INTERVAL_MS };
 
 export const GEMINI_LIVE_WS_URL =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -276,6 +283,7 @@ export function transcribeGeminiLive(options: GeminiLiveSessionOptions): Promise
     let setupTimer: ReturnType<typeof setTimeout> | null = null;
     let sessionTimer: ReturnType<typeof setTimeout> | null = null;
     let finishTimer: ReturnType<typeof setTimeout> | null = null;
+    let paceTimer: ReturnType<typeof setTimeout> | null = null;
 
     const failWith = (error: unknown): void => {
       if (settled) return;
@@ -283,6 +291,8 @@ export function transcribeGeminiLive(options: GeminiLiveSessionOptions): Promise
       if (setupTimer !== null) clearTimeout(setupTimer);
       if (sessionTimer !== null) clearTimeout(sessionTimer);
       if (finishTimer !== null) clearTimeout(finishTimer);
+      if (paceTimer !== null) clearTimeout(paceTimer);
+      paceTimer = null;
       signal?.removeEventListener("abort", onAbort);
       try {
         ws?.close();
@@ -308,6 +318,8 @@ export function transcribeGeminiLive(options: GeminiLiveSessionOptions): Promise
       if (setupTimer !== null) clearTimeout(setupTimer);
       if (sessionTimer !== null) clearTimeout(sessionTimer);
       if (finishTimer !== null) clearTimeout(finishTimer);
+      if (paceTimer !== null) clearTimeout(paceTimer);
+      paceTimer = null;
       signal?.removeEventListener("abort", onAbort);
       try {
         ws?.close();
@@ -371,15 +383,55 @@ export function transcribeGeminiLive(options: GeminiLiveSessionOptions): Promise
       }
     };
 
-    /** Файловый режим (§6.7): все чанки подряд, затем audioStreamEnd. */
-    const flushFileAudio = (): void => {
-      for (let offset = 0; offset < pcm.length; offset += AUDIO_CHUNK_BYTES) {
-        if (!sendFrame(audioMessage(pcm.subarray(offset, offset + AUDIO_CHUNK_BYTES)))) return;
-      }
+    const finishFileStream = (): void => {
+      if (settled || streamEnded) return;
       streamEnded = true;
       streamEndedAt = Date.now();
-      sendFrame(AUDIO_STREAM_END_MESSAGE);
+      if (!sendFrame(AUDIO_STREAM_END_MESSAGE)) return;
       scheduleFinishCheck();
+    };
+
+    /**
+     * Файловый режим (§6.7, voice-stt-live §4.3д): первые GEMINI_BURST_BYTES
+     * уходят подряд чанками по 3 200 Б, остаток — порциями по
+     * GEMINI_PACE_BATCH_BYTES каждые GEMINI_PACE_INTERVAL_MS, затем audioStreamEnd.
+     */
+    const flushFileAudio = (): void => {
+      let offset = 0;
+      let sentBurst = 0;
+      while (offset < pcm.length) {
+        const end = Math.min(offset + AUDIO_CHUNK_BYTES, pcm.length);
+        const chunkLen = end - offset;
+        if (sentBurst + chunkLen > GEMINI_BURST_BYTES) break;
+        if (!sendFrame(audioMessage(pcm.subarray(offset, end)))) return;
+        offset = end;
+        sentBurst += chunkLen;
+      }
+      if (offset >= pcm.length) {
+        finishFileStream();
+        return;
+      }
+      const scheduleNextBatch = (): void => {
+        paceTimer = setTimeout(() => {
+          paceTimer = null;
+          if (settled) return;
+          let batchBytes = 0;
+          while (offset < pcm.length) {
+            const end = Math.min(offset + AUDIO_CHUNK_BYTES, pcm.length);
+            const chunkLen = end - offset;
+            if (batchBytes > 0 && batchBytes + chunkLen > GEMINI_PACE_BATCH_BYTES) break;
+            if (!sendFrame(audioMessage(pcm.subarray(offset, end)))) return;
+            offset = end;
+            batchBytes += chunkLen;
+          }
+          if (offset >= pcm.length) {
+            finishFileStream();
+            return;
+          }
+          scheduleNextBatch();
+        }, GEMINI_PACE_INTERVAL_MS);
+      };
+      scheduleNextBatch();
     };
 
     const socketFailure = (detail: string): void => {

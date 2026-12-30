@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AUDIO_STREAM_END_MESSAGE, audioMessage } from "../src/gemini-live.js";
+import { AUDIO_STREAM_END_MESSAGE, GEMINI_PACE_INTERVAL_MS, audioMessage } from "../src/gemini-live.js";
 import { LiveGeminiSession } from "../src/live-session.js";
 import { FakeWebSocket } from "./helpers.js";
 
@@ -217,5 +217,122 @@ describe("LiveGeminiSession (§4.3, §4.4, §9)", () => {
       expect(String(e)).not.toContain(API_KEY);
     }
     expect(ws.sent.every((f) => !f.includes(API_KEY))).toBe(true);
+  });
+
+  it("P3: queues pushes arriving mid-drain in order and defers audioStreamEnd and finish timer until pending is empty", async () => {
+    const session = makeSession();
+    session.open();
+    const ws = FakeWebSocket.latest();
+    ws.simulateOpen();
+
+    // 35 с = 350 чанков по 3 200 Б до setupComplete.
+    const initialChunks: Buffer[] = [];
+    for (let i = 0; i < 350; i += 1) {
+      const c = Buffer.alloc(3200, (i + 1) & 0xff);
+      initialChunks.push(c);
+      session.push(c);
+    }
+
+    ws.simulateMessage({ setupComplete: {} });
+    expect(ws.sent).toHaveLength(1 + 300); // setup + 300 burst
+
+    // Во время слива приходят ещё два чанка, затем end().
+    const extra1 = Buffer.alloc(3200, 0xaa);
+    const extra2 = Buffer.alloc(3200, 0xbb);
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS); // 305 отправлено
+    expect(ws.sent).toHaveLength(1 + 305);
+
+    session.push(extra1);
+    session.push(extra2);
+    // Новые чанки НЕ уходят мимо очереди.
+    expect(ws.sent).toHaveLength(1 + 305);
+
+    const endP = session.end();
+    let settled = false;
+    void endP.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    // audioStreamEnd ещё не отправлен.
+    expect(ws.sent).not.toContain(AUDIO_STREAM_END_MESSAGE);
+
+    // 352 всего: 305 уже ушли, осталось 47 чанков = 9 пачек по 5 + 1 пачка из 2 = 10 интервалов по 400 мс.
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS * 9);
+    expect(ws.sent).toHaveLength(1 + 350);
+    expect(ws.sent).not.toContain(AUDIO_STREAM_END_MESSAGE);
+    expect(settled).toBe(false);
+
+    // Последняя порция (2 чанка) + сразу audioStreamEnd в том же такте.
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS);
+    expect(ws.sent).toHaveLength(1 + 352 + 1);
+    expect(ws.sent[ws.sent.length - 1]).toBe(AUDIO_STREAM_END_MESSAGE);
+    expect(ws.sent.filter((f) => f === AUDIO_STREAM_END_MESSAGE)).toHaveLength(1);
+    expect(ws.sent[ws.sent.length - 3]).toBe(audioMessage(extra1));
+    expect(ws.sent[ws.sent.length - 2]).toBe(audioMessage(extra2));
+
+    // Порядок всех 352 чанков сохранён.
+    const expected = [...initialChunks, extra1, extra2].map((c) => audioMessage(c));
+    expect(ws.sent.slice(1, -1)).toEqual(expected);
+
+    // Финиш не сработал до audioStreamEnd; сработает только после settle от него.
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_100);
+    await expect(endP).resolves.toBe("");
+  });
+
+  it("P4: cancel() and socket failure mid-drain stop all further frames and leave zero timers", async () => {
+    // 1. cancel() посреди слива.
+    const s1 = makeSession();
+    s1.open();
+    const ws1 = FakeWebSocket.latest();
+    ws1.simulateOpen();
+    for (let i = 0; i < 320; i += 1) s1.push(chunk(i & 0xff));
+    ws1.simulateMessage({ setupComplete: {} });
+    expect(ws1.sent).toHaveLength(301);
+
+    s1.cancel();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ws1.sent).toHaveLength(301);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 2. Сбой сокета посреди слива.
+    const s2 = makeSession();
+    s2.open();
+    const ws2 = FakeWebSocket.latest();
+    ws2.simulateOpen();
+    for (let i = 0; i < 320; i += 1) s2.push(chunk(i & 0xff));
+    ws2.simulateMessage({ setupComplete: {} });
+    expect(ws2.sent).toHaveLength(301);
+
+    const endP = s2.end();
+    const assertion = expect(endP).rejects.toThrow(/socket closed/);
+    ws2.simulateClose(1011, "boom");
+    await assertion;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ws2.sent).toHaveLength(301);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("P5: push after paced drain finishes is sent immediately", async () => {
+    const session = makeSession();
+    session.open();
+    const ws = FakeWebSocket.latest();
+    ws.simulateOpen();
+    for (let i = 0; i < 305; i += 1) session.push(chunk(1));
+    ws.simulateMessage({ setupComplete: {} });
+    expect(ws.sent).toHaveLength(301);
+
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS);
+    expect(ws.sent).toHaveLength(306);
+
+    const liveChunk = chunk(0x7f);
+    session.push(liveChunk);
+    expect(ws.sent).toHaveLength(307);
+    expect(ws.sent[306]).toBe(audioMessage(liveChunk));
+    session.cancel();
   });
 });

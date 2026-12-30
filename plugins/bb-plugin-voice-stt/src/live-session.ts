@@ -26,6 +26,11 @@ import {
   type WebSocketLike,
   type WsFactory,
 } from "./gemini-live.js";
+import {
+  GEMINI_BURST_BYTES,
+  GEMINI_PACE_BATCH_BYTES,
+  GEMINI_PACE_INTERVAL_MS,
+} from "./pace.js";
 
 // Константы финиша живого стрима — исходные OmniFlow (§4.4). Файловые
 // (3.0 c settle, масштабируемый cap) здесь НЕ применяются: в стриме сервер
@@ -75,6 +80,7 @@ export class LiveGeminiSession {
   private streamEndedAt = 0;
   private setupTimer: ReturnType<typeof setTimeout> | null = null;
   private finishTimer: ReturnType<typeof setTimeout> | null = null;
+  private paceTimer: ReturnType<typeof setTimeout> | null = null;
   private endPromise: Promise<string> | null = null;
   private endResolve: ((text: string) => void) | null = null;
   private endReject: ((failure: AiServiceFailure) => void) | null = null;
@@ -129,12 +135,13 @@ export class LiveGeminiSession {
   }
 
   /**
-   * Очередной чанк PCM16 16 кГц. До setupComplete буферится (§4.3 п. 2),
-   * после `end` — игнорируется (§9).
+   * Очередной чанк PCM16 16 кГц. До setupComplete и во время пейсингового
+   * слива очереди буферится в хвост pending (§4.3 п. 2, §4.3д), после `end` —
+   * игнорируется (§9).
    */
   push(chunk: Buffer): void {
     if (this.settled || this.endRequested) return;
-    if (!this.setupCompleted) {
+    if (!this.setupCompleted || this.pending.length > 0 || this.paceTimer !== null) {
       this.pending.push(Buffer.from(chunk));
       return;
     }
@@ -167,7 +174,7 @@ export class LiveGeminiSession {
       return this.endPromise;
     }
     this.open(); // end до open — легально: дождёмся setup и завершимся пустым.
-    if (this.setupCompleted) this.finishStream();
+    if (this.setupCompleted && this.pending.length === 0) this.finishStream();
     return this.endPromise;
   }
 
@@ -175,6 +182,7 @@ export class LiveGeminiSession {
   cancel(): void {
     if (this.settled) return;
     this.settled = true;
+    this.pending = [];
     this.clearTimers();
     this.closeSocket();
     this.endReject?.(
@@ -189,8 +197,10 @@ export class LiveGeminiSession {
   private clearTimers(): void {
     if (this.setupTimer !== null) clearTimeout(this.setupTimer);
     if (this.finishTimer !== null) clearTimeout(this.finishTimer);
+    if (this.paceTimer !== null) clearTimeout(this.paceTimer);
     this.setupTimer = null;
     this.finishTimer = null;
+    this.paceTimer = null;
   }
 
   private closeSocket(): void {
@@ -205,6 +215,7 @@ export class LiveGeminiSession {
   private failWith(error: unknown): void {
     if (this.settled) return;
     this.settled = true;
+    this.pending = [];
     this.clearTimers();
     this.closeSocket();
     const failure =
@@ -229,6 +240,7 @@ export class LiveGeminiSession {
   private done(): void {
     if (this.settled) return;
     this.settled = true;
+    this.pending = [];
     this.clearTimers();
     this.closeSocket();
     const text = this.accumulator.finalText();
@@ -250,13 +262,50 @@ export class LiveGeminiSession {
     return this.sendFrame(audioMessage(chunk));
   }
 
-  /** Долить буфер по порядку, затем при endRequested — audioStreamEnd. */
+  /**
+   * Долить буфер по порядку (§4.3д): первые GEMINI_BURST_BYTES синхронно,
+   * остаток порциями по GEMINI_PACE_BATCH_BYTES каждые GEMINI_PACE_INTERVAL_MS.
+   * audioStreamEnd — строго после опустошения pending.
+   */
   private flushPending(): void {
-    for (const chunk of this.pending) {
+    let sent = 0;
+    let index = 0;
+    while (index < this.pending.length) {
+      const chunk = this.pending[index]!;
+      if (sent + chunk.byteLength > GEMINI_BURST_BYTES) break;
       if (!this.sendAudio(chunk)) return;
+      sent += chunk.byteLength;
+      index += 1;
     }
-    this.pending = [];
-    if (this.endRequested && !this.streamEnded) this.finishStream();
+    this.pending.splice(0, index);
+    if (this.pending.length === 0) {
+      if (this.endRequested && !this.streamEnded) this.finishStream();
+      return;
+    }
+    this.schedulePaceFlush();
+  }
+
+  private schedulePaceFlush(): void {
+    if (this.settled || this.paceTimer !== null || this.pending.length === 0) return;
+    this.paceTimer = setTimeout(() => {
+      this.paceTimer = null;
+      if (this.settled) return;
+      let batchBytes = 0;
+      let index = 0;
+      while (index < this.pending.length) {
+        const chunk = this.pending[index]!;
+        if (index > 0 && batchBytes + chunk.byteLength > GEMINI_PACE_BATCH_BYTES) break;
+        if (!this.sendAudio(chunk)) return;
+        batchBytes += chunk.byteLength;
+        index += 1;
+      }
+      this.pending.splice(0, index);
+      if (this.pending.length === 0) {
+        if (this.endRequested && !this.streamEnded) this.finishStream();
+        return;
+      }
+      this.schedulePaceFlush();
+    }, GEMINI_PACE_INTERVAL_MS);
   }
 
   /** §4.2: streamEnd строго после последнего аудио-кадра → ждать финал §4.4. */

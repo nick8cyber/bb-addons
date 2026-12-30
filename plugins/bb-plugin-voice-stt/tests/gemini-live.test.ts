@@ -6,6 +6,8 @@ import {
 } from "../src/contract.js";
 import {
   AUDIO_STREAM_END_MESSAGE,
+  GEMINI_BURST_BYTES,
+  GEMINI_PACE_INTERVAL_MS,
   audioMessage,
   normalizedModelPath,
   parseServerFrame,
@@ -341,5 +343,87 @@ describe("transcribeGeminiLive session", () => {
     ws.simulateBinaryMessage({ serverContent: { turnComplete: true } });
     await vi.advanceTimersByTimeAsync(3_100);
     await expect(promise).resolves.toBe("bin");
+  });
+
+  it("P1: 960_000 B (30s) file sends 300 audio frames and audioStreamEnd in one tick", async () => {
+    const pcm = Buffer.alloc(GEMINI_BURST_BYTES, 7);
+    const promise = transcribeGeminiLive({ ...baseOptions(), pcm, timeoutMs: 30_000 });
+    const ws = openAndSetup();
+
+    const frames = ws.sentFrames();
+    expect(frames).toHaveLength(1 + 300 + 1); // setup + 300 audio + audioStreamEnd
+    expect(ws.sent[ws.sent.length - 1]).toBe(AUDIO_STREAM_END_MESSAGE);
+
+    ws.simulateMessage({ serverContent: { inputTranscription: { text: "30s" } } });
+    await vi.advanceTimersByTimeAsync(3_100);
+    await expect(promise).resolves.toBe("30s");
+  });
+
+  it("P2: 35s (1_120_000 B) file bursts 300 frames at 0ms, paces 5 frames every 400ms, sends audioStreamEnd at 4000ms and preserves exact bytes", async () => {
+    const pcm = Buffer.alloc(1_120_000);
+    for (let i = 0; i < 350; i += 1) {
+      pcm.fill((i + 1) & 0xff, i * 3200, (i + 1) * 3200);
+    }
+    const promise = transcribeGeminiLive({ ...baseOptions(), pcm, timeoutMs: 45_000 });
+    const ws = openAndSetup();
+
+    const audioCount = () => ws.sent.length - 1; // минус setup
+    expect(audioCount()).toBe(300);
+    expect(ws.sent).not.toContain(AUDIO_STREAM_END_MESSAGE);
+
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS - 1);
+    expect(audioCount()).toBe(300);
+    expect(ws.sent).not.toContain(AUDIO_STREAM_END_MESSAGE);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(audioCount()).toBe(305);
+    expect(ws.sent).not.toContain(AUDIO_STREAM_END_MESSAGE);
+
+    // Ещё 8 порций (до t = 3600 мс) — 345 кадров, audioStreamEnd ещё нет.
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS * 8);
+    expect(audioCount()).toBe(345);
+    expect(ws.sent).not.toContain(AUDIO_STREAM_END_MESSAGE);
+
+    // На 4000 мс — 350-й кадр и сразу audioStreamEnd в том же такте.
+    await vi.advanceTimersByTimeAsync(GEMINI_PACE_INTERVAL_MS);
+    expect(ws.sent).toHaveLength(1 + 350 + 1);
+    expect(ws.sent[ws.sent.length - 1]).toBe(AUDIO_STREAM_END_MESSAGE);
+
+    // Склейка всех отправленных аудиокадров в точности равна входу.
+    const reconstructed = Buffer.concat(
+      ws.sent.slice(1, -1).map((raw) => {
+        const parsed = JSON.parse(raw) as { realtimeInput: { audio: { data: string } } };
+        return Buffer.from(parsed.realtimeInput.audio.data, "base64");
+      }),
+    );
+    expect(reconstructed.equals(pcm)).toBe(true);
+
+    ws.simulateMessage({ serverContent: { inputTranscription: { text: "35s" } } });
+    await vi.advanceTimersByTimeAsync(3_100);
+    await expect(promise).resolves.toBe("35s");
+  });
+
+  it("P4 (abort): aborting mid-pace stops all further frames and leaves no timers", async () => {
+    const controller = new AbortController();
+    const pcm = Buffer.alloc(1_120_000, 3);
+    const promise = transcribeGeminiLive({
+      ...baseOptions(),
+      pcm,
+      timeoutMs: 45_000,
+      signal: controller.signal,
+    });
+    const expectation = expect(promise).rejects.toMatchObject({
+      code: "timeout",
+      detailCode: "gemini_live_aborted",
+    });
+    const ws = openAndSetup();
+    expect(ws.sent).toHaveLength(301);
+
+    controller.abort();
+    await expectation;
+    const countAfterAbort = ws.sent.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ws.sent).toHaveLength(countAfterAbort);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
