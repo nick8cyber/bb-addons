@@ -1,6 +1,6 @@
 # Приёмка PLUG-607. Основная ветка ушла вперёд после принятия спеки
 
-Релиз плагина `orchestrator`. Нормативный текст — [orchestrator.md](../orchestrator.md) r34.89, §57; пометки — §35.8, §44.1, §44.4. Отдельного ADR нет: источник доверия, процедура ADR-0065 и docs-gate выкладки прежние. При расхождении этого договора со спекой верна спека.
+Релиз плагина `orchestrator`. Нормативный текст — [orchestrator.md](../orchestrator.md) r34.89, §57; пометки — §35.8, §44.1, §44.4; [orchestrator-release.md](../orchestrator-release.md) r11.41, §2 шаг 2. Решение — [ADR-0065](../../adr/0065-orchestrator-release-three-way-docs-gate.md), «Дополнение: PLUG-607»; источник доверия, процедура ADR-0065 и docs-gate выкладки прежние. При расхождении этого договора со спекой верна спека.
 
 > [!WARNING]
 > Код по этому договору не начинается, пока спека не прошла `spec_review`.
@@ -64,6 +64,7 @@
 - Тесты §57.7 зелёные; R1, R14 и R24 на базе без правки падают.
 - R29 и R30 — тесты в `plugins/bb-plugin-orchestrator/tests/delegate.test.ts`: собственная правка ветки вне `B..H` отсеяна.
 - Оба теста `PLUG-461` (delta 1 и delta 3) в `plugins/bb-plugin-orchestrator/tests/spec-before-code-gate.test.ts` проходят без правок.
+- Документы — только `docs/specs/orchestrator.md`, `docs/specs/orchestrator-release.md`, `docs/adr/0065-orchestrator-release-three-way-docs-gate.md` и этот договор.
 - Код — только файлы §57.9 и тесты §57.7. Функции `verifyConflictResolution`, `verifyReleaseDocumentsGate`, `reviewedContractPaths` и хуки не меняются.
 - `npm test`, `tsc --noEmit`, `NODE_ENV=test bash scripts/check-changed-plugins.sh` и Zero-Leak проходят. Числа полного прогона — в комментарии задачи; на каждое падение — прогон того же теста на базе.
 

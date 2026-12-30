@@ -707,6 +707,7 @@ bb orchestrator project-config show|validate [--project <id>] [--json]          
 bb orchestrator project-config set|unset|reset --project <id> … [--json]                   # правка слоя проекта (только владелец, owner-only; reset --all — вся настройка), §41.8
 bb orchestrator reconcile                                        # принудительная сверка §7: незавершённые шаги, сторож, сверка с трекером (done/canceled) и git (автопроставление merged-upstream для влитых result_sha)
 bb orchestrator merge <KEY|delegationId> [--into <ветка>] [--no-autofix] [--dry-run] [--mark-merged [sha]] [--json]   # вливание итога захода, §14
+bb orchestrator resolve-header [--json]                         # сведение шапок документов .md при незаконченном вливании основной ветки, §57.5
 bb orchestrator janitor [run|report] [--dry-run] [--json]       # уборщик, §15
 bb orchestrator janitor rescues [--pending | --ack <threadId> | --ack-stale] [--json]   # спасённая работа: просмотр и закрытие, §54.4
 bb orchestrator enqueue <KEY> [--priority N] [--mode auto|manual] [--route feature|fix|docs|simple|research] [--level complex|high|medium|simple|spec|research] [--privacy <normal|strict>] [--acceptance <файл|текст>] [--release-note "<текст>"] [--depends-on "<k1,k2>"] [--force-reset-branch] [--json] # постановка в очередь графа, §27, §32, §33
@@ -6807,7 +6808,7 @@ bb orchestrator janitor rescues --ack-stale [--json]
 
 ## 57. Ревизия 34.89: основная ветка ушла вперёд после принятия спеки (`PLUG-607`)
 
-Уточняет там, где расходится: §35.8 п.1 (поля вложения явного `spec_review`), §44.1 пп. 2–4 (условие включения сверки), §44.4 (кто сводит шапку), [release](orchestrator-release.md) §2 шаг 2 («конфликт — отказ»). Договор — [PLUG-607](acceptance/PLUG-607.md) [new]. ADR не нужен: источник доверия (`origin/<цель>`), процедура сверки ADR-0065 и docs-gate выкладки прежние.
+Уточняет там, где расходится: §35.8 п.1 (поля вложения явного `spec_review`), §44.1 пп. 2–4 (условие включения сверки), §44.4 (кто сводит шапку), [release](orchestrator-release.md) §2 шаг 2 («конфликт — отказ»). Договор — [PLUG-607](acceptance/PLUG-607.md) [new]. Решение — [ADR-0065](../adr/0065-orchestrator-release-three-way-docs-gate.md), «Дополнение: PLUG-607»; источник доверия (`origin/<цель>`), процедура сверки ADR-0065 и docs-gate выкладки прежние.
 
 **Три дефекта, один повод:** после принятия спеки выложили другую задачу.
 
