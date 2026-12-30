@@ -612,6 +612,40 @@ settings — plain `boolean` settings, not fields of the `keepAlive` JSON:
   off)` when the keepalive is disabled); `--json` has
   `keepAlive.warmRoles` (`"none"` for chats without a role).
 
+## Compaction judge: what leaves your machine (§36.15)
+
+A large chat (`orchestrator`, `architect` or a chat without a role, above
+its size threshold) used to be compacted right after a turn, even if the
+agent had just asked you a question. Before such a compaction the plugin
+now asks a small model whether the chat is waiting for you. If it is, the
+compaction is postponed, at the latest until shortly before the provider
+cache expires; your answer in the meantime reaches the full context. The
+judge can only postpone a compaction, never start one. It is not asked at
+90% of the model window or near the provider limit.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `decisionGatewayUrl` | the Google Decision API address | Full request address. A gateway of your own with the same format also works; `http` is allowed only for a local address (`localhost`, `127.*`, `[::1]`) |
+| `decisionApiKey` (secret) | empty | Google AI Studio key, or the client key of your gateway |
+
+- **What is sent** when the key is set: the role, the chat title, minutes
+  since your last message, whether HANDOFF is fresh, and up to 6 last
+  messages (up to 1,500 characters each, 8,000 in total). Tool output is
+  not sent.
+- **Redaction is mandatory for every project.** Keys, tokens, passwords,
+  database addresses, emails, phones, IP addresses, hosts, home paths and
+  bb ids become `[REDACTED]`. If the check after redaction finds a
+  leftover, nothing is sent. Redaction works by patterns: names of people
+  and companies, or a secret retold in plain words, are not recognised.
+- **To send nothing, leave `decisionApiKey` empty** (or clear it; the next
+  decision already follows the new value).
+- **Without an answer** (no key, an error, 5 seconds without a reply) a
+  fallback works: if you wrote in the last 10 minutes, the compaction
+  waits for 10 minutes of silence; otherwise it runs as before.
+- Each decision is one `keepalive.judge` event without message text, title,
+  address or key. `bb orchestrator status --json` shows
+  `keepAlive.judge.configured`.
+
 ## Migrating from manual dispatch
 
 Per §8: while manual dispatch instructions are still in place, keep

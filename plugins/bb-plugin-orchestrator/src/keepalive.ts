@@ -1,6 +1,19 @@
 /** §36 (PLUG-433, ADR-0057): provider-cache aware keepalive. */
 import type { DelegationStore, KeepAliveStateRow } from "./store.js";
 import { createT, type T } from "./i18n/index.js";
+import {
+  JUDGE_TAIL_MESSAGES,
+  JUDGE_THRESHOLD,
+  JudgeClient,
+  buildJudgePacket,
+  judgeConfigured,
+  parseJudgeUrl,
+  type JudgeFailReason,
+  type JudgeMessage,
+  type JudgePacket,
+  type JudgeResult,
+  type JudgeSettings,
+} from "./keepalive-judge.js";
 
 export interface KeepAliveConfig {
   enabled: boolean;
@@ -32,6 +45,7 @@ export interface CacheProfile {
 export type CacheProfiles = Record<string, CacheProfile>;
 export interface KeepAliveThreadDto {
   id: string;
+  title?: string | null;
   providerId?: string | null;
   projectId?: string | null;
   status: string;
@@ -100,6 +114,7 @@ export interface KeepAliveThreadsArea {
       types?: string[];
       limit?: string;
       afterSeq?: string;
+      beforeSeq?: string;
     }): Promise<KeepAliveJournalEvent[]>;
   };
 }
@@ -119,6 +134,12 @@ export interface KeepAliveDeps {
    * escalation path (`bb push-notifications send … --thread T`).
    */
   notifyOwner?: (threadId: string, title: string, body: string) => Promise<void>;
+  /** §36.15 п.2 (PLUG-630): current judge settings; absent → not configured. */
+  judgeSettings?: () => JudgeSettings;
+  /** §36.15 п.6.2: runs the judge's answer in the queue of the handlers and the pass. */
+  runExclusive?: <R>(fn: () => Promise<R>) => Promise<R>;
+  /** HTTP seam of the judge; absent → the global `fetch`. */
+  fetch?: typeof fetch;
   t: T;
   now?: () => number;
   log?: { info?: (m: string) => void; warn?: (m: string) => void; error?: (m: string) => void };
@@ -151,6 +172,10 @@ const HANDOFF_PRE_DUE_MS = 5 * 60_000;
 const FULL_WINDOW_PERCENT = 90;
 const RUNNING_RELEASE_MS = 30 * 60_000;
 const PAUSE_MAX_MS = 10 * 60_000;
+/** §36.15 (PLUG-630): silence of the fallback layer, stale `pending`, tail reading. */
+const JUDGE_QUIET_MS = 10 * 60_000;
+const JUDGE_PENDING_MAX_MS = 60_000;
+const JUDGE_TAIL_PAGES = 5;
 /** §36.4а С8 п.1: overflow error patterns (no provider names). */
 const OVERFLOW_PATTERNS: readonly RegExp[] = [/prompt is too long/i];
 
@@ -779,6 +804,24 @@ export function findUsageMax(
   return { maxPercent: max.usedPercent, label: max.label, window: max.key, resetsAtMs: max.resetsAtMs, windows };
 }
 
+type SizeTrigger = "pause" | "due" | "turn-end" | "limit-near";
+type JudgeRule = "r1" | "r2";
+/** §36.15 п.6.3: `plugin_meta` `keepalive_judge:<threadId>`. */
+interface JudgeDecision {
+  turnEnd: number;
+  rule: JudgeRule;
+  state: "pending" | "proceed" | "waiting" | "quiet";
+  source: "judge" | "fallback";
+  at: number;
+}
+/** Numbers of one decision for `keepalive.judge`; no chat text here. */
+interface JudgeFacts {
+  contextTokens: number;
+  contextWindow: number;
+  messages: number;
+  redactions: number;
+}
+
 type CompactClose =
   | { kind: "open" }
   | { kind: "confirmed" }
@@ -791,13 +834,19 @@ export class KeepAliveService {
   private lastUsageRefreshStarted = 0;
   private usageErrors: string[] = [];
   /** §36.4а (PLUG-564, item 6): trigger of the open HANDOFF request, in memory. */
-  private pendingAsks = new Map<string, { trigger: "pause" | "due" | "turn-end" | "limit-near"; askedAt: number }>();
+  private pendingAsks = new Map<string, { trigger: SizeTrigger; askedAt: number; deferredBy?: JudgeDecision["source"] }>();
   /** §36.10 п.3: last logged «Лимит близко» state per provider. */
   private limitNearLogged = new Map<string, boolean>();
+  /** §36.15 п.6 (PLUG-630): background requests to the judge. */
+  private judgeClient: JudgeClient;
 
   constructor(deps: KeepAliveDeps) {
     this.deps = deps;
+    this.judgeClient = new JudgeClient(deps.fetch);
   }
+
+  /** §36.15 п.6.7: plugin stop — open requests are cancelled without events. */
+  stop(): void { this.judgeClient.stop(); }
 
   getUsageCache(): UsageCacheState | null { return this.usageCache; }
   setUsageCache(cache: UsageCacheState | null): void { this.usageCache = cache; }
@@ -1568,6 +1617,7 @@ export class KeepAliveService {
       compact_turn_id: null,
     }, at);
     store.metaDelete(`keepalive_compact:${threadId}`);
+    store.metaDelete(`keepalive_judge:${threadId}`);
     this.event("keepalive.sleep", threadId, existing.project_id, {
       reason: "role-removed",
       compactRequested: false,
@@ -1759,16 +1809,18 @@ export class KeepAliveService {
   private async compactSize(
     threadId: string,
     state: KeepAliveStateRow,
-    trigger: "pause" | "due" | "turn-end" | "limit-near",
+    trigger: SizeTrigger,
     usedTokens: number,
     window: number | null,
     threshold: number | null,
     nowMs: number,
+    deferredBy?: JudgeDecision["source"],
   ): Promise<{ requested: boolean; busy?: boolean }> {
     const res = await this.requestCompaction(threadId, state, "size", usedTokens, {
       trigger,
       ...(window != null ? { contextWindow: window } : {}),
       ...(threshold != null ? { thresholdTokens: threshold } : {}),
+      ...(deferredBy ? { deferredBy } : {}),
     }, nowMs, true);
     if (res.requested) {
       this.deps.log?.info?.(
@@ -1783,11 +1835,12 @@ export class KeepAliveService {
   private async compactAtTurnEnd(
     threadId: string,
     state: KeepAliveStateRow,
-    trigger: "pause" | "due" | "turn-end" | "limit-near",
+    trigger: SizeTrigger,
     usedTokens: number,
     window: number | null,
     threshold: number | null,
     nowMs: number,
+    deferredBy?: JudgeDecision["source"],
   ): Promise<boolean> {
     let fresh: KeepAliveThreadDto;
     try { fresh = await this.deps.threads.get({ threadId }); } catch { return false; }
@@ -1795,15 +1848,16 @@ export class KeepAliveService {
       this.emitSkip(state, "queue-drained", nowMs);
       return false;
     }
-    return (await this.compactSize(threadId, state, trigger, usedTokens, window, threshold, nowMs)).requested;
+    return (await this.compactSize(threadId, state, trigger, usedTokens, window, threshold, nowMs, deferredBy)).requested;
   }
 
   /** §36.4а HANDOFF п.4: one request before a size compaction. */
   private async sendHandoffAsk(
     threadId: string,
     state: KeepAliveStateRow,
-    trigger: "pause" | "due" | "turn-end" | "limit-near",
+    trigger: SizeTrigger,
     nowMs: number,
+    deferredBy?: JudgeDecision["source"],
   ): Promise<boolean> {
     let fresh: KeepAliveThreadDto;
     try { fresh = await this.deps.threads.get({ threadId }); } catch { return false; }
@@ -1815,7 +1869,7 @@ export class KeepAliveService {
     // Stamped before `send`: the request turn may end before `send` returns.
     const previousAskedAt = state.handoff_asked_at;
     this.patch(threadId, state.role, { handoff_asked_at: nowMs }, nowMs);
-    this.pendingAsks.set(threadId, { trigger, askedAt: nowMs });
+    this.pendingAsks.set(threadId, { trigger, askedAt: nowMs, ...(deferredBy ? { deferredBy } : {}) });
     try {
       await this.deps.threads.send({
         threadId,
@@ -1835,6 +1889,258 @@ export class KeepAliveService {
     }
     this.event("keepalive.handoff", threadId, state.project_id, { role: state.role, action: "asked", trigger }, nowMs);
     return true;
+  }
+
+  // ───────────────────────── §36.15 (PLUG-630) ─────────────────────────
+
+  /** The decision for this turn end; one for another turn end is void. */
+  private judgeDecision(threadId: string, turnEnd: number): JudgeDecision | null {
+    const raw = this.store().metaGet(`keepalive_judge:${threadId}`);
+    if (!raw) return null;
+    try {
+      const v = JSON.parse(raw) as JudgeDecision;
+      return v.turnEnd === turnEnd ? v : null;
+    } catch { return null; }
+  }
+
+  private saveJudgeDecision(threadId: string, decision: JudgeDecision): void {
+    this.store().metaSet(`keepalive_judge:${threadId}`, JSON.stringify(decision));
+  }
+
+  /** §36.15 п.1: pressure — 90% of the window, or a near provider limit from 150k. */
+  private judgePressure(
+    usedTokens: number,
+    window: number,
+    providerId: string | null | undefined,
+    model: string | null,
+    nowMs: number,
+  ): boolean {
+    return usedTokens * 100 >= FULL_WINDOW_PERCENT * window ||
+      (usedTokens >= LIMIT_NEAR_TOKENS && this.limitNearWindows(providerId, model, nowMs).length > 0);
+  }
+
+  /** §36.15 п.1: a HANDOFF request of the last 30 minutes with no real request
+   * after it — the decision was made before the request. */
+  private askInForce(state: KeepAliveStateRow, nowMs: number): boolean {
+    return state.handoff_asked_at != null && nowMs - state.handoff_asked_at <= HANDOFF_ASK_TTL_MS &&
+      !this.realRequestAfterAsk(state);
+  }
+
+  private judgeEvent(
+    threadId: string,
+    state: KeepAliveStateRow,
+    decision: JudgeDecision,
+    facts: JudgeFacts,
+    extra: { reason?: JudgeFailReason; probability?: number; latencyMs?: number },
+    nowMs: number,
+  ): void {
+    this.event("keepalive.judge", threadId, state.project_id, {
+      role: state.role,
+      rule: decision.rule,
+      outcome: decision.source === "fallback" ? "fallback" : decision.state === "waiting" ? "waiting_human" : "safe_to_compact",
+      action: decision.state === "waiting" ? "defer-due" : decision.state === "quiet" ? "defer-quiet" : "proceed",
+      ...extra,
+      ...facts,
+      minutesSinceHuman: this.minutesSinceHuman(state, decision.at),
+    }, nowMs);
+  }
+
+  private minutesSinceHuman(state: KeepAliveStateRow, at: number): number | null {
+    return state.last_human_turn_at == null ? null : Math.max(0, Math.floor((at - state.last_human_turn_at) / 60_000));
+  }
+
+  /** §36.15 п.7: no answer from the judge. `at` — when the turn end (or the pause) was handled. */
+  private judgeFallback(
+    threadId: string,
+    state: KeepAliveStateRow,
+    rule: JudgeRule,
+    turnEnd: number,
+    at: number,
+    reason: JudgeFailReason,
+    facts: JudgeFacts,
+    nowMs: number,
+    latencyMs?: number,
+  ): JudgeDecision {
+    const quiet = rule === "r2" && state.last_human_turn_at != null && at - state.last_human_turn_at <= JUDGE_QUIET_MS;
+    const decision: JudgeDecision = { turnEnd, rule, state: quiet ? "quiet" : "proceed", source: "fallback", at };
+    this.saveJudgeDecision(threadId, decision);
+    this.judgeEvent(threadId, state, decision, facts, { reason, ...(latencyMs !== undefined ? { latencyMs } : {}) }, nowMs);
+    return decision;
+  }
+
+  /** §36.15 п.3.2: the last six messages of the chat, oldest first. */
+  private async judgeTail(threadId: string, state: KeepAliveStateRow): Promise<JudgeMessage[]> {
+    const events = new Map<number, KeepAliveJournalEvent>();
+    let tail: JudgeMessage[] = [];
+    let beforeSeq: number | null = null;
+    for (let page = 0; page < JUDGE_TAIL_PAGES; page++) {
+      const chunk: KeepAliveJournalEvent[] = await this.deps.threads.events.list({
+        threadId,
+        order: "desc",
+        types: ["client/turn/requested", "turn/input/accepted", "item/completed"],
+        limit: String(JOURNAL_PAGE),
+        ...(beforeSeq != null ? { beforeSeq: String(beforeSeq) } : {}),
+      });
+      const known = events.size;
+      for (const e of chunk) events.set(Number(e.seq), e);
+      const parsed = this.judgeMessages([...events.values()].sort((a, b) => a.seq - b.seq), state);
+      tail = parsed.messages;
+      if (parsed.complete || chunk.length < JOURNAL_PAGE || events.size === known) break;
+      beforeSeq = Math.min(...events.keys());
+    }
+    return tail;
+  }
+
+  /** Messages of a journal slice; `complete` — older pages cannot change them. */
+  private judgeMessages(
+    events: KeepAliveJournalEvent[],
+    state: KeepAliveStateRow,
+  ): { messages: JudgeMessage[]; complete: boolean } {
+    // Not chat messages: /compact and the keepalive's own ones, with their answers.
+    const skipped = new Set<string>();
+    const turnRequests = new Map<string, string[]>();
+    const lastAnswer = new Map<string, KeepAliveJournalEvent>();
+    const isService = (e: KeepAliveJournalEvent) =>
+      requestText(e).startsWith(KEEPALIVE_PREFIX) || hasCompactCommandMention(e) || /^\/compact(?:\s|$)/i.test(requestText(e));
+    const answerText = (e: KeepAliveJournalEvent): string => {
+      const item = asObj(asObj(e.data)?.item);
+      return item?.type === "agentMessage" && typeof item.text === "string" ? item.text.trim() : "";
+    };
+    for (const e of events) {
+      if (e.type === "client/turn/requested") {
+        const rid = requestIdOf(e);
+        if (rid && isService(e)) skipped.add(rid);
+      } else if (e.type === "turn/input/accepted") {
+        const turnId = scopeTurnId(e);
+        const rid = asObj(e.data)?.clientRequestId;
+        if (turnId && typeof rid === "string" && rid) turnRequests.set(turnId, [...(turnRequests.get(turnId) ?? []), rid]);
+      } else if (answerText(e)) {
+        lastAnswer.set(scopeTurnId(e) ?? `seq:${e.seq}`, e);
+      }
+    }
+    const compactIds = this.knownCompactIds(state.thread_id);
+    const out: Array<JudgeMessage & { settled: boolean }> = [];
+    for (const e of events) {
+      if (e.type === "client/turn/requested") {
+        const text = this.judgeRequestText(e);
+        if (isService(e) || !text) continue;
+        out.push({ label: this.isHumanTurnRequest(e, state) ? "human" : "service", text, settled: true });
+        continue;
+      }
+      if (e.type !== "item/completed") continue;
+      const turnId = scopeTurnId(e) ?? `seq:${e.seq}`;
+      if (lastAnswer.get(turnId) !== e) continue;
+      const requests = turnRequests.get(turnId);
+      if (requests?.every((rid) => skipped.has(rid) || compactIds.has(rid))) continue;
+      const text = answerText(e);
+      // §36.0 п.1б: the service tail of /compact is a turn without an accepted request.
+      if (!requests && /^context compacted\.?$/i.test(text)) continue;
+      out.push({ label: "agent", text, settled: requests !== undefined });
+    }
+    const last = out.slice(-JUDGE_TAIL_MESSAGES);
+    return {
+      messages: last.map(({ label, text }) => ({ label, text })),
+      complete: last.length === JUDGE_TAIL_MESSAGES && last.every((m) => m.settled),
+    };
+  }
+
+  private judgeRequestText(e: KeepAliveJournalEvent): string {
+    const input = asObj(e.data)?.input;
+    return (Array.isArray(input) ? input : []).map((p) => {
+      const o = asObj(p);
+      return typeof o?.text === "string" && (o.type === undefined || o.type === "text") ? o.text : "[attachment]";
+    }).join("\n").trim();
+  }
+
+  /**
+   * §36.15 пп.6–7: one decision for this turn end. Everything local happens
+   * here, in the plugin queue; the HTTP request goes to the background and its
+   * answer returns through `runExclusive`.
+   */
+  private async askJudge(
+    threadId: string,
+    state: KeepAliveStateRow,
+    dto: KeepAliveThreadDto,
+    rule: JudgeRule,
+    turnEnd: number,
+    usedTokens: number,
+    window: number,
+    nowMs: number,
+  ): Promise<JudgeDecision> {
+    const facts: JudgeFacts = { contextTokens: usedTokens, contextWindow: window, messages: 0, redactions: 0 };
+    const fallback = (reason: JudgeFailReason) =>
+      this.judgeFallback(threadId, state, rule, turnEnd, nowMs, reason, facts, nowMs);
+    const settings = this.deps.judgeSettings?.();
+    if (!settings || !judgeConfigured(settings)) return fallback("not-configured");
+    const url = parseJudgeUrl(settings.url);
+    if (!url) return fallback("invalid-url");
+    const apiKey = settings.apiKey.trim();
+    let messages: JudgeMessage[] = [];
+    try { messages = await this.judgeTail(threadId, state); } catch {}
+    if (!messages.length) return fallback("no-tail");
+    const classA = isClassARole(state.role);
+    let packet: JudgePacket;
+    try {
+      packet = buildJudgePacket({
+        role: classA ? state.role as "orchestrator" | "architect" : "none",
+        title: dto.title ?? "",
+        minutesSinceHuman: this.minutesSinceHuman(state, nowMs),
+        handoffFresh: classA ? (this.handoffFresh(state) ? "yes" : "no") : "n/a",
+        messages,
+      }, apiKey);
+    } catch { return fallback("redact-failed"); }
+    facts.messages = packet.messages;
+    facts.redactions = packet.redactions;
+    const decision: JudgeDecision = { turnEnd, rule, state: "pending", source: "judge", at: nowMs };
+    this.saveJudgeDecision(threadId, decision);
+    this.judgeClient.submit(url, apiKey, packet, (result) => {
+      const apply = () => this.onJudgeResult(threadId, decision, facts, result);
+      void (this.deps.runExclusive ? this.deps.runExclusive(apply) : apply()).catch((e) => {
+        this.deps.log?.warn?.(`orchestrator: keepalive judge ${threadId}: ${describeError(e)}`);
+      });
+    });
+    return decision;
+  }
+
+  /** §36.15 пп.6.2, 6.4: the answer (or a failure) back in the plugin queue. */
+  private async onJudgeResult(
+    threadId: string,
+    asked: JudgeDecision,
+    facts: JudgeFacts,
+    result: JudgeResult,
+  ): Promise<void> {
+    if (!this.currentKeepAlive().config.enabled) return;
+    const state = this.store().keepAliveGet(threadId);
+    if (!state || state.turn_end_at !== asked.turnEnd || state.last_compact_turn_end === asked.turnEnd) return;
+    const current = this.judgeDecision(threadId, asked.turnEnd);
+    if (current?.state !== "pending" || current.at !== asked.at) return;
+    // A newer turn may have ended while its thread.idle still waits in the queue.
+    if (await this.computeTurnEnd(threadId, state) !== asked.turnEnd) return;
+    const nowMs = this.now();
+    let decision: JudgeDecision;
+    if (result.ok) {
+      decision = { ...asked, state: result.probability >= JUDGE_THRESHOLD ? "waiting" : "proceed" };
+      this.saveJudgeDecision(threadId, decision);
+      this.judgeEvent(threadId, state, decision, facts, { probability: result.probability, latencyMs: result.latencyMs }, nowMs);
+    } else {
+      decision = this.judgeFallback(threadId, state, asked.rule, asked.turnEnd, asked.at, result.reason, facts, nowMs, result.latencyMs);
+    }
+    // Р2 goes its usual way again with fresh reads; Р1 acts on the next pass.
+    if (asked.rule === "r2" && decision.state === "proceed") await this.endOfTurn(threadId, state.role, nowMs);
+  }
+
+  /** §36.15 п.6.5: a `pending` older than a minute lost its request (plugin restart). */
+  private settleJudgeDecision(
+    threadId: string,
+    state: KeepAliveStateRow,
+    decision: JudgeDecision,
+    usedTokens: number,
+    window: number,
+    nowMs: number,
+  ): JudgeDecision {
+    if (decision.state !== "pending" || nowMs - decision.at <= JUDGE_PENDING_MAX_MS) return decision;
+    return this.judgeFallback(threadId, state, decision.rule, decision.turnEnd, decision.at, "interrupted",
+      { contextTokens: usedTokens, contextWindow: window, messages: 0, redactions: 0 }, nowMs);
   }
 
   /** Profile of a thread for event handlers: recorded key if still active, else re-selected. */
@@ -1916,7 +2222,11 @@ export class KeepAliveService {
     const W = size.window;
 
     // Compaction at the end of the HANDOFF request turn (trigger from memory).
-    if (resolved && pending && pending.askedAt === state.handoff_asked_at) {
+    // §36.15 п.1 (PLUG-630): a real request after the HANDOFF request ended the
+    // grounds of that decision — Р1 and Р2 ask the judge again.
+    const pressure = this.judgePressure(used, W, dto.providerId, prof.model, nowMs);
+    const askAnswered = this.realRequestAfterAsk(state) && !pressure && pending?.trigger !== "limit-near";
+    if (resolved && pending && pending.askedAt === state.handoff_asked_at && !askAnswered) {
       const trigger = pending.trigger;
       const threshold = trigger === "turn-end" ? size.alwaysAt : trigger === "limit-near" ? (size.limitAt ?? null) : size.pauseAt;
       if (threshold != null && used >= threshold) {
@@ -1927,7 +2237,7 @@ export class KeepAliveService {
         } else if (hourly) {
           this.emitSkip(state, "size-hourly", nowMs);
         } else if (trigger === "turn-end" || await this.isSimple(threadId, state, dto, nowMs)) {
-          if (await this.compactAtTurnEnd(threadId, state, trigger, used, W, threshold, nowMs)) return;
+          if (await this.compactAtTurnEnd(threadId, state, trigger, used, W, threshold, nowMs, pending.deferredBy)) return;
           state = this.store().keepAliveGet(threadId) ?? state;
         }
       }
@@ -1939,6 +2249,17 @@ export class KeepAliveService {
       if (this.hourlyBlockedR2(state, size.alwaysAt, nowMs)) {
         this.emitSkip(state, "size-hourly", nowMs);
         return;
+      }
+      if (!pressure && !this.askInForce(state, nowMs)) {
+        // §36.15 (PLUG-630): the judge is asked last, before the HANDOFF
+        // request; what it defers is finished by rule 10б of the pass.
+        if (dto.status !== "idle" && dto.status !== "error") {
+          this.emitSkip(state, "queue-drained", nowMs);
+          return;
+        }
+        const decision = this.judgeDecision(threadId, turnEnd) ??
+          await this.askJudge(threadId, state, dto, "r2", turnEnd, used, W, nowMs);
+        if (decision.state !== "proceed") return;
       }
       const gate = this.handoffGate(role, state, used, W, nowMs, "r2");
       if (gate.kind === "ask") { await this.sendHandoffAsk(threadId, state, "turn-end", nowMs); return; }
@@ -2543,6 +2864,31 @@ export class KeepAliveService {
         }
       }
 
+      // §36.4 rule 10б (PLUG-630, §36.15 п.6.5): the deferred Р2 — by Р2 rights,
+      // before rule 11 and with no ping on this turn end.
+      let judged = W != null ? this.judgeDecision(threadId, turnEnd) : null;
+      let r2Deferred = false;
+      if (judged && W != null && state.last_compact_turn_end !== turnEnd && state.compact_requested_at == null) {
+        judged = this.settleJudgeDecision(threadId, state, judged, usedTokens, W, nowMs);
+        if (judged.rule === "r2") {
+          const ready = judged.state === "proceed" ||
+            (judged.state === "waiting" && nowMs >= due) ||
+            (judged.state === "quiet" && nowMs >= Math.min(turnEnd + JUDGE_QUIET_MS, due)) ||
+            this.judgePressure(usedTokens, W, dto.providerId, model, nowMs);
+          r2Deferred = !ready;
+          if (ready && size?.alwaysAt != null && usedTokens >= size.alwaysAt) {
+            if (this.hourlyBlockedR2(state, size.alwaysAt, nowMs)) this.emitSkip(state, "size-hourly", nowMs);
+            else {
+              const deferredBy = judged.state === "waiting" || judged.state === "quiet" ? judged.source : undefined;
+              const gate = this.handoffGate(role, state, usedTokens, W, nowMs, "r2");
+              if (gate.kind === "ask") await this.sendHandoffAsk(threadId, state, "turn-end", nowMs, deferredBy);
+              if (gate.kind === "go") await this.compactAtTurnEnd(threadId, state, "turn-end", usedTokens, W, size.alwaysAt, nowMs, deferredBy);
+              continue;
+            }
+          }
+        }
+      }
+
       if (usageMax && usageMax.maxPercent >= config.limitSkipPercent) {
         this.emitSkip(state, "limit", nowMs, { usedPercent: usageMax.maxPercent, window: usageMax.window });
         if (nowMs >= due) {
@@ -2559,20 +2905,25 @@ export class KeepAliveService {
       // before due — orchestrator and architect only; Class B is not
       // compacted by silence.
       if (
-        classA && size && size.pauseAt != null && usedTokens >= size.pauseAt &&
-        state.last_compact_turn_end !== turnEnd &&
+        classA && size && W != null && size.pauseAt != null && usedTokens >= size.pauseAt &&
+        state.last_compact_turn_end !== turnEnd && !r2Deferred &&
         nowMs < due && nowMs >= turnEnd + pauseMsOf(profile)
       ) {
         if (hourly) this.emitSkip(state, "size-hourly", nowMs);
         else if (await this.isSimple(threadId, state, dto, nowMs)) {
           const gate = this.handoffGate(role, state, usedTokens, W, nowMs, "r1");
           const preDue = nowMs >= Math.max(turnEnd + pauseMsOf(profile), due - HANDOFF_PRE_DUE_MS);
-          if (gate.kind === "go" && (gate.why === "fresh" || gate.why === "updated" || preDue)) {
-            await this.compactSize(threadId, state, "pause", usedTokens, W, size.pauseAt, nowMs);
-            continue;
-          }
-          if (preDue && gate.kind === "ask") {
-            await this.sendHandoffAsk(threadId, state, "pause", nowMs);
+          const compactNow = gate.kind === "go" && (gate.why === "fresh" || gate.why === "updated" || preDue);
+          const askNow = preDue && gate.kind === "ask";
+          if (compactNow || askNow) {
+            // §36.15 (PLUG-630): the judge is asked last; `pending` and
+            // `waiting` — nothing on this pass, rule 14 decides at due.
+            if (!this.judgePressure(usedTokens, W, dto.providerId, model, nowMs) && !this.askInForce(state, nowMs)) {
+              judged ??= await this.askJudge(threadId, state, dto, "r1", turnEnd, usedTokens, W, nowMs);
+              if (judged.state === "pending" || judged.state === "waiting") continue;
+            }
+            if (compactNow) await this.compactSize(threadId, state, "pause", usedTokens, W, size.pauseAt, nowMs);
+            else await this.sendHandoffAsk(threadId, state, "pause", nowMs);
             continue;
           }
           if (preDue && gate.kind === "skip") this.emitSkip(state, "handoff-not-updated", nowMs);
@@ -2915,12 +3266,15 @@ export function getKeepAliveStatus(
   t: T = createT("ru"),
   warmSettings?: Record<string, unknown>,
   nowMs: number = Date.now(),
+  judgeSettings?: JudgeSettings,
 ): {
   enabled: boolean;
   limitCompactPercent: number | null;
   limitSkipPercent: number;
   /** §36.2а п.7: enabled warm switches in table order, `none` for chats without a role. */
   warmRoles: string[];
+  /** §36.15 п.2.4 (PLUG-630): are the judge's address and key set. */
+  judge: { configured: boolean };
   errors: string[];
   threads: Array<{
     threadId: string;
@@ -3001,7 +3355,14 @@ export function getKeepAliveStatus(
     limitCompactPercent: config.limitCompactPercent,
     limitSkipPercent: config.limitSkipPercent,
     warmRoles: warmRoles(warmSettings),
-    errors: [...kaErrors, ...cpErrors, ...usageErrors],
+    judge: { configured: judgeConfigured(judgeSettings) },
+    errors: [
+      ...kaErrors,
+      ...cpErrors,
+      ...usageErrors,
+      // The value itself is never shown.
+      ...(judgeSettings?.url.trim() && !parseJudgeUrl(judgeSettings.url) ? ["decisionGatewayUrl: invalid"] : []),
+    ],
     threads,
   };
 }

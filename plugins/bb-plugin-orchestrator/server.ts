@@ -193,6 +193,7 @@ import {
   runTurnFailedChain,
   type KeepAliveThreadDto,
 } from "./src/keepalive.js";
+import { JUDGE_DEFAULT_URL } from "./src/keepalive-judge.js";
 import {
   runOrchestratorTell,
   type TellDeps,
@@ -2508,6 +2509,21 @@ export async function createPlugin(
         "§36.2: cache profiles JSON {<provider[/model]>: {ttlMinutes, marginMinutes, minContextTokens, maxWarmHours, compactAtTokens?, compactOnSleep?}}.",
       experimental_multiline: true,
       default: "",
+    },
+    // §36.15 п.2 (PLUG-630, ADR-0100): the size-compaction judge, outside CRITICAL_SETTINGS.
+    decisionGatewayUrl: {
+      type: "string",
+      label: "Compaction judge: address",
+      description:
+        "§36.15: full Decision API address. Default: Google. A gateway of your own with the same format also works; http is allowed only for a local address.",
+      default: JUDGE_DEFAULT_URL,
+    },
+    decisionApiKey: {
+      type: "string",
+      secret: true,
+      label: "Compaction judge: key",
+      description:
+        "§36.15: Google AI Studio key, or the client key of your own gateway. With a key, the redacted tail of a large chat (title and up to 6 messages) is sent to the address above before size compaction. Empty: nothing is sent.",
     },
     // §36.2а (PLUG-568): per-role keep-warm switches, plain booleans outside CRITICAL_SETTINGS.
     warmOrchestrator: {
@@ -7860,6 +7876,11 @@ export async function createPlugin(
     log: bb.log,
   });
 
+  // §36.15 п.2.1 (PLUG-630): read at every decision, never logged.
+  const judgeSettings = () => ({
+    url: currentSettings.decisionGatewayUrl ?? "",
+    apiKey: currentSettings.decisionApiKey ?? "",
+  });
   const keepAliveService = new KeepAliveService({
     store,
     threads: {
@@ -7883,6 +7904,12 @@ export async function createPlugin(
     keepAliveRaw: () => currentSettings.keepAlive,
     cacheProfilesRaw: () => currentSettings.cacheProfiles,
     warmSettingsRaw: () => currentSettings as Record<string, unknown>,
+    judgeSettings,
+    runExclusive: (fn) =>
+      enqueue(fn).catch((e) => {
+        if (isPluginDisposedError(e)) return undefined as never;
+        throw e;
+      }),
     // §36.4а HANDOFF п.1 (PLUG-564): file name from the project's handoffPath.
     handoffPath,
     // §36.4а С8 пп.5, 8 (PLUG-564): the watchdog escalation path.
@@ -8078,7 +8105,7 @@ export async function createPlugin(
           run(
             live(async () => {
               await watchdog.onThreadIdle(thread);
-              await keepAliveService.onThreadIdle(thread);
+              await enqueue(() => keepAliveService.onThreadIdle(thread));
             }),
           ),
         );
@@ -8086,7 +8113,7 @@ export async function createPlugin(
           run(
             live(async () => {
               await watchdog.onThreadFailed(thread, error);
-              await keepAliveService.onThreadFailed(thread);
+              await enqueue(() => keepAliveService.onThreadFailed(thread));
             }),
           ),
         );
@@ -8228,7 +8255,7 @@ export async function createPlugin(
           bb.log.warn(`orchestrator: workGraphProjects cap: ${describeError(e)}`);
         });
         await pumpRunQueue();
-        await keepAliveService.keepAlivePass().catch((e) => {
+        await enqueue(() => keepAliveService.keepAlivePass()).catch((e) => {
           if (isPluginDisposedError(e)) return;
           bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`);
         });
@@ -8256,7 +8283,7 @@ export async function createPlugin(
             bb.log.warn(`orchestrator: shadow-sync: ${describeError(e)}`);
           });
           await pumpRunQueue();
-          await keepAliveService.keepAlivePass().catch((e) => {
+          await enqueue(() => keepAliveService.keepAlivePass()).catch((e) => {
             if (isPluginDisposedError(e)) return;
             bb.log.warn(`orchestrator: keepalive pass: ${describeError(e)}`);
           });
@@ -8317,6 +8344,7 @@ export async function createPlugin(
           // только состояние своего экземпляра.
           abortActiveReleaseChecks(instanceState);
           workerPoolHealth.stopPolling();
+          keepAliveService.stop();
           void commandRunner.stopAll().catch((e) => {
             if (isPluginDisposedError(e)) return;
             bb.log.warn(`orchestrator: commandRunner.stopAll: ${describeError(e)}`);
@@ -9554,6 +9582,7 @@ export async function createPlugin(
         t,
         currentSettings as Record<string, unknown>,
         now(),
+        judgeSettings(),
       ),
       // §47.6 п.3 (PLUG-558): «Работа ждёт нового координатора» — the same
       // block for the owner and an agent, from the marks only (no SDK).
