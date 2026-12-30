@@ -134,6 +134,8 @@ provider is configured and not only here.
 | `harness-quota-reconcile.mjs` | regression suite for live `agy -p /usage` quota cooldown reconciliation after subscription upgrade/renewal, sticky-owner preservation on `thread/resume`, and independent Gemini vs 3P (`claude-*`/`gpt-*`) bucket cooldowns |
 | `harness-plug624.mjs` | fail-closed sweep of orphaned `acp-shim/ctl-*.ndjson` files (§12.3) and `test:harnesses` runner checks |
 | `harness-plug626.mjs` | account visibility and the manual pick: live state deltas, `session/replaced` texts, the read-only host RPC, the server, "don't wait". Each scenario runs in its own process, a few at once; `PLUG626_ONLY=V1.3,V7` narrows it, `PLUG626_JOBS=<n>` sets how many run together |
+| `src/orphan-watchdog.ts` | the pure half of the forgotten-command watchdog: thresholds, the wait/nudge/stop verdict, the subagent journal walk, the texts (see "Forgotten background commands") |
+| `harness-plug632.mjs` | the forgotten-command watchdog and the background-command guide: reminder, stop, held requests and their replay, late boundaries, every hands-off case. Each scenario runs in its own process, a few at once; `PLUG632_ONLY=A1,B5` narrows it, `PLUG632_JOBS=<n>` sets how many run together |
 | `scripts/test-harnesses.mjs` | sequential runner for all offline `harness-*.mjs` suites (`npm run test:harnesses`) |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
@@ -1057,6 +1059,46 @@ bb thread spawn --project <id> --provider agy --model gemini-3.8-flash-low \
   --permission-mode full --prompt "count from 1 to 20, one number per line"
 bb thread output <thread>
 ```
+
+## Forgotten background commands
+
+`run_command` moves a command to the background once it outlives
+`WaitMsBeforeAsync`. If the agent then finishes its answer without killing it,
+`agy acp` keeps `session/prompt` open for as long as the command lives: the
+thread stays busy, and queued messages and timers wait with it.
+
+**The guide.** agy threads get a short instruction (via `bb.agents.configure`)
+on `run_command` and `manage_task`: check `$(...)` before handing it to
+`tail`/`cat`/`grep`, set `NotificationTimeoutSeconds`, kill leftovers before
+ending a turn. A live session keeps the instructions it started with, so the
+guide appears at the next session start or restore.
+
+**The watchdog** (ACP only) acts on a turn that has an unfinished command and
+has been silent for the whole threshold:
+
+1. It shows a warning in the thread and steers a reminder with the command ids
+   into the open turn. A steer cancels the running prompt; the agent decides
+   whether to kill the command or keep waiting. If it keeps waiting, the
+   reminder repeats after the next silence of the same length.
+2. If the agent does nothing for the grace period after the reminder reached
+   it, the turn is stopped and closes as `interrupted`. The agy process goes
+   down with **all** background tasks of the thread, daemons included. The next
+   message continues the same conversation. Messages sent meanwhile are not
+   lost: they run once the session is back, each answered exactly once.
+
+It keeps its hands off while a `schedule` or `run_workflow` call is open, a
+permission request waits for the user, a quota wait, rotation or compaction is
+running, or a native subagent is writing its journal under `brain/`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGY_ORPHAN_COMMAND_IDLE_MS` | `3600000` (60 minutes) | Silence before the reminder; `0` turns the watchdog off |
+| `AGY_ORPHAN_COMMAND_GRACE_MS` | `180000` (3 minutes) | Time to react to the reminder before the turn is stopped |
+
+Anything but a whole number in range means the default. A long legitimate
+command that prints nothing gets the reminder too: from outside it looks the
+same as a hung one. `acp-wrapper.log` has one `orphan watchdog: nudge`,
+`recovered` or `stop` line per event.
 
 ## Not done yet
 

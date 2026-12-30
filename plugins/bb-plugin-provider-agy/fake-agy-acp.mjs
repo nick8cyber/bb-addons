@@ -22,6 +22,18 @@
  * [[unknown-model]] (prompt errors "Unknown model ID"), [[tos]] (prompt
  * errors with the Terms-of-Service disable text).
  *
+ * `[[orphan {json}]]` at the end of a prompt scripts a turn that a background
+ * command holds open (PLUG-632). A turn is {steps, end, error, deaf,
+ * cancelDelayMs, onCancel, cancelError}: run `steps`, then finish (`end`),
+ * fail (`error`) or hang until session/cancel; `deaf` never answers the
+ * cancel, otherwise `onCancel` steps run and the prompt ends as cancelled (or
+ * with `cancelError`). A step is {u: <session/update>, everyMs, times},
+ * {sleep: ms}, {journal: true} (keep appending to this conversation's
+ * brain/<id>/ transcript) or {ask: true} (hang on a permission request). The
+ * marker's `nudges` list holds the same kind of turn for each
+ * `[provider-agy:watchdog]` prompt that follows; the last one repeats. The
+ * control key `compactTurn` scripts a standalone "/compact" the same way.
+ *
  * Per-account model catalogs (spec §2.3): control key or env
  * `modelsByLabel` / `AGY_FAKE_MODELS_BY_LABEL` maps a label to
  * [["id","displayName"],...] entries. `agy --gemini-dir <home>/.gemini
@@ -327,6 +339,24 @@ async function runPrompt(id, text) {
     if (record && replayable.includes(update.sessionUpdate)) replayed.push(update);
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
   };
+  if (text === "/compact" && ctl.compactTurn !== undefined) {
+    await runOrphanTurn(id, ctl.compactTurn, upd, usage);
+    return;
+  }
+  if (!text.includes("[quota-rotation-handoff]")) {
+    const at = text.indexOf("[[orphan ");
+    if (at !== -1) {
+      const script = JSON.parse(text.slice(at + 9, text.lastIndexOf("]]")));
+      orphanNudges = script.nudges ?? [];
+      await runOrphanTurn(id, script, upd, usage);
+      return;
+    }
+    if (text.startsWith("[provider-agy:watchdog]") && orphanNudges.length > 0) {
+      const turn = orphanNudges.length > 1 ? orphanNudges.shift() : orphanNudges[0];
+      await runOrphanTurn(id, turn, upd, usage);
+      return;
+    }
+  }
   if (text.includes("[[die]]")) {
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "bye" } });
     out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
@@ -909,6 +939,49 @@ async function runPrompt(id, text) {
     usageTotal += 100;
     return { inputTokens: usageTotal, outputTokens: 10, thoughtTokens: 5, cachedReadTokens: 40, totalTokens: usageTotal + 55 };
   }
+}
+
+let orphanNudges = [];
+async function runOrphanTurn(id, turn, upd, usage) {
+  record({ __orphanPid: process.pid });
+  const run = async (steps, stoppable) => {
+    for (const step of steps ?? []) {
+      for (let i = 0; i < (step.times ?? 1); i += 1) {
+        if (stoppable && cancelled) return;
+        if (step.u) upd(step.u);
+        if (step.sleep ?? step.everyMs) await sleep(step.sleep ?? step.everyMs);
+      }
+      if (step.journal) {
+        const logs = join(geminiDir, "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+        mkdirSync(logs, { recursive: true });
+        const append = () => { try { appendFileSync(join(logs, "transcript.jsonl"), "{}\n"); } catch {} };
+        append();
+        setInterval(append, 20).unref();
+      }
+      if (step.ask) {
+        out({ jsonrpc: "2.0", id: `perm-${++seq}`, method: "session/request_permission",
+          params: { sessionId, toolCall: { toolCallId: "tc-ask", title: "run it" },
+            options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }] } });
+      }
+    }
+  };
+  await run(turn.steps, true);
+  if (turn.error) {
+    out({ jsonrpc: "2.0", id, error: turn.error });
+    return;
+  }
+  if (turn.end && !cancelled) {
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  while (!cancelled || turn.deaf) await sleep(10);
+  await sleep(turn.cancelDelayMs ?? 0);
+  await run(turn.onCancel, false);
+  if (turn.cancelError) {
+    out({ jsonrpc: "2.0", id, error: turn.cancelError });
+    return;
+  }
+  out({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", usage: usage() } });
 }
 
 const replayed = [];

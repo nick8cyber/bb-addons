@@ -26,7 +26,7 @@
  */
 import { experimental_acpProviderBridge as acpBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
 import { ACP_SHIM_SOURCE_B64 } from "./acp-shim-source.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   appendFileSync,
@@ -165,6 +165,19 @@ import {
   resolveInstall,
   type InstallResolution,
 } from "./installs.js";
+import {
+  ORPHAN_STOP_TIMEOUT_MS,
+  type OrphanThresholds,
+  hasFreshTranscript,
+  listCommandIds,
+  nudgePrompt,
+  nudgeWarning,
+  orphanCheckPeriodMs,
+  orphanVerdict,
+  readOrphanThresholds,
+  steerResponseAction,
+  stopWarning,
+} from "./orphan-watchdog.js";
 
 type JsonRpcId = string | number;
 interface ProviderBridgeContext {
@@ -350,6 +363,7 @@ function sendResult(id: JsonRpcId, result: unknown): void {
     sink(true, result, undefined);
     return;
   }
+  replayedInits.delete(id);
   writeOutbound({ jsonrpc: "2.0", id, result });
 }
 
@@ -361,10 +375,14 @@ function sendError(id: JsonRpcId, code: number, message: string): void {
     return;
   }
   writeOutbound({ jsonrpc: "2.0", id, error: { code, message } });
+  failTurnsBehindReplayedInit(id, message);
 }
 
 function sendNotification(method: string, params: Record<string, unknown>): void {
   log(`emit ${method} threadId=${String(params.threadId ?? "")}`);
+  if (method === "session/replaced") {
+    noteSessionReplaced(params.threadId);
+  }
   writeOutbound({ jsonrpc: "2.0", method, params });
 }
 
@@ -1060,6 +1078,36 @@ interface WSession {
   account: AccountTrack;
   /** §13.10: watches for "don't wait" while `waitTimer` is armed. */
   waitWatch: NodeJS.Timeout | null;
+  /** §14.2: last sign of life of the open turn. */
+  lastTurnActivityAtMs: number;
+  openCommandIds: Set<string>;
+  /** Open tool calls that are not commands: item id → tool name. */
+  openToolCallIds: Map<string, string>;
+  /** Commands this turn was already reminded of. A cancelled prompt closes
+   * them on the wire while their processes may well live on. */
+  suspectCommandIds: Set<string>;
+  /** §14.5: the reminder the agent has not answered yet. */
+  orphanNudge: {
+    clientRequestId: string;
+    sentAtMs: number;
+    /** When the bridge handed the reminder to the agent. */
+    acceptedAtMs: number | null;
+    graceFromMs: number;
+  } | null;
+  /** The user's steers the bridge took but has not handed to the agent. */
+  unacceptedSteers: UnacceptedSteer[];
+  /** §14.6: the turn is being stopped, the thread's requests are held. */
+  orphanStop: boolean;
+  /** §14.4: an unreadable `brain/` is journaled once per session. */
+  brainErrorLogged: boolean;
+}
+
+interface UnacceptedSteer {
+  requestId: JsonRpcId;
+  /** As the daemon sent them, before `rewriteOptions`. */
+  params: Record<string, unknown>;
+  /** The daemon already has the `result` for `requestId`. */
+  alreadyAcked: boolean;
 }
 
 const sessions = new Map<string, WSession>();
@@ -1134,6 +1182,14 @@ function newSession(
     deferredLaunch: null,
     account: newAccountTrack({ starting: options.starting === true }),
     waitWatch: null,
+    lastTurnActivityAtMs: Date.now(),
+    openCommandIds: new Set<string>(),
+    openToolCallIds: new Map<string, string>(),
+    suspectCommandIds: new Set<string>(),
+    orphanNudge: null,
+    unacceptedSteers: [],
+    orphanStop: false,
+    brainErrorLogged: false,
   };
 }
 
@@ -4387,8 +4443,49 @@ function enqueueDaemonTurn(
   session: WSession,
   requestId: JsonRpcId,
   params: Record<string, unknown>,
+  alreadyAcked = false,
 ): void {
-  session.queue.push({ kind: "daemon", requestId, params });
+  session.queue.push({ kind: "daemon", requestId, params, alreadyAcked });
+}
+
+/** The turn packet that ends a request nobody can answer with an error. */
+function failedTurnDeltas(message: string): Record<string, unknown>[] {
+  const info = nativeErrorInfo(message);
+  return [
+    { kind: "turn.open" },
+    {
+      kind: "provider.error",
+      message,
+      ...(info === undefined ? {} : { errorInfo: info, category: info.category }),
+      settlesTurn: false,
+    },
+    { kind: "turn.boundary", status: "failed", error: { message } },
+  ];
+}
+
+/**
+ * The session these turns wait for will not come up. An unanswered request
+ * gets the reason as its error; one the daemon already holds a `result` for
+ * must not get a second answer, so it ends as a visible failed turn.
+ */
+function failDaemonTurn(
+  threadId: string,
+  turn: { requestId: JsonRpcId; alreadyAcked?: boolean },
+  message: string,
+): void {
+  if (turn.alreadyAcked === true) {
+    emitDeltas(threadId, ...failedTurnDeltas(message));
+  } else {
+    sendError(turn.requestId, -32000, message);
+  }
+}
+
+function failQueuedDaemonTurns(session: WSession, message: string): void {
+  for (const queued of session.queue.splice(0)) {
+    if (queued.kind === "daemon") {
+      failDaemonTurn(session.threadId, queued, message);
+    }
+  }
 }
 
 /**
@@ -4471,6 +4568,7 @@ function drainQueue(session: WSession): void {
   for (;;) {
     if (
       session.stopped ||
+      session.orphanStop ||
       session.pendingInitId !== null ||
       hasPendingDaemonSession(session) ||
       session.bridgeTurnBusy ||
@@ -4603,10 +4701,11 @@ function drainQueue(session: WSession): void {
       session.artifactNudgeQueued = false;
       session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
       params.options = rewriteOptions(session, rawTurnOpts);
+      // The turn may have been addressed to a conversation this session has
+      // replaced since: a deferred start, or a thread/start that outran it.
       if (
         session.providerThreadId !== null &&
-        typeof params.providerThreadId === "string" &&
-        params.providerThreadId.startsWith(DEFERRED_THREAD_ID_PREFIX)
+        typeof params.providerThreadId === "string"
       ) {
         params.providerThreadId = session.providerThreadId;
       }
@@ -4707,6 +4806,7 @@ function drainQueue(session: WSession): void {
     );
     session.bridgeTurnBusy = true;
     session.turnStartedAtMs = Date.now();
+    session.lastTurnActivityAtMs = Date.now();
     feedLine({ jsonrpc: "2.0", id, method: "turn/start", params });
     return;
   }
@@ -5230,6 +5330,7 @@ function failOut(
   options: { blockedUntilMs?: number } = {},
 ): void {
   resolveInteractions(session.threadId);
+  resetOrphanTracking(session);
   const pending = session.pendingConsume;
   session.pendingConsume = null;
   session.unacceptedClientRequestId = null;
@@ -5320,16 +5421,7 @@ function failOut(
       if (!pending.alreadyAcked) {
         sendError(pending.requestId, -32000, message);
       } else {
-        emitDeltas(
-          session.threadId,
-          { kind: "turn.open" },
-          errorDelta,
-          {
-            kind: "turn.boundary",
-            status: "failed",
-            error: { message },
-          },
-        );
+        emitDeltas(session.threadId, ...failedTurnDeltas(message));
       }
     } else {
       emitDeltas(session.threadId, errorDelta);
@@ -5431,6 +5523,7 @@ function startRotation(
   // The dying session's pending permission dialogs would hang in the UI
   // forever — resolve them before the session is released or replaced.
   resolveInteractions(session.threadId);
+  resetOrphanTracking(session);
   // A quota-wait retry may land back on the session's own account: that is
   // the window it waited on — every other caller rotates OFF it (§2.3).
   const account =
@@ -5624,6 +5717,7 @@ function skipKeepaliveWithWarning(
   preOpenTurn?: QueuedDaemonTurn,
 ): void {
   resolveInteractions(session.threadId);
+  resetOrphanTracking(session);
   const consumed = preOpenTurn ?? session.pendingConsume;
   session.pendingConsume = null;
   session.unacceptedClientRequestId = null;
@@ -6341,6 +6435,7 @@ const pendingInteractions = new Map<
 >();
 
 function resolveInteractions(threadId: string): void {
+  noteTurnActivity(sessions.get(threadId));
   for (const [id, record] of [...pendingInteractions.entries()]) {
     if (record.threadId !== threadId) {
       continue;
@@ -6627,6 +6722,8 @@ function onTurnBoundary(
   holdDaemonOpen = false,
 ): void {
   const status = typeof delta.status === "string" ? delta.status : "failed";
+  // Also reached for the boundaries made out of a `provider.error`.
+  trackBoundary(session, status);
   const turnStartedAtMs = session.turnStartedAtMs;
   session.turnStartedAtMs = null;
   session.bridgeTurnBusy = false;
@@ -6776,15 +6873,17 @@ function flushCandidateBuffer(
 
 function processDeltaLine(
   threadId: string,
-  deltas: Record<string, unknown>[],
+  received: Record<string, unknown>[],
 ): Record<string, unknown>[] {
+  const deltas = dropStaleDeltas(threadId, received);
   const session = sessions.get(threadId) ?? stoppingSessions.get(threadId);
-  if (session === undefined) {
+  if (session === undefined || deltas.length === 0) {
     return deltas;
   }
   drainShimEvents();
   const out: Record<string, unknown>[] = [];
   for (const delta of deltas) {
+    trackTurnDelta(session, delta);
     switch (delta.kind) {
       case "turn.open": {
         session.interruptedPending = false;
@@ -6816,9 +6915,12 @@ function processDeltaLine(
         // §2.3 п.11 & п.13 (ревизия 18, ревизия 35): if candidate buffer or
         // current text matched a full validation, quota, or license refusal,
         // the marker is confirmed at boundary
-        const isVal = isAgentValidationMessage(session.agentMessageText);
-        const isQuota = isAgentQuotaMessage(session.agentMessageText);
-        const isLicense = isAgentLicenseMessage(session.agentMessageText);
+        // A turn the watchdog is stopping ends here whatever it said: a
+        // rotation would race the replay that follows (§14.6).
+        const text = session.orphanStop ? "" : session.agentMessageText;
+        const isVal = isAgentValidationMessage(text);
+        const isQuota = isAgentQuotaMessage(text);
+        const isLicense = isAgentLicenseMessage(text);
         if (isVal) {
           session.candidateBuffer = [];
           session.heldTextClose = null;
@@ -6859,6 +6961,12 @@ function processDeltaLine(
         continue;
       }
       case "input.accepted": {
+        // §14.5: the daemon never sent the reminder. Matched by the exact id:
+        // the bridge may drop its queue, and a "swallow the next one" flag
+        // would then eat the user's own acceptance.
+        if (orphanNudgeIds.delete(String(delta.clientRequestId))) {
+          continue;
+        }
         if (session.suppressAcceptedNext) {
           session.suppressAcceptedNext = false;
           if (session.pendingAcceptedClientRequestId !== null) {
@@ -7208,6 +7316,9 @@ function processDeltaLine(
       }
     }
   }
+  if (isNudgeDelivered(session) && out.some(isAgentReply)) {
+    endOrphanEpisode(session);
+  }
   return out;
 }
 
@@ -7239,6 +7350,30 @@ function interceptOutbound(line: string): void {
         waiter("error" in msg ? false : true, msg.result, msg.error);
         return;
       }
+    }
+    const steer = findUnacceptedSteer(msg.id as JsonRpcId);
+    if (steer !== null) {
+      const { session, entry } = steer;
+      switch (
+        steerResponseAction(
+          "error" in msg ? "error" : "result",
+          session.orphanStop,
+        )
+      ) {
+        case "confirm":
+          entry.alreadyAcked = true;
+          break;
+        case "reject":
+          session.unacceptedSteers.splice(
+            session.unacceptedSteers.indexOf(entry),
+            1,
+          );
+          break;
+        case "suppress":
+          return;
+      }
+      rawWrite(`${line}\n`);
+      return;
     }
     const sink = internalAnswers.get(msg.id as JsonRpcId);
     const pendingTurn = pendingDaemonTurns.get(msg.id as JsonRpcId);
@@ -7365,11 +7500,7 @@ function interceptOutbound(line: string): void {
         return;
       }
       sendError(msg.id as JsonRpcId, -32000, honestDirectAuth);
-      for (const queued of pending.session.queue.splice(0)) {
-        if (queued.kind === "daemon" && !queued.alreadyAcked) {
-          sendError(queued.requestId, -32000, honestDirectAuth);
-        }
-      }
+      failQueuedDaemonTurns(pending.session, honestDirectAuth);
       return;
     }
     if (sink !== undefined) {
@@ -7387,6 +7518,7 @@ function interceptOutbound(line: string): void {
       }
       return;
     }
+    replayedInits.delete(msg.id as JsonRpcId);
     rawWrite(`${line}\n`);
     if (errorText === null) {
       queueMicrotask(() => {
@@ -7398,11 +7530,7 @@ function interceptOutbound(line: string): void {
         }
       });
     } else {
-      for (const queued of pending.session.queue.splice(0)) {
-        if (queued.kind === "daemon" && !queued.alreadyAcked) {
-          sendError(queued.requestId, -32000, errorText);
-        }
-      }
+      failQueuedDaemonTurns(pending.session, errorText);
     }
     return;
   }
@@ -7414,6 +7542,11 @@ function interceptOutbound(line: string): void {
         threadId: params.threadId,
         payload: optionsRecord(params.payload),
       });
+      const asking = sessions.get(params.threadId);
+      if (asking !== undefined) {
+        endOrphanEpisode(asking);
+        noteTurnActivity(asking);
+      }
     }
     rawWrite(`${line}\n`);
     return;
@@ -7452,6 +7585,11 @@ function interceptOutbound(line: string): void {
       if (announced !== undefined) {
         publishAccountState(announced);
       }
+      return;
+    }
+    case "session/replaced": {
+      noteSessionReplaced(optionsRecord(msg.params).threadId);
+      rawWrite(`${line}\n`);
       return;
     }
     case "error": {
@@ -7923,11 +8061,7 @@ function settleOfflineSessionInit(
     return;
   }
   sendError(id, -32000, honestOffline);
-  for (const queued of session.queue.splice(0)) {
-    if (queued.kind === "daemon" && !queued.alreadyAcked) {
-      sendError(queued.requestId, -32000, honestOffline);
-    }
-  }
+  failQueuedDaemonTurns(session, honestOffline);
   discardSession(session);
 }
 
@@ -8236,6 +8370,8 @@ function retryDaemonSessionParked(
 
 function discardSession(session: WSession): void {
   session.stopped = true;
+  resetOrphanTracking(session);
+  session.unacceptedSteers = [];
   clearPreserveWait(session);
   if (session.unblockTimer !== null) {
     clearTimeout(session.unblockTimer);
@@ -8849,6 +8985,7 @@ function restoreUnknownSession(
   id: JsonRpcId,
   method: "turn/start" | "turn/steer",
   params: Record<string, unknown>,
+  alreadyAcked = false,
 ): void {
   const threadId = params.threadId as string;
   const record = threadRecord(threadId);
@@ -8862,9 +8999,9 @@ function restoreUnknownSession(
       ? params.cwd
       : (record?.cwd ?? null);
   if (cwd === null || providerThreadId === null) {
-    sendError(
-      id,
-      -32000,
+    failDaemonTurn(
+      threadId,
+      { requestId: id, alreadyAcked },
       `agy: no live session for thread ${threadId} and no recorded conversation to rebuild it from`,
     );
     return;
@@ -8874,8 +9011,20 @@ function restoreUnknownSession(
   );
   internalIdCounter -= 1;
   const rid = internalIdCounter;
+  let session: WSession | undefined;
   const done = new Promise<{ ok: boolean; error: unknown }>((resolve) => {
     internalAnswers.set(rid, (ok, _result, error) => {
+      // Right now, not in `done`: some refusals discard the session on their
+      // next line, and that drops the turns the daemon was already answered
+      // for without a word.
+      if (
+        !ok &&
+        session !== undefined &&
+        !session.stopped &&
+        sessions.get(threadId) === session
+      ) {
+        failQueuedDaemonTurns(session, errorMessageOf(error).slice(0, 300));
+      }
       resolve({ ok, error });
     });
     try {
@@ -8894,15 +9043,14 @@ function restoreUnknownSession(
       resolve({ ok: false, error });
     }
   });
-  const session = sessions.get(threadId);
-  let queuedTurn: QueuedDaemonTurn | null = null;
+  session = sessions.get(threadId);
+  const queued = session !== undefined;
   if (session !== undefined) {
     session.restoring = true;
     // A steered input becomes a fresh turn on the rebuilt session — the
     // daemon's request is answered when the bridge accepts it (or never
     // runs and answers with the resume error).
-    queuedTurn = { kind: "daemon", requestId: id, params };
-    session.queue.push(queuedTurn);
+    enqueueDaemonTurn(session, id, params, alreadyAcked);
   }
   void done.then(({ ok, error }) => {
     // A racing restore or an explicit discard may have replaced our
@@ -8922,19 +9070,16 @@ function restoreUnknownSession(
       ? `agy: rebuild for thread ${threadId} ended without a session`
       : errorMessageOf(error).slice(0, 300);
     if (s !== undefined) {
-      // The real resume error beats discardSession's generic
-      // "thread stopped" for the request that caused the rebuild.
-      if (queuedTurn !== null && s.queue.includes(queuedTurn)) {
-        s.queue.splice(s.queue.indexOf(queuedTurn), 1);
-        sendError(id, -32000, errorText);
-      }
+      // The real resume error beats discardSession's generic "thread
+      // stopped" for whatever was queued since the refusal.
+      failQueuedDaemonTurns(s, errorText);
       discardSession(s);
       return;
     }
-    if (queuedTurn === null) {
+    if (!queued) {
       // The resume never produced a session — the request was never
       // queued anywhere, so answer it directly.
-      sendError(id, -32000, errorText);
+      failDaemonTurn(threadId, { requestId: id, alreadyAcked }, errorText);
     }
   });
 }
@@ -8950,6 +9095,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     restoreUnknownSession(id, "turn/start", params);
     return;
   }
+  noteTurnActivity(session);
   drainShimEvents();
   if (session.offlineResumeError !== null) {
     const offlineReason = session.offlineResumeError;
@@ -9254,27 +9400,13 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   drainQueue(session);
 }
 
-function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
-  const threadId = params.threadId;
-  const session =
-    typeof threadId === "string" ? sessions.get(threadId) : undefined;
-  if (session === undefined || session.stopped) {
-    if (typeof threadId === "string") {
-      restoreUnknownSession(id, "turn/steer", params);
-      return;
-    }
-    feedLine({ jsonrpc: "2.0", id, method: "turn/steer", params });
-    return;
-  }
-  if (session.offlineResumeError !== null && typeof threadId === "string") {
-    session.offlineResumeError = null;
-    discardSession(session);
-    restoreUnknownSession(id, "turn/steer", params);
-    return;
-  }
-  // §2.3 п.13 (ревизия 18) & п.15 (ревизия 19): on turn/steer, any unconfirmed candidate buffer
-  // is immediately flushed to client, and detector state is reset to pristine.
-  // Full interrupted message is absorbed without leaking to client.
+/**
+ * §2.3 п.13 (ревизия 18) & п.15 (ревизия 19): a steer — the user's or the
+ * watchdog's — cancels the running prompt, so any unconfirmed candidate
+ * buffer is flushed to the client at once and the detector state is reset to
+ * pristine. A full interrupted message is absorbed without leaking.
+ */
+function resetCandidateForSteer(session: WSession): void {
   if (isAgentInterruptedMessage(session.agentMessageText)) {
     session.candidateBuffer = [];
     session.heldTextClose = null;
@@ -9306,6 +9438,33 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
   session.agentMessageText = "";
   session.quotaRefusalText = null;
   session.validationRefusal = false;
+}
+
+function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
+  const threadId = params.threadId;
+  const session =
+    typeof threadId === "string" ? sessions.get(threadId) : undefined;
+  if (session === undefined || session.stopped) {
+    if (typeof threadId === "string") {
+      restoreUnknownSession(id, "turn/steer", params);
+      return;
+    }
+    feedLine({ jsonrpc: "2.0", id, method: "turn/steer", params });
+    return;
+  }
+  if (session.offlineResumeError !== null && typeof threadId === "string") {
+    session.offlineResumeError = null;
+    discardSession(session);
+    restoreUnknownSession(id, "turn/steer", params);
+    return;
+  }
+  noteTurnActivity(session);
+  if (session.orphanNudge !== null) {
+    // §14.3: the user speaking is no answer from the agent, but the agent
+    // gets the full grace period to react to it.
+    session.orphanNudge.graceFromMs = Date.now();
+  }
+  resetCandidateForSteer(session);
   if (
     session.restoring ||
     session.quotaProbing ||
@@ -9341,6 +9500,13 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
   // PLUG-310: a raw steer rides queuedInputs into the bridge's reconcile
   // carrying the daemon's static launch spec (env:{}) — the rebuilt session
   // then spawns the shim WITHOUT AGY_SHIM_* and it exits 2.
+  //
+  // Remembered first: the bridge answers inside this very call.
+  session.unacceptedSteers.push({
+    requestId: id,
+    params: { ...params },
+    alreadyAcked: false,
+  });
   params.options = rewriteOptions(session, optionsRecord(params.options));
   feedLine({ jsonrpc: "2.0", id, method: "turn/steer", params });
 }
@@ -9397,8 +9563,10 @@ function handleLine(line: string): void {
     msg.id !== undefined &&
     ("result" in msg || "error" in msg)
   ) {
-    if (pendingInteractions.has(msg.id as JsonRpcId)) {
+    const answered = pendingInteractions.get(msg.id as JsonRpcId);
+    if (answered !== undefined) {
       pendingInteractions.delete(msg.id as JsonRpcId);
+      noteTurnActivity(sessions.get(answered.threadId));
     }
     acpBridge.handleLine(line);
     return;
@@ -9420,6 +9588,9 @@ function handleLine(line: string): void {
         `${typeof params.providerThreadId === "string" ? ` resume=${params.providerThreadId}` : ""}` +
         `${typeof model === "string" ? ` model=${model}` : ""}`,
     );
+  }
+  if (heldByOrphanStop(msg, params)) {
+    return;
   }
   try {
     switch (msg.method) {
@@ -9465,24 +9636,601 @@ function handleLine(line: string): void {
     // PLUG-373: a synchronous throw after the receipt log is the other half
     // of the blind zone — the request would otherwise hang unanswered. The
     // lifecycle methods get an honest -32000; anything else is journal-only.
-    log(
-      `request ${String(msg.method)} id=${String(msg.id)} handler failed: ${String(error)}`,
-    );
-    if (
-      msg.id !== undefined &&
-      (msg.method === "thread/start" ||
-        msg.method === "thread/resume" ||
-        msg.method === "turn/start" ||
-        msg.method === "turn/steer")
-    ) {
-      sendError(
-        msg.id as JsonRpcId,
-        -32000,
-        `agy wrapper failed while handling ${String(msg.method)}: ${errorMessageOf(error).slice(0, 300)}`,
-      );
-    }
+    refuseAfterHandlerFailure(msg.method, msg.id as JsonRpcId | undefined, error);
     return;
   }
+}
+
+function refuseAfterHandlerFailure(
+  method: unknown,
+  id: JsonRpcId | undefined,
+  error: unknown,
+): void {
+  log(
+    `request ${String(method)} id=${String(id)} handler failed: ${String(error)}`,
+  );
+  if (id !== undefined && isHoldableMethod(method)) {
+    sendError(
+      id,
+      -32000,
+      `agy wrapper failed while handling ${method}: ${errorMessageOf(error).slice(0, 300)}`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Orphaned-command watchdog (§14, ADR-0102): a background command the agent
+// forgot keeps `session/prompt` open, and with it the thread. After a long
+// silence the agent is reminded once; if it does not react, the turn is
+// stopped and whatever the thread sent meanwhile is replayed.
+// ---------------------------------------------------------------------------
+
+let orphanThresholds: OrphanThresholds = { idleMs: 0, graceMs: 0 };
+let orphanTimer: NodeJS.Timeout | null = null;
+
+/** Reminders handed to the bridge whose `input.accepted` is still to come. */
+const orphanNudgeIds = new Set<string>();
+const ORPHAN_NUDGE_IDS_CAP = 128;
+
+const HOLDABLE_METHODS = [
+  "thread/start",
+  "thread/resume",
+  "turn/start",
+  "turn/steer",
+] as const;
+type HoldableMethod = (typeof HOLDABLE_METHODS)[number];
+
+function isHoldableMethod(method: unknown): method is HoldableMethod {
+  return (HOLDABLE_METHODS as readonly unknown[]).includes(method);
+}
+
+interface HeldRequest {
+  id: JsonRpcId;
+  method: HoldableMethod;
+  params: Record<string, unknown>;
+}
+
+/** Step 2 in flight, by thread; its session has `orphanStop` set. */
+interface OrphanStop {
+  session: WSession;
+  held: HeldRequest[];
+  timer: NodeJS.Timeout;
+}
+const orphanStops = new Map<string, OrphanStop>();
+
+/**
+ * Sessions given up on before the bridge closed their turn. Deltas name only
+ * the thread, so without this mark the late boundary would close somebody
+ * else's turn. `opened`: a later session has opened a turn since.
+ */
+const staleOrphanStops = new Map<
+  string,
+  { session: WSession; opened: boolean }
+>();
+
+/** Held thread/start|resume being replayed: request id → thread. */
+const replayedInits = new Map<JsonRpcId, string>();
+
+function startOrphanWatchdog(): void {
+  stopOrphanWatchdog();
+  orphanThresholds = readOrphanThresholds(process.env);
+  if (orphanThresholds.idleMs === 0) {
+    return;
+  }
+  orphanTimer = setInterval(() => {
+    for (const session of [...sessions.values()]) {
+      try {
+        checkOrphanedTurn(session);
+      } catch (error) {
+        log(
+          `orphan watchdog: check failed thread=${session.threadId}: ${String(error)}`,
+        );
+      }
+    }
+  }, orphanCheckPeriodMs(orphanThresholds));
+  orphanTimer.unref?.();
+}
+
+function stopOrphanWatchdog(): void {
+  if (orphanTimer !== null) {
+    clearInterval(orphanTimer);
+    orphanTimer = null;
+  }
+  for (const stop of orphanStops.values()) {
+    clearTimeout(stop.timer);
+  }
+}
+
+function noteTurnActivity(session: WSession | undefined): void {
+  if (session !== undefined) {
+    session.lastTurnActivityAtMs = Date.now();
+  }
+}
+
+/** The turn is over or starts anew: nothing seen in it counts any more. */
+function resetOrphanTracking(session: WSession): void {
+  session.openCommandIds.clear();
+  session.openToolCallIds.clear();
+  session.suspectCommandIds.clear();
+  session.orphanNudge = null;
+  noteTurnActivity(session);
+}
+
+function noteSessionReplaced(threadId: unknown): void {
+  const session =
+    typeof threadId === "string" ? sessions.get(threadId) : undefined;
+  if (session !== undefined) {
+    resetOrphanTracking(session);
+  }
+}
+
+/** The agent has the reminder; before that, text is the old prompt's tail. */
+function isNudgeDelivered(session: WSession): boolean {
+  return session.orphanNudge !== null && session.orphanNudge.acceptedAtMs !== null;
+}
+
+/** The agent answered the reminder. */
+function endOrphanEpisode(session: WSession): void {
+  if (session.orphanNudge !== null) {
+    session.orphanNudge = null;
+    log(`orphan watchdog: recovered thread=${session.threadId}`);
+  }
+}
+
+function trackBoundary(session: WSession, status: unknown): void {
+  if (status === "completed") {
+    endOrphanEpisode(session);
+  }
+  resetOrphanTracking(session);
+  if (!session.orphanStop) {
+    session.unacceptedSteers = [];
+  }
+}
+
+function hasVisibleText(delta: Record<string, unknown>): boolean {
+  return typeof delta.text === "string" && /\S/.test(delta.text);
+}
+
+function isAgentReply(delta: Record<string, unknown>): boolean {
+  return (
+    delta.kind === "item.textDelta" &&
+    delta.channel === "agentMessage" &&
+    hasVisibleText(delta)
+  );
+}
+
+/**
+ * §14.2–§14.3 bookkeeping on one delta as the bridge sent it. The reminder
+ * cancels the running prompt, and that alone yields a text tail, a service
+ * banner, `usage` and items closed as `interrupted` — none of it is an answer.
+ */
+function trackTurnDelta(
+  session: WSession,
+  delta: Record<string, unknown>,
+): void {
+  const item = optionsRecord(delta.item);
+  const itemId = optionsRecord(delta.key).providerItemId;
+  switch (delta.kind) {
+    case "turn.open":
+    case "session.reset":
+      resetOrphanTracking(session);
+      return;
+    case "turn.boundary":
+      trackBoundary(session, delta.status);
+      return;
+    case "input.accepted": {
+      const { clientRequestId } = delta;
+      session.unacceptedSteers = session.unacceptedSteers.filter(
+        (steer) => steer.params.clientRequestId !== clientRequestId,
+      );
+      const nudge = session.orphanNudge;
+      if (nudge !== null && nudge.clientRequestId === clientRequestId) {
+        nudge.acceptedAtMs = Date.now();
+        nudge.graceFromMs = nudge.acceptedAtMs;
+      }
+      break;
+    }
+    case "item.open":
+      if (typeof itemId === "string") {
+        if (item.type === "command") {
+          session.openCommandIds.add(itemId);
+        } else if (item.type === "tool") {
+          session.openToolCallIds.set(itemId, String(item.tool ?? ""));
+        }
+      }
+      if (item.type === "command" || item.type === "tool") {
+        endOrphanEpisode(session);
+      }
+      break;
+    case "item.close":
+      // By id, not by type: a call announced without its input opens as a
+      // `tool` and closes as a `command`.
+      if (typeof itemId === "string") {
+        session.openCommandIds.delete(itemId);
+        session.openToolCallIds.delete(itemId);
+      }
+      if (delta.status === "interrupted") {
+        return;
+      }
+      if (item.type === "command" || item.type === "tool") {
+        endOrphanEpisode(session);
+      }
+      break;
+    case "item.textDelta":
+      // Agent text is judged once it has passed the filters.
+      if (
+        isNudgeDelivered(session) &&
+        delta.channel !== "agentMessage" &&
+        hasVisibleText(delta)
+      ) {
+        endOrphanEpisode(session);
+      }
+      break;
+    case "item.progress":
+    case "item.outputDelta":
+    case "command.outputSnapshot":
+      endOrphanEpisode(session);
+      break;
+    case "usage":
+    case "contextWindow":
+      break;
+    default:
+      return;
+  }
+  noteTurnActivity(session);
+}
+
+function hasPendingInteraction(threadId: string): boolean {
+  for (const pending of pendingInteractions.values()) {
+    if (pending.threadId === threadId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * §14.4: some conversation in the account's `brain/` that belongs to no other
+ * thread is still writing its journal — a native subagent at work. Once the
+ * reminder is out the session's own journal does not count either: the
+ * reminder itself is written there.
+ */
+function nativeSubagentActive(session: WSession, idleMs: number): boolean {
+  if (session.geminiDir === null) {
+    return false;
+  }
+  const known = new Set(
+    Object.keys(loadLedger(dataDir, { readOnly: true }).conversations),
+  );
+  for (const { providerThreadId } of sessions.values()) {
+    if (providerThreadId !== null) {
+      known.add(providerThreadId);
+    }
+  }
+  if (session.orphanNudge === null && session.providerThreadId !== null) {
+    known.delete(session.providerThreadId);
+  }
+  try {
+    return hasFreshTranscript(
+      join(session.geminiDir, "antigravity-cli", "brain"),
+      known,
+      Date.now() - idleMs,
+    );
+  } catch (error) {
+    if (!session.brainErrorLogged) {
+      session.brainErrorLogged = true;
+      log(
+        `orphan watchdog: cannot read brain thread=${session.threadId}: ${String(error)}`,
+      );
+    }
+    return true;
+  }
+}
+
+function checkOrphanedTurn(session: WSession): void {
+  if (
+    session.stopped ||
+    session.orphanStop ||
+    !session.bridgeTurnBusy ||
+    session.waitTimer !== null ||
+    session.rotating ||
+    session.waitingSameSession ||
+    session.restoring ||
+    session.quotaProbing ||
+    session.compactInFlight ||
+    session.compact !== null ||
+    session.pendingInitId !== null ||
+    hasPendingInteraction(session.threadId)
+  ) {
+    return;
+  }
+  const verdict = orphanVerdict(
+    {
+      openCommands: session.openCommandIds.size,
+      suspectCommands: session.suspectCommandIds.size,
+      openTools: session.openToolCallIds.values(),
+      lastActivityAtMs: session.lastTurnActivityAtMs,
+      nudge: session.orphanNudge,
+    },
+    orphanThresholds,
+    Date.now(),
+  );
+  if (
+    verdict === "wait" ||
+    nativeSubagentActive(session, orphanThresholds.idleMs)
+  ) {
+    return;
+  }
+  if (verdict === "nudge") {
+    nudgeOrphanedTurn(session);
+  } else {
+    stopOrphanedTurn(session);
+  }
+}
+
+/** §14.5: ask the agent to look at the commands it left behind. */
+function nudgeOrphanedTurn(session: WSession): void {
+  const { threadId } = session;
+  const nowMs = Date.now();
+  const idleForMs = nowMs - session.lastTurnActivityAtMs;
+  for (const id of session.openCommandIds) {
+    session.suspectCommandIds.add(id);
+  }
+  const clientRequestId = `creq_${Array.from(randomBytes(10), (byte) => "23456789abcdefghijkmnpqrstuvwxyz"[byte % 32]).join("")}`;
+  orphanNudgeIds.add(clientRequestId);
+  if (orphanNudgeIds.size > ORPHAN_NUDGE_IDS_CAP) {
+    // The bridge drops its queue without a word: such ids never come back.
+    orphanNudgeIds.delete([...orphanNudgeIds][0] as string);
+  }
+  session.orphanNudge = {
+    clientRequestId,
+    sentAtMs: nowMs,
+    acceptedAtMs: null,
+    graceFromMs: nowMs,
+  };
+  const ids = listCommandIds(session.suspectCommandIds);
+  log(
+    `orphan watchdog: nudge thread=${threadId} idleMs=${idleForMs} commands=${session.suspectCommandIds.size}`,
+  );
+  emitDeltas(threadId, {
+    kind: "provider.warning",
+    ...nudgeWarning(formatShortDuration(idleForMs), ids),
+    vouchedTurn: true,
+  });
+  resetCandidateForSteer(session);
+  void internalRequest("turn/steer", {
+    threadId,
+    providerThreadId: session.providerThreadId ?? threadId,
+    clientRequestId,
+    expectedTurnId: "orphan-watchdog",
+    input: [{ type: "text", text: nudgePrompt(ids) }],
+    options: rewriteOptions(session, { ...session.baseOptions }),
+  }).then(({ ok, error }) => {
+    if (!ok) {
+      log(
+        `orphan watchdog: reminder rejected thread=${threadId}: ${errorMessageOf(error).slice(0, 300)}`,
+      );
+    }
+  });
+}
+
+/** §14.6: the agent is deaf — close the turn and let the thread go on. */
+function stopOrphanedTurn(session: WSession): void {
+  const { threadId } = session;
+  session.orphanStop = true;
+  session.orphanNudge = null;
+  const timer = setTimeout(() => {
+    finishOrphanStop(stop, false);
+  }, ORPHAN_STOP_TIMEOUT_MS);
+  timer.unref?.();
+  const stop: OrphanStop = { session, held: [], timer };
+  orphanStops.set(threadId, stop);
+  emitDeltas(threadId, {
+    kind: "provider.warning",
+    ...stopWarning(listCommandIds(session.suspectCommandIds)),
+    vouchedTurn: true,
+  });
+  void internalRequest("thread/stop", {
+    threadId,
+    providerThreadId: session.providerThreadId ?? threadId,
+    intent: "interrupt",
+    activeTurnId: null,
+  }).then(() => {
+    // The bridge sends the boundary before this answer: nothing is late now.
+    if (staleOrphanStops.get(threadId)?.session === session) {
+      staleOrphanStops.delete(threadId);
+    }
+    finishOrphanStop(stop, true);
+  });
+}
+
+/**
+ * The barrier: the boundary leaves before the old process is down, and the
+ * server may send the next request at once. True when the request was taken.
+ */
+function heldByOrphanStop(
+  msg: Record<string, unknown>,
+  params: Record<string, unknown>,
+): boolean {
+  const stop =
+    typeof params.threadId === "string"
+      ? orphanStops.get(params.threadId)
+      : undefined;
+  if (stop === undefined) {
+    return false;
+  }
+  if (isHoldableMethod(msg.method)) {
+    stop.held.push({ id: msg.id as JsonRpcId, method: msg.method, params });
+    return true;
+  }
+  if (msg.method === "thread/stop" || msg.method === "thread/discard") {
+    cancelOrphanStop(stop);
+  }
+  return false;
+}
+
+/** The user stops the thread themselves: nothing is to be replayed. */
+function cancelOrphanStop(stop: OrphanStop): void {
+  const { session, held, timer } = stop;
+  orphanStops.delete(session.threadId);
+  clearTimeout(timer);
+  session.orphanStop = false;
+  log(`orphan watchdog: stop thread=${session.threadId} replay=0`);
+  for (const { requestId, alreadyAcked } of session.unacceptedSteers.splice(0)) {
+    if (!alreadyAcked) {
+      sendError(requestId, -32000, "thread stopped");
+      rememberSwallowedLateAnswer(requestId);
+    }
+  }
+  for (const { id } of held) {
+    sendError(id, -32000, "thread stopped");
+  }
+}
+
+function finishOrphanStop(stop: OrphanStop, answered: boolean): void {
+  const { session, held, timer } = stop;
+  const { threadId } = session;
+  if (orphanStops.get(threadId) !== stop) {
+    return;
+  }
+  orphanStops.delete(threadId);
+  clearTimeout(timer);
+  if (session.daemonTurnOpen) {
+    if (!answered) {
+      staleOrphanStops.set(threadId, { session, opened: false });
+    }
+    session.daemonTurnOpen = false;
+    session.bridgeTurnBusy = false;
+    emitDeltas(threadId, { kind: "turn.boundary", status: "interrupted" });
+  }
+  // Taken out first: discardSession would answer or drop them.
+  const turns: QueuedDaemonTurn[] = session.unacceptedSteers
+    .splice(0)
+    .map((steer) => ({ kind: "daemon", ...steer }));
+  for (const queued of session.queue.splice(0)) {
+    if (queued.kind === "daemon") {
+      turns.push(queued);
+    }
+  }
+  discardSession(session);
+  session.orphanStop = false;
+  log(
+    `orphan watchdog: stop thread=${threadId} replay=${turns.length + held.length}`,
+  );
+  replayAfterOrphanStop(threadId, turns, held);
+}
+
+/**
+ * §14.6 п.5: the session first, the turns second — a held thread/resume
+ * discards whatever session is live, together with the turns queued in it.
+ */
+function replayAfterOrphanStop(
+  threadId: string,
+  turns: QueuedDaemonTurn[],
+  held: HeldRequest[],
+): void {
+  const isInit = ({ method }: HeldRequest): boolean =>
+    method === "thread/start" || method === "thread/resume";
+  for (const request of held.filter(isInit)) {
+    replayedInits.set(request.id, threadId);
+    replayHeldRequest(request);
+  }
+  for (const { requestId, params, alreadyAcked } of turns) {
+    const session = sessions.get(threadId);
+    if (session === undefined || session.stopped) {
+      restoreUnknownSession(requestId, "turn/start", params, alreadyAcked);
+    } else {
+      enqueueDaemonTurn(session, requestId, params, alreadyAcked);
+      drainQueue(session);
+    }
+  }
+  for (const request of held) {
+    if (!isInit(request)) {
+      replayHeldRequest(request);
+    }
+  }
+}
+
+function replayHeldRequest({ id, method, params }: HeldRequest): void {
+  try {
+    switch (method) {
+      case "thread/start":
+        handleThreadStart(id, params);
+        return;
+      case "thread/resume":
+        handleThreadResume(id, params);
+        return;
+      case "turn/start":
+        handleTurnStart(id, params);
+        return;
+      case "turn/steer":
+        handleTurnSteer(id, params);
+        return;
+    }
+  } catch (error) {
+    refuseAfterHandlerFailure(method, id, error);
+  }
+}
+
+/** A replayed thread/start|resume was refused: so are the turns behind it. */
+function failTurnsBehindReplayedInit(id: JsonRpcId, message: string): void {
+  const threadId = replayedInits.get(id);
+  if (threadId === undefined) {
+    return;
+  }
+  replayedInits.delete(id);
+  const session = sessions.get(threadId);
+  if (session !== undefined && !session.stopped) {
+    failQueuedDaemonTurns(session, message);
+  }
+}
+
+function findUnacceptedSteer(
+  requestId: JsonRpcId,
+): { session: WSession; entry: UnacceptedSteer } | null {
+  for (const session of sessions.values()) {
+    const entry = session.unacceptedSteers.find(
+      (steer) => steer.requestId === requestId,
+    );
+    if (entry !== undefined) {
+      return { session, entry };
+    }
+  }
+  return null;
+}
+
+/** §14.6 п.6: what a session given up on still says about its closed turn. */
+function dropStaleDeltas(
+  threadId: string,
+  deltas: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  const stale = staleOrphanStops.get(threadId);
+  if (stale === undefined) {
+    return deltas;
+  }
+  if (deltas.some((delta) => delta.kind === "turn.open")) {
+    stale.opened = true;
+  }
+  const boundary = deltas.find((delta) => delta.kind === "turn.boundary");
+  if (!stale.opened) {
+    if (boundary === undefined) {
+      return deltas.filter((delta) => !String(delta.kind).startsWith("item."));
+    }
+  } else {
+    // The new session's own turn may end here too: only an `interrupted`
+    // that nobody asked it for can be the late one.
+    const current = sessions.get(threadId) ?? stoppingSessions.get(threadId);
+    const beingStopped =
+      current !== undefined &&
+      current !== stale.session &&
+      (current.stopped || current.orphanStop);
+    if (boundary?.status !== "interrupted" || beingStopped) {
+      return deltas;
+    }
+  }
+  staleOrphanStops.delete(threadId);
+  log(`orphan watchdog: dropped a late boundary thread=${threadId}`);
+  return [];
 }
 
 // ---------------------------------------------------------------------------
@@ -9546,6 +10294,7 @@ export const experimental_providerBridge = {
       } catch {}
     }, SHIM_EVENTS_DRAIN_MS);
     eventsDrainTimer.unref?.();
+    startOrphanWatchdog();
     // Defense-in-depth sweep (spec §12.3): orphans of dead workers, stale
     // harness tmp roots, aged per-spawn stderr files. Best-effort — never
     // lets a scan failure break start.
@@ -9559,6 +10308,7 @@ export const experimental_providerBridge = {
       clearInterval(eventsDrainTimer);
       eventsDrainTimer = null;
     }
+    stopOrphanWatchdog();
     for (const session of [...sessions.values(), ...stoppingSessions.values()]) {
       clearPreserveWait(session);
       if (session.unblockTimer !== null) {

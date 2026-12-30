@@ -1166,6 +1166,7 @@ async function openServer({ threads = {}, hosts = [{ id: "h1", type: "persistent
   let handlers = null;
   const bb = {
     settings: { define() {} },
+    agents: { configure() {} },
     providers: { register: (p) => { provider = p; } },
     log: { warn: (m) => calls.warn.push(m), info() {}, error() {}, debug() {} },
     hosts: {

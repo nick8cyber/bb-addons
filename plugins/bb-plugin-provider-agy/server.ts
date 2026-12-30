@@ -12,7 +12,7 @@
  * Besides the declaration it serves the account RPC (provider-agy-acp §13.6,
  * §13.10): it asks the thread's host for the pool snapshot, remembers the
  * account picked for a thread and hands the pick to the bridge with every
- * command.
+ * command. And it tells agy threads how to treat background commands (§14.1).
  */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
@@ -32,6 +32,13 @@ const NEW_THREAD_CHOICE_TTL_MS = 30 * 60_000;
 const MAX_THREAD_SELECTIONS = 2_000;
 const INVALIDATE_INTERVAL_MS = 400;
 const HOST_CALL_TIMEOUT_MS = 5_000;
+
+/** §14.1: a forgotten background command keeps the whole thread busy. */
+const BACKGROUND_COMMAND_GUIDE = `Background commands (run_command / manage_task):
+- run_command leaves stdin open. Never pass an unchecked $(...) to tail, cat or grep: if it expands to nothing, the command waits on stdin forever. Check that it is non-empty or add < /dev/null.
+- For every non-daemon command (IsDaemon: false) that may outlive WaitMsBeforeAsync, set NotificationTimeoutSeconds.
+- Before you end a turn, and before you wait for a timer or for the user, if any command went to the background, run manage_task with Action "list" and "kill" the non-daemon tasks you no longer need.
+- An unfinished background task keeps the turn open: the thread stays busy and queued messages are not delivered.`;
 
 interface AccountSelection {
   accountLabel: string | null;
@@ -486,6 +493,15 @@ export default function plugin(bb: BbPluginApi) {
     });
     invalidator.soon();
   });
+
+  // Not contributeInstructions: its context does not say whose thread it is.
+  bb.agents.configure((context) => ({
+    tools: [],
+    skills: [],
+    ...(context.provider.id === "agy"
+      ? { instructions: BACKGROUND_COMMAND_GUIDE }
+      : {}),
+  }));
 
   const onAgyThread = ({ thread }: { thread: { providerId: string } }): void => {
     if (thread.providerId === "agy") {
