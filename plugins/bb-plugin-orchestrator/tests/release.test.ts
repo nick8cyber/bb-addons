@@ -665,7 +665,7 @@ function makeDeps(repo: string, overrides: Partial<{
             title: "do x",
             status: "in_review",
           },
-          project: { name: "p", linkedBbProjectId: "proj_bb" },
+          project: { name: "p", linkedBbProjectId: "proj_main" },
           subtasks: [],
           attachments: [],
           comments: overrides.comments ?? [

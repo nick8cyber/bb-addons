@@ -350,7 +350,7 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
     reason: "done",
   });
 
-  // Re-enqueue (resetTaskForEnqueue) keeps the recorded project_id of the closed queue row (§49.2 п.6)
+  // Re-enqueue (resetTaskForEnqueue) moves the closed queue row to the confirmed tracker project (§58.2 / R5)
   const res2 = await runEnqueue(
     { taskKey: "NO-CTX-1" },
     {
@@ -371,13 +371,23 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
   assert.equal(res2.reissued, true);
   assert.equal(
     res2.task.project_id,
-    "proj_tracker_target",
-    "Re-enqueue must keep recorded project_id of the closed queue row, not the new confirmed one",
+    "proj_updated",
+    "Re-enqueue must move the closed queue row to the confirmed tracker project (§58.2 / R5)",
+  );
+  assert.equal(
+    res2.task.project_source,
+    "tracker",
+    "Re-enqueue must mark project_source as tracker",
   );
   assert.equal(
     store.getTask("NO-CTX-1")?.project_id,
-    "proj_tracker_target",
-    "Database record must keep recorded project_id",
+    "proj_updated",
+    "Database record must store the confirmed tracker project_id",
+  );
+  assert.equal(
+    store.getTask("NO-CTX-1")?.project_source,
+    "tracker",
+    "Database record must mark project_source as tracker",
   );
 });
 

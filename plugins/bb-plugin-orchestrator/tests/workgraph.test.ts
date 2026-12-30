@@ -4522,7 +4522,7 @@ test("§31.9 п.5 PLUG-441: Tool orchestrator_delegate allows --level spec in st
 
 test("§31.9 п.5 PLUG-441: RPC ownerReject pushes step 2 command to coordinator thread", async () => {
   const key = "PLUG-RS6";
-  const host = await hostWith({ workGraph: "strict" });
+  const host = await hostWith({ workGraph: "strict" }, proj1TasksShowCli());
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
 

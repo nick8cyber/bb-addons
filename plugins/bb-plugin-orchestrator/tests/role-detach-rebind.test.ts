@@ -2461,12 +2461,19 @@ test("PLUG-553 review regression (7): watchdog reconcileDispatching skips deps.d
           store,
           now: () => AT,
           policy: () => policy,
-          loadPolicy: async () => ({
-            policy,
-            errors: [],
-            warnings: [],
-            unavailableRoutes: [],
-          }),
+          loadPolicy: async () => {
+            // PLUG-601 removed the pre-dispatch `threads.get` lookup; detach
+            // during the policy await that runs inside `reconcileDispatching`.
+            if (mode === "detached-mid-await") {
+              store.setThreadRole(OLD, "none", "owner");
+            }
+            return {
+              policy,
+              errors: [],
+              warnings: [],
+              unavailableRoutes: [],
+            };
+          },
           dispatch: async (d) => {
             dispatched.push(d.coordinator_thread_id);
             return { threadId: "thr_spawned", status: "running", setupErrors: [] };
@@ -2475,17 +2482,12 @@ test("PLUG-553 review regression (7): watchdog reconcileDispatching skips deps.d
           retrySetup: async () => [],
           enqueue: (fn) => fn(),
           threads: {
-            get: async ({ threadId }) => {
-              if (mode === "detached-mid-await" && threadId === OLD) {
-                store.setThreadRole(OLD, "none", "owner");
-              }
-              return {
-                id: threadId,
-                status: "idle",
-                projectId: PROJECT,
-                visibility: "visible",
-              };
-            },
+            get: async ({ threadId }) => ({
+              id: threadId,
+              status: "idle",
+              projectId: PROJECT,
+              visibility: "visible",
+            }),
             list: async () => [],
             events: { list: async () => [] },
             queuedMessages: { list: async () => [] },
