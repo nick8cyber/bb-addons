@@ -1029,3 +1029,66 @@ test("PLUG-557 (§46.3 п.3/5): failover updatePluginMetadata treats thread_not_
     assert.equal(h.payloads("coordinator.failover_blocked").length, 1);
   });
 });
+
+// ── PLUG-623 §55.5 (R9, R12): coordinator failover on rejected entry ────
+
+test("PLUG-623 §55.5 (R9): coordinator in error with rejected entry and rate-limit triggers detected lock and handoff", async (t) => {
+  const descJournal = (at: number): WatchdogThreadEvent[] => [
+    event("provider/error", at, { errorInfo: { category: "rate-limit" } }, 6),
+    event("system/error", at, { code: "thread_command_failed", message: "Thread command failed", detail: "send refused" }, 5),
+    event("client/turn/rejected", at, { requestId: "req-1", reason: "rejected", message: "send refused" }, 4),
+    event("client/turn/requested", at, { requestId: "req-1" }, 3),
+    event("turn/completed", AT - 10, { status: "completed" }, 2),
+    event("turn/started", AT - 20, undefined, 1),
+  ];
+
+  await t.test("without live signal", async (t) => {
+    const h = harness(t);
+    h.setJournal(descJournal(AT));
+    await h.scan();
+    assert.ok(h.lock() !== null);
+    assert.equal(h.handoffs().length, 1);
+    assert.equal(h.lock()?.state, "done");
+  });
+
+  await t.test("with turn.failed without category or quota text", async (t) => {
+    const h = harness(t);
+    h.setJournal(descJournal(AT));
+    await h.watchdog.onTurnFailed({ threadId: ROOT, errorInfo: { category: null } });
+    await setImmediate();
+    assert.ok(h.lock() !== null);
+    assert.equal(h.handoffs().length, 1);
+    assert.equal(h.lock()?.state, "done");
+  });
+});
+
+test("PLUG-623 §55.5 (R12): selfStopped detected lock clears on new clean turn, stays when followed by rejected entry", async (t) => {
+  await t.test("new clean turn clears lock", async (t) => {
+    const h = harness(t);
+    h.seedLock("detected", { selfStopped: true });
+    h.root.status = "idle";
+    h.setJournal([
+      event("turn/completed", AT + 10_000, { status: "completed" }, 2),
+      event("turn/started", AT + 5_000, undefined, 1),
+    ]);
+    await h.scan();
+    assert.equal(h.lock(), null);
+    assert.equal(h.handoffs().length, 0);
+  });
+
+  await t.test("new clean turn followed by rejected entry keeps lock", async (t) => {
+    const h = harness(t);
+    h.seedLock("detected", { selfStopped: true });
+    h.root.status = "idle";
+    h.setJournal([
+      event("system/error", AT + 20_000, { code: "thread_command_failed", message: "Thread command failed", detail: "send refused" }, 5),
+      event("client/turn/rejected", AT + 20_000, { requestId: "req-1", reason: "rejected", message: "send refused" }, 4),
+      event("client/turn/requested", AT + 20_000, { requestId: "req-1" }, 3),
+      event("turn/completed", AT + 10_000, { status: "completed" }, 2),
+      event("turn/started", AT + 5_000, undefined, 1),
+    ]);
+    await h.scan();
+    assert.notEqual(h.lock(), null);
+    assert.equal(h.handoffs().length, 1);
+  });
+});

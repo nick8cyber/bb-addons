@@ -21,6 +21,8 @@ import {
   createWatchdog,
   findExactDelegatedThreadId,
   findTaskThreadId,
+  isCoordinatorQuotaError,
+  turnTailVerdict,
   type WatchdogDeps,
   type WatchdogThreadDto,
   type WatchdogThreadEvent,
@@ -11012,4 +11014,399 @@ test("PLUG-631 §53.6: the English catalog", async () => {
   await nextTurn631(h, 3, "No-code result: done");
   await settleResults(h);
   assert.match(textOf(sendsTo(h, "thr_coord").at(-1)!), /closed for good.*The next step is yours\./);
+});
+
+// ── PLUG-623 §55.5 (R1–R8, R10–R11): rejected turn after clean turn ─────
+
+const POLICY_623 = parsePolicy(
+  JSON.stringify({
+    version: 1,
+    levels: { simple: { chain: ["simple"], autoFallback: false } },
+    routes: { simple: { preset: "simple", provider: "codex", quotaGroup: "codex" } },
+  }),
+).policy!;
+
+const desc = (...events: WatchdogThreadEvent[]): WatchdogThreadEvent[] =>
+  [...events].sort((a, b) => b.seq - a.seq);
+
+const cleanTurn623 = (at = T0, seqStart = 1): WatchdogThreadEvent[] => [
+  ev(seqStart, "turn/started", at),
+  ev(seqStart + 1, "turn/completed", at + 10, { status: "completed" }),
+];
+
+const rejection623 = (
+  seqStart: number,
+  at: number,
+  opts: {
+    requestId?: string;
+    reason?: string;
+    message?: string;
+    detail?: string;
+    sysCode?: string;
+    sysAt?: number;
+  } = {},
+): WatchdogThreadEvent[] => [
+  ev(seqStart, "client/turn/requested", at, {
+    ...(opts.requestId !== undefined ? { requestId: opts.requestId } : {}),
+  }),
+  ev(seqStart + 1, "client/turn/rejected", at, {
+    ...(opts.requestId !== undefined ? { requestId: opts.requestId } : {}),
+    reason: opts.reason ?? "rejected",
+    message: opts.message ?? "send failed",
+  }),
+  ev(seqStart + 2, "system/error", opts.sysAt ?? at, {
+    code: opts.sysCode ?? "thread_command_failed",
+    message: "Thread command failed",
+    detail: opts.detail ?? opts.message ?? "send failed",
+  }),
+];
+
+test("PLUG-623 §55.5 (R1): rejection with provider/error after system/error yields rate-limit error", () => {
+  const at = T0 + 100;
+  const verdict = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, at, { requestId: "req-1", message: "provider refused" }),
+      ev(6, "provider/error", at, { errorInfo: { category: "rate-limit" } }),
+    ),
+  );
+  assert.deepEqual(verdict, {
+    text: "provider refused",
+    at,
+    category: "rate-limit",
+  });
+});
+
+test("PLUG-623 §55.5 (R2): rejection with provider/error before client/turn/rejected yields same error", () => {
+  const at = T0 + 100;
+  const verdict = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ev(3, "provider/error", at, { errorInfo: { category: "rate-limit" } }),
+      ...rejection623(4, at, { requestId: "req-1", message: "provider refused" }),
+    ),
+  );
+  assert.deepEqual(verdict, {
+    text: "provider refused",
+    at,
+    category: "rate-limit",
+  });
+});
+
+test("PLUG-623 §55.5 (R3): rejection without provider/error category uses text, detail diff, or reason fallback", () => {
+  const at = T0 + 100;
+  // (a) non-quota reason, quota word in message, detail equals message -> not doubled, no category
+  const vSame = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, at, {
+        requestId: "req-1",
+        reason: "provider_error",
+        message: "weekly usage quota has been exhausted",
+        detail: "weekly usage quota has been exhausted",
+      }),
+    ),
+  );
+  assert.deepEqual(vSame, {
+    text: "weekly usage quota has been exhausted",
+    at,
+  });
+  assert.equal("category" in vSame, false);
+  assert.equal(
+    isCoordinatorQuotaError("text" in vSame ? vSame.text : null, "category" in vSame ? vSame.category : null, "codex", POLICY_623),
+    true,
+  );
+
+  // (a) detail differs -> appended with ": "
+  const vDiff = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, at, {
+        requestId: "req-1",
+        reason: "provider_error",
+        message: "weekly usage quota has been exhausted",
+        detail: "reset pending",
+      }),
+    ),
+  );
+  assert.deepEqual(vDiff, {
+    text: "weekly usage quota has been exhausted: reset pending",
+    at,
+  });
+  assert.equal("category" in vDiff, false);
+
+  // (b) reason: "rate_limited" and "rate-limit", non-quota text -> category: "rate-limit"
+  for (const reason of ["rate_limited", "rate-limit"] as const) {
+    const vReason = turnTailVerdict(
+      desc(
+        ...cleanTurn623(T0, 1),
+        ...rejection623(3, at, {
+          requestId: "req-1",
+          reason,
+          message: "command refused",
+        }),
+      ),
+    );
+    assert.deepEqual(vReason, {
+      text: "command refused",
+      at,
+      category: "rate-limit",
+    });
+    assert.equal(
+      isCoordinatorQuotaError("text" in vReason ? vReason.text : null, "category" in vReason ? vReason.category : null, "codex", POLICY_623),
+      true,
+    );
+  }
+
+  // (c) provider/error without errorInfo.category still falls back to reason
+  const vNoCat = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, at, {
+        requestId: "req-1",
+        reason: "rate_limited",
+        message: "command refused",
+      }),
+      ev(6, "provider/error", at, { message: "upstream refused" }),
+    ),
+  );
+  assert.deepEqual(vNoCat, {
+    text: "command refused",
+    at,
+    category: "rate-limit",
+  });
+
+  // Empty message and detail -> placeholder "client/turn/rejected"
+  const vEmpty = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, at, {
+        requestId: "req-1",
+        reason: "other",
+        message: "",
+        detail: "",
+      }),
+    ),
+  );
+  assert.deepEqual(vEmpty, { text: "client/turn/rejected", at });
+});
+
+test("PLUG-623 §55.5 (R4): bare provider/error with rate-limit after clean turn stays clean completed", () => {
+  const verdict = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ev(3, "provider/error", T0 + 20, { errorInfo: { category: "rate-limit" } }),
+    ),
+  );
+  assert.deepEqual(verdict, {
+    clean: true,
+    completed: true,
+    interrupted: false,
+    at: T0 + 10,
+  });
+});
+
+test("PLUG-623 §55.5 (R5): client/turn/rejected without matching newer thread_command_failed stays clean completed", () => {
+  const expected = {
+    clean: true,
+    completed: true,
+    interrupted: false,
+    at: T0 + 10,
+  };
+  // Without system/error
+  assert.deepEqual(
+    turnTailVerdict(
+      desc(
+        ...cleanTurn623(T0, 1),
+        ev(3, "client/turn/requested", T0 + 20, { requestId: "req-1" }),
+        ev(4, "client/turn/rejected", T0 + 20, { requestId: "req-1", message: "late" }),
+      ),
+    ),
+    expected,
+  );
+  // system/error older than rejected in journal order (even with equal createdAt)
+  assert.deepEqual(
+    turnTailVerdict(
+      desc(
+        ...cleanTurn623(T0, 1),
+        ev(3, "system/error", T0 + 20, { code: "thread_command_failed", detail: "old" }),
+        ev(4, "client/turn/rejected", T0 + 20, { requestId: "req-1", message: "late" }),
+      ),
+    ),
+    expected,
+  );
+  // system/error with another code
+  assert.deepEqual(
+    turnTailVerdict(
+      desc(
+        ...cleanTurn623(T0, 1),
+        ...rejection623(3, T0 + 20, { requestId: "req-1", sysCode: "other_error" }),
+      ),
+    ),
+    expected,
+  );
+});
+
+test("PLUG-623 §55.5 (R6): rejection superseded by a later clean turn returns clean completed with new at", () => {
+  const verdict = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, T0 + 20, { requestId: "req-1", reason: "rate_limited" }),
+      ...cleanTurn623(T0 + 50, 6),
+    ),
+  );
+  assert.deepEqual(verdict, {
+    clean: true,
+    completed: true,
+    interrupted: false,
+    at: T0 + 60,
+  });
+});
+
+test("PLUG-623 §55.5 (R7): newer client/turn/requested is in flight unless rejected", () => {
+  const firstAt = T0 + 20;
+  // (a) no outcome yet -> completed: false (no at)
+  const vInFlight = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, firstAt, { requestId: "req-1", message: "first refusal" }),
+      ev(6, "client/turn/requested", firstAt + 5, { requestId: "req-2" }),
+    ),
+  );
+  assert.deepEqual(vInFlight, { clean: true, completed: false, interrupted: false });
+
+  // (a) newer rejected only for a foreign requestId (without system/error) -> still in flight
+  const vForeignRejected = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, firstAt, { requestId: "req-1", message: "first refusal" }),
+      ev(6, "client/turn/requested", firstAt + 5, { requestId: "req-2" }),
+      ev(7, "client/turn/rejected", firstAt + 6, { requestId: "req-3", message: "foreign" }),
+    ),
+  );
+  assert.deepEqual(vForeignRejected, { clean: true, completed: false, interrupted: false });
+
+  // (b) rejected with same requestId (without system/error) -> first refusal wins
+  const vSameRejected = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, firstAt, { requestId: "req-1", message: "first refusal" }),
+      ev(6, "client/turn/requested", firstAt + 5, { requestId: "req-2" }),
+      ev(7, "client/turn/rejected", firstAt + 6, { requestId: "req-2", message: "retry rejected" }),
+    ),
+  );
+  assert.deepEqual(vSameRejected, { text: "first refusal", at: firstAt });
+
+  // (c) empty requestId rejected by any newer client/turn/rejected (without system/error) -> first refusal wins
+  const vEmptyRejected = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, firstAt, { requestId: "req-1", message: "first refusal" }),
+      ev(6, "client/turn/requested", firstAt + 5, {}),
+      ev(7, "client/turn/rejected", firstAt + 6, { requestId: "req-3", message: "any reject" }),
+    ),
+  );
+  assert.deepEqual(vEmptyRejected, { text: "first refusal", at: firstAt });
+});
+
+test("PLUG-623 §55.5 (R8): two consecutive paired rejections return the newest verdict", () => {
+  const verdict = turnTailVerdict(
+    desc(
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, T0 + 20, { requestId: "req-1", message: "older refusal" }),
+      ...rejection623(6, T0 + 40, { requestId: "req-2", message: "newer refusal" }),
+    ),
+  );
+  assert.deepEqual(verdict, { text: "newer refusal", at: T0 + 40 });
+});
+
+test("PLUG-623 §55.5 (R10): executor rejection inside or past turn_started_at is errored, never done", async () => {
+  // Case 1: clean turn inside turn_started_at + rejection after it
+  const h1 = makeHarness();
+  const row1 = h1.insertActive({ threadId: "thr_demo_exec", route: "simple" });
+  h1.store.setTurnStarted(row1.id, T0);
+  h1.threadDtos.set("thr_demo_exec", dto("thr_demo_exec", "idle"));
+  h1.eventLog.set("thr_demo_exec", [
+    ...cleanTurn623(T0, 1),
+    ...rejection623(3, T0 + 20, { requestId: "req-1", message: "rejected turn" }),
+  ]);
+  await h1.wd.onThreadIdle(dto("thr_demo_exec", "idle"));
+  assert.notEqual(h1.store.get(row1.id)!.status, "done");
+  assert.equal(h1.store.get(row1.id)!.status, "running");
+  assert.equal(h1.sends.filter((s) => s.threadId === "thr_demo_exec").length, 1);
+
+  // Case 2: previous clean turn older than turn_started_at boundary
+  const h2 = makeHarness();
+  const row2 = h2.insertActive({ threadId: "thr_demo_exec", route: "simple" });
+  h2.store.setTurnStarted(row2.id, T0 + 15);
+  h2.threadDtos.set("thr_demo_exec", dto("thr_demo_exec", "idle"));
+  h2.eventLog.set("thr_demo_exec", [
+    ...cleanTurn623(T0, 1),
+    ...rejection623(3, T0 + 20, { requestId: "req-1", message: "rejected turn" }),
+  ]);
+  await h2.wd.onThreadIdle(dto("thr_demo_exec", "idle"));
+  assert.notEqual(h2.store.get(row2.id)!.status, "done");
+  assert.equal(h2.store.get(row2.id)!.status, "running");
+  assert.equal(h2.sends.filter((s) => s.threadId === "thr_demo_exec").length, 1);
+});
+
+test("PLUG-623 §55.5 (R11): executor idle quota via category after stream read vs non-quota resume", async () => {
+  // Subcase 1: provider/error with rate-limit arrives after stream read (order: "asc")
+  const h1 = makeHarness();
+  const row1 = h1.insertActive({
+    threadId: "thr_demo_exec",
+    level: "strict",
+    route: "strict",
+    preset: "strict",
+    provider: "acp-devin",
+  });
+  h1.store.setTurnStarted(row1.id, T0);
+  h1.threadDtos.set("thr_demo_exec", dto("thr_demo_exec", "idle"));
+  h1.eventLog.set("thr_demo_exec", [
+    ...cleanTurn623(T0, 1),
+    ...rejection623(3, T0 + 20, {
+      requestId: "req-1",
+      reason: "rejected",
+      message: "upstream refused",
+    }),
+  ]);
+  const origList = h1.threads.events.list;
+  let injected = false;
+  h1.threads.events.list = async (args) => {
+    if (args.order === "desc" && !injected) {
+      injected = true;
+      h1.eventLog.get("thr_demo_exec")!.push(
+        ev(6, "provider/error", T0 + 20, { errorInfo: { category: "rate-limit" } }),
+      );
+    }
+    return origList(args);
+  };
+  await h1.wd.onThreadIdle(dto("thr_demo_exec", "idle"));
+  assert.equal(injected, true);
+  assert.equal(h1.store.get(row1.id)!.status, "quota");
+  assert.ok(h1.store.heldGroups(h1.getNow()).has("strict"));
+  assert.equal(h1.sends.filter((s) => s.threadId === "thr_demo_exec").length, 0);
+
+  // Subcase 2: no category and non-quota reason -> resume sent once
+  const h2 = makeHarness();
+  const row2 = h2.insertActive({
+    threadId: "thr_demo_exec",
+    level: "strict",
+    route: "strict",
+    preset: "strict",
+    provider: "acp-devin",
+  });
+  h2.store.setTurnStarted(row2.id, T0);
+  h2.threadDtos.set("thr_demo_exec", dto("thr_demo_exec", "idle"));
+  h2.eventLog.set("thr_demo_exec", [
+    ...cleanTurn623(T0, 1),
+    ...rejection623(3, T0 + 20, {
+      requestId: "req-1",
+      reason: "other",
+      message: "upstream refused",
+    }),
+  ]);
+  await h2.wd.onThreadIdle(dto("thr_demo_exec", "idle"));
+  assert.equal(h2.store.get(row2.id)!.status, "running");
+  assert.equal(h2.sends.filter((s) => s.threadId === "thr_demo_exec").length, 1);
 });

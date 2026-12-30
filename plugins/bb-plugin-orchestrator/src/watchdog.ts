@@ -208,7 +208,12 @@ const QUOTA_TEXT_RETRY_MS = 5_000;
 const QUOTA_USAGE_SHARE_MS = 60_000;
 const QUOTA_USAGE_TIMEOUT_MS = 15_000;
 /** `turnTailVerdict` placeholders — an error event that names no cause. */
-const TEXTLESS_ERRORS = new Set(["provider/error", "system/error", "turn failed"]);
+const TEXTLESS_ERRORS = new Set([
+  "provider/error",
+  "system/error",
+  "turn failed",
+  "client/turn/rejected",
+]);
 const DEFAULT_APPROVAL_REPEAT_MINUTES = 10;
 const DEFAULT_POST_DISPATCH_GRACE_MINUTES = 5;
 const DEFAULT_BB_NOTIFY_WAIT_SECONDS = 120;
@@ -981,20 +986,34 @@ type TurnTailVerdict =
   | { text: string; at: number; category?: string }
   | { clean: true; completed: boolean; interrupted: boolean; at?: number };
 
-function errorVerdict(event: WatchdogThreadEvent, text: string): TurnTailVerdict {
+function eventCategory(event: WatchdogThreadEvent): string | undefined {
   const data = event.data as {
     errorInfo?: { category?: unknown };
     error?: { errorInfo?: { category?: unknown } };
   } | null | undefined;
   const category = data?.errorInfo?.category ?? data?.error?.errorInfo?.category;
-  return { text, at: event.createdAt, ...(typeof category === "string" ? { category } : {}) };
+  return typeof category === "string" && category.length > 0 ? category : undefined;
 }
 
-/** §5.3 / §5.7: ignore journal entries older than the current turn. */
+function errorVerdict(event: WatchdogThreadEvent, text: string): TurnTailVerdict {
+  const category = eventCategory(event);
+  return { text, at: event.createdAt, ...(category ? { category } : {}) };
+}
+
+const isThreadCommandFailed = (event: WatchdogThreadEvent): boolean =>
+  event.type === "system/error" &&
+  (event.data as { code?: unknown } | null | undefined)?.code === "thread_command_failed";
+
+const requestIdOf = (event: WatchdogThreadEvent): string => {
+  const id = (event.data as { requestId?: unknown } | null | undefined)?.requestId;
+  return typeof id === "string" ? id : "";
+};
+
+/** §5.3 / §5.7 / §55.2: ignore journal entries older than the current turn. */
 export function turnTailVerdict(
   events: WatchdogThreadEvent[], turnStartedAt?: number | null,
 ): TurnTailVerdict {
-  // The turn's tail, newest first, up to the turn's start boundary.
+  // The turn's tail, newest first (journal `seq` order), up to the start boundary.
   const tail: WatchdogThreadEvent[] = [];
   for (const ev of events) {
     if (turnStartedAt != null && ev.createdAt < turnStartedAt) {
@@ -1004,8 +1023,66 @@ export function turnTailVerdict(
     tail.push(ev);
   }
   const interrupted = tail.some((event) => event.type === "system/thread/interrupted");
-  const completed = tail.find((e) => e.type === "turn/completed");
-  if (completed) {
+  const completedIdx = tail.findIndex((e) => e.type === "turn/completed");
+  if (completedIdx !== -1) {
+    const completed = tail[completedIdx]!;
+    // §55.2 (PLUG-623): events newer than C in journal order (order: "desc").
+    const post = tail.slice(0, completedIdx);
+    const rejectedIdx = post.findIndex(
+      (ev, idx) =>
+        ev.type === "client/turn/rejected" &&
+        post.slice(0, idx).some(isThreadCommandFailed),
+    );
+    if (rejectedIdx !== -1) {
+      const rejected = post[rejectedIdx]!;
+      const newerPost = post.slice(0, rejectedIdx);
+      const rejRequestId = requestIdOf(rejected);
+      const inFlight = newerPost.some((ev, idx) => {
+        if (ev.type !== "client/turn/requested") return false;
+        const reqId = requestIdOf(ev);
+        if (reqId === rejRequestId) return false;
+        const rejectedAfter = newerPost.slice(0, idx).some(
+          (newer) =>
+            newer.type === "client/turn/rejected" &&
+            (reqId.length === 0 || requestIdOf(newer) === reqId),
+        );
+        return !rejectedAfter;
+      });
+      if (inFlight) {
+        return { clean: true, completed: false, interrupted };
+      }
+      const pairedError = newerPost.find(isThreadCommandFailed)!;
+      const rejData = (rejected.data ?? {}) as Record<string, unknown>;
+      const errData = (pairedError.data ?? {}) as Record<string, unknown>;
+      const rejMsg =
+        typeof rejData.message === "string" && rejData.message.length > 0
+          ? rejData.message
+          : "";
+      const sysDetail =
+        typeof errData.detail === "string" && errData.detail.length > 0
+          ? errData.detail
+          : "";
+      const text =
+        rejMsg && sysDetail && sysDetail !== rejMsg
+          ? `${rejMsg}: ${sysDetail}`
+          : rejMsg || sysDetail || "client/turn/rejected";
+      let category: string | undefined;
+      for (const ev of post) {
+        if (ev.type !== "provider/error") continue;
+        const evCategory = eventCategory(ev);
+        if (evCategory) {
+          category = evCategory;
+          break;
+        }
+      }
+      if (
+        !category &&
+        (rejData.reason === "rate_limited" || rejData.reason === "rate-limit")
+      ) {
+        category = "rate-limit";
+      }
+      return { text, at: rejected.createdAt, ...(category ? { category } : {}) };
+    }
     const data = (completed.data ?? {}) as Record<string, unknown>;
     const errText =
       errorTextOf(data.error as Record<string, unknown> | undefined) ??
@@ -3802,16 +3879,19 @@ export function createWatchdog(deps: WatchdogDeps) {
    */
   const handleErrored = async (
     row: DelegationRow,
-    refusal: QuotaRefusal,
+    refusal: QuotaRefusal & { category?: string },
     at: number,
   ) => {
-    const { text } = refusal;
+    const { text, category } = refusal;
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return;
     // §16.1: a queued BB auto-retry is not an `errored` — checked first.
     if (await retryBlocksOutcome(fresh)) return;
     const info = await routeInfo(fresh);
-    if (matchesQuota(text, info.patterns)) {
+    if (
+      (category !== undefined && QUOTA_CATEGORIES.has(category)) ||
+      matchesQuota(text, info.patterns)
+    ) {
       await toQuota(fresh, `errored: ${text.slice(0, 200)}`, refusal);
       return;
     }
