@@ -1158,18 +1158,23 @@ export function erroredThreadCause(
     isCleanCompleted = data.status !== "failed" && data.error == null;
   }
   const window = isCleanCompleted ? tail.slice(0, completedIdx) : tail;
+  const postCompleted = completedIdx !== -1 ? tail.slice(0, completedIdx) : [];
   const verdict = turnTailVerdict(events, turnStartedAt);
   const verdictError = "text" in verdict ? verdict : undefined;
   const newestProviderError = window.find(
     (ev) => ev.type === "provider/error" && !isRetryingEvent(ev),
   );
-  const newestError = window.find(
+  const newestPostProviderError = postCompleted.find(
+    (ev) => ev.type === "provider/error" && !isRetryingEvent(ev),
+  );
+  const newestCategorizedError = window.find(
     (ev) =>
       (ev.type === "provider/error" || ev.type === "system/error") &&
-      !isRetryingEvent(ev),
+      !isRetryingEvent(ev) &&
+      eventCategory(ev) !== undefined,
   );
-  const providerErrorText = newestProviderError
-    ? errorTextOf(newestProviderError.data)
+  const providerErrorText = newestPostProviderError
+    ? errorTextOf(newestPostProviderError.data)
     : null;
   const unavailableTexts = [
     ...(verdictError ? [verdictError.text] : []),
@@ -1180,20 +1185,26 @@ export function erroredThreadCause(
   const fallbackError = verdictError
     ? { text: verdictError.text, at: verdictError.at }
     : providerErrorText
-      ? { text: providerErrorText, at: newestProviderError!.createdAt }
+      ? { text: providerErrorText, at: newestPostProviderError!.createdAt }
       : undefined;
   const waitForProviderError =
     verdictError !== undefined && newestProviderError === undefined;
 
-  // 1) QUOTA_CATEGORIES on the newest non-retrying provider/error or system/error in window.
-  const newestErrorCat = newestError ? eventCategory(newestError) : undefined;
-  if (newestError && newestErrorCat && QUOTA_CATEGORIES.has(newestErrorCat)) {
-    const text = errorTextOf(newestError.data);
+  // 1) QUOTA_CATEGORIES on the newest categorized non-retrying provider/error or system/error in window.
+  const newestErrorCat = newestCategorizedError
+    ? eventCategory(newestCategorizedError)
+    : undefined;
+  if (
+    newestCategorizedError &&
+    newestErrorCat &&
+    QUOTA_CATEGORIES.has(newestErrorCat)
+  ) {
+    const text = errorTextOf(newestCategorizedError.data);
     return {
       quota: {
         category: newestErrorCat,
         ...(text ? { text } : {}),
-        at: newestError.createdAt,
+        at: newestCategorizedError.createdAt,
       },
       unavailableTexts,
       ...(fallbackError ? { fallbackError } : {}),
@@ -1249,7 +1260,7 @@ export function erroredThreadCause(
       };
     }
   }
-  // 4) Quota text pattern in verdict text or newest non-retrying provider/error in window.
+  // 4) Quota text pattern in verdict text or newest non-retrying provider/error after turn/completed.
   if (verdictError && matchesPatterns(verdictError.text, quotaPatterns)) {
     return {
       quota: {
@@ -1265,7 +1276,7 @@ export function erroredThreadCause(
     return {
       quota: {
         text: providerErrorText,
-        at: newestProviderError!.createdAt,
+        at: newestPostProviderError!.createdAt,
       },
       unavailableTexts,
       ...(fallbackError ? { fallbackError } : {}),

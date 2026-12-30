@@ -12336,19 +12336,58 @@ test("PLUG-639 §55.7: erroredThreadCause pure edge cases (clean completed windo
     at: T0 + 10,
   });
 
-  // Errored turn/completed widens the window to the full tail.
+  // Errored turn/completed widens the window to the full tail for categorized quota errors.
   const erroredCompleted = erroredThreadCause(
     desc(
       ev(1, "turn/started", T0),
-      ev(2, "provider/error", T0 + 5, { message: "429" }),
+      ev(2, "provider/error", T0 + 5, {
+        message: "upstream refused",
+        errorInfo: { category: "rate-limit" },
+      }),
       ev(3, "turn/completed", T0 + 10, { status: "failed", error: { message: "boom" } }),
     ),
     T0,
     ["429"],
   );
   assert.deepEqual(erroredCompleted.quota, {
-    text: "429",
+    category: "rate-limit",
+    text: "upstream refused",
     at: T0 + 5,
   });
   assert.equal(erroredCompleted.waitForProviderError, false);
+
+  // Newer uncategorized system/error must not shadow a rate-limit provider/error category.
+  const uncategorizedNewer = erroredThreadCause(
+    desc(
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 5, {
+        message: "limit reached",
+        errorInfo: { category: "rate-limit" },
+      }),
+      ev(3, "system/error", T0 + 10, { message: "boom" }),
+    ),
+    T0,
+    ["429"],
+  );
+  assert.deepEqual(uncategorizedNewer.quota, {
+    category: "rate-limit",
+    text: "limit reached",
+    at: T0 + 5,
+  });
+
+  // Mid-turn provider/error '429' followed by item/completed without turn/completed is ignored
+  // by step 4 text matching, unavailableTexts, and fallbackError (§16.1 / §55.7 п.3 пп.4).
+  const midTurnNoise = erroredThreadCause(
+    desc(
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 5, { message: "429" }),
+      ev(3, "item/completed", T0 + 10, { item: { type: "agentMessage" } }),
+    ),
+    T0,
+    ["429"],
+  );
+  assert.equal(midTurnNoise.quota, undefined);
+  assert.deepEqual(midTurnNoise.unavailableTexts, []);
+  assert.equal(midTurnNoise.fallbackError, undefined);
+  assert.equal(midTurnNoise.waitForProviderError, false);
 });
