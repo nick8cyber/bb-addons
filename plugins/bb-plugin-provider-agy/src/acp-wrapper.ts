@@ -103,20 +103,28 @@ import {
   type AccountsLedger,
 } from "./accounts.js";
 import {
+  ACCOUNT_OPTION_ID,
   ACCOUNT_STATE_KIND,
+  SESSION_OPTIONS_KIND,
   accountSwitchCause,
+  menuPickOf,
+  withoutMenuPick,
 } from "./account-status-contract.js";
 import {
   type AccountTrack,
+  type WireSessionOption,
   beginSwitch,
   checkPreferredAccount,
   forgetThreadAccountRecord,
   landSwitch,
+  modelListAccountOptions,
   newAccountTrack,
+  nextSessionOptions,
   recordAccountState,
   replacedReason,
   resetChoice,
   syncChoice,
+  takeMenuPick,
   watchPreserveWait,
   withSwitchPrefix,
 } from "./account-status-host.js";
@@ -1076,6 +1084,11 @@ interface WSession {
   deferredLaunch: { kind: "start" | "resume"; accountLabel: string } | null;
   /** §13: the shown account, its last switch and the manual pick. */
   account: AccountTrack;
+  /** §13.11: the SDK bridge's own `bb/session-options`, ours aside; null —
+   * this conversation has sent none. */
+  innerSessionOptions: WireSessionOption[] | null;
+  /** They changed and the thread has not seen it yet. */
+  innerSessionOptionsDue: boolean;
   /** §13.10: watches for "don't wait" while `waitTimer` is armed. */
   waitWatch: NodeJS.Timeout | null;
   /** §14.2: last sign of life of the open turn. */
@@ -1181,6 +1194,8 @@ function newSession(
     offlineResumeError: null,
     deferredLaunch: null,
     account: newAccountTrack({ starting: options.starting === true }),
+    innerSessionOptions: null,
+    innerSessionOptionsDue: false,
     waitWatch: null,
     lastTurnActivityAtMs: Date.now(),
     openCommandIds: new Set<string>(),
@@ -1229,6 +1244,44 @@ function publishAccountState(session: WSession): void {
       payload: state,
     });
   }
+  publishSessionOptions(session);
+}
+
+/**
+ * §13.11: the `account` option of the model menu, merged with the SDK
+ * bridge's own options — bb keeps only the last state of a kind.
+ */
+function publishSessionOptions(session: WSession): void {
+  session.innerSessionOptionsDue = false;
+  for (const options of nextSessionOptions({
+    dataDir,
+    track: session.account,
+    inner: session.innerSessionOptions,
+  })) {
+    emitDeltas(session.threadId, {
+      kind: "extension.state",
+      extensionKind: SESSION_OPTIONS_KIND,
+      payload: { options },
+    });
+  }
+}
+
+/** Has the thread seen this session's state, and is that state settled? */
+function accountStateSettled(session: WSession): boolean {
+  return (
+    session.account.lastSentKey !== null &&
+    !session.rotating &&
+    !session.stopped &&
+    sessions.get(session.threadId) === session
+  );
+}
+
+/** Options the SDK bridge sent since; `thread/identity` picks up the rest. */
+function publishInnerSessionOptions(threadId: string): void {
+  const session = sessions.get(threadId);
+  if (session?.innerSessionOptionsDue === true && accountStateSettled(session)) {
+    publishSessionOptions(session);
+  }
 }
 
 /** The session is about to leave `from`; see `beginSwitch` for chains. */
@@ -1262,6 +1315,34 @@ function syncPreferredAccount(
     session.threadId,
     optionsRecord(options.providerOptions),
   );
+}
+
+/**
+ * §13.10: take the pick a request carries from the model menu, on top of the
+ * known ones, and hand back the options without it. Once per request, when it
+ * arrives: a turn leaving the queue must not bring an older pick back.
+ */
+function takeRequestPick(
+  session: WSession,
+  options: Record<string, unknown>,
+): { options: Record<string, unknown>; picked: boolean } {
+  syncPreferredAccount(session, options);
+  return {
+    picked: takeMenuPick(
+      session.account,
+      dataDir,
+      session.threadId,
+      menuPickOf(options),
+    ),
+    options: withoutMenuPick(options),
+  };
+}
+
+/** A pick that did not start is spent, unless a newer one came meanwhile. */
+function dropFailedPick(session: WSession, label: string): void {
+  if (session.account.preferred.label === label) {
+    resetChoice(session.account);
+  }
 }
 
 /**
@@ -2756,7 +2837,7 @@ function rewriteOptions(
     filteredEnv.AGY_SHIM_SET_MODE = nextShimMode;
   }
   return {
-    ...options,
+    ...withoutMenuPick(options),
     ...selection.modelId !== undefined ? { model: selection.modelId } : {},
     ...selection.reasoningLevel !== undefined
       ? { reasoningLevel: selection.reasoningLevel }
@@ -2977,6 +3058,14 @@ function buildModelListResult(
     flash.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0] ??
     families.keys().next().value ??
     "";
+  // Computed for every answer and never cached: the pool changes faster than
+  // the catalog (§13.11).
+  let accountOptions: ReturnType<typeof modelListAccountOptions> = null;
+  try {
+    accountOptions = modelListAccountOptions(dataDir, [...families.keys()]);
+  } catch (error) {
+    log(`model/list: no account option (${String(error)})`);
+  }
   const models = [...families.entries()].map(([id, fam]) => {
     // `agy models` now reports bare family ids — without a `<model>-<effort>`
     // suffix there is no per-id ladder to parse, so the family offers the
@@ -2988,9 +3077,13 @@ function buildModelListResult(
       : familySupportsXhigh(id)
         ? [...THOUGHT_LEVELS, "xhigh"]
         : THOUGHT_LEVELS;
+    const accountOption = accountOptions?.get(id);
     return {
       id,
       model: id,
+      ...(accountOption !== undefined
+        ? { sessionOptions: [accountOption] }
+        : {}),
       displayName: fam.displayName,
       description: "",
       supportedReasoningEfforts: efforts.map((effort) => ({
@@ -5617,7 +5710,7 @@ function startRotation(
       startRotation(session, cause, message);
       return;
     }
-    resetChoice(session.account);
+    dropFailedPick(session, account.label);
     startRotation(session, "manual-fallback", refusal);
   };
   const launchError = buildLaunch(session);
@@ -6503,6 +6596,8 @@ function onThreadIdentity(params: Record<string, unknown>): void {
     return;
   }
   session.deferredLaunch = null;
+  // The new conversation declares its own; an empty list is never sent.
+  session.innerSessionOptions = null;
   session.providerThreadId =
     typeof providerThreadId === "string" ? providerThreadId : null;
   rememberThreadRecord(threadId, session.cwd, session.providerThreadId);
@@ -7293,6 +7388,23 @@ function processDeltaLine(
         }
         continue;
       }
+      case "extension.state": {
+        const payload = optionsRecord(delta.payload);
+        if (
+          delta.extensionKind === SESSION_OPTIONS_KIND &&
+          session.accountLabel !== null &&
+          Array.isArray(payload.options)
+        ) {
+          // Passed on as it is, it would wipe the account option (§13.11).
+          session.innerSessionOptions = payload.options.filter(
+            (option) => optionsRecord(option).id !== ACCOUNT_OPTION_ID,
+          );
+          session.innerSessionOptionsDue = true;
+          continue;
+        }
+        out.push(delta);
+        continue;
+      }
       default: {
         if (delta.kind === "toolCall" || delta.kind === "commandExecution") {
           if (isAgentInterruptedMessage(session.agentMessageText)) {
@@ -7563,14 +7675,14 @@ function interceptOutbound(line: string): void {
         threadId,
         params.deltas as Record<string, unknown>[],
       );
-      if (filtered.length === 0) {
-        return;
+      if (filtered.length > 0) {
+        writeOutbound({
+          jsonrpc: "2.0",
+          method: "thread/delta",
+          params: { ...params, deltas: filtered },
+        });
       }
-      writeOutbound({
-        jsonrpc: "2.0",
-        method: "thread/delta",
-        params: { ...params, deltas: filtered },
-      });
+      publishInnerSessionOptions(threadId);
       return;
     }
     case "thread/identity": {
@@ -8462,9 +8574,11 @@ function handleThreadStart(id: JsonRpcId, params: Record<string, unknown>): void
   rememberThreadRecord(threadId, cwd, null);
   session.baseParams = { ...params };
   delete session.baseParams.options;
-  session.baseOptions = optionsRecord(params.options);
+  session.baseOptions = takeRequestPick(
+    session,
+    optionsRecord(params.options),
+  ).options;
   session.envVars = filterEnvVars(session.baseOptions.envVars);
-  syncPreferredAccount(session, session.baseOptions);
   // §2.3: the model is parsed BEFORE the account pick — the family decides
   // which accounts are candidates for this thread at all.
   const earlySelection = resolveModelSelection(
@@ -8698,9 +8812,11 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
   rememberThreadRecord(threadId, cwd, providerThreadId);
   session.baseParams = { ...params };
   delete session.baseParams.options;
-  session.baseOptions = optionsRecord(params.options);
+  session.baseOptions = takeRequestPick(
+    session,
+    optionsRecord(params.options),
+  ).options;
   session.envVars = filterEnvVars(session.baseOptions.envVars);
-  syncPreferredAccount(session, session.baseOptions);
   const resumeSelection = resolveModelSelection(
     typeof session.baseOptions.model === "string"
       ? session.baseOptions.model
@@ -8781,7 +8897,7 @@ function finishThreadResume(
       session.needsHandoff = false;
       session.rotating = false;
       session.account.pending = null;
-      resetChoice(session.account);
+      dropFailedPick(session, manual.label);
       finishThreadResume(session, id, params, providerThreadId);
     });
     return;
@@ -9050,6 +9166,8 @@ function restoreUnknownSession(
     // A steered input becomes a fresh turn on the rebuilt session — the
     // daemon's request is answered when the bridge accepts it (or never
     // runs and answers with the resume error).
+    // The resume above has read its menu pick.
+    params.options = withoutMenuPick(optionsRecord(params.options));
     enqueueDaemonTurn(session, id, params, alreadyAcked);
   }
   void done.then(({ ok, error }) => {
@@ -9084,7 +9202,12 @@ function restoreUnknownSession(
   });
 }
 
-function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
+function handleTurnStart(
+  id: JsonRpcId,
+  params: Record<string, unknown>,
+  /** A steer taken as a turn: it says nothing about the menu pick. */
+  steered = false,
+): void {
   const threadId = params.threadId;
   if (typeof threadId !== "string") {
     feedLine({ jsonrpc: "2.0", id, method: "turn/start", params });
@@ -9113,6 +9236,12 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
     discardSession(session);
     restoreUnknownSession(id, "turn/start", params);
     return;
+  }
+  let picksAccount = false;
+  if (!steered) {
+    const taken = takeRequestPick(session, optionsRecord(params.options));
+    params.options = taken.options;
+    picksAccount = taken.picked;
   }
   if (session.rateLimitsBlocked) {
     if (session.accountLabel !== null) {
@@ -9205,6 +9334,11 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
       });
       return;
     }
+  }
+  if (picksAccount && accountStateSettled(session)) {
+    // Nobody moves now — a ping, "/compact", a queued turn, a refused pick or
+    // a repeated one: bb learns at once what became of it (§13.11).
+    publishAccountState(session);
   }
   // §7: a turn on a cooled account rotates first, then replays as handoff;
   // §2.3: a turn whose options name a model the session's account does not
@@ -9442,6 +9576,8 @@ function resetCandidateForSteer(session: WSession): void {
 
 function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
   const threadId = params.threadId;
+  // The turn is running already: the pick comes again with the next one.
+  params.options = withoutMenuPick(optionsRecord(params.options));
   const session =
     typeof threadId === "string" ? sessions.get(threadId) : undefined;
   if (session === undefined || session.stopped) {
@@ -9494,7 +9630,7 @@ function handleTurnSteer(id: JsonRpcId, params: Record<string, unknown>): void {
     return;
   }
   if (session.deferredLaunch !== null) {
-    handleTurnStart(id, params);
+    handleTurnStart(id, params, true);
     return;
   }
   // PLUG-310: a raw steer rides queuedInputs into the bridge's reconcile
@@ -9612,6 +9748,17 @@ function handleLine(line: string): void {
       case "thread/stop":
         handleThreadStop(msg.id as JsonRpcId, params);
         return;
+      case "thread/fork": {
+        // Not supported and not sent by bb (§13.10): only our key comes off.
+        const options = optionsRecord(params.options);
+        const own = withoutMenuPick(options);
+        acpBridge.handleLine(
+          own === options
+            ? line
+            : JSON.stringify({ ...msg, params: { ...params, options: own } }),
+        );
+        return;
+      }
       case "thread/discard": {
         const session =
           typeof params.threadId === "string"

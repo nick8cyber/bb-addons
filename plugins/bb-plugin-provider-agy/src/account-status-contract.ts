@@ -1,7 +1,7 @@
 /**
- * What the account pill, the server, the host RPC and both bridges agree on
- * (provider-agy-acp §13, PLUG-626): schemas, RPC contracts and the pure
- * functions that turn them into text.
+ * What the Info row, the server, the host RPC and both bridges agree on
+ * (provider-agy-acp §13): schemas, RPC contracts, the pure functions that
+ * turn them into text, and the `account` option of the model menu (§13.11).
  *
  * This file is bundled into the browser. It must not import `node:*`,
  * `src/accounts.ts` or anything that pulls them in: `bb plugin build` then
@@ -16,6 +16,11 @@ import { z } from "zod";
 export const ACCOUNT_STATE_KIND = "account-state";
 export const ACCOUNT_STATUS_TAG = "agy:account-status";
 export const DEFAULT_PRESERVE_WAIT_MS = 15 * 60_000;
+/** bb's own kind: no plugin prefix, and the plugin does not declare it. */
+export const SESSION_OPTIONS_KIND = "bb/session-options";
+export const ACCOUNT_OPTION_ID = "account";
+/** The option value that hands the thread back to the pool. */
+export const AUTO_ACCOUNT = "auto";
 
 // ---------------------------------------------------------------------------
 // Schemas
@@ -115,7 +120,6 @@ export const selectionRefusalSchema = z.enum([
   "write-failed",
   "not-agy",
   "host-unavailable",
-  "no-project",
 ]);
 export type SelectionRefusal = z.infer<typeof selectionRefusalSchema>;
 
@@ -179,7 +183,6 @@ export const rpcContract = defineRpcContract({
     tags: () => [ACCOUNT_STATUS_TAG],
     input: z.object({
       threadId: z.string().nullable(),
-      projectId: z.string().nullable(),
       model: z.string().nullable(),
       hostId: z.string().nullable(),
       environmentId: z.string().nullable(),
@@ -188,8 +191,7 @@ export const rpcContract = defineRpcContract({
   },
   selectAccount: {
     input: z.object({
-      threadId: z.string().nullable(),
-      projectId: z.string().nullable(),
+      threadId: z.string(),
       hostId: z.string().nullable(),
       environmentId: z.string().nullable(),
       accountLabel: z.string().nullable(),
@@ -293,6 +295,48 @@ export function shortAccountPair(from: string, to: string): [string, string] {
     : pair;
 }
 
+/**
+ * One short name per account, all different and at most 18 characters: the
+ * short label, for twins the clipped full label, and for those that still
+ * read the same a numbered tail. The order of `labels` does not matter. The
+ * menu's own `auto` row is taken, so no account is ever called that.
+ */
+export function shortAccountLabels(
+  labels: Iterable<string>,
+): Map<string, string> {
+  const sorted = [...new Set(labels)].sort((a, b) => (a < b ? -1 : 1));
+  const names = new Map(
+    sorted.map((label) => [label, shortAccountLabel(label)]),
+  );
+  const twins = (): string[] => {
+    const uses = new Map([[AUTO_ACCOUNT, 1]]);
+    for (const name of names.values()) {
+      uses.set(name, (uses.get(name) ?? 0) + 1);
+    }
+    return sorted.filter((label) => (uses.get(names.get(label) ?? "") ?? 0) > 1);
+  };
+  for (const label of twins()) {
+    names.set(label, clip(label, SHORT_LABEL_MAX));
+  }
+  const numbered = twins();
+  for (const label of numbered) {
+    names.delete(label);
+  }
+  const taken = new Set([AUTO_ACCOUNT, ...names.values()]);
+  for (const label of numbered) {
+    const short = [...shortAccountLabel(label)];
+    for (let n = 1; !names.has(label); n += 1) {
+      const tail = `~${n}`;
+      const name = `${short.slice(0, SHORT_LABEL_MAX - tail.length).join("")}${tail}`;
+      if (!taken.has(name)) {
+        taken.add(name);
+        names.set(label, name);
+      }
+    }
+  }
+  return names;
+}
+
 /** `45с`, `12м 05с`, `3ч 12м`, `2д 4ч`. */
 export function formatCountdown(remainingMs: number): string {
   const total = Math.max(0, Math.ceil(remainingMs / 1_000));
@@ -360,7 +404,6 @@ const SELECTION_REFUSAL_TEXT: Record<SelectionRefusal, string> = {
   "write-failed": "Не удалось сохранить выбор, попробуйте ещё раз",
   "not-agy": "Этот тред работает не на Antigravity",
   "host-unavailable": "Хост недоступен",
-  "no-project": "Проект ещё не выбран",
 };
 
 export function selectionRefusalText(reason: SelectionRefusal | null): string {
@@ -484,7 +527,7 @@ export function mergeAccountStatus(
 
 /** The status right now: a window that has already reopened reads as active. */
 export function effectiveStatus(
-  merged: MergedAccountStatus,
+  merged: Pick<MergedAccountStatus, "status" | "resetAtMs" | "waitUntilAtMs">,
   nowMs: number,
 ): { status: AgyAccountState["status"]; untilMs: number | null } {
   switch (merged.status) {
@@ -681,4 +724,241 @@ export function nextDeadlineMs(
     ]),
   ].filter((ms): ms is number => ms !== null && ms > nowMs);
   return candidates.length > 0 ? Math.min(...candidates) : null;
+}
+
+// ---------------------------------------------------------------------------
+// The `account` option of the model menu (§13.11) — one for both transports
+// ---------------------------------------------------------------------------
+
+/**
+ * bb's strict shape: every string is non-empty and an absent field is absent,
+ * never null. The category keeps the option inside the menu: bb draws only
+ * `mode` options in the composer footer.
+ */
+export interface AccountSessionOption {
+  id: typeof ACCOUNT_OPTION_ID;
+  category: typeof ACCOUNT_OPTION_ID;
+  type: "select";
+  label: string;
+  value: string;
+  values: { id: string; label: string; description: string }[];
+}
+
+type OptionValue = AccountSessionOption["values"][number];
+
+const OPTION_TITLE = "Аккаунт";
+const AUTO_DESCRIPTION = "Пул по приоритету";
+
+function accountOption(
+  label: string,
+  value: string,
+  autoDescription: string,
+  values: OptionValue[],
+): AccountSessionOption {
+  return {
+    id: ACCOUNT_OPTION_ID,
+    category: ACCOUNT_OPTION_ID,
+    type: "select",
+    label,
+    value,
+    values: [
+      { id: AUTO_ACCOUNT, label: AUTO_ACCOUNT, description: autoDescription },
+      ...values,
+    ],
+  };
+}
+
+/** The rows below `auto`; a deadline is rendered by `until`. */
+function accountValues(
+  accounts: readonly AgyPoolAccount[],
+  names: ReadonlyMap<string, string>,
+  nowMs: number,
+  until: (untilMs: number) => string,
+): OptionValue[] {
+  const group = (untilMs: number | null): string =>
+    untilMs !== null && untilMs > nowMs ? `сброс ${until(untilMs)}` : "свободен";
+  return accounts
+    .filter((account) => account.label !== AUTO_ACCOUNT)
+    .sort((a, b) => b.priority - a.priority || (a.label < b.label ? -1 : 1))
+    .map((account) => ({
+      id: account.label,
+      label: names.get(account.label) ?? shortAccountLabel(account.label),
+      description: `${account.label} · Gemini: ${group(account.geminiCooldownUntilMs)} · Claude/3P: ${group(account.threePartyCooldownUntilMs)}`,
+    }));
+}
+
+/** What the pool offers one model family of the catalog. */
+export interface FamilyPool {
+  family: string;
+  group: "gemini" | "3p";
+  /** Whom the pool would give a new thread on this family. */
+  candidate: string | null;
+  accounts: readonly AgyPoolAccount[];
+}
+
+/** The one candidate all of `pools` share, or null. */
+function commonCandidate(pools: readonly FamilyPool[]): string | null {
+  const first = pools[0]?.candidate ?? null;
+  return pools.every((pool) => pool.candidate === first) ? first : null;
+}
+
+/**
+ * The option of every family for a thread that does not exist yet. bb merges
+ * the options of all models and takes the texts from the first one, so label
+ * and `auto` say only what holds for each of them.
+ */
+export function modelAccountOptions(
+  pools: readonly FamilyPool[],
+  nowMs: number,
+): Map<string, AccountSessionOption> {
+  const names = shortAccountLabels(
+    pools.flatMap((pool) => pool.accounts.map((account) => account.label)),
+  );
+  const nameOf = (label: string): string => names.get(label) ?? label;
+  const shared = commonCandidate(pools);
+  const auto = [AUTO_DESCRIPTION];
+  for (const [group, title] of [
+    ["gemini", "Gemini"],
+    ["3p", "Claude/3P"],
+  ] as const) {
+    const candidate = commonCandidate(
+      pools.filter((pool) => pool.group === group),
+    );
+    if (candidate !== null) {
+      auto.push(`${title} → ${nameOf(candidate)}`);
+    }
+  }
+  return new Map(
+    pools.map(({ family, accounts }) => [
+      family,
+      accountOption(
+        shared === null
+          ? OPTION_TITLE
+          : `${OPTION_TITLE} · auto → ${nameOf(shared)}`,
+        AUTO_ACCOUNT,
+        auto.join(" · "),
+        accountValues(
+          accounts.filter(
+            ({ status }) => status === "free" || status === "cooling",
+          ),
+          names,
+          nowMs,
+          (untilMs) => formatCountdown(untilMs - nowMs),
+        ),
+      ),
+    ]),
+  );
+}
+
+export interface ThreadOptionArgs {
+  state: AgyAccountState;
+  accounts: readonly AgyPoolAccount[];
+  nowMs: number;
+  /** A menu pick the thread did not keep: it leaves the list. */
+  refused: string | null;
+  /** The one delta that names the refused pick, for bb to let go of it. */
+  acknowledge?: boolean;
+  /** How a deadline reads; the repeat check passes the bare milliseconds. */
+  until?: (untilMs: number) => string;
+}
+
+/** The option of an existing thread: where it is and where it may go. */
+export function threadAccountOption(
+  args: ThreadOptionArgs,
+): AccountSessionOption {
+  const { state, accounts, nowMs, refused } = args;
+  const until =
+    args.until ?? ((untilMs) => formatCountdown(untilMs - nowMs));
+  const names = shortAccountLabels(
+    [
+      ...accounts.map((account) => account.label),
+      state.accountLabel,
+      state.previousAccountLabel,
+      refused,
+    ].filter((label) => label !== null),
+  );
+  const nameOf = (label: string): string => names.get(label) ?? label;
+
+  const { status, untilMs } = effectiveStatus(state, nowMs);
+  const from = state.previousAccountLabel;
+  const fromUntil = state.previousResetAtMs;
+  const note =
+    status === "waiting-preserve" && untilMs !== null
+      ? ` (ждёт сброса ${until(untilMs)})`
+      : status === "parked"
+        ? " (припаркован)"
+        : untilMs !== null
+          ? ` (сброс ${until(untilMs)})`
+          : from === null
+            ? ""
+            : fromUntil !== null && fromUntil > nowMs
+              ? ` (← ${nameOf(from)} · сброс ${until(fromUntil)})`
+              : ` (← ${nameOf(from)})`;
+
+  const acknowledged = args.acknowledge === true ? refused : null;
+  const listed = accounts.filter(({ label, status: open }) =>
+    label === refused
+      ? label === acknowledged
+      : open === "free" ||
+        ((label === state.accountLabel ||
+          label === state.preferredAccountLabel) &&
+          open !== "disabled" &&
+          open !== "parked" &&
+          open !== "unavailable"),
+  );
+  const values = accountValues(listed, names, nowMs, until);
+  if (
+    acknowledged !== null &&
+    !values.some(({ id }) => id === acknowledged)
+  ) {
+    // Not in the pool at all: bb still has to see its own value once.
+    values.push({
+      id: acknowledged,
+      label: nameOf(acknowledged),
+      description: acknowledged,
+    });
+  }
+  const wanted = acknowledged ?? state.preferredAccountLabel;
+  return accountOption(
+    `${OPTION_TITLE} · ${nameOf(state.accountLabel ?? AUTO_ACCOUNT)}${note}`,
+    wanted !== null && values.some(({ id }) => id === wanted)
+      ? wanted
+      : AUTO_ACCOUNT,
+    AUTO_DESCRIPTION,
+    values,
+  );
+}
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** The account picked in the menu, from a request's `options`. */
+export function menuPickOf(options: unknown): string | null {
+  const selections = recordOf(recordOf(options)?.sessionOptions);
+  const pick =
+    selections !== null && Object.hasOwn(selections, ACCOUNT_OPTION_ID)
+      ? selections[ACCOUNT_OPTION_ID]
+      : null;
+  return typeof pick === "string" && pick !== "" ? pick : null;
+}
+
+/**
+ * The same options without our key: the SDK's bridge knows no such option,
+ * and a request is read once. An emptied `sessionOptions` goes with it.
+ */
+export function withoutMenuPick(
+  options: Record<string, unknown>,
+): Record<string, unknown> {
+  const { sessionOptions, ...others } = options;
+  const selections = recordOf(sessionOptions);
+  if (selections === null || !Object.hasOwn(selections, ACCOUNT_OPTION_ID)) {
+    return options;
+  }
+  const { [ACCOUNT_OPTION_ID]: _pick, ...rest } = selections;
+  return Object.keys(rest).length === 0
+    ? others
+    : { ...others, sessionOptions: rest };
 }

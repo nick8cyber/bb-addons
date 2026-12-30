@@ -16,15 +16,19 @@ import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
   type AccountSelectionResult,
+  type AccountSessionOption,
   type AgyAccountState,
   type AgyHostAccountStatus,
   type AgyPoolAccount,
   type SelectionRefusal,
   type SwitchReason,
+  AUTO_ACCOUNT,
   accountSwitchCause,
   agyAccountStateSchema,
   emptyHostAccountStatus,
   formatAccountSwitchReason,
+  modelAccountOptions,
+  threadAccountOption,
 } from "./account-status-contract.js";
 import {
   type AccountHome,
@@ -42,6 +46,7 @@ import {
   loadLedger,
   modelFamilyOf,
   pickAccount,
+  quotaGroupOf,
 } from "./accounts.js";
 import {
   INSTALL_NAME_RE,
@@ -362,6 +367,8 @@ export interface PendingSwitch {
   eligibilityRefusal: boolean;
   /** Stream-json announces before the spawn: the label already named. */
   announcedTo: string | null;
+  /** The pick this move knew of: a newer one is not spent by its landing. */
+  choiceStampMs: number | null;
 }
 
 export interface LandedSwitch extends PendingSwitch {
@@ -380,6 +387,16 @@ export interface AccountTrack {
   /** What the last `thread/identity` landed, for the notice that follows. */
   landed: LandedSwitch | null;
   preferred: PreferredChoice;
+  /** The last `sessionOptions.account` this session took (§13.10). */
+  menuPick: string | null;
+  /** bb sent `menuPick` again: the next option goes out even unchanged. */
+  menuPickRepeated: boolean;
+  /** The option already said `value: menuPick` since that pick. */
+  menuPickShown: boolean;
+  /** The last option sent, with deadlines instead of countdowns. */
+  lastSessionOptionsJson: string | null;
+  /** The thread's menu holds an `account` option of ours. */
+  optionShown: boolean;
   /** A `thread/start` that has not reached its first identity yet. */
   starting: boolean;
   /** The file's history was offered to this session once. */
@@ -401,6 +418,11 @@ export function newAccountTrack(options: { starting: boolean }): AccountTrack {
     pending: null,
     landed: null,
     preferred: NO_CHOICE,
+    menuPick: null,
+    menuPickRepeated: false,
+    menuPickShown: false,
+    lastSessionOptionsJson: null,
+    optionShown: false,
     starting: options.starting,
     historyRead: false,
     waitUntilAtMs: null,
@@ -430,6 +452,7 @@ export function beginSwitch(
     if (track.pending.reason === "manual") {
       track.pending.reason = "manual-fallback";
     }
+    track.pending.choiceStampMs = track.preferred.stampMs;
     return;
   }
   if (from === null) {
@@ -453,6 +476,7 @@ export function beginSwitch(
     requested: reason === "manual" ? target : null,
     eligibilityRefusal,
     announcedTo: null,
+    choiceStampMs: track.preferred.stampMs,
   };
 }
 
@@ -489,7 +513,9 @@ export function landSwitch(
   track.pending = null;
   track.landed = null;
   if (
-    (pending !== null || track.starting) &&
+    (pending !== null
+      ? pending.choiceStampMs === track.preferred.stampMs
+      : track.starting) &&
     track.preferred.label !== null &&
     track.preferred.label !== label
   ) {
@@ -543,18 +569,64 @@ export function syncChoice(
   );
   track.preferred = winner;
   if (record !== null && (winner.stampMs ?? -1) > (onDisk.stampMs ?? -1)) {
-    updateThreadAccountRecord(dataDir, threadId, (current) =>
-      current === null ||
-      (current.preferredAccountUpdatedAtMs ?? -1) >= (winner.stampMs ?? -1)
-        ? current
-        : {
-            ...current,
-            preferredAccountLabel: winner.label,
-            preferredAccountUpdatedAtMs: winner.stampMs,
-          },
-    );
+    saveChoice(dataDir, threadId, winner);
   }
   return record;
+}
+
+/** Put a newer pick into the thread's record; without one there is no file. */
+function saveChoice(
+  dataDir: string,
+  threadId: string,
+  choice: PreferredChoice,
+): void {
+  if (readThreadAccountRecord(dataDir, threadId) === null) {
+    return;
+  }
+  updateThreadAccountRecord(dataDir, threadId, (current) =>
+    current === null ||
+    (current.preferredAccountUpdatedAtMs ?? -1) >= (choice.stampMs ?? -1)
+      ? current
+      : {
+          ...current,
+          preferredAccountLabel: choice.label,
+          preferredAccountUpdatedAtMs: choice.stampMs,
+        },
+  );
+}
+
+/**
+ * §13.10: the account a request carries from the model menu, read once per
+ * request and after `syncChoice` — it has no stamp and is newer than anything
+ * known. bb repeats a pick until it sees it settled, so the same value again
+ * is no new wish: it must not undo what happened to the first one. Returns
+ * whether the request carried a pick, that is whether the thread has news.
+ */
+export function takeMenuPick(
+  track: AccountTrack,
+  dataDir: string,
+  threadId: string,
+  pick: string | null,
+): boolean {
+  if (pick === null || dataDir === "" || poolOff(dataDir)) {
+    track.menuPick = null;
+    return false;
+  }
+  if (pick === track.menuPick) {
+    track.menuPickRepeated = true;
+    return true;
+  }
+  track.menuPick = pick;
+  track.menuPickShown = false;
+  const label = pick === AUTO_ACCOUNT ? null : pick;
+  if (track.preferred.label !== label) {
+    track.preferred = {
+      label,
+      stampMs: nextChoiceStamp(track.preferred.stampMs, Date.now()),
+    };
+    saveChoice(dataDir, threadId, track.preferred);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -763,6 +835,118 @@ export function recordAccountState(
 }
 
 // ---------------------------------------------------------------------------
+// The `account` option of the model menu (§13.11)
+// ---------------------------------------------------------------------------
+
+/**
+ * The option for each model family of `model/list`, or null when there is no
+ * pool to choose from. Reads files only: no probe, no child, no write.
+ */
+export function modelListAccountOptions(
+  dataDir: string,
+  families: readonly string[],
+): Map<string, AccountSessionOption> | null {
+  if (dataDir === "" || poolOff(dataDir)) {
+    return null;
+  }
+  const nowMs = Date.now();
+  const pool = readPool(dataDir, nowMs);
+  return modelAccountOptions(
+    [...new Set(families)].map((family) => ({
+      family,
+      group: quotaGroupOf(family),
+      candidate: pool.pick(family, null),
+      accounts: pool.rows(family),
+    })),
+    nowMs,
+  );
+}
+
+type Json =
+  | string
+  | number
+  | boolean
+  | null
+  | Json[]
+  | { [key: string]: Json };
+/** One option as it goes on the wire, ours or the inner bridge's. */
+export type WireSessionOption = { [key: string]: Json };
+
+/** bb takes at most this many options in one state. */
+const MAX_SESSION_OPTIONS = 64;
+
+/**
+ * What `bb/session-options` has to say after `recordAccountState`: a list of
+ * payloads, each for a notification of its own. Usually one or none; a pick
+ * the thread did not keep takes two. bb stops repeating a pick when the last
+ * state either names it as the value or does not list it, and it may read the
+ * two at once — so the first names the pick and the second leaves it out.
+ */
+export function nextSessionOptions(args: {
+  dataDir: string;
+  track: AccountTrack;
+  /** The inner bridge's own options; null — it has sent none. */
+  inner: readonly WireSessionOption[] | null;
+}): WireSessionOption[][] {
+  const { dataDir, track, inner } = args;
+  const state = track.lastState;
+  if (state === null) {
+    return [];
+  }
+  const nowMs = Date.now();
+  const pool =
+    state.mode === "pool" && dataDir !== "" ? readPool(dataDir, nowMs) : null;
+  if (pool === null || pool.homes.length === 0) {
+    // The pool is gone: take our option back and leave the others alone.
+    const key = JSON.stringify(inner ?? []);
+    const news =
+      track.optionShown ||
+      (inner !== null && key !== track.lastSessionOptionsJson);
+    track.optionShown = false;
+    track.lastSessionOptionsJson = key;
+    return news ? [[...(inner ?? [])]] : [];
+  }
+  const { menuPick } = track;
+  const repeated = track.menuPickRepeated;
+  track.menuPickRepeated = false;
+  const refused =
+    menuPick !== null &&
+    menuPick !== AUTO_ACCOUNT &&
+    menuPick !== state.preferredAccountLabel
+      ? menuPick
+      : null;
+  const option = {
+    state,
+    accounts: pool.rows(familyFor(state.model)),
+    nowMs,
+    refused,
+  };
+  const withInner = (account: AccountSessionOption): WireSessionOption[] => [
+    ...(inner ?? []).slice(0, MAX_SESSION_OPTIONS - 1),
+    { ...account },
+  ];
+  const out: WireSessionOption[][] = [];
+  if (refused !== null && (repeated || !track.menuPickShown)) {
+    out.push(withInner(threadAccountOption({ ...option, acknowledge: true })));
+    track.menuPickShown = true;
+  }
+  // Deadlines, not countdowns: a text that only ticked is not news.
+  const key = JSON.stringify(
+    withInner(threadAccountOption({ ...option, until: String })),
+  );
+  if (repeated || out.length > 0 || key !== track.lastSessionOptionsJson) {
+    const account = threadAccountOption(option);
+    out.push(withInner(account));
+    if (account.value === menuPick) {
+      track.menuPickShown = true;
+    }
+  }
+  track.lastSessionOptionsJson = key;
+  track.optionShown = true;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // "Don't wait" (§13.10)
 // ---------------------------------------------------------------------------
 
@@ -835,6 +1019,80 @@ function familyFor(model: string | null | undefined): string | null {
     : modelFamilyOf(model);
 }
 
+/** The pool as the files describe it, read once and written never. */
+interface PoolView {
+  homes: AccountHome[];
+  ledger: AccountsLedger;
+  /** Every account as a model family sees it; null — no model asked. */
+  rows(family: string | null): AgyPoolAccount[];
+  /** Whom the pool would give, a cooling account when nobody is free. */
+  pick(family: string | null, exclude: string | null): string | null;
+}
+
+function readPool(dataDir: string, nowMs: number): PoolView {
+  const homes = accountsEnabled(process.env) ? listAccounts(dataDir) : [];
+  const ledger = loadLedger(dataDir, { readOnly: true });
+  const models = loadAccountModels(dataDir);
+  const available = new Map<string, boolean>();
+  const locallyAvailable = (label: string): boolean => {
+    let known = available.get(label);
+    if (known === undefined) {
+      known = installAvailable(dataDir, entryOf(ledger, label)?.install);
+      available.set(label, known);
+    }
+    return known;
+  };
+  const rowOf = (label: string, family: string | null): AgyPoolAccount => {
+    const entry = entryOf(ledger, label);
+    const priority = accountPriority(entry);
+    const modelSupport =
+      family === null
+        ? "supports"
+        : accountModelState(
+            Object.hasOwn(models, label) ? models[label] : undefined,
+            family,
+            nowMs,
+          );
+    const lastUsedMs = entry?.lastUsedMs;
+    return {
+      label,
+      priority,
+      install: installNameOf(dataDir, entry),
+      parkedReason: publicParkedReason(entry?.parkedReason),
+      geminiCooldownUntilMs: futureCooldown(entry, "gemini", nowMs),
+      threePartyCooldownUntilMs: futureCooldown(entry, "claude-", nowMs),
+      selectedModelCooldownUntilMs: futureCooldown(entry, family, nowMs),
+      modelSupport,
+      lastUsedMs:
+        typeof lastUsedMs === "number" && lastUsedMs > 0 ? lastUsedMs : null,
+      status:
+        priority === 0
+          ? "disabled"
+          : entry?.parkedReason !== undefined
+            ? "parked"
+            : !locallyAvailable(label)
+              ? "unavailable"
+              : modelSupport === "unsupported"
+                ? "unsupported"
+                : effectiveCooldownUntilMs(entry, family) > nowMs
+                  ? "cooling"
+                  : "free",
+    };
+  };
+  return {
+    homes,
+    ledger,
+    rows: (family) => homes.map(({ label }) => rowOf(label, family)),
+    pick: (family, exclude) =>
+      pickAccount(ledger, homes, exclude, {
+        family,
+        models,
+        nowMs,
+        locallyAvailable,
+      })?.label ?? null,
+  };
+}
+
 interface PinnedAccount {
   label: string | null;
   atMs: number | null;
@@ -881,9 +1139,8 @@ export function readHostAccountStatus(args: {
   if (!isDirectory(dataDir)) {
     return emptyHostAccountStatus(nowMs);
   }
-  const homes = accountsEnabled(process.env) ? listAccounts(dataDir) : [];
-  const ledger = loadLedger(dataDir, { readOnly: true });
-  const models = loadAccountModels(dataDir);
+  const pool = readPool(dataDir, nowMs);
+  const { homes, ledger } = pool;
   const record =
     threadId === null
       ? null
@@ -896,54 +1153,9 @@ export function readHostAccountStatus(args: {
     threadId === null
       ? { label: null, atMs: null }
       : pinnedAccountOf(dataDir, threadId, ledger, record);
-  const locallyAvailable = (label: string): boolean =>
-    installAvailable(dataDir, entryOf(ledger, label)?.install);
   const pick = (exclude: string | null): string | null =>
-    pickAccount(ledger, homes, exclude, {
-      family,
-      models,
-      nowMs,
-      locallyAvailable,
-    })?.label ?? null;
-
-  const accounts = homes.map(({ label }): AgyPoolAccount => {
-    const entry = entryOf(ledger, label);
-    const priority = accountPriority(entry);
-    const modelSupport =
-      family === null
-        ? "supports"
-        : accountModelState(
-            Object.hasOwn(models, label) ? models[label] : undefined,
-            family,
-            nowMs,
-          );
-    const selected = futureCooldown(entry, family, nowMs);
-    const lastUsedMs = entry?.lastUsedMs;
-    return {
-      label,
-      priority,
-      install: installNameOf(dataDir, entry),
-      parkedReason: publicParkedReason(entry?.parkedReason),
-      geminiCooldownUntilMs: futureCooldown(entry, "gemini", nowMs),
-      threePartyCooldownUntilMs: futureCooldown(entry, "claude-", nowMs),
-      selectedModelCooldownUntilMs: selected,
-      modelSupport,
-      lastUsedMs:
-        typeof lastUsedMs === "number" && lastUsedMs > 0 ? lastUsedMs : null,
-      status:
-        priority === 0
-          ? "disabled"
-          : entry?.parkedReason !== undefined
-            ? "parked"
-            : !locallyAvailable(label)
-              ? "unavailable"
-              : modelSupport === "unsupported"
-                ? "unsupported"
-                : effectiveCooldownUntilMs(entry, family) > nowMs
-                  ? "cooling"
-                  : "free",
-    };
-  });
+    pool.pick(family, exclude);
+  const accounts = pool.rows(family);
   const sibling = pinned.label === null ? null : pick(pinned.label);
   const resets = accounts
     .filter((account) => account.status === "cooling")
