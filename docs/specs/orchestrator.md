@@ -7322,7 +7322,7 @@ T получает роль ещё до первого хода: её насле
 1. **Одно определение.** `store.pendingFailoverSource(threadId)` [new] — S, если его запись в `handing-off` без `confirmedAt` [new] и `rebound`, и `targetThreadId` равен этому треду. `targetThreadId` ещё не записан — S берётся из отметки `handoff_role:<T>` (`source`): T мог упасть раньше, чем вернулся `bb handoff`.
 2. **T сам не переводится.** `onCoordinatorFailed` и сверка для такого треда запись `coord_failover:<T>` не создают. Сигнал кладётся в `coordFailoverSignals` под ключом T, запускается проход S; после исхода сигнал удаляется. S подтвердился — следующий отказ T уже новый случай по §5.7.
 3. **S не будят.** Пока запись S в `handing-off`, `deliverResult`, `deliverReleaseNotice` и напоминания §5.6 её координатору ничего не шлют: проверка стоит там же, где `isRoleDetached`, до захвата доставки. Отметки доставки не меняются, поэтому итоги получит тот, у кого останется работа. Иначе итог ушёл бы в тред с исчерпанной квотой и считался бы доставленным.
-4. **Подбор координатора проекта** (§47.4, пара передачи и правило домашнего проекта) такой T не учитывает: иначе на 15 минут координаторов стало бы два и любой перенос получил бы `ambiguous`.
+4. **Подбор координатора проекта** (§47.4, пара передачи и правило домашнего проекта) такой T не учитывает: иначе на 15 минут координаторов стало бы два и любой перенос получил бы `ambiguous`. Автопоиск адресата в `orchestrator_tell` (`findLivePeerInProject`, §39.2 п.1) тоже пропускает кандидатов с `store.pendingFailoverSource(candidateId) != null` [new]: роль у T новее, чем у S, и сообщение без `targetThreadId` ушло бы в неподтверждённый тред.
 5. **Рабочая копия** может уже числиться за T (§13.6 п.11). При браке её возвращает уборка, как сейчас.
 6. **S ожил сам** (владелец написал ему) — перевод это не отменяет, как и сейчас.
 
@@ -7405,6 +7405,7 @@ T получает роль ещё до первого хода: её насле
 | `chains` [new], `parseCoordinatorFailover` | `plugins/bb-plugin-orchestrator/src/policy.ts` |
 | `pendingFailoverSource` [new] | `plugins/bb-plugin-orchestrator/src/store.ts` |
 | `hasBrokenFailoverPolicy` [new], подбор координатора проекта | `plugins/bb-plugin-orchestrator/server.ts` |
+| пропуск неподтверждённого преемника в `findLivePeerInProject` | `plugins/bb-plugin-orchestrator/src/tell.ts` |
 | откладывание в `deliverReleaseNotice` | `plugins/bb-plugin-orchestrator/src/release.ts` |
 | `coordinator.failover_successor_failed` [new] | `plugins/bb-plugin-orchestrator/src/events.ts` |
 | `wd.coordFailoverReady` [new], `wd.coordFailoverInstructions` | `plugins/bb-plugin-orchestrator/src/i18n/ru.ts`, `plugins/bb-plugin-orchestrator/src/i18n/en.ts` |
