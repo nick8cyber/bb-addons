@@ -205,6 +205,9 @@ const DEFAULT_QUOTA_HOLD_MINUTES = 15;
 /** §52.2 п.2 (PLUG-591): a refusal without a text gets one more journal
  * read after this long — the error event may still be on its way. */
 const QUOTA_TEXT_RETRY_MS = 5_000;
+/** §55.7 п.5 (PLUG-639): wait once for a late `provider/error` when an
+ * errored executor's tail shows an error without one. */
+const ERRORED_CAUSE_WAIT_MS = 1_000;
 /** §52.1 п.5: one `usageLimits` answer serves every refusal this long. */
 const QUOTA_USAGE_SHARE_MS = 60_000;
 const QUOTA_USAGE_TIMEOUT_MS = 15_000;
@@ -1123,6 +1126,168 @@ export function turnTailVerdict(
     }
   }
   return { clean: true, completed: false, interrupted };
+}
+
+export interface ErroredThreadCause {
+  quota?: { category?: string; text?: string; at: number };
+  unavailableTexts: string[];
+  fallbackError?: { text: string; at: number };
+  waitForProviderError: boolean;
+}
+
+const isRetryingEvent = (ev: WatchdogThreadEvent): boolean =>
+  (ev.data as { willRetry?: unknown } | null | undefined)?.willRetry === true;
+
+/** §55.7 п.3 (PLUG-639): pure classifier over an errored executor's journal
+ * tail (newest first, same boundary as `turnTailVerdict`). */
+export function erroredThreadCause(
+  events: WatchdogThreadEvent[],
+  turnStartedAt: number | null | undefined,
+  quotaPatterns: readonly string[],
+): ErroredThreadCause {
+  const tail: WatchdogThreadEvent[] = [];
+  for (const ev of events) {
+    if (turnStartedAt != null && ev.createdAt < turnStartedAt) break;
+    if (ev.type === "turn/started") break;
+    tail.push(ev);
+  }
+  const completedIdx = tail.findIndex((e) => e.type === "turn/completed");
+  let isCleanCompleted = false;
+  if (completedIdx !== -1) {
+    const data = (tail[completedIdx]!.data ?? {}) as Record<string, unknown>;
+    isCleanCompleted = data.status !== "failed" && data.error == null;
+  }
+  const window = isCleanCompleted ? tail.slice(0, completedIdx) : tail;
+  const postCompleted = completedIdx !== -1 ? tail.slice(0, completedIdx) : [];
+  const verdict = turnTailVerdict(events, turnStartedAt);
+  const verdictError = "text" in verdict ? verdict : undefined;
+  const newestProviderError = window.find(
+    (ev) => ev.type === "provider/error" && !isRetryingEvent(ev),
+  );
+  const newestPostProviderError = postCompleted.find(
+    (ev) => ev.type === "provider/error" && !isRetryingEvent(ev),
+  );
+  const newestCategorizedError = window.find(
+    (ev) =>
+      (ev.type === "provider/error" || ev.type === "system/error") &&
+      !isRetryingEvent(ev) &&
+      eventCategory(ev) !== undefined,
+  );
+  const providerErrorText = newestPostProviderError
+    ? errorTextOf(newestPostProviderError.data)
+    : null;
+  const unavailableTexts = [
+    ...(verdictError ? [verdictError.text] : []),
+    ...(providerErrorText && providerErrorText !== verdictError?.text
+      ? [providerErrorText]
+      : []),
+  ];
+  const fallbackError = verdictError
+    ? { text: verdictError.text, at: verdictError.at }
+    : providerErrorText
+      ? { text: providerErrorText, at: newestPostProviderError!.createdAt }
+      : undefined;
+  const waitForProviderError =
+    verdictError !== undefined && newestProviderError === undefined;
+
+  // 1) QUOTA_CATEGORIES on the newest categorized non-retrying provider/error or system/error in window.
+  const newestErrorCat = newestCategorizedError
+    ? eventCategory(newestCategorizedError)
+    : undefined;
+  if (
+    newestCategorizedError &&
+    newestErrorCat &&
+    QUOTA_CATEGORIES.has(newestErrorCat)
+  ) {
+    const text = errorTextOf(newestCategorizedError.data);
+    return {
+      quota: {
+        category: newestErrorCat,
+        ...(text ? { text } : {}),
+        at: newestCategorizedError.createdAt,
+      },
+      unavailableTexts,
+      ...(fallbackError ? { fallbackError } : {}),
+      waitForProviderError,
+    };
+  }
+  // 2) Same category on turnTailVerdict.
+  if (verdictError?.category && QUOTA_CATEGORIES.has(verdictError.category)) {
+    return {
+      quota: {
+        category: verdictError.category,
+        text: verdictError.text,
+        at: verdictError.at,
+      },
+      unavailableTexts,
+      ...(fallbackError ? { fallbackError } : {}),
+      waitForProviderError,
+    };
+  }
+  // 3) client/turn/rejected with rate_limited/rate-limit paired with newer thread_command_failed.
+  const rejectedIdx = window.findIndex(
+    (ev, idx) =>
+      ev.type === "client/turn/rejected" &&
+      window.slice(0, idx).some(isThreadCommandFailed),
+  );
+  if (rejectedIdx !== -1) {
+    const rejected = window[rejectedIdx]!;
+    const rejData = (rejected.data ?? {}) as Record<string, unknown>;
+    if (rejData.reason === "rate_limited" || rejData.reason === "rate-limit") {
+      const pairedError = window.slice(0, rejectedIdx).find(isThreadCommandFailed)!;
+      const errData = (pairedError.data ?? {}) as Record<string, unknown>;
+      const rejMsg =
+        typeof rejData.message === "string" && rejData.message.length > 0
+          ? rejData.message
+          : "";
+      const sysDetail =
+        typeof errData.detail === "string" && errData.detail.length > 0
+          ? errData.detail
+          : "";
+      const text =
+        rejMsg && sysDetail && sysDetail !== rejMsg
+          ? `${rejMsg}: ${sysDetail}`
+          : rejMsg || sysDetail || "client/turn/rejected";
+      return {
+        quota: {
+          category: "rate-limit",
+          text,
+          at: rejected.createdAt,
+        },
+        unavailableTexts,
+        ...(fallbackError ? { fallbackError } : {}),
+        waitForProviderError,
+      };
+    }
+  }
+  // 4) Quota text pattern in verdict text or newest non-retrying provider/error after turn/completed.
+  if (verdictError && matchesPatterns(verdictError.text, quotaPatterns)) {
+    return {
+      quota: {
+        text: verdictError.text,
+        at: verdictError.at,
+      },
+      unavailableTexts,
+      ...(fallbackError ? { fallbackError } : {}),
+      waitForProviderError,
+    };
+  }
+  if (providerErrorText && matchesPatterns(providerErrorText, quotaPatterns)) {
+    return {
+      quota: {
+        text: providerErrorText,
+        at: newestPostProviderError!.createdAt,
+      },
+      unavailableTexts,
+      ...(fallbackError ? { fallbackError } : {}),
+      waitForProviderError,
+    };
+  }
+  return {
+    unavailableTexts,
+    ...(fallbackError ? { fallbackError } : {}),
+    waitForProviderError,
+  };
 }
 
 export function freshCleanTurn(verdict: TurnTailVerdict | null, detectedAt: number): boolean | null {
@@ -7069,6 +7234,140 @@ ${specNextStep}` : "");
     }
   };
 
+  const readTailEvents = async (
+    row: DelegationRow,
+  ): Promise<WatchdogThreadEvent[] | null> => {
+    if (!row.thread_id) return [];
+    try {
+      return await deps.threads.events.list({
+        threadId: row.thread_id,
+        order: "desc",
+        limit: "100",
+      });
+    } catch (e) {
+      log.warn?.(
+        `orchestrator: events.tail ${row.thread_id}: ${message(e)}`,
+      );
+      return null;
+    }
+  };
+
+  const hasNewerTurnStarted = (
+    firstEvents: WatchdogThreadEvent[],
+    secondEvents: WatchdogThreadEvent[],
+  ): boolean => {
+    const hasFiniteSeq =
+      firstEvents.every((ev) => Number.isFinite(ev.seq)) &&
+      secondEvents.every((ev) => Number.isFinite(ev.seq));
+    if (hasFiniteSeq && firstEvents.length > 0) {
+      const maxSeq = Math.max(...firstEvents.map((ev) => ev.seq));
+      return secondEvents.some(
+        (ev) => ev.type === "turn/started" && ev.seq > maxSeq,
+      );
+    }
+    const maxCreatedAt =
+      firstEvents.length > 0
+        ? Math.max(...firstEvents.map((ev) => ev.createdAt))
+        : -Infinity;
+    return secondEvents.some(
+      (ev) => ev.type === "turn/started" && ev.createdAt > maxCreatedAt,
+    );
+  };
+
+  /** §55.7 (PLUG-639): shared decision for `onThreadFailed`, `onTurnFailed`,
+   * and `reconcileRunning`'s `status === "error"` branch. */
+  const decideErroredThread = async (
+    fresh: DelegationRow,
+    opts: {
+      entry: "thread.failed" | "turn.failed" | "thread.error";
+      error?: string | null;
+      category?: string | null;
+      fallback: string;
+    },
+  ) => {
+    const last = lastErrorText.get(fresh.id);
+    const signalText = opts.error ?? last?.text ?? opts.fallback;
+    const info = await routeInfo(fresh);
+    // 1) Signal text quota match (as before).
+    if (matchesQuota(signalText, info.patterns)) {
+      await toQuota(fresh, `${opts.entry}: ${signalText.slice(0, 200)}`, {
+        text: signalText,
+        at: last?.at ?? now(),
+      });
+      return;
+    }
+    // 2) First tail read.
+    const firstEvents = await readTailEvents(fresh);
+    if (!firstEvents) return;
+
+    const evaluate = async (
+      target: DelegationRow,
+      events: WatchdogThreadEvent[],
+    ): Promise<"decided" | ErroredThreadCause> => {
+      const cause = erroredThreadCause(
+        events,
+        target.turn_started_at,
+        info.patterns,
+      );
+      // 3) Quota from tail.
+      if (cause.quota) {
+        const { category: qCat, text: qText, at: qAt } = cause.quota;
+        const hasText = Boolean(qText && !TEXTLESS_ERRORS.has(qText));
+        const detail = qCat
+          ? `${opts.entry}: ${qCat}${hasText ? ` — ${qText!.slice(0, 200)}` : ""}`
+          : `${opts.entry}: ${(qText ?? "").slice(0, 200)}`;
+        await toQuota(
+          target,
+          detail,
+          hasText ? { text: qText!, at: qAt } : undefined,
+        );
+        return "decided";
+      }
+      // 4) Unavailable from signal text or tail texts (no wait before it).
+      const unavailableText = [signalText, ...cause.unavailableTexts].find(
+        (candidate) => isUnavailable(target, candidate, info.unavailablePatterns),
+      );
+      if (unavailableText !== undefined) {
+        await toUnavailable(
+          target,
+          `${opts.entry}: ${unavailableText.slice(0, 200)}`,
+        );
+        return "decided";
+      }
+      return cause;
+    };
+
+    const firstRes = await evaluate(fresh, firstEvents);
+    if (firstRes === "decided") return;
+
+    let finalTarget = fresh;
+    let finalCause = firstRes;
+    // 5) One wait when tail errored with no non-retrying provider/error,
+    // no turn.failed category, and row is not already failed.
+    if (
+      firstRes.waitForProviderError &&
+      !opts.category &&
+      fresh.status !== "failed"
+    ) {
+      await (deps.sleep ?? unrefSleep)(ERRORED_CAUSE_WAIT_MS);
+      // 6) Re-read row and tail; abort if inactive, unreadable, or a newer turn started.
+      const after = store.get(fresh.id);
+      if (!after || !isActive(after.status)) return;
+      const secondEvents = await readTailEvents(after);
+      if (!secondEvents) return;
+      if (hasNewerTurnStarted(firstEvents, secondEvents)) return;
+      const secondRes = await evaluate(after, secondEvents);
+      if (secondRes === "decided") return;
+      finalTarget = after;
+      finalCause = secondRes;
+    }
+
+    // 7) Fallback to failed.
+    const failedText =
+      opts.error ?? last?.text ?? finalCause.fallbackError?.text ?? opts.fallback;
+    await toFailed(finalTarget, failedText);
+  };
+
   const onThreadFailed = async (
     thread: WatchdogThreadDto,
     error: string | null,
@@ -7089,16 +7388,11 @@ ${specNextStep}` : "");
     }
     // §5.2: the failed-vs-quota decision needs the turn's events read.
     if (!streamRead) return;
-    const last = lastErrorText.get(fresh.id);
-    const text = error ?? last?.text ?? "thread failed";
-    const info = await routeInfo(fresh);
-    if (matchesQuota(text, info.patterns)) {
-      await toQuota(fresh, `thread.failed: ${text.slice(0, 200)}`, { text, at: last?.at ?? now() });
-    } else if (isUnavailable(fresh, text, info.unavailablePatterns)) {
-      await toUnavailable(fresh, `thread.failed: ${text.slice(0, 200)}`);
-    } else {
-      await toFailed(fresh, text);
-    }
+    await decideErroredThread(fresh, {
+      entry: "thread.failed",
+      error,
+      fallback: "thread failed",
+    });
   };
 
   const onTurnFailed = async (event: TurnFailedInfo) => {
@@ -7128,16 +7422,11 @@ ${specNextStep}` : "");
     }
     // §5.2: the failed-vs-quota decision needs the turn's events read.
     if (!streamRead) return;
-    const last = lastErrorText.get(fresh.id);
-    const text = last?.text ?? `turn failed${category ? ` (${category})` : ""}`;
-    const info = await routeInfo(fresh);
-    if (matchesQuota(text, info.patterns)) {
-      await toQuota(fresh, `turn.failed: ${text.slice(0, 200)}`, { text, at: last?.at ?? now() });
-    } else if (isUnavailable(fresh, text, info.unavailablePatterns)) {
-      await toUnavailable(fresh, `turn.failed: ${text.slice(0, 200)}`);
-    } else {
-      await toFailed(fresh, text);
-    }
+    await decideErroredThread(fresh, {
+      entry: "turn.failed",
+      category,
+      fallback: `turn failed${category ? ` (${category})` : ""}`,
+    });
   };
 
   const describeInteraction = (interaction: unknown): string => {
@@ -8800,16 +9089,10 @@ ${specNextStep}` : "");
       } else if (thread.status === "error") {
         // §16.1: a queued BB auto-retry is not an outcome — checked first.
         if (!(await retryBlocksOutcome(fresh))) {
-          const last = lastErrorText.get(fresh.id);
-          const text = last?.text ?? "thread failed";
-          const info = await routeInfo(fresh);
-          if (matchesQuota(text, info.patterns)) {
-            await toQuota(fresh, `thread.error: ${text.slice(0, 200)}`, { text, at: last?.at ?? now() });
-          } else if (isUnavailable(fresh, text, info.unavailablePatterns)) {
-            await toUnavailable(fresh, `thread.error: ${text.slice(0, 200)}`);
-          } else {
-            await toFailed(fresh, text);
-          }
+          await decideErroredThread(fresh, {
+            entry: "thread.error",
+            fallback: "thread failed",
+          });
         }
       }
       fresh = store.get(row.id);
