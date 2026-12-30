@@ -19,6 +19,7 @@ import {
 } from "../src/delegate.js";
 import {
   createWatchdog,
+  erroredThreadCause,
   findExactDelegatedThreadId,
   findTaskThreadId,
   isCoordinatorQuotaError,
@@ -11878,4 +11879,476 @@ test("PLUG-579 (§56.6 п.2): all 3 remote pullRemoteDelegationIntoQuarantine ca
     );
     assert.equal(h.store.getRemoteEpoch("DEMO-1")?.last_pulled_sha, headSha);
   }
+});
+
+// ── PLUG-639 §55.7 (R1–R16): errored executor journal tail before failed ──
+
+type ErroredEntry639 = "thread.failed" | "turn.failed" | "thread.error";
+const ERRORED_ENTRIES_639: readonly ErroredEntry639[] = [
+  "thread.failed",
+  "turn.failed",
+  "thread.error",
+];
+
+const POLICY_FALLBACK_639 = JSON.stringify({
+  version: 1,
+  publicProjects: ["proj_bb", "proj_main", "proj_divbb", "proj_1_bb", "proj-off"],
+  firstResponseSeconds: 30,
+  maxRunSeconds: 300,
+  levels: {
+    auto: { chain: ["r1", "r2", "r3"], autoFallback: true },
+  },
+  routes: {
+    r1: { preset: "simple", provider: "acp-opencode", quotaGroup: "grp-a" },
+    r2: { preset: "simple-alt", provider: "agy", quotaGroup: "grp-a" },
+    r3: { preset: "strict", provider: "acp-devin", quotaGroup: "grp-b" },
+  },
+});
+
+const failedTurn639 = (
+  text = "boom",
+  at = T0,
+  seqStart = 1,
+): WatchdogThreadEvent[] => [
+  ev(seqStart, "turn/started", at),
+  ev(seqStart + 1, "turn/completed", at + 10, {
+    status: "failed",
+    error: { message: text },
+  }),
+];
+
+function setup639(
+  initialEvents: WatchdogThreadEvent[],
+  opts: {
+    policyText?: string;
+    level?: string;
+    route?: string;
+    preset?: string;
+    provider?: string;
+    onSleep?: (ms: number, log: WatchdogThreadEvent[]) => void;
+    eventsListFail?: NonNullable<Parameters<typeof makeHarness>[0]>["eventsListFail"];
+  } = {},
+) {
+  const sleeps: number[] = [];
+  const h = makeHarness({
+    policyText: opts.policyText,
+    eventsListFail: opts.eventsListFail,
+    deps: {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        opts.onSleep?.(ms, h.eventLog.get("thr_demo_exec")!);
+      },
+    },
+  });
+  const row = h.insertActive({
+    threadId: "thr_demo_exec",
+    level: opts.level ?? "strict",
+    route: opts.route ?? "strict",
+    preset: opts.preset ?? "strict",
+    provider: opts.provider ?? "acp-devin",
+  });
+  h.store.setTurnStarted(row.id, T0);
+  h.threadDtos.set("thr_demo_exec", dto("thr_demo_exec", "error"));
+  h.eventLog.set("thr_demo_exec", [...initialEvents]);
+  return { h, row, sleeps };
+}
+
+async function runEntry639(
+  h: ReturnType<typeof makeHarness>,
+  entry: ErroredEntry639,
+  opts: { error?: string | null; category?: string | null } = {},
+) {
+  if (entry === "thread.failed") {
+    await h.wd.onThreadFailed(
+      dto("thr_demo_exec", "error"),
+      opts.error === undefined ? "provider blew up" : opts.error,
+    );
+  } else if (entry === "turn.failed") {
+    await h.wd.onTurnFailed({
+      threadId: "thr_demo_exec",
+      errorInfo:
+        opts.category !== undefined ? { category: opts.category } : null,
+    });
+  } else {
+    await h.wd.reconcile();
+  }
+}
+
+test("PLUG-639 §55.7 (R1): clean turn + rejection + late provider/error rate-limit yields quota after one 1s wait", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639(
+      [
+        ...cleanTurn623(T0, 1),
+        ...rejection623(3, T0 + 20, {
+          requestId: "req-1",
+          reason: "rejected",
+          message: "upstream refused",
+        }),
+      ],
+      {
+        onSleep: (_ms, log) => {
+          log.push(
+            ev(6, "provider/error", T0 + 25, {
+              errorInfo: { category: "rate-limit" },
+            }),
+          );
+        },
+      },
+    );
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "quota", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("strict"), entry);
+    const hold = h.store.listHolds(h.getNow()).find((x) => x.quota_group === "strict");
+    assert.equal(hold?.reason, `${entry}: rate-limit — upstream refused`, entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R2): errored turn + late provider/error text 429 without category yields quota after one 1s wait", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639(failedTurn639("boom", T0, 1), {
+      onSleep: (_ms, log) => {
+        log.push(ev(3, "provider/error", T0 + 20, { message: "429" }));
+      },
+    });
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "quota", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("strict"), entry);
+    const hold = h.store.listHolds(h.getNow()).find((x) => x.quota_group === "strict");
+    assert.equal(hold?.reason, `${entry}: 429`, entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R3): errored turn + late provider/error rate-limit yields quota after one 1s wait", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639(failedTurn639("boom", T0, 1), {
+      onSleep: (_ms, log) => {
+        log.push(
+          ev(3, "provider/error", T0 + 20, {
+            message: "limit reached",
+            errorInfo: { category: "rate-limit" },
+          }),
+        );
+      },
+    });
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "quota", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("strict"), entry);
+    const hold = h.store.listHolds(h.getNow()).find((x) => x.quota_group === "strict");
+    assert.equal(hold?.reason, `${entry}: rate-limit — limit reached`, entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R4): rejection reason rate_limited/rate-limit without provider/error yields quota with 0 waits", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    for (const reason of ["rate_limited", "rate-limit"] as const) {
+      for (const variant of ["after-clean-turn", "no-turn-completed"] as const) {
+        const events =
+          variant === "after-clean-turn"
+            ? [
+                ...cleanTurn623(T0, 1),
+                ...rejection623(3, T0 + 20, {
+                  requestId: "req-1",
+                  reason,
+                  message: "upstream refused",
+                }),
+              ]
+            : [
+                ev(1, "turn/started", T0),
+                ...rejection623(2, T0 + 20, {
+                  requestId: "req-1",
+                  reason,
+                  message: "upstream refused",
+                }),
+              ];
+        const { h, row, sleeps } = setup639(events);
+        await runEntry639(h, entry);
+        assert.deepEqual(sleeps, [], `${entry}/${reason}/${variant}`);
+        assert.equal(h.store.get(row.id)!.status, "quota", `${entry}/${reason}/${variant}`);
+        assert.ok(
+          h.store.heldGroups(h.getNow()).has("strict"),
+          `${entry}/${reason}/${variant}`,
+        );
+        const hold = h.store.listHolds(h.getNow()).find((x) => x.quota_group === "strict");
+        assert.equal(
+          hold?.reason,
+          `${entry}: rate-limit — upstream refused`,
+          `${entry}/${reason}/${variant}`,
+        );
+      }
+    }
+  }
+});
+
+test("PLUG-639 §55.7 (R5): clean turn + non-quota rejection with no late provider/error yields failed after one 1s wait", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639([
+      ...cleanTurn623(T0, 1),
+      ...rejection623(3, T0 + 20, {
+        requestId: "req-1",
+        reason: "rejected",
+        message: "upstream refused",
+      }),
+    ]);
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "failed", entry);
+    assert.equal(h.store.heldGroups(h.getNow()).size, 0, entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R6): existing provider/error boom yields failed with 0 waits", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639([
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 10, { message: "boom" }),
+    ]);
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [], entry);
+    assert.equal(h.store.get(row.id)!.status, "failed", entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R7): retrying rate-limit provider/error before and after clean turn/completed yields failed with 0 waits", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639([
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 5, {
+        willRetry: true,
+        errorInfo: { category: "rate-limit" },
+      }),
+      ev(3, "turn/completed", T0 + 10, { status: "completed" }),
+      ev(4, "provider/error", T0 + 15, {
+        willRetry: true,
+        errorInfo: { category: "rate-limit" },
+      }),
+    ]);
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [], entry);
+    assert.equal(h.store.get(row.id)!.status, "failed", entry);
+    assert.equal(h.store.heldGroups(h.getNow()).size, 0, entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R8): errored turn + late turn/started keeps running after one 1s wait (seq check + createdAt fallback)", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    // Monotonic seq newer even with the same createdAt.
+    const { h, row, sleeps } = setup639(failedTurn639("boom", T0, 1), {
+      onSleep: (_ms, log) => {
+        log.push(ev(3, "turn/started", T0 + 10));
+      },
+    });
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "running", entry);
+  }
+
+  // Fallback to createdAt when synthetic events have no finite seq.
+  const synthEvents: WatchdogThreadEvent[] = [
+    { seq: Number.NaN, type: "turn/started", createdAt: T0, data: {} },
+    {
+      seq: Number.NaN,
+      type: "turn/completed",
+      createdAt: T0 + 10,
+      data: { status: "failed", error: { message: "boom" } },
+    },
+  ];
+  const { h, row, sleeps } = setup639([], {
+    onSleep: () => {
+      synthEvents.push({
+        seq: Number.NaN,
+        type: "turn/started",
+        createdAt: T0 + 20,
+        data: {},
+      });
+    },
+  });
+  h.threads.events.list = async (args) =>
+    args.order === "desc" ? [...synthEvents].reverse() : [];
+  await runEntry639(h, "thread.failed");
+  assert.deepEqual(sleeps, [1000]);
+  assert.equal(h.store.get(row.id)!.status, "running");
+});
+
+test("PLUG-639 §55.7 (R9): errored turn + late provider/error rate-limit with failing second read stays running then reconcile marks quota", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    let descCalls = 0;
+    let failSecondDesc = true;
+    const { h, row, sleeps } = setup639(failedTurn639("boom", T0, 1), {
+      eventsListFail: (args) => {
+        if (args.order === "desc") {
+          descCalls++;
+          if (failSecondDesc && descCalls === 2) return true;
+        }
+        return false;
+      },
+      onSleep: (_ms, log) => {
+        log.push(
+          ev(3, "provider/error", T0 + 20, {
+            errorInfo: { category: "rate-limit" },
+          }),
+        );
+      },
+    });
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "running", entry);
+
+    failSecondDesc = false;
+    await h.wd.reconcile();
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "quota", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("strict"), entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R10): errored turn model not found yields stalled (unavailable) with 0 waits", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639(failedTurn639("model not found", T0, 1));
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [], entry);
+    assert.equal(h.store.get(row.id)!.status, "stalled", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("strict"), entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R11): already failed row upgrades to quota on thread.failed and turn.failed with 0 waits", async () => {
+  for (const entry of ["thread.failed", "turn.failed"] as const) {
+    const { h, row, sleeps } = setup639([
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 10, {
+        message: "upstream refused",
+        errorInfo: { category: "rate-limit" },
+      }),
+    ]);
+    h.store.setOutcomeStatus(row.id, "failed", T0 + 15);
+    h.store.advanceLastSeq(row.id, 2);
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [], entry);
+    assert.equal(h.store.get(row.id)!.status, "quota", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("strict"), entry);
+  }
+});
+
+test("PLUG-639 §55.7 (R12): reconcile after restart with last_seq past provider/error 429 yields quota with 0 waits", async () => {
+  const { h, row, sleeps } = setup639([
+    ev(1, "turn/started", T0),
+    ev(2, "provider/error", T0 + 10, { message: "429" }),
+  ]);
+  h.store.advanceLastSeq(row.id, 2);
+  await runEntry639(h, "thread.error");
+  assert.deepEqual(sleeps, []);
+  assert.equal(h.store.get(row.id)!.status, "quota");
+  assert.ok(h.store.heldGroups(h.getNow()).has("strict"));
+});
+
+test("PLUG-639 §55.7 (R13): turn.failed with category auth and errored turn boom yields failed with 0 waits", async () => {
+  const { h, row, sleeps } = setup639(failedTurn639("boom", T0, 1));
+  await runEntry639(h, "turn.failed", { category: "auth" });
+  assert.deepEqual(sleeps, []);
+  assert.equal(h.store.get(row.id)!.status, "failed");
+});
+
+test("PLUG-639 §55.7 (R14): thread.failed with non-quota text when journal has provider/error 429 yields quota with 0 waits", async () => {
+  const { h, row, sleeps } = setup639([
+    ev(1, "turn/started", T0),
+    ev(2, "provider/error", T0 + 10, { message: "429" }),
+  ]);
+  h.store.advanceLastSeq(row.id, 2);
+  await runEntry639(h, "thread.failed", { error: "provider blew up" });
+  assert.deepEqual(sleeps, []);
+  assert.equal(h.store.get(row.id)!.status, "quota");
+  assert.ok(h.store.heldGroups(h.getNow()).has("strict"));
+});
+
+test("PLUG-639 §55.7 (R15): thread.failed with non-quota text and empty journal yields failed with 0 waits", async () => {
+  const { h, row, sleeps } = setup639([]);
+  await runEntry639(h, "thread.failed", { error: "provider blew up" });
+  assert.deepEqual(sleeps, []);
+  assert.equal(h.store.get(row.id)!.status, "failed");
+});
+
+test("PLUG-639 §55.7 (R16): autoFallback skips same quota group after late provider/error rate-limit", async () => {
+  for (const entry of ERRORED_ENTRIES_639) {
+    const { h, row, sleeps } = setup639(
+      [
+        ...cleanTurn623(T0, 1),
+        ...rejection623(3, T0 + 20, {
+          requestId: "req-1",
+          reason: "rejected",
+          message: "upstream refused",
+        }),
+      ],
+      {
+        policyText: POLICY_FALLBACK_639,
+        level: "auto",
+        route: "r1",
+        preset: "simple",
+        provider: "acp-opencode",
+        onSleep: (_ms, log) => {
+          log.push(
+            ev(6, "provider/error", T0 + 25, {
+              errorInfo: { category: "rate-limit" },
+            }),
+          );
+        },
+      },
+    );
+    await runEntry639(h, entry);
+    assert.deepEqual(sleeps, [1000], entry);
+    assert.equal(h.store.get(row.id)!.status, "reissued", entry);
+    assert.ok(h.store.heldGroups(h.getNow()).has("grp-a"), entry);
+    const active = h.store.listActive();
+    assert.equal(active.length, 1, entry);
+    assert.equal(active[0]!.route, "r3", entry);
+  }
+});
+
+test("PLUG-639 §55.7: erroredThreadCause pure edge cases (clean completed window, textless rejection, pattern fallback)", () => {
+  // Error older than clean turn/completed is outside the window.
+  const oldErr = erroredThreadCause(
+    desc(
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 5, { errorInfo: { category: "rate-limit" } }),
+      ev(3, "turn/completed", T0 + 10, { status: "completed" }),
+    ),
+    T0,
+    ["429", "rate limit"],
+  );
+  assert.equal(oldErr.quota, undefined);
+  assert.equal(oldErr.waitForProviderError, false);
+
+  // Textless paired rejection with rate_limited keeps placeholder so decideErroredThread omits refusal.
+  const textless = erroredThreadCause(
+    desc(
+      ev(1, "turn/started", T0),
+      ev(2, "client/turn/rejected", T0 + 10, { reason: "rate_limited" }),
+      ev(3, "system/error", T0 + 11, { code: "thread_command_failed" }),
+    ),
+    T0,
+    ["429"],
+  );
+  assert.deepEqual(textless.quota, {
+    category: "rate-limit",
+    text: "client/turn/rejected",
+    at: T0 + 10,
+  });
+
+  // Errored turn/completed widens the window to the full tail.
+  const erroredCompleted = erroredThreadCause(
+    desc(
+      ev(1, "turn/started", T0),
+      ev(2, "provider/error", T0 + 5, { message: "429" }),
+      ev(3, "turn/completed", T0 + 10, { status: "failed", error: { message: "boom" } }),
+    ),
+    T0,
+    ["429"],
+  );
+  assert.deepEqual(erroredCompleted.quota, {
+    text: "429",
+    at: T0 + 5,
+  });
+  assert.equal(erroredCompleted.waitForProviderError, false);
 });
