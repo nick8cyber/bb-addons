@@ -6525,6 +6525,7 @@ bb orchestrator janitor rescues --ack-stale [--json]
 | `<цель>` | целевая ветка рабочего проекта строки, порядок из §44.1 п.1 (`target.branch` → `mergeBaseBranch` проекта → `main`). `mergeBaseBranch` окружения не используется: он может указывать на рабочую ветку, и тогда проверка простила бы всё |
 | `T` | SHA `refs/remotes/origin/<цель>` после `fetch`; читается один раз на проверку |
 | `M` | `git merge-base --all H T`: какая часть основной ветки уже есть у писателя |
+| `B` | `git merge-base --all S T`: общая база раздачи и основной ветки, нужна шагу 7 |
 
 ### 56.2 Правило: `specRoundOwnCode` [new] (`plugins/bb-plugin-orchestrator/src/round-base.ts`)
 
@@ -6538,13 +6539,14 @@ bb orchestrator janitor rescues --ack-stale [--json]
 | 4 | `S` нет или `S` — предок `T`: `S := M` | |
 | 5 | `git merge-tree --write-tree --name-only --no-messages -z S M` → дерево `E` и список конфликтов `K`; коды `0` и `1` — ответ | |
 | 6 | Кандидаты — `isCodePath` по `K` и `git diff --name-only E H` | |
-| 7 | Кандидат снимается, если файл в `H` такой же, как в `T`, **и** в `S` он не отличался от `merge-base(S, T)` | осталось пусто — проверка пройдена; иначе `spec-code-violation` со списком |
+| 7 | Кандидат снимается, если файл в `H` такой же, как в `T`, **и** в `S` он не отличался от `B`. Баз `B` ноль или больше одной либо git ответил ошибкой — ни один кандидат не снимается | осталось пусто — проверка пройдена; иначе `spec-code-violation` со списком |
 
 1. **Все списки путей** берутся с `--no-renames -z`. Сейчас перенос `src/a.ts → docs/a.md` виден только как документ, а имя с кириллицей git отдаёт в кавычках, и `isCodePath` его не узнаёт.
 2. **«Такой же»** — одинаковые режим и объект либо файла нет в обоих деревьях.
 3. **Зачем шаг 7.** Файлы основной ветки могли прийти не слиянием, а через `merge --squash` или `cherry-pick`. Второе условие бережёт код самой задачи: после кода спеку правят поверх него (§31.9, цикл правки), и возврат файла к версии основной ветки стёр бы работу исполнителя.
 4. **Конфликт в файле кода** писатель спеки не решает. Любой путь кода из `K` — его правка, даже если он взял одну из сторон целиком. Верный ход — остановиться и спросить координатора (§4.1).
 5. **Сверка не удалась** — решает список шага 1, как сейчас, с причиной в `bb.log.warn`. Это случаи: нет ссылки `origin/<цель>`, баз `M` не одна, `merge-base` или `merge-tree` ответили ошибкой, git старше 2.38. Код так не проскочит.
+   Шаг 7 к этому списку не возвращается: если `B` не одна или `git merge-base --all S T` ответил ошибкой, отказ получают все кандидаты шага 6, причина — в `bb.log.warn`. `S` здесь — уже после шага 4.
 6. **Сбой самого шага 1** ведёт себя как сейчас: раздача из-за него не отклоняется.
 
 **Что получается** (проверено на временном репозитории, git 2.43):
@@ -6564,11 +6566,21 @@ bb orchestrator janitor rescues --ack-stale [--json]
 | влил чужую ветку, которой нет в `origin/<цель>` | её файлы кода |
 | перенёс файл кода в `docs/` | исходный файл |
 
+Файл кода, изменённый и возвращённый как было, сторож пропускает, но `spec_review` такой диапазон отклонит: `inspectSpecReviewRange` смотрит историю коммитов. Так и задумано, в принятую спеку такой коммит не попадёт.
+
 ### 56.3 Где вызывается
 
-1. **Локальный заход** — `specRoundCodePaths` (`plugins/bb-plugin-orchestrator/src/watchdog.ts`) через `deps.round.gitResult` в копии писателя. Место в `evaluateIdle` прежнее (§50.2 п.3, шаг 7), `H` второй раз не читается.
-2. **Удалённый заход** — `collectSpecCodePathsInRange` (`plugins/bb-plugin-orchestrator/src/remote-delegate.ts`): промежуточный снимок и оба финала, git — в репозитории проекта на основном сервере. Исходы `spec-code-violation` прежние.
-3. **`fetch` передаёт вызывающий:** срок 30 секунд, `GIT_TERMINAL_PROMPT=0`, не больше одного за проверку. `runGitAsync` срока не имеет, для `fetch` он нужен. Писать в другие ссылки проверка не может.
+1. **Локальный заход** — `specRoundCodePaths` (`plugins/bb-plugin-orchestrator/src/watchdog.ts`) в копии писателя. Все команды, кроме `fetch`, идут через `deps.round.gitResult`. Место в `evaluateIdle` прежнее (§50.2 п.3, шаг 7), `H` второй раз не читается.
+2. **Удалённый заход** — `collectSpecCodePathsInRange` (`plugins/bb-plugin-orchestrator/src/remote-delegate.ts`): промежуточный снимок и оба финала, git — в репозитории проекта на основном сервере. Исходы `spec-code-violation` прежние. Условия вызова тоже: финал без пакета проверяется только при `commits > 0`.
+   - `PullRemoteDelegationInput` получает два поля:
+     - `targetBranch?: string` — имя ветки без `origin/`; не задано или пусто — `"main"`;
+     - `log?: { info?(message: string): void; warn?(message: string): void }`; не задан — проверка работает молча.
+   - Оба поля передают **все три вызова** `pullRemoteDelegationIntoQuarantine` в `plugins/bb-plugin-orchestrator/src/watchdog.ts`: `startRemoteCheckpoints`, `finalizeRemoteRolePackRound` и финальная вытяжка в `evaluateIdle`. `log` — это `deps.log`.
+   - `<цель>` для локального и удалённого захода считает одна функция `watchdog.ts`: порядок §56.1, проект — `rowEffectiveProjectId(row)` через `deps.resolveProject`. Поле `rolePack.targetBranch` для этого не используется: у раздачи без пакета роли его нет.
+3. **`fetch` передаёт вызывающий** отдельной функцией: срок 30 секунд, `GIT_TERMINAL_PROMPT=0`, не больше одного за проверку. Писать в другие ссылки проверка не может. `server.ts` и сигнатура `deps.round.gitResult` не меняются.
+   - **Локально** (`watchdog.ts`): `deps.cmd.run("git", ["-C", repo, "fetch", "--no-tags", "origin", refspec], { timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } })`; `repo` — копия писателя, `refspec` — из §56.2 шаг 2. `deps.cmd` не передан (так устроена часть тестов) — та же команда через `deps.round.gitResult`, без своего срока.
+   - **Удалённо** (`remote-delegate.ts`): `runGitAsync` получает необязательный третий аргумент `{ timeoutMs?, env? }`. `env` дополняет окружение процесса; по истечении срока процесс завершается, код ответа — `124`. Вызовы без третьего аргумента работают как раньше.
+   - Ненулевой код, срок, сигнал и сбой запуска — одно и то же «`fetch` не прошёл» (§56.2 шаг 2).
 4. **База задана, но не определена** (§50.2, `unknown`) — как сейчас: `specRoundOwnCode` не вызывается.
 5. **Журнал.** Подозрение снято — `bb.log.info`: `orchestrator: spec round #<id>: <n> code paths came from origin/<цель> @<sha7>`. По этой строке видно, сколько ложных отказов не случилось.
 6. **Не меняются:** `wd.specCodeViolation`, шаг в `setup_errors`, `markFailedFinal`, проверка пакета роли (`verifyRolePackPathsRange`). Уже отклонённые раздачи не пересматриваются.
@@ -6577,11 +6589,12 @@ bb orchestrator janitor rescues --ack-stale [--json]
 
 При чистом слиянии `pre-commit` не запускается. При конфликте писатель завершает слияние обычным `git commit`, и хук видит в индексе все файлы основной ветки как изменения относительно `HEAD`. Ответ — `specNoCode`, хотя писатель решал конфликт в спеке. Без этой поправки до проверки §56.2 он просто не дойдёт.
 
-1. Есть `MERGE_HEAD` с одним коммитом: `E` и `K` — из `git merge-tree` для `HEAD` и `MERGE_HEAD`, как в §56.2 шаг 5. Нарушители — `isSpecCodePath` по `K` и по `git diff --cached --name-only --no-renames -z E`.
-2. Нет `MERGE_HEAD`, коммитов в нём несколько или `merge-tree` ответил ошибкой — прежний список.
+1. Файл `MERGE_HEAD` хук находит через `git rev-parse --git-path MERGE_HEAD`. Путь `.git/MERGE_HEAD` не подходит: исполнители работают в `git worktree`, там `.git` — файл, а не каталог. Число коммитов — число строк файла; `git rev-parse MERGE_HEAD` вернул бы только первый. Коммит один: `E` и `K` — из `git merge-tree` для `HEAD` и `MERGE_HEAD`, как в §56.2 шаг 5. Нарушители — `isSpecCodePath` по `K` и по `git diff --cached --name-only --no-renames -z E`.
+2. Нет файла `MERGE_HEAD`, коммитов в нём несколько или `merge-tree` ответил ошибкой — прежний список.
 3. Действует для обеих веток хука: обычный исполнитель спеки и исполнитель с пакетом роли. Проверка путей самого пакета (`rolePackPath`, `rolePackMode`) не меняется.
 4. Откуда взят `MERGE_HEAD`, хук не проверяет: чужую ветку отклонит сторож (§56.2). Сети в хуке нет.
 5. Скан утечек, запрет целевой ветки и проверка копии работают как раньше.
+6. Строка `const MESSAGES = …;` в хуке остаётся как есть: новых текстов нет, отказ использует ключ `specNoCode`. По этой строке `renderPreCommit` подставляет язык, а `tests/i18n.test.ts` сверяет `renderPreCommit(T_RU)` с файлом хука. `src/release.ts` не меняется.
 
 ### 56.5 `spec_review` со старым `--base-sha`
 
@@ -6591,18 +6604,39 @@ bb orchestrator janitor rescues --ack-stale [--json]
    - `hint` и `nextCommand` — `bb orchestrator delegate <KEY> --level review --kind spec_review --base-sha <merge-base> --from <headSha>`, оба SHA полные.
 
    Не годен — подсказка прежняя: в ветке действительно есть чужой код.
-3. **Цикл правки после кода.** База обязана быть `pre_spec_amend_sha` (`amend-base-mismatch`), другой назвать нельзя. Если писатель влил основную ветку, сторож раздачу примет, а `spec_review` откажет, как сейчас. Когда среди `codePaths` есть файлы из коммитов `origin/<цель>`, которых нет в `pre_spec_amend_sha`, `hint` и `nextCommand` — `bb orchestrator delegate <KEY> --level spec --from <pre_spec_amend_sha>`, в сообщении — «повтори правку без влития основной ветки».
+
+   **Порядок целевой ветки** в `mergeBaseCandidate()` сводится к §56.1: `target.branch` → `mergeBaseBranch` → `baseBranch` проекта → `baseBranch` политики → `main`. Сейчас `mergeBaseBranch` стоит первым, и при двух разных значениях сторож и подсказка взяли бы разные ветки. Перебор ссылок после выбора имени (`origin/<цель>`, `origin/main`, локальные) прежний.
+3. **Цикл правки после кода** (`preSpecAmendSha` задан, далее `pre`). База обязана быть `pre`. Если писатель влил основную ветку, сторож раздачу примет, а `spec_review` откажет, как сейчас. Отказа два, и подсказки у них разные.
+
+   **(а) `blocking-paths`** — проверялся диапазон от `pre`: `--base-sha` не передан или равен `pre`. До сверки базы дело не доходит, отказ даёт сам диапазон.
+   - Файлы основной ветки — `git log --no-merges --format= --name-only --no-renames -z <pre>..refs/remotes/origin/<цель>`, без `fetch`. `git diff <pre>..origin/<цель>` не годится: в него попадают и файлы самой задачи.
+   - Среди `codePaths` есть хотя бы один такой файл — в сообщение добавляется «в диапазон попали коммиты основной ветки; повтори правку без её влития», `hint` и `nextCommand` — по таблице ниже.
+   - Таких файлов нет, ссылки нет или git ответил ошибкой — подсказка прежняя.
+
+   | Режим графа | Где задача | `hint` и `nextCommand` |
+   |---|---|---|
+   | `off`, `shadow` | любой узел | `bb orchestrator delegate <KEY> --level spec --from <pre>` |
+   | `strict` | `spec`, `running` | та же команда: это разрешённое исключение (§31.9 п.5) |
+   | `strict` | `spec_review`, `running` или `stalled` | `bb orchestrator reject <KEY> --target spec --reason spec-amend-base-recovered`; в сообщении — следующий шаг: `delegate <KEY> --level spec --from <pre>` после возврата |
+   | `strict` | остальное | `nextCommand` нет, в `hint` — `nextStep` |
+
+   В `strict` шаг берётся из `specAmendNextStep(…, "recovered", pre)`, как в отказе (б); нашёл он более новый чистый результат писателя (`usableS2`) — действует его команда. Прямой `delegate --level spec` на узле `spec_review` там отклоняется `graph-managed`, предлагать его нельзя.
+
+   **(б) `amend-base-mismatch`** — передан чужой `--base-sha`, и диапазон от него чистый (например, `merge-base` с влитой основной веткой). Отказ, текст и команда прежние: `throwIfSpecReviewAmendBaseMismatch` уже берёт шаг из `specAmendNextStep`. Подсказка п.2 здесь не применяется.
+
+   Чужой `--base-sha`, от которого диапазон не чистый, — `blocking-paths` с прежней подсказкой.
 4. Сама раздача базу молча не подменяет: `--base-sha` — явный выбор координатора.
+5. Пп. 2–3 (а) действуют только для явного `spec_review`: `--kind spec_review` или узел графа. `delegate --level review` без `--kind` при непригодном диапазоне остаётся обычным ревью, как сейчас (§35.8).
 
 ### 56.6 Тесты
 
 Репозитории временные, ключи `DEMO-1`, git настоящий.
 
-1. **`plugins/bb-plugin-orchestrator/tests/round-base.test.ts`** — каждая строка таблицы §56.2; первый заход и продолжение; основная ветка ушла вперёд после слияния; файл с кириллицей в имени; удаление файла кода; `fetch` не прошёл при имеющейся ссылке и без неё; две базы `M`; `merge-tree` ответил `129`; при документном диапазоне `fetch` не вызывается.
-2. **`plugins/bb-plugin-orchestrator/tests/watchdog.test.ts`** — через `evaluateIdle`: слияние поверх прошлого захода и только документы → `done`, `result_sha` записан; документ и файл кода → `failed`, в сообщении только этот файл; копия от новой основной ветки, куда влита база раздачи, → `done`; `mergeBaseBranch` окружения указывает на ветку писателя → код всё равно найден.
-3. **`plugins/bb-plugin-orchestrator/tests/remote-delegate.test.ts`** — те же два исхода на промежуточном снимке, финале с пакетом и финале без пакета.
-4. **`plugins/bb-plugin-orchestrator/tests/boundaries.test.ts`** — хук: конфликт в документе при слиянии основной ветки → коммит проходит; тот же коммит с правкой кода → `specNoCode` только с этим файлом; конфликт в файле кода → отказ; без слияния — как раньше.
-5. **`plugins/bb-plugin-orchestrator/tests/delegate.test.ts`** — старая `--base-sha` → отказ с командой, и эта команда проходит; в ветке есть код писателя → прежняя подсказка; цикл правки → §56.5 п.3.
+1. **`plugins/bb-plugin-orchestrator/tests/round-base.test.ts`** — каждая строка таблицы §56.2; первый заход и продолжение; основная ветка ушла вперёд после слияния; файл с кириллицей в имени; удаление файла кода; `fetch` не прошёл при имеющейся ссылке и без неё; две базы `M`; баз `B` ноль и две, `git merge-base --all S T` ответил ошибкой → кандидат не снят; `merge-tree` ответил `129`; при документном диапазоне `fetch` не вызывается.
+2. **`plugins/bb-plugin-orchestrator/tests/watchdog.test.ts`** — через `evaluateIdle`: слияние поверх прошлого захода и только документы → `done`, `result_sha` записан; документ и файл кода → `failed`, в сообщении только этот файл; копия от новой основной ветки, куда влита база раздачи, → `done`; `mergeBaseBranch` окружения указывает на ветку писателя → код всё равно найден; `fetch` идёт через `deps.cmd` со сроком `30_000` и `GIT_TERMINAL_PROMPT=0`, без `deps.cmd` — через `deps.round.gitResult`; все три удалённых вызова передают `targetBranch` и `log`.
+3. **`plugins/bb-plugin-orchestrator/tests/remote-delegate.test.ts`** — те же два исхода на промежуточном снимке, финале с пакетом и финале без пакета; `targetBranch` не задан → `main`, задан → эта ветка; `log` не задан → без ошибки; `runGitAsync` по сроку возвращает `124`.
+4. **`plugins/bb-plugin-orchestrator/tests/boundaries.test.ts`** — хук: конфликт в документе при слиянии основной ветки → коммит проходит; тот же коммит с правкой кода → `specNoCode` только с этим файлом; конфликт в файле кода → отказ; без слияния — как раньше. Первые два случая — и в `git worktree`. `plugins/bb-plugin-orchestrator/tests/i18n.test.ts` зелёный без правок.
+5. **`plugins/bb-plugin-orchestrator/tests/delegate.test.ts`** — старая `--base-sha` → отказ с командой, и эта команда проходит; в ветке есть код писателя → прежняя подсказка; `target.branch` и `mergeBaseBranch` различаются → база от `target.branch`; цикл правки → каждая строка таблицы §56.5 п.3 (а), без `--base-sha` и с `--base-sha <pre>`; в диапазоне только код писателя → прежняя подсказка; чужой `--base-sha` с чистым диапазоном → `amend-base-mismatch`.
 6. **Прежние тесты** §35.8, `PLUG-556` и удалённого захода не меняются. Нужна смена ожидания — вопрос координатору.
 
 ### 56.7 После выкладки и границы
@@ -6619,8 +6653,9 @@ bb orchestrator janitor rescues --ack-stale [--json]
 | Сущность | Где |
 |---|---|
 | `specRoundOwnCode` [new] | `plugins/bb-plugin-orchestrator/src/round-base.ts` |
-| `specRoundCodePaths`, `collectSpecCodePathsInRange` [changed] | `plugins/bb-plugin-orchestrator/src/watchdog.ts`, `plugins/bb-plugin-orchestrator/src/remote-delegate.ts` |
+| `specRoundCodePaths` [changed]: `fetch` через `deps.cmd`; `<цель>` раздачи и поля `targetBranch`, `log` в трёх вызовах `pullRemoteDelegationIntoQuarantine` | `plugins/bb-plugin-orchestrator/src/watchdog.ts` |
+| `collectSpecCodePathsInRange` [changed]; `PullRemoteDelegationInput.targetBranch`, `PullRemoteDelegationInput.log` [new]; третий аргумент `runGitAsync` [new] | `plugins/bb-plugin-orchestrator/src/remote-delegate.ts` |
 | список путей спеки при слиянии [changed] | `plugins/bb-plugin-orchestrator/hooks/pre-commit` |
-| `specReviewInvalidRangeError` и её вызов [changed] | `plugins/bb-plugin-orchestrator/src/delegate.ts` |
+| `specReviewInvalidRangeError` и её вызов, порядок ветки в `mergeBaseCandidate()` [changed] | `plugins/bb-plugin-orchestrator/src/delegate.ts` |
 
-Миграций, настроек и новых кодов ошибок нет.
+`server.ts` и `src/release.ts` не меняются. Миграций, настроек и новых кодов ошибок нет.
