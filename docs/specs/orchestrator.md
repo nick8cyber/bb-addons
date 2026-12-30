@@ -6536,11 +6536,12 @@ bb orchestrator janitor rescues --ack-stale [--json]
 
    | Условие | Вердикт |
    |---|---|
-   | в `POST` есть `client/turn/requested` новее `R` с другим `requestId` | новая отправка в полёте: `{ clean: true, completed: false, interrupted }`, `interrupted` — как сейчас, поля `at` нет |
+   | в `POST` есть `client/turn/requested` новее `R` с другим `requestId`, и она ещё не отклонена | новая отправка в полёте: `{ clean: true, completed: false, interrupted }`, `interrupted` — как сейчас, поля `at` нет |
    | иначе | ошибка `{ text, at, category? }` |
 
+   - **Отправка отклонена**, если в `POST` новее неё есть `client/turn/rejected` с тем же `requestId`; когда её `requestId` пуст — любой `client/turn/rejected` новее неё. Парный `system/error` здесь не нужен. Такая отправка не в полёте: если других неотклонённых нет, действует ошибка `R`.
    - `text` — `message` из `R`; если `detail` парного `system/error` не пуст и отличается, он добавляется через `: `. Оба пусты — `client/turn/rejected`; эта строка добавляется в `TEXTLESS_ERRORS`, чтобы §52.2 не принял её за причину.
-   - `category` — `errorInfo.category` самого нового `provider/error` в `POST`, с какой бы стороны от `R` он ни стоял. Нет события или категории — нет и поля.
+   - `category` — `errorInfo.category` самого нового `provider/error` в `POST`, у которого она есть, с какой бы стороны от `R` он ни стоял. Если такого события нет, а `data.reason` у `R` — `rate_limited` или `rate-limit`, то `category: "rate-limit"`. Иначе поля нет.
    - `at` — `createdAt` события `R`. По нему сверяется эпоха (§5.7 п.1).
 5. **`R` нет** — решает `C`, как сейчас. `provider/error`, `system/error` и `client/turn/rejected` после `C` без пары из п.3 ошибкой не считаются (PLUG-176).
 6. **Устаревший отказ отсекается сам:** любой `turn/started` новее `R` закрывает хвост раньше него.
@@ -6548,8 +6549,8 @@ bb orchestrator janitor rescues --ack-stale [--json]
 ### 55.3 Координатор
 
 1. **Проход сверки** (§5.7 п.2) видит квоту без живого сигнала: статус `error`, вердикт — ошибка, `isCoordinatorQuotaError` проверяет её текст и категорию. Дальше замок `detected` и перевод идут по прежним правилам.
-2. **Живой сигнал без категории и квотного текста** приводит к тому же чтению журнала. Если `provider/error` ещё не записан, отказ найдёт следующая сверка.
-3. **Новая отправка в полёте** перевода не запускает. Её отклонят — решит следующий проход.
+2. **Живой сигнал без категории и квотного текста** приводит к тому же чтению журнала. Если `provider/error` ещё не записан, квоту даёт `reason` отказа (§55.2 п.4); нет и его — отказ найдёт следующая сверка.
+3. **Новая отправка в полёте** перевода не запускает. Её отклонят — решит следующий проход: с парным `system/error` она сама станет `R`, без него остаётся ошибка прежнего `R`.
 4. **`freshCleanTurn` не меняется:** вердикт с `text` чистым не считается. Поэтому запись с `selfStopped: true` не снимается, если после нового чистого хода следующая отправка снова отклонена.
 
 ### 55.4 Исполнитель и остальные читатели
@@ -6570,19 +6571,24 @@ bb orchestrator janitor rescues --ack-stale [--json]
 
 ### 55.5 Тесты
 
-Идентификаторы синтетические (`thr_source`, `req-1`), поля — как в §55.1. Тесты 1–8 проверяют функцию, 9 — `plugins/bb-plugin-orchestrator/tests/watchdog.coordinator-failover.test.ts`, 10–12 — `plugins/bb-plugin-orchestrator/tests/watchdog.test.ts`.
+Идентификаторы синтетические (`thr_demo_source`, `req-1`), поля — как в §55.1. Тесты 1–8 проверяют функцию, 9 — `plugins/bb-plugin-orchestrator/tests/watchdog.coordinator-failover.test.ts`, 10–12 — `plugins/bb-plugin-orchestrator/tests/watchdog.test.ts`.
 
 1. Чистый ход и отказ на входе, `provider/error` **после** `system/error` → ошибка с категорией `rate-limit`, `at` — время отказа.
 2. То же, `provider/error` **до** `client/turn/rejected` → та же ошибка.
-3. Отказ на входе без `provider/error`, в тексте квотное слово → ошибка без категории, `isCoordinatorQuotaError` — `true` по тексту. `detail` равен `message` — текст не удвоен; отличается — добавлен.
+3. Отказ на входе без `provider/error`:
+   - `reason` не квотный, в тексте квотное слово → ошибка без категории, `isCoordinatorQuotaError` — `true` по тексту. `detail` равен `message` — текст не удвоен; отличается — добавлен;
+   - `reason: "rate_limited"`, в тексте квотных слов нет → `category: "rate-limit"`, `isCoordinatorQuotaError` — `true` по категории. То же с `reason: "rate-limit"` и с `provider/error` без `errorInfo.category`.
 4. Чистый ход и одиночный `provider/error` с категорией `rate-limit` → чистый завершённый (PLUG-176).
 5. Чистый ход и `client/turn/rejected` без `system/error` → чистый завершённый. То же, если `system/error` старше отказа или у него другой `code`.
 6. Отказ на входе, затем успешный ход → чистый завершённый, `at` — от нового хода.
-7. Отказ на входе, затем `client/turn/requested` с другим `requestId` → `completed: false`.
+7. Отказ на входе, затем `client/turn/requested` с другим `requestId`:
+   - исхода нет → `completed: false`. То же, если новее неё отклонён только чужой `requestId`, без `system/error`;
+   - новее неё `client/turn/rejected` с тем же `requestId`, без `system/error` → ошибка с текстом и временем первого отказа;
+   - её `requestId` пуст, новее неё любой `client/turn/rejected` без `system/error` → та же ошибка.
 8. Два отказа подряд, у каждого своя пара → вердикт по новейшему.
 9. Координатор в `error`, журнал из теста 1 с текстом без квотных слов, живого сигнала нет → проход сверки пишет замок `detected` и вызывает `bb handoff`. То же с `turn.failed` без категории.
 10. Исполнитель, отказ внутри границы `turn_started_at` → ошибочный ход, не `done`. Прежний чистый ход старше границы → результат тот же.
-11. Исполнитель в `idle`: в хвосте отказ с категорией `rate-limit` и текстом без квотных слов, `provider/error` появился после чтения потока → `quota`, «продолжай» не отправлено. Без категории → «продолжай» один раз.
+11. Исполнитель в `idle`: в хвосте отказ с категорией `rate-limit` и текстом без квотных слов, `provider/error` появился после чтения потока → `quota`, «продолжай» не отправлено. Без категории и с неквотным `reason` → «продолжай» один раз.
 12. Запись `detected` с `selfStopped: true`, тред `idle`: новый чистый ход → запись снята; новый чистый ход и отказ на входе → запись остаётся.
 
 Прежние тесты PLUG-176, PLUG-523 и PLUG-591 не меняются. Если для них нужна правка — вопрос координатору.
