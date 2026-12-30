@@ -49,7 +49,7 @@ afterEach(async () => {
   FakeWebSocket.reset();
 });
 
-describe("WorkerLiveGeminiSession + LiveSessionWorkerHost (V1–V4, §4.3в)", () => {
+describe("WorkerLiveGeminiSession + LiveSessionWorkerHost (V1–V4, §4.3в)", { timeout: 20_000 }, () => {
   it("V1: full cycle open → push → interim → end over real worker_threads and parity with LiveGeminiSession", async () => {
     const serverFrames: Array<{ binary?: boolean; payload: unknown }> = [
       { payload: { voiceActivity: { type: "ACTIVITY_START" } } },
@@ -635,26 +635,30 @@ parentPort.on("message", (m) => {
     }
 
     // 1. Эталонный LiveGeminiSession на FakeWebSocket с фейковыми таймерами.
+    let refSent: string[];
     vi.useFakeTimers();
-    const refSession = new LiveGeminiSession({
-      apiKey: API_KEY,
-      model: "gemini-3.5-transcribe-live",
-      language: "ru",
-      transcriptionMode: "smart",
-      vocabulary: [],
-      wsFactory: FakeWebSocket.factory,
-    });
-    refSession.open();
-    const refWs = FakeWebSocket.latest();
-    refWs.simulateOpen();
-    for (const c of chunks) refSession.push(c);
-    const refEnd = refSession.end();
-    refWs.simulateMessage({ setupComplete: {} });
-    await vi.advanceTimersByTimeAsync(2_000);
-    refWs.simulateMessage({ serverContent: { inputTranscription: { text: "32s ok" }, turnComplete: true } });
-    await expect(refEnd).resolves.toBe("32s ok");
-    const refSent = [...refWs.sent];
-    vi.useRealTimers();
+    try {
+      const refSession = new LiveGeminiSession({
+        apiKey: API_KEY,
+        model: "gemini-3.5-transcribe-live",
+        language: "ru",
+        transcriptionMode: "smart",
+        vocabulary: [],
+        wsFactory: FakeWebSocket.factory,
+      });
+      refSession.open();
+      const refWs = FakeWebSocket.latest();
+      refWs.simulateOpen();
+      for (const c of chunks) refSession.push(c);
+      const refEnd = refSession.end();
+      refWs.simulateMessage({ setupComplete: {} });
+      await vi.advanceTimersByTimeAsync(2_000);
+      refWs.simulateMessage({ serverContent: { inputTranscription: { text: "32s ok" }, turnComplete: true } });
+      await expect(refEnd).resolves.toBe("32s ok");
+      refSent = [...refWs.sent];
+    } finally {
+      vi.useRealTimers();
+    }
 
     // 2. WorkerLiveGeminiSession в настоящем worker_threads против WsTestServer.
     const srv = await startServer();

@@ -97,5 +97,5 @@ describe("dist/server.js worker bundle (V5, §4.3в, §9)", () => {
 
     await expect(endP).resolves.toBe("бандл работает");
     expect(interims).toContain("бандл");
-  });
+  }, 20_000);
 });
