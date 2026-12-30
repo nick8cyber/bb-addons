@@ -2862,3 +2862,67 @@ test("PLUG-532 (P6) project-layer level roles in decideRole/hook, finishDispatch
     await wdAsync.stopAllRemoteLeases();
   }
 });
+
+test("PLUG-643 F47: a layer's own failover block does not inherit the global role chains", () => {
+  const chain = [{ provider: "codex" }];
+  const text = JSON.stringify({
+    ...BASE_POLICY_OBJ,
+    coordinatorFailover: { enabled: true, chain, chains: { architect: [{ provider: "claude-code" }] } },
+  });
+  const parsed = parseProjectConfigs(JSON.stringify({
+    proj_demo_own: { policy: { coordinatorFailover: { enabled: true, chain } } },
+    proj_demo_plain: { policy: { maxReviewRounds: 4 } },
+  }), parsePolicy(text, undefined, undefined, T), { globalRawText: text, t: T });
+  const block = (projectId: string) =>
+    resolveProjectPolicyFromParsed(parsed, projectId).policy?.coordinatorFailover;
+  assert.equal(block("proj_demo_own")?.chains, undefined);
+  assert.deepEqual(block("proj_demo_own")?.chain, chain);
+  assert.deepEqual(block("proj_demo_plain")?.chains, { architect: [{ provider: "claude-code" }] });
+});
+
+test("PLUG-643 F29: a broken policy keeps the failover epoch across settings, a restart and the repair", async (t) => {
+  const layer = (failover: unknown) =>
+    JSON.stringify({ proj_demo_a: { policy: { coordinatorFailover: failover } } });
+  const good = { policy: BASE_POLICY_TEXT, projectConfigs: layer({ enabled: true, chain: [{ provider: "codex" }] }), language: "ru" };
+  const broken = {
+    "the only enabling layer": { projectConfigs: layer({ enabled: true, chain: [] }) },
+    "the whole projectConfigs JSON": { projectConfigs: "{broken" },
+    "the global policy": { policy: "{broken" },
+  };
+  const EPOCH = "coord_failover_epoch";
+  const LOCK = "coord_failover:thr_demo_source";
+  for (const [label, patch] of Object.entries(broken)) {
+    await t.test(label, async () => {
+      const dataDir = makeTempDir("orch-f29-");
+      // The fake host keeps no database between starts: a restart gets the rows back first.
+      const start = async (settings: Record<string, string>, rows: Record<string, string> = {}) => {
+        const host = createFakePluginHost({
+          pluginId: "orchestrator", dataDir, settings,
+          agentSkillIds: ["orchestrator-setup-ru", "orchestrator-coordinator-ru"],
+        });
+        const db = host.bb.storage.database();
+        host.bb.storage.migrate(db, [...MIGRATIONS]);
+        const store = new DelegationStore(db);
+        for (const [key, value] of Object.entries(rows)) store.metaSet(key, value);
+        await createPlugin(host.bb, { bbCli: makePresetBbCli().cli, now: () => clock });
+        return { host, store };
+      };
+      let clock = T0;
+      const first = await start(good);
+      assert.equal(first.store.metaGet(EPOCH), String(T0));
+      const lock = JSON.stringify({ state: "detected", at: T0, detectedAt: T0, fromProvider: "codex", selfStopped: true });
+      first.store.metaSet(LOCK, lock);
+      clock += 60_000;
+      await first.host.harness.setSettings({ ...good, ...patch });
+      assert.equal(first.store.metaGet(EPOCH), String(T0));
+
+      const second = await start({ ...good, ...patch }, { [EPOCH]: String(T0), [LOCK]: lock });
+      assert.equal(second.store.metaGet(EPOCH), String(T0), "the start with a broken policy");
+      assert.equal(second.store.metaGet(LOCK), lock);
+      await second.host.harness.setSettings(good);
+      assert.equal(second.store.metaGet(EPOCH), String(T0), "the repair is not a new epoch");
+      await second.host.harness.setSettings({ ...good, projectConfigs: "" });
+      assert.equal(second.store.metaGet(EPOCH), undefined, "disabled everywhere and nothing is broken");
+    });
+  }
+});

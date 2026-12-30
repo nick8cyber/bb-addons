@@ -6328,10 +6328,13 @@ export async function deliverReleaseNotice(
     await commentForWithdrawnCoordinator(deps, current);
     return false;
   }
+  // §59.3 п.3: mid-failover the notice waits, unclaimed, for whoever keeps the work.
+  if (deps.store.isFailoverHandingOff(current.coordinator_thread_id)) return false;
   if (!deps.store.claimReleaseNotify(row.id)) return false;
   const fresh = deps.store.getRelease(row.id);
   const text = fresh?.notice_text;
-  if (text == null || !fresh || deps.store.isRoleDetached(fresh.coordinator_thread_id)) {
+  if (text == null || !fresh || deps.store.isRoleDetached(fresh.coordinator_thread_id) ||
+      deps.store.isFailoverHandingOff(fresh.coordinator_thread_id)) {
     deps.store.releaseReleaseNotify(row.id);
     return false;
   }

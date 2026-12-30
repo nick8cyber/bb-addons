@@ -6,9 +6,11 @@ import type { BbCliResult } from "../src/bb-cli.js";
 import type { CoordinatorFailoverConfig, Policy } from "../src/policy.js";
 import { CoordinatorWorktreeStore, DelegationStore, MIGRATIONS } from "../src/store.js";
 import { KeepAliveService } from "../src/keepalive.js";
-import { T_RU } from "../src/i18n/index.js";
+import { createT, T_RU } from "../src/i18n/index.js";
+import { deliverReleaseNotice } from "../src/release.js";
 import { makeBbThreadGoneError } from "./helpers/bb-thread-gone.js";
 import {
+  COORD_FAILOVER_FIRST_TURN_MS,
   createWatchdog,
   noteCoordinatorFailoverPolicy,
   type WatchdogDeps,
@@ -31,11 +33,16 @@ const gone = (code?: string) => makeBbThreadGoneError(code);
 const event = (type: string, createdAt = AT, data?: Record<string, unknown>, seq = 1): WatchdogThreadEvent =>
   ({ type, createdAt, data, seq });
 
+const CLEAN_TURN = [
+  event("turn/completed", AT + 1, { status: "completed" }, 2), event("turn/started", AT, undefined, 1),
+];
+
 function harness(
   t: TestContext,
   config?: Partial<CoordinatorFailoverConfig>,
   options?: {
     loadPolicyForProject?: WatchdogDeps["loadPolicyForProject"];
+    deps?: Partial<WatchdogDeps>;
   },
 ) {
   const db = new Database(":memory:");
@@ -54,6 +61,11 @@ function harness(
     createdAt: AT - 60_000, visibility: "visible", parentThreadId: null,
   };
   threads.set(ROOT, root);
+  // §59.8: the default successor answers its first turn cleanly.
+  threads.set(NEXT, {
+    id: NEXT, status: "idle", projectId: PROJECT, providerId: "agy",
+    createdAt: AT, visibility: "visible", parentThreadId: null,
+  });
   store.setThreadRole(ROOT, "orchestrator", "owner");
   const history: { sourceThreadId: string; targetThreadId: string; at: number; targetProvider?: string; verification?: string }[] = [];
   const calls: string[] = [];
@@ -61,6 +73,8 @@ function harness(
   const warnings: string[] = [];
   let now = AT;
   let journals = [event("provider/error", AT, { message: QUOTA })];
+  const ownJournals = new Map<string, WatchdogThreadEvent[] | Error>();
+  const answers = new Map<string, string | null | Error>();
   let inQueue = false;
   let queue: Promise<unknown> = Promise.resolve();
   let onHandoff = async (provider: string) => {
@@ -75,6 +89,13 @@ function harness(
   let notifyMode: string | undefined = "stuck";
   let retryPending = false;
   let failCancel = false;
+  // PLUG-643: per-thread provider retries, reads and hooks of a successor.
+  const ownRetries = new Set<string>();
+  const ownGetErrors = new Map<string, Error>();
+  const infos: string[] = [];
+  const ownHooks: {
+    sleep?: () => void; show?: (id: string) => Promise<void>; send?: (id: string) => void;
+  } = {};
   const sends: Array<{ threadId: string; text: string }> = [];
   const keepAlive = new KeepAliveService({
     store,
@@ -124,12 +145,13 @@ function harness(
       return result;
     },
     providerRetry: {
-      pending: async () => {
+      pending: async (threadId) => {
         calls.push("retry-status");
-        return retryPending ? [{}] : [];
+        return retryPending || ownRetries.has(threadId) ? [{}] : [];
       },
-      cancel: async () => {
-        calls.push("retry-cancel");
+      cancel: async (threadId) => {
+        calls.push("retry-cancel", "retry-cancel:" + threadId);
+        ownRetries.delete(threadId);
         if (failCancel) throw new Error("retry cancellation failed");
         retryPending = false;
       },
@@ -138,6 +160,8 @@ function harness(
       get: async ({ threadId }) => {
         calls.push("get:" + threadId);
         if (threadId === ROOT && getError) throw getError;
+        const ownError = ownGetErrors.get(threadId);
+        if (ownError) throw ownError;
         const dto = threads.get(threadId);
         if (!dto) throw gone();
         return { ...dto };
@@ -147,6 +171,11 @@ function harness(
         assert.equal(args.limit, "100");
         assert.equal(args.order, "desc");
         await beforeEvents?.();
+        if (args.threadId !== ROOT) {
+          const own = ownJournals.get(args.threadId) ?? CLEAN_TURN;
+          if (own instanceof Error) throw own;
+          return own;
+        }
         if (journalError) throw journalError;
         return journals;
       } },
@@ -155,10 +184,16 @@ function harness(
         const text = Array.isArray(input)
           ? String((input[0] as { text?: string } | undefined)?.text ?? "")
           : "";
+        ownHooks.send?.(threadId);
         sends.push({ threadId, text });
         return {};
       },
-      output: async () => null, update: async () => ({}),
+      output: async ({ threadId }) => {
+        const answer = answers.has(threadId) ? answers.get(threadId)! : "Handoff accepted.";
+        if (answer instanceof Error) throw answer;
+        return { output: answer };
+      },
+      update: async () => ({}),
       updatePluginMetadata: async ({ threadId, pluginId, set, remove }) => {
         assert.equal(pluginId, "orchestrator");
         const err = metadataError?.(threadId);
@@ -188,6 +223,7 @@ function harness(
       if (args.join(" ") === "handoff list --json") return ok({ handoffs: history });
       if (args[0] === "thread" && args[1] === "show") {
         calls.push("show:" + args[2]);
+        await ownHooks.show?.(args[2]!);
         return ok({ thread: { parentNotifications: notifyMode } });
       }
       if (args[0] === "thread" && args[1] === "update") {
@@ -201,12 +237,15 @@ function harness(
       }
       throw new Error("unexpected command");
     } },
-    log: { warn: (warning) => warnings.push(warning) },
+    log: { warn: (warning) => warnings.push(warning), info: (line) => infos.push(line) },
+    sleep: async () => { ownHooks.sleep?.(); },
+    ...options?.deps,
   };
   noteCoordinatorFailoverPolicy(store, policy, now);
   let watchdog = createWatchdog(deps);
   return {
     db, store, copies, policy, threads, root, calls, commands, history, warnings, sends, keepAlive,
+    ownJournals, answers, ownRetries, ownGetErrors, infos, ownHooks,
     get watchdog() { return watchdog; },
     restart() { watchdog = createWatchdog(deps); },
     now: () => now,
@@ -600,7 +639,8 @@ test("PLUG-523 (C5) failed retry cancellation, stop or intermediate cleanup prev
         });
         if (at === "intermediate") {
           h.setHandoff(async () => {
-            h.history.push({ sourceThreadId: ROOT, targetThreadId: "thr_interim", verification: "failed", at: AT });
+            h.threads.set("thr_demo_interim", { id: "thr_demo_interim", status: "idle", projectId: PROJECT, providerId: "agy" });
+            h.history.push({ sourceThreadId: ROOT, targetThreadId: "thr_demo_interim", verification: "failed", at: AT });
             return ok();
           });
         }
@@ -920,13 +960,14 @@ test("PLUG-553 (§43.7 п.5) child appearing after step 7.3 still detaches and s
     enqueue: (fn) => fn(),
     threads: {
       get: async ({ threadId }) => ({
-        id: threadId, status: "error", projectId: PROJECT, providerId: "codex",
+        id: threadId, status: threadId === NEXT ? "idle" : "error", projectId: PROJECT, providerId: "codex",
         createdAt: AT - 60_000, visibility: "visible", parentThreadId: null,
       }),
-      events: { list: async () => [event("provider/error", AT, { message: QUOTA })] },
+      events: { list: async ({ threadId }) =>
+        threadId === NEXT ? CLEAN_TURN : [event("provider/error", AT, { message: QUOTA })] },
       queuedMessages: { list: async () => [] },
       send: async () => ({}),
-      output: async () => null,
+      output: async () => ({ output: "Handoff accepted." }),
       update: async () => ({}),
       updatePluginMetadata: async () => {},
       stop: async () => {},
@@ -1269,5 +1310,953 @@ test("PLUG-638 §5.7 п.6 (R1–R8): transferCoordinator rechecks candidates and
     assert.equal(h.lock()?.selfStopped, true);
     assert.equal(h.payloads("coordinator.failover_blocked").length, 1);
     onlyProject(requested);
+  });
+});
+
+// ── PLUG-643 §59 (F1–F43): hand over after the first clean turn ─────────
+
+const SECOND = "thr_demo_second";
+const WORKER = "thr_demo_worker";
+const CHILD = "thr_demo_child";
+const MINUTE = 60_000;
+const TWO = [{ provider: "agy" }, { provider: "claude-code" }];
+const HOLD = "coordinator-failover:agy";
+type Harness = ReturnType<typeof harness>;
+
+const started = (at = AT) => event("turn/started", at, undefined, 1);
+const cleanTurn = (at: number) => [event("turn/completed", at, { status: "completed" }, 2), started(at - 1)];
+const failedTurn = (at: number, text: string, category?: string) => [
+  event("provider/error", at, { message: text, ...(category ? { errorInfo: { category } } : {}) }, 2), started(at - 1),
+];
+
+function addThread(h: Harness, id: string, extra: Partial<WatchdogThreadDto> = {}): WatchdogThreadDto {
+  const dto: WatchdogThreadDto = {
+    id, status: "idle", projectId: PROJECT, providerId: "agy",
+    createdAt: AT, visibility: "visible", parentThreadId: null, ...extra,
+  };
+  h.threads.set(id, dto);
+  return dto;
+}
+const running = (h: Harness, id = NEXT) => {
+  h.threads.get(id)!.status = "active";
+  h.ownJournals.set(id, [started(h.now())]);
+};
+const clean = (h: Harness, id = NEXT) => {
+  h.threads.get(id)!.status = "idle";
+  h.ownJournals.set(id, cleanTurn(h.now()));
+};
+const broken = (h: Harness, text: string, category?: string, id = NEXT) => {
+  h.threads.get(id)!.status = "error";
+  h.ownJournals.set(id, failedTurn(h.now(), text, category));
+};
+const idle = async (h: Harness, id = NEXT) => {
+  await h.watchdog.onThreadIdle(h.threads.get(id)!);
+  await setImmediate();
+};
+const threadFailed = async (h: Harness, error: string | null, id = NEXT) => {
+  await h.watchdog.onThreadFailed(h.threads.get(id)!, error);
+  await setImmediate();
+};
+/** One successor per `bb handoff`, in order. */
+const successors = (h: Harness, ids: string[]) => {
+  let index = 0;
+  h.setHandoff(async (provider) => {
+    const target = ids[index++]!;
+    h.history.unshift({ sourceThreadId: ROOT, targetThreadId: target, at: h.now(), targetProvider: provider });
+    return ok();
+  });
+};
+/** The successor exists and its first turn is still running. */
+async function waiting(t: TestContext, config?: Partial<CoordinatorFailoverConfig>, deps?: Partial<WatchdogDeps>) {
+  const h = harness(t, config, { deps });
+  running(h);
+  await h.fail();
+  assert.equal(h.lock()?.state, "handing-off", h.warnings.join("\n"));
+  assert.equal(h.lock()?.targetThreadId, NEXT);
+  return h;
+}
+/** One row of every kind of work, plus a child thread and a worktree. */
+function giveWork(h: Harness, owner = ROOT) {
+  const delegation = h.store.insert({
+    taskKey: "DEMO-1", coordinatorThreadId: owner, projectId: PROJECT,
+    level: "simple", route: "simple", preset: "simple", provider: "agy",
+  });
+  const release = h.store.insertRelease({
+    taskKey: "DEMO-2", coordinatorThreadId: owner, projectId: PROJECT, repoPath: "/tmp/repo",
+    branch: "DEMO-2", targetAction: "pr", targetBranch: "main",
+  });
+  const helper = h.store.insertHelperChecked({
+    callerThreadId: owner, coordinatorThreadId: owner, projectId: PROJECT, preset: "simple",
+  }, { perCaller: 1 });
+  h.store.insertTask({
+    taskKey: "DEMO-3", projectId: PROJECT, coordinatorThreadId: owner, route: "feature", level: "simple",
+  }, AT);
+  const copy = h.copies.register({ coordinatorThreadId: owner, projectId: PROJECT, envId: "env_demo" }, AT);
+  addThread(h, CHILD, { parentThreadId: owner, visibility: "hidden" });
+  return {
+    owners: () => [
+      h.store.get(delegation.id)?.coordinator_thread_id, h.store.getRelease(release.id)?.coordinator_thread_id,
+      h.store.helper(helper.id)?.coordinator_thread_id, h.store.getTask("DEMO-3")?.coordinator_thread_id,
+      h.copies.byId(copy.id)?.coordinator_thread_id, h.threads.get(CHILD)?.parentThreadId,
+    ],
+    delegation, release, copy,
+  };
+}
+const all = (owner: string) => Array(6).fill(owner);
+const BLOCKED = "coordinator.failover_blocked";
+const REJECTED = "coordinator.failover_successor_failed";
+const pushes = (h: Harness) => h.calls.filter((call) => call === "push").length;
+
+test("PLUG-643 F1–F3: the source keeps role and work until the successor's first clean turn", async (t) => {
+  for (const by of ["event", "reconcile"] as const) {
+    await t.test(by, async (t) => {
+      const h = harness(t);
+      const work = giveWork(h);
+      running(h);
+      await h.fail();
+      assert.equal(h.lock().state, "handing-off");
+      assert.equal(h.lock().targetThreadId, NEXT);
+      assert.equal(h.lock().targetAt, AT);
+      assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+      assert.deepEqual(work.owners(), all(ROOT));
+      assert.equal(h.payloads().length, 0);
+      assert.equal(h.sends.length, 0);
+
+      h.advance(MINUTE);
+      clean(h);
+      h.ownHooks.send = (id) => {
+        assert.equal(id, NEXT);
+        assert.deepEqual(work.owners(), all(NEXT), "the message comes after the work");
+      };
+      if (by === "event") await idle(h);
+      else await h.scan();
+      assert.equal(h.lock().state, "done", h.warnings.join("\n"));
+      assert.equal(h.lock().confirmedAt, AT + MINUTE);
+      assert.deepEqual(work.owners(), all(NEXT));
+      assert.equal(h.store.threadRole(ROOT)?.role, "none");
+      assert.equal(h.payloads().length, 1);
+      assert.deepEqual(h.sends, [{
+        threadId: NEXT, text: "[orchestrator] " + T_RU("wd.coordFailoverReady", { delegations: 1, releases: 1 }),
+      }]);
+      await h.scan();
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.handoffs().length, 1);
+    });
+  }
+  await t.test("a transient send error keeps the record and is retried", async (t) => {
+    const h = await waiting(t);
+    clean(h);
+    h.ownHooks.send = () => { throw new Error("network"); };
+    await h.scan();
+    assert.equal(h.lock().state, "handing-off");
+    assert.equal(h.payloads().length, 0);
+    h.ownHooks.send = undefined;
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.handoffs().length, 1);
+  });
+});
+
+test("PLUG-643 F4: a turn finished while the server was down past the ceiling is a success", async (t) => {
+  const h = await waiting(t);
+  clean(h);
+  h.advance(3 * 60 * MINUTE);
+  h.restart();
+  await h.scan();
+  assert.equal(h.lock().state, "done");
+  assert.equal(h.handoffs().length, 1);
+  assert.equal(h.payloads(REJECTED).length, 0);
+});
+
+test("PLUG-643 F5: an inconclusive first turn waits, a later clean one succeeds", async (t) => {
+  const cases: Record<string, (h: Harness) => void> = {
+    interrupted: (h) => h.ownJournals.set(NEXT, [event("turn/completed", AT, { status: "interrupted" }, 2), started()]),
+    "no turn/completed": (h) => h.ownJournals.set(NEXT, [event("item/agentMessage/delta", AT, undefined, 2), started()]),
+    "empty answer": (h) => h.answers.set(NEXT, " "),
+    "unread answer": (h) => h.answers.set(NEXT, new Error("network")),
+    "unread journal": (h) => h.ownJournals.set(NEXT, new Error("network")),
+    "transient threads.get": (h) => h.ownGetErrors.set(NEXT, new Error("not found or archived")),
+  };
+  for (const [label, set] of Object.entries(cases)) {
+    await t.test(label, async (t) => {
+      const h = await waiting(t);
+      clean(h);
+      set(h);
+      await idle(h);
+      await h.scan();
+      assert.equal(h.lock().state, "handing-off");
+      assert.equal(h.lock().targetOutcome, undefined);
+      assert.ok(!h.calls.includes("stop:" + NEXT));
+      h.answers.clear();
+      h.ownGetErrors.clear();
+      clean(h);
+      await h.scan();
+      assert.equal(h.lock().state, "done");
+    });
+  }
+});
+
+test("PLUG-643 F6–F7: the first turn has 15 minutes, a working successor has no limit", async (t) => {
+  await t.test("F6", async (t) => {
+    const h = await waiting(t);
+    h.advance(COORD_FAILOVER_FIRST_TURN_MS - 1_000);
+    await h.scan();
+    assert.equal(h.lock().state, "handing-off");
+    h.advance(1_000);
+    await h.scan();
+    assert.equal(h.lock().state, "failed");
+    assert.equal(h.lock().reason, "first-turn-timeout");
+    assert.deepEqual(h.lock().skipCandidates, [{ provider: "agy", model: "gemini-4-neon" }]);
+    assert.equal(h.payloads(REJECTED)[0]?.reason, "first-turn-timeout");
+  });
+  await t.test("F7", async (t) => {
+    const h = await waiting(t);
+    h.ownJournals.set(NEXT, [event("turn/started", AT + 5, undefined, 3), ...cleanTurn(AT + 2)]);
+    h.advance(16 * MINUTE);
+    await h.scan();
+    assert.equal(h.lock().state, "handing-off");
+    assert.equal(h.payloads(REJECTED).length, 0);
+    clean(h);
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+  });
+});
+
+test("PLUG-643 F8: records of the previous version are carried on", async (t) => {
+  const old = { toProvider: "agy", selfStopped: true };
+  await t.test("already rebound", async (t) => {
+    const h = harness(t);
+    running(h);
+    h.root.status = "idle";
+    h.history.push({ sourceThreadId: ROOT, targetThreadId: NEXT, at: AT });
+    h.seedLock("handing-off", {
+      ...old, targetThreadId: NEXT, rebound: { delegations: 0, releases: 0, helpers: 0, tasks: 0, worktrees: 0 },
+    });
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+    assert.equal(h.handoffs().length, 0);
+  });
+  await t.test("without new fields", async (t) => {
+    const h = harness(t);
+    running(h);
+    h.root.status = "idle";
+    h.history.push({ sourceThreadId: ROOT, targetThreadId: NEXT, at: AT });
+    h.seedLock("handing-off", old);
+    await h.scan();
+    assert.equal(h.lock().state, "handing-off");
+    assert.equal(h.lock().targetThreadId, NEXT);
+    assert.equal(h.lock().targetAt, AT);
+    assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+    clean(h);
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+    assert.equal(h.handoffs().length, 0);
+  });
+});
+
+test("PLUG-643 F9: the take-over rules survive the 1500-character cut in both languages", async (t) => {
+  const T_EN = createT("en");
+  for (const [lang, translate, rules, ready] of [
+    ["ru", T_RU, /Не раздавай, не вливай и не выкладывай: дела перейдут к тебе после этого хода/, /раздач — 3, выкладок — 2/],
+    ["en", T_EN, /Do not delegate, merge or release: the work becomes yours after this turn/, /delegations: 3, releases: 2/],
+  ] as const) {
+    await t.test(lang, async (t) => {
+      const h = harness(t, undefined, { deps: {
+        t: translate, handoffPath: () => "/tmp/" + "nested-folder/".repeat(60) + "HANDOFF.md",
+      } });
+      for (let i = 0; i < 10; i++) {
+        h.store.insert({
+          taskKey: `DEMOLONGPREFIX${"X".repeat(80)}-${i}`, coordinatorThreadId: ROOT, projectId: PROJECT,
+          level: "simple", route: "simple", preset: "simple", provider: "agy",
+        });
+      }
+      running(h);
+      await h.fail(QUOTA + " " + "detail ".repeat(100));
+      const text = h.handoffs()[0]!.args.at(-1)!;
+      assert.equal(text.length, 1500);
+      assert.match(text, rules);
+      assert.match(translate("wd.coordFailoverReady", { delegations: 3, releases: 2 }), ready);
+    });
+  }
+});
+
+test("PLUG-643 F10: a quota on the first turn holds the provider and moves on to the next candidate", async (t) => {
+  const h = harness(t, { chain: TWO });
+  const work = giveWork(h);
+  successors(h, [NEXT, SECOND]);
+  addThread(h, SECOND, { providerId: "claude-code" });
+  h.store.setThreadRole(NEXT, "orchestrator", "owner");
+  running(h);
+  await h.fail();
+  broken(h, "usage limit reached", "rate-limit");
+  await threadFailed(h, "usage limit reached");
+  assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy", "claude-code"], h.warnings.join("\n"));
+  assert.equal(h.store.threadRole(NEXT)?.role, "none");
+  assert.equal(h.store.roleExplicitlyRemoved(NEXT), true);
+  assert.equal(h.store.isHeld(HOLD, h.now(), "quota"), true);
+  assert.equal(h.lock().state, "done");
+  assert.equal(h.lock().targetThreadId, SECOND);
+  assert.deepEqual(work.owners(), all(SECOND));
+  assert.ok(h.handoffs()[1]!.args.at(-1)!.includes(QUOTA), "the second candidate gets the original cause");
+  assert.deepEqual(h.payloads(REJECTED).map(({ at: _at, event: _event, version: _version, ...rest }) => rest), [{
+    projectId: PROJECT, project: PROJECT, role: "orchestrator", fromThreadId: ROOT, toThreadId: NEXT,
+    toProvider: "agy", reason: "first-turn-quota",
+  }]);
+  assert.equal(h.payloads(BLOCKED).length, 0);
+});
+
+test("PLUG-643 F11: every source of the successor's quota is recognised", async (t) => {
+  const cases: Record<string, (h: Harness) => Promise<void>> = {
+    "journal category": async (h) => { broken(h, "send refused", "rate-limit"); await h.scan(); },
+    "thread.failed text": async (h) => {
+      h.threads.get(NEXT)!.status = "error";
+      await threadFailed(h, "usage limit reached");
+    },
+    "turn.failed category": async (h) => {
+      h.threads.get(NEXT)!.status = "error";
+      await h.watchdog.onTurnFailed({ threadId: NEXT, errorInfo: { category: "billing" } });
+      await setImmediate();
+    },
+    "rejected start": async (h) => {
+      h.threads.get(NEXT)!.status = "idle";
+      h.ownJournals.set(NEXT, [event("client/turn/rejected", AT, { message: "usage limit reached" })]);
+      await idle(h);
+    },
+    "late provider/error": async (h) => {
+      h.threads.get(NEXT)!.status = "error";
+      const first = [event("system/error", AT, { message: "thread stopped" }, 2), started()];
+      h.ownJournals.set(NEXT, first);
+      h.ownHooks.sleep = () => h.ownJournals.set(NEXT, [
+        event("provider/error", AT + 1_000, { errorInfo: { category: "rate-limit" } }, 3), ...first,
+      ]);
+      await threadFailed(h, "provider crashed");
+    },
+  };
+  for (const [label, act] of Object.entries(cases)) {
+    await t.test(label, async (t) => {
+      const h = await waiting(t);
+      await act(h);
+      assert.equal(h.lock().state, "failed");
+      assert.equal(h.lock().reason, "first-turn-quota");
+      assert.equal(h.store.isHeld(HOLD, h.now(), "quota"), true);
+    });
+  }
+});
+
+test("PLUG-643 F12: the hold of the successor's provider follows the refusal text and is never probed", async (t) => {
+  for (const [text, kind, until] of [
+    ["usage limit reached", "short", 30 * MINUTE],
+    ["usage limit reached. Resets in 2h", "reset", 121 * MINUTE],
+    ["weekly individual quota reached", "long", 90 * MINUTE],
+  ] as const) {
+    await t.test(kind, async (t) => {
+      const h = await waiting(t);
+      h.policy.timing = { longQuotaHoldMinutes: 90 };
+      broken(h, text);
+      await h.scan();
+      const hold = h.store.getHold(HOLD, h.now(), "quota");
+      assert.equal(hold?.kind, kind);
+      assert.equal(hold?.until, AT + until);
+      assert.equal(hold?.probe_at, null);
+    });
+  }
+});
+
+test("PLUG-643 F13: a failure without a quota excludes the candidate, not its provider", async (t) => {
+  const cases: Record<string, (h: Harness) => void> = {
+    error: (h) => broken(h, "provider crashed"),
+    "rejected start": (h) => {
+      h.threads.get(NEXT)!.status = "idle";
+      h.ownJournals.set(NEXT, [event("client/turn/rejected", AT, { message: "send refused" })]);
+    },
+    "refusal answer": (h) => {
+      clean(h);
+      h.answers.set(NEXT, "You do not have a valid license of this product (#3501)");
+    },
+  };
+  for (const [label, set] of Object.entries(cases)) {
+    await t.test(label, async (t) => {
+      const chain = [{ provider: "agy", model: "demo-a" }, { provider: "agy", model: "demo-b" }];
+      const h = harness(t, { chain });
+      successors(h, [NEXT, SECOND]);
+      addThread(h, SECOND);
+      running(h);
+      await h.fail();
+      h.advance(1);
+      set(h);
+      await h.scan();
+      assert.equal(h.payloads(REJECTED)[0]?.reason, "first-turn-failed");
+      assert.equal(h.store.isHeld(HOLD, h.now(), "quota"), false);
+      assert.deepEqual(h.lock().skipCandidates, [chain[0]]);
+      assert.deepEqual(h.handoffs().map(({ args }) => args[5]), ["demo-a", "demo-b"]);
+      assert.equal(h.lock().state, "done");
+      assert.equal(h.lock().targetThreadId, SECOND);
+    });
+  }
+});
+
+test("PLUG-643 F14–F15: a queued provider retry delays a plain error and never a quota", async (t) => {
+  await t.test("F14", async (t) => {
+    const h = await waiting(t);
+    broken(h, "provider crashed");
+    h.ownRetries.add(NEXT);
+    await threadFailed(h, "provider crashed");
+    assert.equal(h.lock().state, "handing-off");
+    assert.equal(h.lock().targetOutcome, undefined);
+    h.ownRetries.clear();
+    clean(h);
+    await idle(h);
+    assert.equal(h.lock().state, "done");
+  });
+  await t.test("F15", async (t) => {
+    const h = await waiting(t);
+    broken(h, "usage limit reached");
+    h.ownRetries.add(NEXT);
+    await threadFailed(h, "usage limit reached");
+    assert.equal(h.lock().reason, "first-turn-quota");
+    const cancel = h.calls.indexOf("retry-cancel:" + NEXT);
+    assert.ok(cancel !== -1 && cancel < h.calls.indexOf("stop:" + NEXT));
+  });
+});
+
+test("PLUG-643 F16: a missing, deleted or archived successor is dropped without a stop", async (t) => {
+  for (const kind of ["missing", "deleted", "archived"] as const) {
+    await t.test(kind, async (t) => {
+      const h = harness(t, { chain: TWO });
+      successors(h, [NEXT, SECOND]);
+      addThread(h, SECOND);
+      running(h);
+      await h.fail();
+      if (kind === "missing") h.threads.delete(NEXT);
+      if (kind === "deleted") h.threads.get(NEXT)!.deletedAt = AT;
+      if (kind === "archived") h.threads.get(NEXT)!.archivedAt = AT;
+      await h.scan();
+      assert.equal(h.payloads(REJECTED)[0]?.reason, "successor-gone");
+      assert.ok(!h.calls.includes("stop:" + NEXT));
+      assert.equal(h.store.threadRole(NEXT)?.role, "none");
+      assert.equal(h.lock().state, "done");
+      assert.equal(h.lock().targetThreadId, SECOND);
+    });
+  }
+});
+
+test("PLUG-643 F17: without candidates left the source keeps its role and all of its work", async (t) => {
+  const h = harness(t);
+  const work = giveWork(h);
+  running(h);
+  await h.fail();
+  // The role hook has already given the reused environment to the successor.
+  h.copies.transferCoordinatorWorktrees(ROOT, NEXT, h.now(), false);
+  broken(h, "usage limit reached");
+  await h.scan();
+  assert.equal(h.lock().state, "failed");
+  assert.equal(h.lock().reason, "first-turn-quota");
+  assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+  assert.deepEqual(work.owners(), all(ROOT));
+  assert.equal(h.copies.byId(work.copy.id)?.state, "active");
+  assert.deepEqual(h.payloads(BLOCKED).map(({ reason }) => reason), ["first-turn-quota"]);
+  assert.equal(pushes(h), 1);
+  assert.equal(h.payloads().length, 0);
+});
+
+test("PLUG-643 F18: work the rejected successor managed to start goes to the source", async (t) => {
+  const h = await waiting(t);
+  const row = h.store.insert({
+    taskKey: "DEMO-1", coordinatorThreadId: NEXT, projectId: PROJECT,
+    level: "simple", route: "simple", preset: "simple", provider: "agy",
+  });
+  addThread(h, CHILD, { parentThreadId: NEXT, visibility: "hidden" });
+  h.setNotifyMode("off");
+  broken(h, "usage limit reached");
+  await h.scan();
+  assert.equal(h.store.get(row.id)?.coordinator_thread_id, ROOT);
+  assert.equal(h.threads.get(CHILD)?.parentThreadId, ROOT);
+  assert.deepEqual(h.commands.find(({ args }) => args[1] === "update")?.args, [
+    "thread", "update", CHILD, "--parent-thread", ROOT, "--parent-notifications", "off",
+  ]);
+});
+
+test("PLUG-643 F19: a restart before or in the middle of the cleanup finishes it once", async (t) => {
+  for (const at of ["before", "middle"] as const) {
+    await t.test(at, async (t) => {
+      const h = harness(t);
+      const copy = h.copies.register({ coordinatorThreadId: ROOT, projectId: PROJECT, envId: "env_demo" }, AT);
+      running(h);
+      await h.fail();
+      h.copies.transferCoordinatorWorktrees(ROOT, NEXT, h.now(), false);
+      addThread(h, CHILD, { parentThreadId: NEXT });
+      const hang = () => new Promise<void>(() => {});
+      if (at === "before") h.setBeforeStop(hang);
+      else h.ownHooks.show = hang;
+      broken(h, "usage limit reached");
+      await h.scan();
+      assert.equal(h.lock().state, "handing-off");
+      assert.equal(h.lock().targetOutcome?.reason, "first-turn-quota");
+      h.setBeforeStop(undefined);
+      h.ownHooks.show = undefined;
+      // The turn is not judged again: by now it looks clean.
+      clean(h);
+      h.restart();
+      await h.scan();
+      assert.equal(h.lock().state, "failed");
+      assert.equal(h.payloads(REJECTED).length, 1);
+      assert.equal(h.copies.byId(copy.id)?.coordinator_thread_id, ROOT);
+      assert.equal(h.threads.get(CHILD)?.parentThreadId, ROOT);
+      assert.equal(h.store.threadRole(NEXT)?.role, "none");
+      assert.equal(h.store.listEvents("role.manual").length, 1);
+    });
+  }
+});
+
+test("PLUG-643 F20: a failed cleanup ends the case without another candidate", async (t) => {
+  for (const at of ["stop", "retry"] as const) {
+    await t.test(at, async (t) => {
+      const h = await waiting(t, { chain: TWO });
+      if (at === "stop") h.setBeforeStop(async () => { throw new Error("stop failed"); });
+      else h.setRetry(true, true);
+      broken(h, "usage limit reached");
+      await h.scan();
+      assert.equal(h.lock().state, "failed");
+      assert.equal(h.lock().reason, "intermediate-cleanup-failed");
+      assert.equal(h.payloads(BLOCKED).length, 1);
+      assert.equal(h.handoffs().length, 1);
+      assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+    });
+  }
+});
+
+test("PLUG-643 F21: a source that came back to life stays the coordinator", async (t) => {
+  const h = await waiting(t, { chain: TWO });
+  h.advance(MINUTE);
+  h.root.status = "idle";
+  h.setJournal(cleanTurn(h.now()));
+  broken(h, "usage limit reached");
+  await h.scan();
+  assert.equal(h.lock(), null);
+  assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+  assert.equal(h.handoffs().length, 1);
+  assert.equal(h.payloads(BLOCKED).length, 0);
+});
+
+test("PLUG-643 F22: a successor failing before `bb handoff` returns gets no transfer of its own", async (t) => {
+  const h = harness(t);
+  h.setHandoff(async (provider) => {
+    h.store.setThreadRole(NEXT, "orchestrator", "owner");
+    h.store.metaSet("handoff_role:" + NEXT, JSON.stringify({ source: ROOT, role: "orchestrator", via: "attachment", at: h.now() }));
+    h.threads.get(NEXT)!.status = "error";
+    h.ownJournals.set(NEXT, []);
+    assert.equal(h.store.pendingFailoverSource(NEXT), ROOT);
+    await h.watchdog.onThreadFailed(h.threads.get(NEXT)!, "usage limit reached");
+    await h.watchdog.reconcileCoordinatorFailovers();
+    assert.equal(h.lock(NEXT), null);
+    h.history.unshift({ sourceThreadId: ROOT, targetThreadId: NEXT, at: h.now(), targetProvider: provider });
+    return ok();
+  });
+  await h.fail();
+  assert.equal(h.payloads(REJECTED)[0]?.reason, "first-turn-quota");
+  assert.deepEqual(h.handoffs().map(({ args }) => args[1]), [ROOT]);
+  assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+  assert.equal(h.store.pendingFailoverSource(NEXT), null);
+});
+
+test("PLUG-643 F23: results and release notices wait for whoever keeps the work", async (t) => {
+  for (const outcome of ["success", "rejected"] as const) {
+    await t.test(outcome, async (t) => {
+      const h = await waiting(t);
+      const row = h.store.insert({
+        taskKey: "DEMO-1", coordinatorThreadId: ROOT, projectId: PROJECT,
+        level: "simple", route: "simple", preset: "simple", provider: "agy",
+      });
+      h.store.setThreadInfo(row.id, WORKER);
+      h.answers.set(WORKER, null);
+      addThread(h, WORKER, { parentThreadId: ROOT, visibility: "hidden" });
+      h.db.prepare("UPDATE delegations SET status = 'done', finished_at = ? WHERE id = ?").run(AT, row.id);
+      const release = h.store.insertRelease({
+        taskKey: "DEMO-2", coordinatorThreadId: ROOT, projectId: PROJECT, repoPath: "/tmp/repo",
+        branch: "DEMO-2", targetAction: "pr", targetBranch: "main",
+      });
+      h.db.prepare("UPDATE releases SET status = 'published', notice_text = 'demo notice' WHERE id = ?").run(release.id);
+      const sentTo: string[] = [];
+      const results = () => h.sends.filter(({ text }) => text.includes("DEMO-1")).map(({ threadId }) => threadId);
+      const notice = () => deliverReleaseNotice({
+        store: h.store, bbCli: { run: async () => ok() },
+        threads: { send: async ({ threadId }) => { sentTo.push(threadId); return {}; } },
+      }, h.store.getRelease(release.id)!);
+      const settle = async () => {
+        await h.watchdog.reconcile();
+        h.advance(3 * MINUTE);
+        await h.watchdog.reconcile();
+      };
+      await settle();
+      assert.equal(await notice(), false);
+      assert.equal(h.sends.length, 0);
+      assert.equal(sentTo.length, 0);
+      assert.equal(h.store.get(row.id)?.result_notified_at, null);
+      assert.equal(h.store.findSetupError(h.store.get(row.id)!, "result-window"), undefined);
+      assert.equal(h.store.getRelease(release.id)?.notified_at, null);
+
+      if (outcome === "success") clean(h);
+      else broken(h, "usage limit reached");
+      await h.scan();
+      const owner = outcome === "success" ? NEXT : ROOT;
+      h.sends.length = 0;
+      await settle();
+      assert.equal(await notice(), true);
+      assert.deepEqual(results(), [owner]);
+      assert.deepEqual(sentTo, [owner]);
+    });
+  }
+});
+
+test("PLUG-643 F25: a successor lost after the confirmation", async (t) => {
+  await t.test("before the work moved", async (t) => {
+    const h = await waiting(t);
+    const work = giveWork(h);
+    h.store.metaSet(KEY, JSON.stringify({ ...h.lock(), confirmedAt: AT }));
+    h.threads.delete(NEXT);
+    await h.scan();
+    assert.equal(h.lock().state, "failed");
+    assert.equal(h.lock().reason, "successor-gone");
+    assert.equal(h.store.threadRole(ROOT)?.role, "orchestrator");
+    assert.deepEqual(work.owners(), all(ROOT));
+  });
+  await t.test("after it", async (t) => {
+    const h = await waiting(t);
+    h.threads.delete(NEXT);
+    // §47 may have detached the vanished successor already; its role is not restored.
+    h.store.setRoleManual(NEXT, "none", "watchdog", "delegate");
+    h.store.metaSet(KEY, JSON.stringify({
+      ...h.lock(), confirmedAt: AT, rebound: { delegations: 1, releases: 0, helpers: 0, tasks: 0, worktrees: 0 },
+    }));
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+    assert.equal(h.payloads().length, 1);
+    assert.equal(h.store.threadRole(ROOT)?.role, "none");
+    assert.equal(h.store.threadRole(NEXT)?.role, "none");
+    assert.equal(h.sends.length, 0);
+  });
+});
+
+/** The project's policy layer can break and be repaired; so can the global policy. */
+function layered(t: TestContext) {
+  const policies: { project: Policy | null; global: Policy | null } = {
+    project: projectPolicy({ chain: [{ provider: "agy" }] }),
+    global: { version: 1, levels: {}, routes: {} },
+  };
+  const on = (policy: Policy | null) => policy?.coordinatorFailover?.enabled === true;
+  const h = harness(t, undefined, {
+    loadPolicyForProject: async () => projectLoad(policies.project),
+    deps: {
+      policy: () => policies.global,
+      hasAnyCoordinatorFailoverEnabled: () => on(policies.global) || on(policies.project),
+      hasBrokenFailoverPolicy: () => policies.global === null || policies.project === null,
+    },
+  });
+  return { h, policies };
+}
+const EPOCH = "coord_failover_epoch";
+
+test("PLUG-643 F26–F28: a broken layer keeps `detected` untouched until it is repaired", async (t) => {
+  await t.test("F26–F27", async (t) => {
+    const { h, policies } = layered(t);
+    h.root.status = "idle";
+    h.seedLock("detected", { selfStopped: true });
+    const raw = h.store.metaGet(KEY);
+    const good = policies.project;
+    policies.project = null;
+    for (let i = 0; i < 3; i++) await h.scan();
+    assert.equal(h.store.metaGet(KEY), raw);
+    assert.ok(!h.calls.some((call) => call.startsWith("stop:") || call.startsWith("retry-")));
+    assert.equal(h.handoffs().length, 0);
+    policies.project = good;
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+    assert.equal(h.handoffs().length, 1);
+  });
+  for (const extra of [{}, { projectId: undefined }, { projectId: undefined, selfStopped: true }]) {
+    await t.test("F28 " + JSON.stringify(Object.keys(extra)), async (t) => {
+      const { h, policies } = layered(t);
+      h.seedLock("detected", extra);
+      const raw = h.store.metaGet(KEY);
+      policies.project = null;
+      await h.scan();
+      await h.fail();
+      assert.equal(h.store.metaGet(KEY), raw);
+      assert.equal(h.handoffs().length, 0);
+    });
+  }
+  await t.test("F28 broken between the two checks of one pass", async (t) => {
+    let reads = 0;
+    const h = harness(t, undefined, {
+      loadPolicyForProject: async () => projectLoad(++reads === 1 ? projectPolicy({}) : null),
+    });
+    await h.fail();
+    assert.equal(h.lock().state, "detected");
+    assert.ok(!h.calls.includes("stop:" + ROOT));
+    assert.equal(h.handoffs().length, 0);
+  });
+});
+
+test("PLUG-643 F29–F31: epoch and other removals while a policy is broken", async (t) => {
+  for (const which of ["project", "global"] as const) {
+    await t.test("F29 " + which, async (t) => {
+      const { h, policies } = layered(t);
+      const epoch = h.store.metaGet(EPOCH);
+      h.root.status = "idle";
+      h.seedLock("detected", { selfStopped: true });
+      const saved = { ...policies };
+      // A broken global policy makes every project's policy unknown.
+      policies.project = null;
+      if (which === "global") policies.global = null;
+      h.advance(MINUTE);
+      await h.scan();
+      h.restart();
+      await h.scan();
+      assert.equal(h.store.metaGet(EPOCH), epoch);
+      Object.assign(policies, saved);
+      await h.scan();
+      assert.equal(h.store.metaGet(EPOCH), epoch);
+      assert.equal(h.lock().state, "done");
+    });
+  }
+  for (const project of [projectPolicy({ enabled: false }), { version: 1, levels: {}, routes: {} } satisfies Policy]) {
+    await t.test("F30 " + (project.coordinatorFailover ? "disabled" : "no block"), async (t) => {
+      const { h, policies } = layered(t);
+      h.root.status = "idle";
+      h.seedLock("detected", { selfStopped: true });
+      policies.project = project;
+      await h.scan();
+      assert.equal(h.lock(), null);
+      assert.equal(h.store.metaGet(EPOCH), undefined);
+    });
+  }
+  const gates: Record<string, (h: Harness) => void> = {
+    "role removed": (h) => h.store.setThreadRole(ROOT, "none", "owner"),
+    archived: (h) => { h.root.archivedAt = AT; },
+    active: (h) => { h.root.status = "active"; },
+    "older than the epoch": (h) => h.store.metaSet(EPOCH, String(AT + 1)),
+  };
+  for (const [label, set] of Object.entries(gates)) {
+    await t.test("F31 " + label, async (t) => {
+      const { h, policies } = layered(t);
+      h.root.status = "idle";
+      h.seedLock("detected", { selfStopped: true });
+      policies.project = null;
+      set(h);
+      await h.scan();
+      assert.equal(h.lock(), null);
+      assert.equal(h.handoffs().length, 0);
+    });
+  }
+});
+
+test("PLUG-643 F32–F33: a failed case is retried once a candidate is free", async (t) => {
+  await t.test("F32", async (t) => {
+    const h = harness(t);
+    h.store.hold(HOLD, AT + 10 * MINUTE, "quota", "quota", { now: AT });
+    await h.fail();
+    assert.equal(h.lock().reason, "no-candidate");
+    assert.equal(h.lock().retryAfter, undefined, "nothing was created — no pause");
+    h.advance(10 * MINUTE);
+    await h.scan();
+    assert.equal(h.lock()?.state, "done", h.warnings.join("\n"));
+    assert.equal(h.lock().detectedAt, AT);
+    assert.ok(h.handoffs()[0]!.args.at(-1)!.includes(QUOTA), "the retry repeats the original cause");
+  });
+  await t.test("F33", async (t) => {
+    const h = await waiting(t);
+    broken(h, "usage limit reached");
+    await h.scan();
+    assert.equal(h.lock().reason, "first-turn-quota");
+    assert.equal(h.root.status, "idle");
+    assert.equal(h.lock().selfStopped, true);
+    successors(h, [SECOND]);
+    addThread(h, SECOND);
+    h.advance(30 * MINUTE - 1);
+    await h.scan();
+    assert.equal(h.handoffs().length, 1);
+    h.advance(1);
+    await h.scan();
+    assert.equal(h.handoffs().length, 2);
+    assert.equal(h.lock().state, "done");
+    assert.equal(h.lock().targetThreadId, SECOND);
+  });
+});
+
+test("PLUG-643 F34–F36: a retry that cannot start leaves no trace", async (t) => {
+  const untouched = async (h: Harness, scans = 3) => {
+    const raw = h.store.metaGet(KEY);
+    const events = h.store.listEvents().length;
+    const commands = () => h.commands.filter(({ args }) => args[1] !== "list").length;
+    const count = commands();
+    for (let i = 0; i < scans; i++) {
+      h.advance(MINUTE);
+      await h.scan();
+    }
+    assert.equal(h.store.metaGet(KEY), raw);
+    assert.equal(h.store.listEvents().length, events);
+    assert.equal(commands(), count);
+    assert.ok(!h.calls.includes("stop:" + ROOT));
+  };
+  await t.test("F34 held candidate", async (t) => {
+    const h = harness(t);
+    h.store.hold(HOLD, AT + 60 * MINUTE, "quota", "quota", { now: AT });
+    await h.fail();
+    await untouched(h, 10);
+  });
+  await t.test("F35 only an excluded candidate is free", async (t) => {
+    const h = harness(t, { chain: TWO });
+    h.seedLock("failed", { reason: "first-turn-failed", skipCandidates: [{ provider: "agy" }] });
+    h.store.hold("coordinator-failover:claude-code", AT + 60 * MINUTE, "quota", "quota", { now: AT });
+    await untouched(h);
+  });
+  await t.test("F36 hourly limit", async (t) => {
+    const h = harness(t, { maxFailoversPerHour: 1 });
+    h.store.recordTaskEvent("coordinator.failover", { projectId: PROJECT, role: "orchestrator" }, AT);
+    h.seedLock("failed", { reason: "no-candidate" });
+    await untouched(h);
+    assert.equal(h.lock().state, "failed");
+    h.advance(60 * MINUTE);
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+  });
+  await t.test("F36 another transfer in progress", async (t) => {
+    const other = "thr_demo_other";
+    const h = harness(t, { maxFailoversPerHour: 1 });
+    addThread(h, "thr_demo_busy", { status: "active" });
+    h.ownJournals.set("thr_demo_busy", [started()]);
+    h.store.metaSet("coord_failover:" + other, JSON.stringify({
+      state: "handing-off", at: AT, detectedAt: AT, projectId: PROJECT, role: "orchestrator",
+      fromProvider: "codex", toProvider: "agy", targetThreadId: "thr_demo_busy", targetAt: AT,
+    }));
+    h.seedLock("failed", { reason: "no-candidate" });
+    await untouched(h);
+    h.store.metaDelete("coord_failover:" + other);
+    await h.scan();
+    assert.equal(h.lock().state, "done");
+  });
+});
+
+test("PLUG-643 F37: pauses double, the owner is told once, every rejected successor leaves an event", async (t) => {
+  const h = harness(t);
+  const ids = ["thr_demo_try1", "thr_demo_try2", "thr_demo_try3"];
+  for (const id of ids) {
+    addThread(h, id);
+    broken(h, "usage limit reached", undefined, id);
+  }
+  successors(h, ids);
+  await h.fail();
+  for (const [index, pause] of [30, 60, 120].entries()) {
+    assert.equal(h.handoffs().length, index + 1);
+    assert.equal(h.lock().state, "failed");
+    assert.equal(h.lock().attempts, index + 1);
+    assert.equal(h.lock().retryAfter, h.now() + pause * MINUTE);
+    h.advance(pause * MINUTE - 1);
+    await h.scan();
+    assert.equal(h.handoffs().length, index + 1, "the pause holds");
+    if (index < 2) {
+      h.advance(1);
+      await h.scan();
+    }
+  }
+  assert.equal(h.payloads(BLOCKED).length, 1);
+  assert.equal(pushes(h), 1);
+  assert.equal(h.payloads(REJECTED).length, 3);
+  assert.equal(h.lock().detectedAt, AT);
+  assert.ok(h.infos.some((line) => line.includes("first-turn-quota")));
+
+  await t.test("the pause stops growing at 24 hours", async (t) => {
+    const h = await waiting(t);
+    h.store.metaSet(KEY, JSON.stringify({ ...h.lock(), attempts: 40, notified: true }));
+    broken(h, "usage limit reached");
+    await h.scan();
+    assert.equal(h.lock().retryAfter, h.now() + 24 * 60 * MINUTE);
+  });
+});
+
+test("PLUG-643 F38–F40: what is never retried, and records of the previous version", async (t) => {
+  const no: Record<string, [Record<string, unknown>, ((h: Harness) => void)?]> = {
+    "idle, not self-stopped": [{ reason: "no-candidate", selfStopped: false }, (h) => { h.root.status = "idle"; }],
+    "new clean turn": [{ reason: "no-candidate" }, (h) => { h.root.status = "idle"; h.setJournal(cleanTurn(AT + 5)); }],
+    "unread journal": [{ reason: "no-candidate" }, (h) => { h.root.status = "idle"; h.setJournalError(new Error("network")); }],
+    "role removed": [{ reason: "no-candidate" }, (h) => h.store.setThreadRole(ROOT, "none", "owner")],
+    disabled: [{ reason: "no-candidate" }, (h) => { h.policy.coordinatorFailover!.enabled = false; }],
+    "handoff-unconfirmed": [{ reason: "handoff-unconfirmed" }],
+    "intermediate-cleanup-failed": [{ reason: "intermediate-cleanup-failed" }],
+    "old handoff-failed, one candidate": [{ reason: "handoff-failed", toProvider: "agy", model: "gemini-4-neon" }],
+  };
+  for (const [label, [extra, set]] of Object.entries(no)) {
+    await t.test(label, async (t) => {
+      const h = harness(t);
+      h.seedLock("failed", { selfStopped: true, ...extra });
+      set?.(h);
+      await h.scan();
+      assert.equal(h.handoffs().length, 0);
+      assert.ok(!h.calls.includes("stop:" + ROOT));
+    });
+  }
+  await t.test("blocked", async (t) => {
+    const h = harness(t);
+    h.seedLock("blocked", { selfStopped: true, reason: "hourly-limit" });
+    await h.scan();
+    assert.equal(h.lock().state, "blocked");
+    assert.equal(h.handoffs().length, 0);
+  });
+  await t.test("the record of a rejected successor", async (t) => {
+    const h = await waiting(t);
+    broken(h, "usage limit reached");
+    await h.scan();
+    assert.equal(h.lock(NEXT).state, "failed");
+    h.advance(24 * 60 * MINUTE);
+    successors(h, [SECOND]);
+    addThread(h, SECOND);
+    await h.scan();
+    assert.ok(h.handoffs().every(({ args }) => args[1] === ROOT));
+  });
+  for (const [label, extra, chain] of [
+    ["old no-candidate", { reason: "no-candidate" }, TWO],
+    ["old handoff-failed, second candidate", { reason: "handoff-failed", toProvider: "claude-code" }, TWO],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const h = harness(t, { chain: [...chain] });
+      h.seedLock("failed", { selfStopped: true, ...extra });
+      await h.scan();
+      assert.equal(h.lock().state, "done");
+      assert.equal(h.payloads(BLOCKED).length, 0);
+      assert.equal(h.handoffs().length, 1);
+    });
+  }
+});
+
+test("PLUG-643 F41–F43: a role with its own chain never falls back to the common one", async (t) => {
+  const own = { chain: [{ provider: "agy" }], chains: { architect: [{ provider: "claude-code" }, { provider: "claude-code", model: "demo-b" }] } };
+  for (const role of ["architect", "orchestrator"] as const) {
+    await t.test("F41 " + role, async (t) => {
+      const h = harness(t, own);
+      h.store.setThreadRole(ROOT, role, "owner");
+      await h.fail();
+      assert.equal(h.handoffs()[0]?.args[3], role === "architect" ? "claude-code" : "agy");
+      assert.equal(h.lock().state, "done");
+    });
+  }
+  await t.test("F42", async (t) => {
+    const h = harness(t, own);
+    h.store.setThreadRole(ROOT, "architect", "owner");
+    h.store.hold("coordinator-failover:claude-code", AT + MINUTE, "quota", "quota", { now: AT });
+    await h.fail();
+    assert.equal(h.lock().reason, "no-candidate");
+    assert.equal(h.handoffs().length, 0);
+  });
+  await t.test("F43", async (t) => {
+    const h = harness(t, { chain: [...TWO, { provider: "claude-code", model: "demo-b" }], chains: own.chains });
+    h.store.setThreadRole(ROOT, "architect", "owner");
+    h.setHandoff(async () => {
+      h.policy.coordinatorFailover!.chains = { architect: [{ provider: "claude-code" }] };
+      return failed();
+    });
+    await h.fail();
+    assert.equal(h.handoffs().length, 1);
+    assert.equal(h.lock().reason, "handoff-failed");
   });
 });

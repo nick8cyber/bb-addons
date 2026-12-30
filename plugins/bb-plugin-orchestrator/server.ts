@@ -1255,6 +1255,8 @@ export function createCoordinatorRebinder(deps: {
     for (const id of store.orchestratorThreadIds()) {
       if (orphanSet?.has(id)) continue;
       if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
+      // §59.3 п.4: an unconfirmed failover successor is not a coordinator yet.
+      if (store.pendingFailoverSource(id) != null) continue;
       const knownPid = store.threadFacts(id)?.projectId?.trim() || null;
       if (knownPid && knownPid !== projectId) continue;
       let dto: ThreadDto | null;
@@ -1384,6 +1386,7 @@ export function createCoordinatorRebinder(deps: {
         continue;
       }
       if (mark?.source !== orphanThreadId || mark.via === "unresolved") continue;
+      if (store.pendingFailoverSource(successor) != null) continue; // §59.3 п.4
       const live = await liveOrchestrator(successor, cache);
       if (live === "transient") pairTransient = true;
       else if (live) successors.push(successor);
@@ -4006,6 +4009,14 @@ export async function createPlugin(
     return false;
   };
 
+  /** §59.5 п.3: a policy that failed to parse may be the one enabling the
+   * failover — the epoch must outlive the repair. */
+  const hasBrokenFailoverPolicy = (): boolean => {
+    const parsed = getParsedProjectConfigs();
+    return parsed.globalLoad.policy === null || !parsed.valid ||
+      [...parsed.projects.values()].some((entry) => entry.load.policy === null);
+  };
+
   const hasAnyCoordinatorWatchdogEnabled = (): boolean => {
     const parsed = getParsedProjectConfigs();
     if (parsed.globalLoad.policy?.timing?.coordinatorWatchdogEnabled !== false) {
@@ -4136,6 +4147,7 @@ export async function createPlugin(
     policyLoad.policy,
     now(),
     hasAnyCoordinatorFailoverEnabled(),
+    hasBrokenFailoverPolicy(),
   );
   store.setNodeTimeoutResolver((node, projectId) =>
     getNodeTimeoutSeconds(policyForProject(projectId), node),
@@ -4573,6 +4585,7 @@ export async function createPlugin(
       policyLoad.policy,
       now(),
       hasAnyCoordinatorFailoverEnabled(),
+      hasBrokenFailoverPolicy(),
     );
     store.setNodeTimeoutResolver((node, projectId) =>
       getNodeTimeoutSeconds(policyForProject(projectId), node),
@@ -7944,6 +7957,7 @@ export async function createPlugin(
     loadPolicyForProject: (pid) => loadPolicyForProject(pid, false),
     policyForProject,
     hasAnyCoordinatorFailoverEnabled,
+    hasBrokenFailoverPolicy,
     hasAnyCoordinatorWatchdogEnabled,
     dispatch: (row, opts) => dispatchToRoute(row, opts ?? {}, stepsDeps),
     finalize: (row) => finishDispatchSteps(row, stepsDeps),

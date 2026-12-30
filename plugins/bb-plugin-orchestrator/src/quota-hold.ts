@@ -22,6 +22,7 @@ import type {
   WatchdogThreadEvent,
   turnTailVerdict,
 } from "./watchdog.js";
+import { rejectedStart } from "./turn-tail.js";
 import { effectiveRouteTrust } from "./zero-leak-gate.js";
 
 const MINUTE_MS = 60_000;
@@ -264,24 +265,6 @@ type ProbeOutcome =
   | { kind: "other"; why: string };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-/** §52.4 п.5: a rejected start is not a turn, `turnTailVerdict` skips it. */
-function rejectedStart(events: readonly WatchdogThreadEvent[]): (QuotaRefusal & { category?: string }) | null {
-  for (const ev of events) {
-    if (ev.type === "turn/started") return null;
-    if (ev.type !== "client/turn/rejected") continue;
-    const data = (ev.data ?? {}) as Record<string, unknown>;
-    const category = (data.errorInfo as { category?: unknown } | undefined)?.category;
-    return {
-      text: [data.message, data.reason]
-        .filter((s): s is string => typeof s === "string" && s.length > 0)
-        .join(": ") || "client/turn/rejected",
-      at: ev.createdAt,
-      ...(typeof category === "string" ? { category } : {}),
-    };
-  }
-  return null;
-}
 
 /** The thread DTO has no fixed error field — take the first one present. */
 function threadErrorText(thread: WatchdogThreadDto): string | null {

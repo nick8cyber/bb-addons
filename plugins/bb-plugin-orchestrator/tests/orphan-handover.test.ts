@@ -1209,3 +1209,41 @@ test("PLUG-631 §53.2 п.5: unmerged code under a delivered review is orphan wor
   e.store.metaSet("step_guard_since", String(e.clock.now + 1));
   assert.deepEqual(e.store.detachedOrphanIds(), []);
 });
+
+test("PLUG-643 F24: an unconfirmed failover successor is not a second coordinator of the project", async (t) => {
+  const S = "thr_demo_source";
+  const T = "thr_demo_next";
+  const gone = "thr_demo_gone";
+  const pending = (e: ReturnType<typeof env>, extra: Record<string, unknown> = {}) =>
+    e.store.metaSet(`coord_failover:${S}`, JSON.stringify({
+      state: "handing-off", at: e.clock.now, detectedAt: e.clock.now, fromProvider: "codex", targetThreadId: T, ...extra,
+    }));
+  await t.test("home project rule", async (t) => {
+    for (const [state, owner] of [["pending", S], ["confirmed", gone]] as const) {
+      const e = env(t);
+      e.addOrch(S, X, "Source");
+      e.addOrch(T, X, "Next");
+      e.threads.set(gone, dto(gone, X, "Gone"));
+      e.detach(gone);
+      const row = e.del(gone, "DEMO-1", X);
+      pending(e, state === "confirmed" ? { confirmedAt: e.clock.now } : {});
+      await e.pass();
+      assert.equal(e.store.get(row.id)?.coordinator_thread_id, owner, state);
+      if (state === "confirmed") assert.equal(e.mark(gone)?.outcome, "ambiguous");
+    }
+  });
+  await t.test("handoff pair", async (t) => {
+    const e = env(t);
+    e.addOrch(T, X, "Next");
+    e.threads.set(S, dto(S, X, "Source"));
+    e.detach(S);
+    const row = e.del(S, "DEMO-1", X);
+    e.store.metaSet(`handoff_role:${T}`, JSON.stringify({ source: S, role: "orchestrator", via: "attachment", at: e.clock.now }));
+    pending(e);
+    await e.pass();
+    assert.equal(e.store.get(row.id)?.coordinator_thread_id, S);
+    pending(e, { state: "done" });
+    await e.pass();
+    assert.equal(e.store.get(row.id)?.coordinator_thread_id, T);
+  });
+});

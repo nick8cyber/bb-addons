@@ -269,6 +269,8 @@ export async function runOrchestratorTell(
       const clean = id?.trim();
       if (!clean || clean === callerThreadId || seen.has(clean)) return;
       if (resolveLocalTellRole(deps.store, clean) !== input.targetRole) return;
+      // §59.3 п.4: an unconfirmed failover successor owns no work yet.
+      if (deps.store.pendingFailoverSource(clean) != null) return;
       seen.add(clean);
       candidates.push(clean);
     };

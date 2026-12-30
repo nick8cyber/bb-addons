@@ -958,3 +958,35 @@ test("PLUG-591 (§52.5 п.1–2): longQuotaHoldMinutes bounds and longQuotaPatte
   assert.equal(load({}, { longQuotaPatterns: ["x", ""] }).errors[0]!.path, "routes.r.longQuotaPatterns[1]");
   assert.equal(load({}, { longQuotaPatterns: Array(21).fill("x") }).errors[0]!.path, "routes.r.longQuotaPatterns");
 });
+
+test("PLUG-643 F44–F46: per-role failover chains are validated like the common one", () => {
+  const candidate = { provider: "agy", model: "demo-a", effort: "high" };
+  const read = (coordinatorFailover: Record<string, unknown>) =>
+    parsePolicy(JSON.stringify({ ...JSON.parse(VALID), coordinatorFailover }), presets);
+  for (const [chains, path] of [
+    [{ auditor: [candidate] }, ".auditor"],
+    [[candidate], ""],
+    ["architect", ""],
+    [null, ""],
+    [{ architect: [] }, ".architect"],
+    [{ architect: null }, ".architect"],
+    [{ orchestrator: Array(9).fill(candidate) }, ".orchestrator"],
+    [{ architect: [candidate, candidate] }, ".architect[1]"],
+    [{ architect: [{ provider: "acp-opencode" }] }, ".architect[0].provider"],
+    [{ architect: [{ provider: "agy", effort: "top" }] }, ".architect[0].effort"],
+  ] as const) {
+    for (const enabled of [true, false]) {
+      const result = read({ enabled, chain: [candidate], chains });
+      assert.equal(result.policy, null);
+      assert.ok(result.errors.some((issue) => issue.path === "coordinatorFailover.chains" + path),
+        JSON.stringify(result.errors));
+    }
+  }
+  const both = { orchestrator: [candidate], architect: [candidate] };
+  const noCommon = read({ enabled: true, chains: both });
+  assert.equal(noCommon.policy, null);
+  assert.deepEqual(noCommon.errors.map((issue) => issue.path), ["coordinatorFailover.chain"]);
+  assert.deepEqual(read({ enabled: true, chain: [candidate], chains: both }).policy?.coordinatorFailover, {
+    enabled: true, chain: [candidate], chains: both, cooldownMinutes: 30, maxFailoversPerHour: 2,
+  });
+});

@@ -2,7 +2,8 @@
  * §55.2 / §55.8 (PLUG-623, PLUG-640): rejected-start tail parsing shared by
  * the delegation watchdog (`src/watchdog.ts`) and the helper watchdog
  * (`src/helper.ts`), so both classify a rejected turn start after a clean
- * `turn/completed` the same way.
+ * `turn/completed` the same way. `rejectedStart` (§52.4 п.5 / §59.2 п.3) is
+ * shared by the quota probe and the coordinator failover.
  */
 
 export interface TurnTailEvent {
@@ -98,4 +99,25 @@ export function rejectedStartVerdict(
     at: rejected.createdAt,
     ...(category ? { category } : {}),
   };
+}
+
+/** §52.4 п.5 / §59.2 п.3: a rejected start is not a turn, `turnTailVerdict`
+ * skips it. */
+export function rejectedStart(
+  events: readonly TurnTailEvent[],
+): { text: string; at: number; category?: string } | null {
+  for (const ev of events) {
+    if (ev.type === "turn/started") return null;
+    if (ev.type !== "client/turn/rejected") continue;
+    const data = (ev.data ?? {}) as Record<string, unknown>;
+    const category = (data.errorInfo as { category?: unknown } | undefined)?.category;
+    return {
+      text: [data.message, data.reason]
+        .filter((s): s is string => typeof s === "string" && s.length > 0)
+        .join(": ") || "client/turn/rejected",
+      at: ev.createdAt,
+      ...(typeof category === "string" ? { category } : {}),
+    };
+  }
+  return null;
 }

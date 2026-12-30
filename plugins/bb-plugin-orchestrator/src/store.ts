@@ -3950,6 +3950,39 @@ export class DelegationStore {
     return lineage;
   }
 
+  /** §59.3 п.1: the source thread whose failover to `threadId` is not
+   * confirmed yet, or null. Until bb answers with the target id, the source
+   * comes from the `handoff_role:` mark the role hook left on the successor. */
+  pendingFailoverSource(threadId: string): string | null {
+    if (!threadId) return null;
+    const mark = this.handoffRoleMark(threadId);
+    const markedSource = mark && mark.via !== "unresolved" ? mark.source ?? null : null;
+    const row = this.db.prepare(
+      `SELECT substr(key, length('coord_failover:') + 1) AS source
+       FROM plugin_meta
+       WHERE key GLOB 'coord_failover:*' AND json_valid(value)
+         AND json_extract(value, '$.state') = 'handing-off'
+         AND json_extract(value, '$.confirmedAt') IS NULL
+         AND json_extract(value, '$.rebound') IS NULL
+         AND (json_extract(value, '$.targetThreadId') = ?
+           OR (json_extract(value, '$.targetThreadId') IS NULL
+             AND key = 'coord_failover:' || ? AND json_extract(value, '$.at') <= ?))
+       LIMIT 1`,
+    ).get(threadId, markedSource, mark?.at ?? 0) as { source: string } | undefined;
+    return row?.source ?? null;
+  }
+
+  /** §59.3 п.3: the coordinator's work is changing hands — nothing is
+   * delivered to it until the transfer is confirmed or given up. */
+  isFailoverHandingOff(threadId: string): boolean {
+    if (!threadId) return false;
+    return this.db.prepare(
+      `SELECT 1 FROM plugin_meta
+       WHERE key = 'coord_failover:' || ? AND json_valid(value)
+         AND json_extract(value, '$.state') = 'handing-off'`,
+    ).get(threadId) !== undefined;
+  }
+
   countCoordinatorFailovers(projectId: string, role: string, sinceMs: number): number {
     return (this.db.prepare(
       `SELECT COUNT(*) AS n FROM events WHERE kind = 'coordinator.failover'

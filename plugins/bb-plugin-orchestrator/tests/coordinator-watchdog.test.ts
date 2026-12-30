@@ -2128,3 +2128,24 @@ test("PLUG-636 R12: single `?` and releases lookup uses releases_task_idx", () =
   assert.deepEqual(relReads.filter((d) => /^SCAN/.test(d)), [], plan.join("\n"));
   assert.ok(relReads.some((d) => /releases_task_idx/.test(d)), plan.join("\n"));
 });
+
+test("PLUG-643 F23: no nudge while the coordinator's failover is in progress, and no mark is touched", async () => {
+  const h = makeHarness();
+  const id = "thr_demo_source";
+  const c = h.coordinator(id);
+  h.doneDelegation(id);
+  await h.warm();
+  await h.watchdog.onThreadIdle(c);
+  await h.watchdog.checkTimers();
+  const before = JSON.stringify(h.store.coordinatorWatchdogGet(id));
+  h.store.metaSet("coord_failover:" + id, JSON.stringify({
+    state: "handing-off", at: T0, detectedAt: T0, fromProvider: "codex", targetThreadId: "thr_demo_next",
+  }));
+  h.advance(NUDGE_MIN * 60_000 + 1);
+  await h.watchdog.checkTimers();
+  assert.equal(h.sends.length, 0);
+  assert.equal(JSON.stringify(h.store.coordinatorWatchdogGet(id)), before);
+  h.store.metaDelete("coord_failover:" + id);
+  await h.watchdog.checkTimers();
+  assert.deepEqual(h.sends.map((s) => s.threadId), [id], "the due nudge goes out once the transfer is over");
+});

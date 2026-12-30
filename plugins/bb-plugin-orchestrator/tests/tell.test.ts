@@ -1164,3 +1164,26 @@ test("PLUG-564 (§36.4а HANDOFF п.3) orchestrator_tell carries the HANDOFF rem
   assert.ok(h.sends[0]!.text.startsWith("[orchestrator:tell from=@thread:architect role=architect]"));
   assert.equal(accepted, 1);
 });
+
+test("PLUG-643 F24: a tell without a target skips an unconfirmed failover successor", async () => {
+  for (const role of ["orchestrator", "architect"] as const) {
+    const h = makeHarness();
+    const caller = role === "orchestrator" ? "architect" : "orchestrator";
+    h.addThread("t-demo-caller");
+    h.addThread("t-demo-source");
+    h.addThread("t-demo-next");
+    h.store.setThreadRole("t-demo-caller", caller, "owner");
+    h.store.setThreadRole("t-demo-source", role, "owner");
+    h.store.setThreadRole("t-demo-next", role, "owner");
+    h.store.metaSet("last_owner_thread_id", "t-demo-next");
+    const lock = { state: "handing-off", at: 1, detectedAt: 1, fromProvider: "codex", targetThreadId: "t-demo-next" };
+    const tell = () => runOrchestratorTell({
+      callerThreadId: "t-demo-caller", targetRole: role, message: "demo message",
+    }, h.deps);
+    h.store.metaSet("coord_failover:t-demo-source", JSON.stringify(lock));
+    assert.equal((await tell()).targetThreadId, "t-demo-source");
+    h.store.metaSet("coord_failover:t-demo-source", JSON.stringify({ ...lock, confirmedAt: 2 }));
+    assert.equal((await tell()).targetThreadId, "t-demo-next");
+    assert.equal(h.spawns.length, 0);
+  }
+});

@@ -82,6 +82,7 @@ import {
   BUILTIN_UNAVAILABLE_PATTERNS,
   canonicalQuotaGroup,
   canonicalRouteName,
+  coordinatorFailoverChain,
   coordinatorFailoverTrusted,
   isProviderRefusalAnswer,
   findRoute,
@@ -104,6 +105,7 @@ import {
 import {
   eventCategory,
   isThreadCommandFailed,
+  rejectedStart,
   rejectedStartVerdict,
 } from "./turn-tail.js";
 import type { CmdRunner } from "./cmd.js";
@@ -562,6 +564,9 @@ export interface WatchdogDeps {
   /** §41.7 п.2: true when global policy or at least one valid project layer has
    * `coordinatorFailover.enabled`. */
   hasAnyCoordinatorFailoverEnabled?(): boolean;
+  /** §59.5 п.3: true when the global policy, a project layer or the whole
+   * `projectConfigs` JSON failed to parse. Absent → only a null global policy. */
+  hasBrokenFailoverPolicy?(): boolean;
   /** §41.7 п.2 / §5.6 п.11: true when global policy or at least one valid project
    * layer has `timing.coordinatorWatchdogEnabled` enabled. */
   hasAnyCoordinatorWatchdogEnabled?(): boolean;
@@ -1261,6 +1266,11 @@ export function isCoordinatorQuotaError(
 
 const COORD_FAILOVER_PREFIX = "coord_failover:";
 const COORD_FAILOVER_EPOCH = "coord_failover_epoch";
+/** §59.2 п.5: how long a successor may take to finish its first turn. */
+export const COORD_FAILOVER_FIRST_TURN_MS = 15 * 60_000;
+/** §59.6 п.3: the longest pause between retries of a failed case. */
+const COORD_FAILOVER_MAX_PAUSE_MS = 24 * 60 * 60_000;
+const DEFAULT_COORD_FAILOVER_COOLDOWN_MINUTES = 30;
 
 /** §5.6 п.1 (r34.24, PLUG-447), §53.4 п.2: does the graph drive the task — a
  * `task_queue` row whose OWN project's effective mode is `strict`. A NULL
@@ -1287,19 +1297,32 @@ export function noteCoordinatorFailoverPolicy(
   policy: Policy | null,
   at: number,
   anyEnabled?: boolean,
+  anyBroken: boolean = policy === null,
 ): void {
   const enabled = anyEnabled ?? Boolean(policy?.coordinatorFailover?.enabled);
   if (enabled) {
     store.metaSetIfAbsent(COORD_FAILOVER_EPOCH, String(at));
-  } else if (store.metaGet(COORD_FAILOVER_EPOCH) !== undefined) {
+  } else if (!anyBroken && store.metaGet(COORD_FAILOVER_EPOCH) !== undefined) {
     store.metaDelete(COORD_FAILOVER_EPOCH);
   }
 }
 
 type CoordinatorRole = "orchestrator" | "architect";
 type CoordinatorSignal = { error?: string; category?: string };
-type CoordinatorFailoverReason =
+type SuccessorFailure =
+  "first-turn-quota" | "first-turn-failed" | "first-turn-timeout" | "successor-gone";
+type CoordinatorFailoverReason = SuccessorFailure |
   "hourly-limit" | "no-candidate" | "handoff-failed" | "handoff-unconfirmed" | "intermediate-cleanup-failed";
+/** §59.6 п.1: the `failed` reasons a later reconcile may retry. */
+const RETRYABLE_FAILOVER_REASONS: ReadonlySet<CoordinatorFailoverReason | undefined> = new Set([
+  "no-candidate", "handoff-failed",
+  "first-turn-quota", "first-turn-failed", "first-turn-timeout", "successor-gone",
+] as const);
+type SuccessorOutcome = { reason: SuccessorFailure; quota: boolean; text: string; at: number };
+type FirstTurn =
+  | { kind: "ok" }
+  | { kind: "wait"; working?: boolean }
+  | ({ kind: "bad" } & SuccessorOutcome);
 type CoordinatorFailoverState = {
   state: "detected" | "handing-off" | "done" | "blocked" | "failed";
   detectedAt: number;
@@ -1316,7 +1339,56 @@ type CoordinatorFailoverState = {
   reason?: CoordinatorFailoverReason;
   selfStopped?: boolean;
   rebound?: ReturnType<DelegationStore["rebindCoordinator"]>;
+  // §59.1: optional fields; records of earlier versions do not have them.
+  /** `at` of the successor's `bb handoff list` row — the first-turn clock. */
+  targetAt?: number;
+  /** The successor is rejected, its cleanup is not finished. */
+  targetOutcome?: SuccessorOutcome;
+  /** The first clean turn is proven, the §5.7 п.7 steps are running. */
+  confirmedAt?: number;
+  /** The original error, for every candidate and retry of the case. */
+  cause?: string;
+  skipCandidates?: { provider: string; model?: string }[];
+  /** Why the last successor of the current attempt was rejected. */
+  lastFailure?: CoordinatorFailoverReason;
+  attempts?: number;
+  retryAfter?: number;
+  /** The owner was already told about this case. */
+  notified?: boolean;
 };
+
+/** The record without what describes one particular successor. */
+function withoutSuccessor(state: CoordinatorFailoverState): CoordinatorFailoverState {
+  const {
+    toProvider: _provider, model: _model, effort: _effort, targetThreadId: _target,
+    targetAt: _at, targetOutcome: _outcome, confirmedAt: _confirmed, reason: _reason, ...rest
+  } = state;
+  return rest;
+}
+
+const isSkippedCandidate = (
+  state: CoordinatorFailoverState, candidate: { provider: string; model?: string },
+): boolean => (state.skipCandidates ?? []).some((skip) =>
+  skip.provider === candidate.provider && skip.model === candidate.model);
+
+/** §59.4 п.2: the record's current candidate is not tried again in this case. */
+function skipCurrentCandidate(state: CoordinatorFailoverState): CoordinatorFailoverState["skipCandidates"] {
+  const { toProvider, model } = state;
+  if (!toProvider || isSkippedCandidate(state, { provider: toProvider, model })) return state.skipCandidates;
+  return [...(state.skipCandidates ?? []), { provider: toProvider, ...(model ? { model } : {}) }];
+}
+
+/** §59.2 п.5: a finished clean turn older than the newest one of the page. */
+function hasEarlierCleanTurn(events: WatchdogThreadEvent[]): boolean {
+  let rest = events;
+  for (;;) {
+    const boundary = rest.findIndex((event) => event.type === "turn/started");
+    if (boundary === -1) return false;
+    rest = rest.slice(boundary + 1);
+    const verdict = turnTailVerdict(rest);
+    if ("clean" in verdict && verdict.completed && !verdict.interrupted) return true;
+  }
+}
 
 export function createWatchdog(deps: WatchdogDeps) {
   const store = deps.store;
@@ -5030,6 +5102,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     // §43.3 п.3 (PLUG-553): suppress delivery to a detached coordinator
     // without claiming or closing `result_notified_at`, so it delivers after rebind.
     if (store.isRoleDetached(fresh.coordinator_thread_id)) return;
+    // §59.3 п.3: a failover in progress — the result goes to whoever keeps the work.
+    if (store.isFailoverHandingOff(fresh.coordinator_thread_id)) return;
     // §16.5: the `result-window` marker opens BB's grace window at the
     // finished row's first sight (it survives restarts; a revive clears
     // it in store.revive). A `-1` claim skips the window — that row
@@ -5156,7 +5230,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       report.length > 0
         ? report.slice(0, RESULT_OUTPUT_CAP)
         : t("wd.noReport");
-    if (store.isRoleDetached(coord.id)) {
+    if (store.isRoleDetached(coord.id) || store.isFailoverHandingOff(coord.id)) {
       store.releaseResultClaim(fresh.id);
       return;
     }
@@ -6523,6 +6597,7 @@ ${specNextStep}` : "");
 
   const onThreadIdle = async (thread: WatchdogThreadDto) => {
     recoverCoordinatorLockOnEvent(thread.id, "idle");
+    wakeFailoverSource(thread.id);
     const row = store.byThreadId(thread.id);
     if (!row) {
       // §5.6: an orchestrator-role thread going idle opens a fresh
@@ -6553,6 +6628,8 @@ ${specNextStep}` : "");
   const coordFailoverInFlight = new Set<string>();
   const coordFailoverSignals = new Map<string, CoordinatorSignal>();
   const coordFailoverProjects = new Set<string>();
+  /** §59.2 п.2: the successor changed while its source's pass was running. */
+  const coordFailoverRerun = new Set<string>();
   let coordFailoverReconcileInFlight = false;
   const failoverKey = (id: string) => COORD_FAILOVER_PREFIX + id;
   const readFailover = (id: string) => {
@@ -6607,8 +6684,12 @@ ${specNextStep}` : "");
     return Boolean((globalPolicy ?? deps.policy?.())?.coordinatorFailover?.enabled);
   };
 
+  const brokenFailoverPolicy = (globalPolicy: Policy | null): boolean =>
+    deps.hasBrokenFailoverPolicy ? deps.hasBrokenFailoverPolicy() : globalPolicy === null;
+
+  // §59.5 п.1: a null policy is «unknown», not «disabled» — the record waits.
   const canKeepDetected = (id: string, state: CoordinatorFailoverState, policy: Policy | null) =>
-    policy?.coordinatorFailover?.enabled === true &&
+    (policy === null || policy.coordinatorFailover?.enabled === true) &&
     state.detectedAt >= failoverEpoch() && coordinatorRole(id) !== undefined;
 
   const readDetectedThread = async (id: string, state: CoordinatorFailoverState, policy: Policy | null) => {
@@ -6649,9 +6730,10 @@ ${specNextStep}` : "");
     }
   };
 
-  const candidatesFor = (policy: Policy, fromProvider: string) =>
-    (policy.coordinatorFailover?.chain ?? []).filter((candidate) =>
-      candidate.provider !== fromProvider &&
+  const candidatesFor = (policy: Policy, state: CoordinatorFailoverState, role: CoordinatorRole) =>
+    (policy.coordinatorFailover ? coordinatorFailoverChain(policy.coordinatorFailover, role) : []).filter((candidate) =>
+      candidate.provider !== state.fromProvider &&
+      !isSkippedCandidate(state, candidate) &&
       coordinatorFailoverTrusted(candidate.provider, policy.routes) &&
       !store.isHeld("coordinator-failover:" + candidate.provider, now(), "quota") &&
       !Object.entries(policy.routes).some(([name, route]) =>
@@ -6670,14 +6752,32 @@ ${specNextStep}` : "");
     }
   };
 
+  const failoverCooldownMinutes = (policy: Policy | null) =>
+    policy?.coordinatorFailover?.cooldownMinutes ?? DEFAULT_COORD_FAILOVER_COOLDOWN_MINUTES;
+
   const blockCoordinatorFailover = async (
     id: string, state: CoordinatorFailoverState, reason: CoordinatorFailoverReason,
   ) => {
+    const cooldownMs = failoverCooldownMinutes(await failoverPolicy(state.projectId)) * 60_000;
+    // §59.6 п.4: one notice per case; a possible second live coordinator is always reported.
+    const silent = state.notified === true && reason !== "intermediate-cleanup-failed";
     const changed = store.inTransaction(() => {
       const current = readFailover(id);
       if (!current || (current.state.state !== "detected" && current.state.state !== "handing-off")) return false;
-      const next = { ...state, state: reason === "hourly-limit" ? "blocked" : "failed", reason } as const;
+      const attempts = (state.attempts ?? 0) + 1;
+      const next: CoordinatorFailoverState = {
+        ...state, state: reason === "hourly-limit" ? "blocked" : "failed", reason, notified: true,
+        // §59.6 п.3: only an attempt that left a successor behind costs a pause.
+        ...(reason !== "hourly-limit" && state.lastFailure ? {
+          attempts,
+          retryAfter: now() + Math.min(cooldownMs * 2 ** (attempts - 1), COORD_FAILOVER_MAX_PAUSE_MS),
+        } : {}),
+      };
       if (!writeFailover(id, current.raw, next)) return false;
+      if (silent) {
+        log.info?.(`orchestrator: coordinator failover ${id}: ${next.state} again (${reason})`);
+        return false;
+      }
       store.recordTaskEvent("coordinator.failover_blocked", {
         projectId: state.projectId, project: state.projectId, role: state.role,
         fromThreadId: id, fromProvider: state.fromProvider, reason, targetThreadId: state.targetThreadId,
@@ -6689,7 +6789,7 @@ ${specNextStep}` : "");
     }
   };
 
-  const failoverInstructions = (id: string, state: CoordinatorFailoverState, error: string) => {
+  const failoverInstructions = (id: string, state: CoordinatorFailoverState) => {
     const delegations = store.listActive().filter((row) => row.coordinator_thread_id === id);
     const releases = store.releasesForStatus(id)
       .filter((row) => row.status === "auditing" || row.status === "publishing");
@@ -6699,7 +6799,7 @@ ${specNextStep}` : "");
     const path = dataDir ? template.replaceAll("$BB_THREAD_STORAGE",
       () => join(dataDir, "thread-storage", id)) : "";
     return t("wd.coordFailoverInstructions", {
-      role: state.role ?? "", provider: state.fromProvider, error: error.slice(0, 200),
+      role: state.role ?? "", provider: state.fromProvider, error: state.cause ?? "",
       delegations: delegations.length, releases: releases.length, tasks: keys.join(", ") || "—",
       path: path ? ` (${path})` : "",
     }).slice(0, 1500);
@@ -6724,7 +6824,27 @@ ${specNextStep}` : "");
     }
   };
 
-  const finishCoordinatorFailover = async (id: string, state: CoordinatorFailoverState, target: string) =>
+  /** §5.7 п.7.3: hand live children over, each with its own notification mode. */
+  const moveLiveChildren = async (from: string, to: string): Promise<void> => {
+    for (const child of await liveChildren(from)) {
+      const info = await runJson<{ thread?: { parentNotifications?: string } }>(
+        deps.bbCli, ["thread", "show", child.id, "--json"], { timeoutMs: 10_000 },
+      );
+      const mode = info?.thread?.parentNotifications;
+      if (mode !== "auto" && mode !== "off" && mode !== "stuck") {
+        throw new Error("coordinator failover could not read child notification mode");
+      }
+      await runChecked(deps.bbCli, [
+        "thread", "update", child.id, "--parent-thread", to, "--parent-notifications", mode,
+      ], { timeoutMs: 10_000 });
+    }
+  };
+
+  /** §5.7 п.7. `"gone"` — the successor vanished before it was given anything
+   * (§59.2 п.6); once the work has moved, its absence stops no step. */
+  const finishCoordinatorFailover = async (
+    id: string, state: CoordinatorFailoverState, target: string,
+  ): Promise<"gone" | void> =>
     deps.enqueue(async () => {
       let current = readFailover(id);
       if (current?.state.state !== "handing-off") return;
@@ -6732,23 +6852,27 @@ ${specNextStep}` : "");
         throw new Error("coordinator failover is missing the transfer context");
       }
       const pack = state.rolePack ?? null;
-      if (state.role === "orchestrator" && pack) {
+      const moved = current.state.rebound !== undefined;
+      const targetDto = await getFailoverThread(target);
+      if (!targetDto && !moved) return "gone";
+      if (!moved && state.role === "orchestrator" && pack) {
         // custom-roles §9 п.3: the successor must be a root coordinator before
         // the write. Only a pack transfer is checked here — the failover of a
         // thread without a pack keeps its behavior (PLUG-539 «не менять»);
         // the read side (§9 п.2) still resets a non-root built-in row.
-        const dto = await getFailoverThread(target);
-        if (!dto || dto.parentThreadId != null || store.byThreadId(target) || store.helperByThreadId(target)) {
-          await blockCoordinatorFailover(id, { ...state, targetThreadId: target }, "handoff-failed");
+        if (targetDto!.parentThreadId != null || store.byThreadId(target) || store.helperByThreadId(target)) {
+          await blockCoordinatorFailover(id, {
+            ...state, targetThreadId: target, skipCandidates: skipCurrentCandidate(state),
+          }, "handoff-failed");
           return;
         }
       }
       const mark = store.handoffRoleMark(target);
       const written = store.threadRole(target);
-      if (mark?.via !== "failover" || mark.source !== id ||
+      if (targetDto && (mark?.via !== "failover" || mark.source !== id ||
           written?.role !== state.role || written?.source !== "owner" ||
           (written?.role_pack ?? null) !== (pack?.packId ?? null) ||
-          (written?.role_pack_rev ?? null) !== (pack?.rev ?? null)) {
+          (written?.role_pack_rev ?? null) !== (pack?.rev ?? null))) {
         store.inTransaction(() => {
           store.setThreadRole(target, state.role!, "owner", pack);
           store.metaSet(`handoff_role:${target}`, JSON.stringify({
@@ -6763,10 +6887,17 @@ ${specNextStep}` : "");
           }
         });
       }
-      await deps.threads.updatePluginMetadata({
-        threadId: target, pluginId: "orchestrator",
-        set: pack ? { role: state.role, rolePack: pack.packId } : { role: state.role },
-      });
+      if (targetDto) {
+        try {
+          await deps.threads.updatePluginMetadata({
+            threadId: target, pluginId: "orchestrator",
+            set: pack ? { role: state.role, rolePack: pack.packId } : { role: state.role },
+          });
+        } catch (e) {
+          if (!isThreadGoneError(e)) throw e;
+          if (!moved) return "gone";
+        }
+      }
 
       const rebound = store.inTransaction(() => {
         if (current?.state.rebound) return current.state.rebound;
@@ -6779,18 +6910,7 @@ ${specNextStep}` : "");
       const source = await getFailoverThread(id);
       let remainingChildren = 0;
       if (source) {
-        for (const child of await liveChildren(id)) {
-          const info = await runJson<{ thread?: { parentNotifications?: string } }>(
-            deps.bbCli, ["thread", "show", child.id, "--json"], { timeoutMs: 10_000 },
-          );
-          const mode = info?.thread?.parentNotifications;
-          if (mode !== "auto" && mode !== "off" && mode !== "stuck") {
-            throw new Error("coordinator failover could not read child notification mode");
-          }
-          await runChecked(deps.bbCli, [
-            "thread", "update", child.id, "--parent-thread", target, "--parent-notifications", mode,
-          ], { timeoutMs: 10_000 });
-        }
+        await moveLiveChildren(id, target);
         remainingChildren = (await liveChildren(id)).length;
       }
       if (!deps.afterRoleWrite) {
@@ -6814,6 +6934,24 @@ ${specNextStep}` : "");
         role: "none",
         actor: "failover",
       });
+      // §59.2 п.6: the successor may start working — last, once all of it is its own.
+      if (targetDto) {
+        try {
+          await deps.threads.send({
+            threadId: target,
+            mode: "queue-if-active",
+            input: [{
+              type: "text",
+              text: `[orchestrator] ${t("wd.coordFailoverReady", {
+                delegations: rebound.delegations, releases: rebound.releases,
+              })}`,
+              mentions: [],
+            }],
+          });
+        } catch (e) {
+          if (!isThreadGoneError(e)) throw e;
+        }
+      }
       const reason = "quota";
       let finished = false;
       store.inTransaction(() => {
@@ -6834,20 +6972,39 @@ ${specNextStep}` : "");
       }
     });
 
+  /** §5.7 п.6 / §59.4 п.3: every step is safe to repeat after a restart. */
   const removeIntermediateSuccessor = async (id: string, target: string, state: CoordinatorFailoverState) => {
     store.metaSet(failoverKey(target), JSON.stringify({
-      ...state, state: "failed", fromProvider: state.toProvider, at: now(), selfStopped: true,
-    }));
-    await deps.threads.stop({ threadId: target });
+      state: "failed", detectedAt: state.detectedAt, at: now(), fromProvider: state.toProvider ?? "",
+      projectId: state.projectId, role: state.role, selfStopped: true,
+    } satisfies CoordinatorFailoverState));
+    const targetDto = await getFailoverThread(target);
+    // A queued auto-retry would lift the stopped successor as a second coordinator.
+    const cancelled = await cancelProviderRetries(deps.providerRetry, target);
+    if (targetDto) {
+      if (cancelled !== true) throw new Error(cancelled);
+      try {
+        await deps.threads.stop({ threadId: target });
+      } catch (e) {
+        if (!isThreadGoneError(e)) throw e;
+      }
+    }
     const prevRole = store.threadRole(target)?.role ?? null;
     store.inTransaction(() => {
       store.metaSet(`handoff_role:${target}`, JSON.stringify({ via: "unresolved", at: now() }));
       if (!deps.coordinatorWorktreeStore) throw new Error("coordinator failover requires the worktree store");
       deps.coordinatorWorktreeStore.returnCoordinatorWorktree(target, id, now());
+      store.rebindCoordinator(target, id);
     });
+    try {
+      await moveLiveChildren(target, id);
+    } catch (e) {
+      if (!isThreadGoneError(e)) throw e;
+    }
     if (!deps.afterRoleWrite) throw new Error("coordinator failover requires afterRoleWrite");
-    const targetDto = await getFailoverThread(target);
-    store.setRoleManual(target, "none", "watchdog", "delegate");
+    if (!store.roleExplicitlyRemoved(target)) {
+      store.setRoleManual(target, "none", "watchdog", "delegate");
+    }
     if (targetDto) {
       if (!deps.threads.updatePluginMetadata) {
         throw new Error("coordinator failover requires threads.updatePluginMetadata");
@@ -6879,31 +7036,201 @@ ${specNextStep}` : "");
     }
   };
 
-  const recoverCoordinatorFailover = async (id: string, state: CoordinatorFailoverState) => {
-    const entry = await findFailoverSuccessor(id, state);
-    if (entry && entry.verification !== "failed") {
-      await finishCoordinatorFailover(id, state, entry.targetThreadId);
-      return;
+  /** §59.2 п.3–4: has the successor proven itself with a finished clean turn? */
+  const successorFirstTurn = async (state: CoordinatorFailoverState, target: string): Promise<FirstTurn> => {
+    const gone = (): FirstTurn => ({ kind: "bad", reason: "successor-gone", quota: false, text: "", at: now() });
+    const readTail = () => deps.threads.events.list({ threadId: target, order: "desc", limit: "100" });
+    let thread: WatchdogThreadDto;
+    let events: WatchdogThreadEvent[];
+    try {
+      const dto = await getFailoverThread(target);
+      if (!dto) return gone();
+      thread = dto;
+      events = await readTail();
+    } catch (e) {
+      return isThreadGoneError(e) ? gone() : { kind: "wait" };
     }
-    if (entry && !(await cleanupFailedSuccessor(id, entry.targetThreadId, state))) return;
-    await blockCoordinatorFailover(id, state, "handoff-unconfirmed");
+    const provider = state.toProvider ?? "";
+    const policy: Policy = (await failoverPolicy(state.projectId)) ?? { version: 1, levels: {}, routes: {} };
+    const patterns = [
+      ...BUILTIN_QUOTA_PATTERNS, ...COORDINATOR_QUOTA_PATTERNS, ...BUILTIN_LONG_QUOTA_PATTERNS,
+      ...Object.values(policy.routes)
+        .filter((route) => route.provider === provider)
+        .flatMap((route) => [...(route.quotaPatterns ?? []), ...(route.longQuotaPatterns ?? [])]),
+    ];
+    const readFailure = (tail: WatchdogThreadEvent[]) => {
+      const signal = coordFailoverSignals.get(target) ?? {};
+      const verdict = turnTailVerdict(tail);
+      const failure = "text" in verdict ? verdict : rejectedStart(tail) ??
+        (thread.status === "error" ? { text: signal.error ?? "thread failed", at: now() } : null);
+      if (!failure) return null;
+      const cause = erroredThreadCause(tail, null, patterns);
+      const quota = cause.quota !== undefined ||
+        isCoordinatorQuotaError(signal.error, signal.category, provider, policy) ||
+        isCoordinatorQuotaError(failure.text, failure.category, provider, policy);
+      const texts = [signal.error, failure.text, cause.quota?.text].filter((text) => text);
+      return {
+        quota, wait: cause.waitForProviderError,
+        text: [...new Set(texts)].join("\n"), at: cause.quota?.at ?? failure.at,
+      };
+    };
+
+    let failure = readFailure(events);
+    if (failure && !failure.quota && failure.wait) {
+      // §55.7: the `provider/error` naming the quota may still be on its way.
+      await (deps.sleep ?? unrefSleep)(ERRORED_CAUSE_WAIT_MS);
+      let later: WatchdogThreadEvent[];
+      try {
+        later = await readTail();
+      } catch {
+        return { kind: "wait" };
+      }
+      if (hasNewerTurnStarted(events, later)) return { kind: "wait" };
+      events = later;
+      failure = readFailure(events);
+    }
+    if (failure?.quota) {
+      return { kind: "bad", reason: "first-turn-quota", quota: true, text: failure.text, at: failure.at };
+    }
+    if (failure) {
+      try {
+        if (deps.providerRetry && (await deps.providerRetry.pending(target)).length > 0) return { kind: "wait" };
+      } catch {
+        return { kind: "wait" };
+      }
+      return { kind: "bad", reason: "first-turn-failed", quota: false, text: failure.text, at: failure.at };
+    }
+    const verdict = turnTailVerdict(events);
+    if (!("clean" in verdict) || verdict.interrupted) return { kind: "wait" };
+    if (!verdict.completed) return { kind: "wait", working: hasEarlierCleanTurn(events) };
+    if (thread.status !== "idle") return { kind: "wait" };
+    const answer = (await deps.threads.output({ threadId: target }).catch(() => null))?.output?.trim();
+    if (!answer) return { kind: "wait" };
+    return isProviderRefusalAnswer(answer)
+      ? { kind: "bad", reason: "first-turn-failed", quota: false, text: answer, at: verdict.at ?? now() }
+      : { kind: "ok" };
   };
 
+  /** §59.4 пп. 3–4: `true` — the record is back in `detected` and the same
+   * pass goes on from the source's own re-check. */
+  const discardSuccessor = async (id: string, state: CoordinatorFailoverState): Promise<boolean> => {
+    const target = state.targetThreadId!;
+    if (!(await cleanupFailedSuccessor(id, target, state))) return false;
+    coordFailoverSignals.delete(target);
+    return writeFailover(id, JSON.stringify(state), {
+      ...withoutSuccessor(state), state: "detected", at: now(), selfStopped: true,
+      lastFailure: state.targetOutcome!.reason,
+    });
+  };
+
+  /** §59.4 пп. 1–2: record the verdict first, clean up after it. */
+  const rejectSuccessor = async (
+    id: string, state: CoordinatorFailoverState, outcome: SuccessorOutcome,
+  ): Promise<boolean> => {
+    const policy = await failoverPolicy(state.projectId);
+    const provider = state.toProvider ?? "";
+    const at = now();
+    const { confirmedAt: _confirmed, ...unconfirmed } = state;
+    const next: CoordinatorFailoverState = {
+      ...unconfirmed,
+      targetOutcome: { ...outcome, text: outcome.text.slice(0, 500) },
+      ...(outcome.quota ? {} : { skipCandidates: skipCurrentCandidate(state) }),
+    };
+    const recorded = store.inTransaction(() => {
+      if (!writeFailover(id, JSON.stringify(state), next)) return false;
+      if (outcome.quota) {
+        const plan = classifyQuotaHold({
+          text: outcome.text, at: outcome.at, now: at,
+          longPatterns: [
+            ...BUILTIN_LONG_QUOTA_PATTERNS,
+            ...Object.values(policy?.routes ?? {})
+              .filter((route) => route.provider === provider)
+              .flatMap((route) => route.longQuotaPatterns ?? []),
+          ],
+          shortMinutes: failoverCooldownMinutes(policy),
+          longMinutes: policy?.timing?.longQuotaHoldMinutes ?? DEFAULT_LONG_QUOTA_HOLD_MINUTES,
+          probeAllowed: false,
+        });
+        store.hold("coordinator-failover:" + provider, plan.until,
+          "coordinator-failover: successor quota", "quota", { now: at, kind: plan.kind });
+      }
+      store.recordTaskEvent("coordinator.failover_successor_failed", {
+        projectId: state.projectId, project: state.projectId, role: state.role,
+        fromThreadId: id, toThreadId: state.targetThreadId,
+        toProvider: state.toProvider, model: state.model, reason: outcome.reason,
+      }, at);
+      return true;
+    });
+    return recorded && await discardSuccessor(id, next);
+  };
+
+  /** The §5.7 п.7 steps of a confirmed transfer; the result is as in `discardSuccessor`. */
+  const completeTransfer = async (id: string, state: CoordinatorFailoverState): Promise<boolean> => {
+    if (await finishCoordinatorFailover(id, state, state.targetThreadId!) !== "gone") return false;
+    return await rejectSuccessor(id, state, { reason: "successor-gone", quota: false, text: "", at: now() });
+  };
+
+  /** §59.2: one look at the first turn; the result is as in `discardSuccessor`. */
+  const checkSuccessor = async (id: string, state: CoordinatorFailoverState): Promise<boolean> => {
+    const target = state.targetThreadId!;
+    const turn = await successorFirstTurn(state, target);
+    if (turn.kind === "bad") {
+      const { kind: _kind, ...outcome } = turn;
+      return await rejectSuccessor(id, state, outcome);
+    }
+    if (turn.kind === "wait") {
+      if (turn.working || now() - state.targetAt! < COORD_FAILOVER_FIRST_TURN_MS) return false;
+      return await rejectSuccessor(id, state, { reason: "first-turn-timeout", quota: false, text: "", at: now() });
+    }
+    const confirmed = { ...state, confirmedAt: now() };
+    if (!writeFailover(id, JSON.stringify(state), confirmed)) return false;
+    coordFailoverSignals.delete(target);
+    return await completeTransfer(id, confirmed);
+  };
+
+  /** §5.7 п.5 «Восстановление» / §59.2: carry a `handing-off` record on from
+   * where it stopped; never a second `bb handoff` for the same successor. */
+  const resumeHandingOff = async (id: string, recorded: CoordinatorFailoverState): Promise<boolean> => {
+    let state = recorded;
+    if (state.targetThreadId && (state.confirmedAt !== undefined || state.rebound)) {
+      return await completeTransfer(id, state);
+    }
+    if (!state.targetThreadId || state.targetAt === undefined) {
+      const entry = await findFailoverSuccessor(id, state);
+      const known = state.targetThreadId;
+      if (!known && (!entry || entry.verification === "failed")) {
+        if (entry && !(await cleanupFailedSuccessor(id, entry.targetThreadId, state))) return false;
+        await blockCoordinatorFailover(id, state, "handoff-unconfirmed");
+        return false;
+      }
+      state = {
+        ...state, targetThreadId: known ?? entry!.targetThreadId,
+        targetAt: entry && (!known || known === entry.targetThreadId) ? entry.at : state.at,
+      };
+      if (!writeFailover(id, JSON.stringify(recorded), state)) return false;
+    }
+    if (state.targetOutcome) return await discardSuccessor(id, state);
+    return await checkSuccessor(id, state);
+  };
+
+  /** §5.7 п.6; `true` — the successor was rejected, the source goes on from `detected`. */
   const transferCoordinator = async (
-    id: string, detected: CoordinatorFailoverState, error: string, candidates: CoordinatorFailoverCandidate[],
-  ) => {
-    let reason: CoordinatorFailoverReason = "no-candidate";
+    id: string, detected: CoordinatorFailoverState, role: CoordinatorRole, candidates: CoordinatorFailoverCandidate[],
+  ): Promise<boolean> => {
+    let reason: CoordinatorFailoverReason = detected.lastFailure ?? "no-candidate";
+    // What the case has learnt so far; `last` adds the candidate being tried.
+    let known = detected;
     let last = detected;
     let previous = JSON.stringify(detected);
     for (const candidate of candidates) {
       const policy = await failoverPolicy(detected.projectId);
-      if (!policy?.coordinatorFailover?.enabled || !candidatesFor(policy, detected.fromProvider)
+      if (!policy?.coordinatorFailover?.enabled || !candidatesFor(policy, known, role)
         .some((route) => route.provider === candidate.provider &&
           route.model === candidate.model && route.effort === candidate.effort)) continue;
 
       const at = now();
       const state: CoordinatorFailoverState = {
-        ...detected, state: "handing-off", at, toProvider: candidate.provider,
+        ...known, state: "handing-off", at, toProvider: candidate.provider,
         model: candidate.model, effort: candidate.effort,
       };
       const won = store.inTransaction(() => {
@@ -6912,13 +7239,13 @@ ${specNextStep}` : "");
           at + policy.coordinatorFailover!.cooldownMinutes * 60_000, "coordinator-failover: quota", "quota");
         return true;
       });
-      if (!won) return;
+      if (!won) return false;
       last = state;
       previous = JSON.stringify(state);
       const args = ["handoff", id, "--to", candidate.provider];
       if (candidate.model) args.push("--model", candidate.model);
       if (candidate.effort) args.push("--effort", candidate.effort);
-      args.push("--workspace", "reuse", "--instructions", failoverInstructions(id, state, error));
+      args.push("--workspace", "reuse", "--instructions", failoverInstructions(id, state));
       let exitCode = 1;
       try {
         exitCode = (await deps.bbCli.run(args, { timeoutMs: 120_000 })).exitCode;
@@ -6927,13 +7254,55 @@ ${specNextStep}` : "");
       }
       const entry = await findFailoverSuccessor(id, state);
       if (entry && entry.verification !== "failed") {
-        await finishCoordinatorFailover(id, state, entry.targetThreadId);
-        return;
+        // §59.2 п.1: the source keeps its role and work until the first clean turn.
+        const waiting = { ...state, targetThreadId: entry.targetThreadId, targetAt: entry.at };
+        if (!writeFailover(id, previous, waiting)) return false;
+        return await checkSuccessor(id, waiting);
       }
-      if (entry && !(await cleanupFailedSuccessor(id, entry.targetThreadId, state))) return;
+      if (entry && !(await cleanupFailedSuccessor(id, entry.targetThreadId, state))) return false;
       reason = exitCode === 0 ? "handoff-unconfirmed" : "handoff-failed";
+      known = {
+        ...known,
+        ...(entry || exitCode !== 0 ? { skipCandidates: skipCurrentCandidate(state) } : {}),
+        ...(entry ? { lastFailure: reason } : {}),
+      };
+      last = { ...state, skipCandidates: known.skipCandidates, lastFailure: known.lastFailure };
     }
     if (store.metaGet(failoverKey(id)) === previous) await blockCoordinatorFailover(id, last, reason);
+    return false;
+  };
+
+  /** Transfers of the same project and role still on their way (§5.7 п.5). */
+  const pendingTransfers = (projectId: string, role: CoordinatorRole): number =>
+    store.metaListByPrefix(COORD_FAILOVER_PREFIX).filter(({ value }) => {
+      const lock = JSON.parse(value) as CoordinatorFailoverState;
+      return lock.state === "handing-off" && lock.projectId === projectId && lock.role === role;
+    }).length;
+
+  /** §59.6 пп. 1–2: `failed → detected` once a candidate not tried yet is
+   * free. Any unmet condition leaves the record as it is, without a trace. */
+  const retryFailedFailover = async (id: string, raw: string, state: CoordinatorFailoverState): Promise<void> => {
+    if (!RETRYABLE_FAILOVER_REASONS.has(state.reason) || state.detectedAt < failoverEpoch() ||
+        (state.retryAfter !== undefined && now() < state.retryAfter)) return;
+    const role = coordinatorRole(id);
+    if (!role) return;
+    const dto = await getFailoverThread(id);
+    if (!dto || !localRoot(dto) || !dto.projectId || !dto.providerId) return;
+    if (dto.status !== "error" && !(dto.status === "idle" && state.selfStopped)) return;
+    const policy = await failoverPolicy(dto.projectId);
+    if (!policy?.coordinatorFailover?.enabled) return;
+    const { lastFailure: _failure, ...kept } = withoutSuccessor(state);
+    const next: CoordinatorFailoverState = {
+      ...kept, state: "detected", at: now(), fromProvider: dto.providerId, selfStopped: true, notified: true,
+      // §59.6 п.5: a record of an earlier version names only its last candidate.
+      ...(state.reason === "handoff-failed" ? { skipCandidates: skipCurrentCandidate(state) } : {}),
+    };
+    if (candidatesFor(policy, next, role).length === 0) return;
+    const taken = store.countCoordinatorFailovers(dto.projectId, role, now() - 60 * 60_000) +
+      pendingTransfers(dto.projectId, role);
+    if (taken >= policy.coordinatorFailover.maxFailoversPerHour) return;
+    if (dto.status === "idle" && freshCleanTurn(await coordinatorTurnError(id), state.detectedAt) !== false) return;
+    if (!coordFailoverInFlight.has(id)) writeFailover(id, raw, next);
   };
 
   const mergeCoordinatorSignal = (older: CoordinatorSignal, newer?: CoordinatorSignal): CoordinatorSignal => ({
@@ -6943,13 +7312,13 @@ ${specNextStep}` : "");
   async function coordinatorFailoverPass(id: string, initialSignal?: CoordinatorSignal): Promise<void> {
     const existing = readFailover(id);
     if (existing?.state.state === "handing-off") {
-      await recoverCoordinatorFailover(id, existing.state);
+      if (await resumeHandingOff(id, existing.state)) await coordinatorFailoverPass(id);
       return;
     }
     if (existing && existing.state.state !== "detected") return;
     const globalPolicy = await failoverPolicy(null);
     const anyEnabled = anyFailoverEnabled(globalPolicy);
-    noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled);
+    noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled, brokenFailoverPolicy(globalPolicy));
     let dto: WatchdogThreadDto | null = null;
     let policy: Policy | null = globalPolicy;
     if (existing) {
@@ -6996,6 +7365,8 @@ ${specNextStep}` : "");
       error = directQuota ? signal.error || signal.category || "" : turnError!.text;
 
       if (!current) {
+        // §59.3 п.2: an unconfirmed successor never gets a transfer of its own.
+        if (store.pendingFailoverSource(id) !== null) return;
         const state: CoordinatorFailoverState = { state: "detected", at, detectedAt: at, fromProvider: dto.providerId };
         if (!store.metaSetIfAbsent(failoverKey(id), JSON.stringify(state))) {
           await coordinatorFailoverPass(id, initialSignal === undefined && !live ? undefined : signal);
@@ -7040,11 +7411,15 @@ ${specNextStep}` : "");
     const sourceRow = store.threadRole(id);
     const rolePack = sourceRow?.role_pack != null && sourceRow.role_pack_rev != null
       ? { packId: sourceRow.role_pack, rev: sourceRow.role_pack_rev } : null;
-    const state = { ...detected, fromProvider: fresh.providerId, projectId, role, rolePack };
+    const cause = detected.cause ?? error.slice(0, 200);
+    const state: CoordinatorFailoverState = {
+      ...detected, fromProvider: fresh.providerId, projectId, role, rolePack, ...(cause ? { cause } : {}),
+    };
     const projectRole = JSON.stringify([projectId, role]);
     // Keep the limit atomic across different failed roots in the same project and role.
     if (coordFailoverProjects.has(projectRole)) return;
     coordFailoverProjects.add(projectRole);
+    let rejected = false;
     try {
       const count = store.countCoordinatorFailovers(projectId, role, now() - 60 * 60_000);
       const limit = freshPolicy.coordinatorFailover.maxFailoversPerHour;
@@ -7054,14 +7429,10 @@ ${specNextStep}` : "");
       }
       // A confirmed handoff can finish after a restart. Leave space for
       // transfers already in progress before stopping another source.
-      const pending = store.metaListByPrefix(COORD_FAILOVER_PREFIX).filter(({ value }) => {
-        const lock = JSON.parse(value) as CoordinatorFailoverState;
-        return lock.state === "handing-off" && lock.projectId === projectId && lock.role === role;
-      }).length;
-      if (count + pending >= limit) return;
-      const candidates = candidatesFor(freshPolicy, state.fromProvider);
+      if (count + pendingTransfers(projectId, role) >= limit) return;
+      const candidates = candidatesFor(freshPolicy, state, role);
       if (candidates.length === 0) {
-        await blockCoordinatorFailover(id, state, "no-candidate");
+        await blockCoordinatorFailover(id, state, state.lastFailure ?? "no-candidate");
         return;
       }
       const stopping = { ...state, selfStopped: true };
@@ -7078,11 +7449,13 @@ ${specNextStep}` : "");
       await deps.threads.stop({ threadId: id });
       const stoppedPolicy = await failoverPolicy(projectId);
       const stoppedCandidates = stoppedPolicy?.coordinatorFailover?.enabled
-        ? candidatesFor(stoppedPolicy, state.fromProvider) : [];
-      await transferCoordinator(id, stopping, error, stoppedCandidates);
+        ? candidatesFor(stoppedPolicy, state, role) : [];
+      rejected = await transferCoordinator(id, stopping, role, stoppedCandidates);
     } finally {
       coordFailoverProjects.delete(projectRole);
     }
+    // §59.4 п.4: every next candidate starts with a fresh look at the source.
+    if (rejected) await coordinatorFailoverPass(id);
   }
 
   async function runCoordinatorFailover(id: string): Promise<void> {
@@ -7094,8 +7467,9 @@ ${specNextStep}` : "");
       log.warn?.(`orchestrator: coordinator failover: ${message(e)}`);
     } finally {
       const pending = coordFailoverSignals.has(id);
-      const state = pending ? readFailover(id)?.state.state : undefined;
-      if (pending && (state === undefined || state === "detected")) {
+      const rerun = coordFailoverRerun.delete(id);
+      const state = pending || rerun ? readFailover(id)?.state.state : undefined;
+      if ((pending && (state === undefined || state === "detected")) || (rerun && state === "handing-off")) {
         void runCoordinatorFailover(id);
       } else {
         coordFailoverSignals.delete(id);
@@ -7110,7 +7484,21 @@ ${specNextStep}` : "");
     void runCoordinatorFailover(id);
   };
 
+  /** §59.2 п.2 / §59.3 п.2: an event of an unconfirmed successor runs its
+   * source's pass; the signal waits there under the successor's id. */
+  const wakeFailoverSource = (target: string, signal?: CoordinatorSignal): boolean => {
+    const source = store.pendingFailoverSource(target);
+    if (source === null) return false;
+    if (signal) {
+      coordFailoverSignals.set(target, mergeCoordinatorSignal(coordFailoverSignals.get(target) ?? {}, signal));
+    }
+    if (coordFailoverInFlight.has(source)) coordFailoverRerun.add(source);
+    else startCoordinatorFailover(source);
+    return true;
+  };
+
   const onCoordinatorFailed = (id: string, signal: CoordinatorSignal) => {
+    if (wakeFailoverSource(id, signal)) return;
     if (!anyFailoverEnabled() || !coordinatorRole(id)) return;
     const state = readFailover(id)?.state.state;
     if (state !== undefined && state !== "detected") return;
@@ -7124,7 +7512,7 @@ ${specNextStep}` : "");
     try {
       const globalPolicy = await failoverPolicy(null);
       const anyEnabled = anyFailoverEnabled(globalPolicy);
-      noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled);
+      noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled, brokenFailoverPolicy(globalPolicy));
       const locks = () => store.metaListByPrefix(COORD_FAILOVER_PREFIX);
       const blockedReads = new Set<string>();
       for (const { key } of locks()) {
@@ -7149,6 +7537,16 @@ ${specNextStep}` : "");
       }
       for (const { key } of locks()) {
         const id = key.slice(COORD_FAILOVER_PREFIX.length);
+        const lock = readFailover(id);
+        if (lock?.state.state !== "failed" || blockedReads.has(id) || coordFailoverInFlight.has(id)) continue;
+        try {
+          await retryFailedFailover(id, lock.raw, lock.state);
+        } catch {
+          // A transient read — the next reconcile looks again.
+        }
+      }
+      for (const { key } of locks()) {
+        const id = key.slice(COORD_FAILOVER_PREFIX.length);
         if (blockedReads.has(id)) continue;
         const state = readFailover(id)?.state;
         if (state?.state === "handing-off" || (state?.state === "detected" && state.selfStopped)) {
@@ -7159,7 +7557,7 @@ ${specNextStep}` : "");
       for (const role of ["orchestrator", "architect"]) {
         for (const row of store.listThreadRoles({ role })) {
           const id = row.thread_id;
-          if (blockedReads.has(id) || !coordinatorRole(id)) continue;
+          if (blockedReads.has(id) || !coordinatorRole(id) || store.pendingFailoverSource(id) !== null) continue;
           const state = readFailover(id)?.state.state;
           if (state === undefined || state === "detected") startCoordinatorFailover(id);
         }
@@ -8227,7 +8625,7 @@ ${specNextStep}` : "");
     let backScans = 0;
 
     for (const threadId of store.orchestratorThreadIds()) {
-      if (store.isRoleDetached(threadId)) continue;
+      if (store.isRoleDetached(threadId) || store.isFailoverHandingOff(threadId)) continue;
       try {
         let w = store.coordinatorWatchdogGet(threadId);
         // Cheap filter first: pending deals minus tracker-closed tasks;
@@ -8405,7 +8803,7 @@ ${specNextStep}` : "");
         const tasksText =
           taskList.slice(0, 10).join(", ") +
           (taskList.length > 10 ? ` +${taskList.length - 10}` : "");
-        if (store.isRoleDetached(threadId)) continue;
+        if (store.isRoleDetached(threadId) || store.isFailoverHandingOff(threadId)) continue;
         if (nextIdx <= maxNudges) {
           await deps.threads.send({
             threadId,

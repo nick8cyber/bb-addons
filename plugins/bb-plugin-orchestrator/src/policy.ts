@@ -93,9 +93,19 @@ export interface CoordinatorFailoverCandidate {
 export interface CoordinatorFailoverConfig {
   enabled: boolean;
   chain: CoordinatorFailoverCandidate[];
+  /** §59.7: a role's own chain replaces `chain`, never extends it. */
+  chains?: Partial<Record<CoordinatorFailoverRole, CoordinatorFailoverCandidate[]>>;
   cooldownMinutes: number;
   maxFailoversPerHour: number;
 }
+
+const COORDINATOR_FAILOVER_ROLES = ["orchestrator", "architect"] as const;
+export type CoordinatorFailoverRole = (typeof COORDINATOR_FAILOVER_ROLES)[number];
+
+/** §59.7 п.2: the only place that picks between a role's chain and `chain`. */
+export const coordinatorFailoverChain = (
+  config: CoordinatorFailoverConfig, role: CoordinatorFailoverRole,
+): CoordinatorFailoverCandidate[] => config.chains?.[role] ?? config.chain;
 
 export function coordinatorFailoverTrusted(provider: string, routes: Policy["routes"]): boolean {
   return effectiveRouteTrust({ provider }).trust !== "public" ||
@@ -250,21 +260,23 @@ function parseCoordinatorFailover(
       if (!keys.includes(key)) err(`${at}.${key}`, t("pol.coordFailoverUnknownKey"));
     }
   };
-  checkKeys(raw, ["enabled", "chain", "cooldownMinutes", "maxFailoversPerHour"], path);
+  checkKeys(raw, ["enabled", "chain", "chains", "cooldownMinutes", "maxFailoversPerHour"], path);
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     err(`${path}.enabled`, t("pol.isBool"));
   }
   const enabled = raw.enabled === true;
-  const min = enabled ? 1 : 0;
-  const rawChain = raw.chain === undefined ? [] : raw.chain;
-  const chain: CoordinatorFailoverCandidate[] = [];
-  if (!Array.isArray(rawChain) || rawChain.length < min || rawChain.length > 8) {
-    err(`${path}.chain`, t("pol.coordFailoverChain", { min }));
-  } else {
+  const parseChain = (
+    rawChain: unknown, chainPath: string, min: number,
+  ): CoordinatorFailoverCandidate[] => {
+    const chain: CoordinatorFailoverCandidate[] = [];
+    if (!Array.isArray(rawChain) || rawChain.length < min || rawChain.length > 8) {
+      err(chainPath, t("pol.coordFailoverChain", { min }));
+      return chain;
+    }
     const seen = new Set<string>();
     const efforts = ["none", "low", "medium", "high", "xhigh", "ultracode", "max", "ultra"];
     rawChain.forEach((value: unknown, index: number) => {
-      const at = `${path}.chain[${index}]`;
+      const at = `${chainPath}[${index}]`;
       if (!isRecord(value)) {
         err(at, t("pol.notObject"));
         return;
@@ -293,6 +305,22 @@ function parseCoordinatorFailover(
         ...(typeof effort === "string" ? { effort } : {}),
       });
     });
+    return chain;
+  };
+  const chain = parseChain(raw.chain === undefined ? [] : raw.chain, `${path}.chain`, enabled ? 1 : 0);
+  // §59.7 п.3: an empty role chain is an error even with `enabled: false`.
+  let chains: CoordinatorFailoverConfig["chains"];
+  if (raw.chains !== undefined) {
+    if (!isRecord(raw.chains)) {
+      err(`${path}.chains`, t("pol.notObject"));
+    } else {
+      checkKeys(raw.chains, [...COORDINATOR_FAILOVER_ROLES], `${path}.chains`);
+      chains = {};
+      for (const role of COORDINATOR_FAILOVER_ROLES) {
+        if (raw.chains[role] === undefined) continue;
+        chains[role] = parseChain(raw.chains[role], `${path}.chains.${role}`, 1);
+      }
+    }
   }
   const limit = (key: string, fallback: number, max: number): number => {
     const value = raw[key];
@@ -303,6 +331,7 @@ function parseCoordinatorFailover(
   };
   return {
     enabled, chain,
+    ...(chains ? { chains } : {}),
     cooldownMinutes: limit("cooldownMinutes", 30, 1440),
     maxFailoversPerHour: limit("maxFailoversPerHour", 2, 10),
   };
