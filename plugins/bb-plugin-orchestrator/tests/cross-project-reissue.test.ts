@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
-import { resolveTaskProjectId } from "../src/workgraph.js";
+import { settleTaskProject } from "../src/task-project.js";
 import { runDelegate, dispatchToRoute, type DelegateDeps, type DispatchStepsDeps } from "../src/delegate.js";
 import { createWatchdog } from "../src/watchdog.js";
 import { parsePolicy } from "../src/policy.js";
@@ -12,7 +12,7 @@ import type { ThreadFacts } from "../src/agent-config.js";
 
 const ok = (stdout = ""): BbCliResult => ({ exitCode: 0, stdout, stderr: "" });
 
-test("resolveTaskProjectId: handles confirmed conflict between historical done-delegation and tracker", async () => {
+test("settleTaskProject: history that disagrees with the tracker moves to its project", async () => {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
@@ -35,53 +35,34 @@ test("resolveTaskProjectId: handles confirmed conflict between historical done-d
     delIds.push(d.id);
   }
 
-  const trackerMock = {
-    getTask: async (k: string) => ({
-      task: { key: k, projectId: "proj_tracker" },
-      project: { linkedBbProjectId: "proj_tracker" },
-    }),
+  const bbCli: BbCli = {
+    run: async () =>
+      ok(JSON.stringify({
+        task: { key: "CONFLICT-1", projectId: "trk_1" },
+        project: { id: "trk_1", linkedBbProjectId: "proj_a" },
+      })),
   };
+  const notices: string[] = [];
+  const settle = () =>
+    settleTaskProject(
+      { store, bbCli, t: T_RU, notifyCoordinator: async (_id, text) => void notices.push(text) },
+      { taskKey: "CONFLICT-1", caller: "merge" },
+    );
 
-  // 1. Explicit refusal on conflict
-  await assert.rejects(
-    async () => {
-      await resolveTaskProjectId(store, "CONFLICT-1", {
-        tracker: trackerMock,
-        onConflict: "refuse",
-      });
-    },
-    (err: any) => {
-      assert.equal(err.code, "task-project-conflict");
-      assert.match(err.message, /proj_old.*proj_tracker/);
-      return true;
-    },
-  );
-
-  // 2. Standard recovery path (read-only): tracker is authoritative, does not mutate DB without heal: true
-  const warnings: string[] = [];
-  const resolvedReadOnly = await resolveTaskProjectId(store, "CONFLICT-1", {
-    tracker: trackerMock,
-    log: { warn: (msg) => warnings.push(msg) },
-  });
-
-  assert.equal(resolvedReadOnly, "proj_tracker");
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0]!, /recovering to tracker project proj_tracker/);
-  // Verify DB was NOT mutated on read-only call across all rows
+  const settled = await settle();
+  assert.equal(settled.projectId, "proj_a");
+  assert.equal(settled.moved, true);
   for (const id of delIds) {
-    assert.equal(store.get(id)!.project_id, "proj_old");
+    const moved = store.get(id)!;
+    assert.equal(moved.project_id, "proj_a", `row #${id} status ${moved.status} should be moved`);
   }
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /proj_old → proj_a/);
 
-  // 3. Mutating recovery path (heal: true): heals historical delegations across ALL statuses in DB
-  const resolvedHeal = await resolveTaskProjectId(store, "CONFLICT-1", {
-    tracker: trackerMock,
-    heal: true,
-  });
-  assert.equal(resolvedHeal, "proj_tracker");
-  for (const id of delIds) {
-    const healed = store.get(id)!;
-    assert.equal(healed.project_id, "proj_tracker", `row #${id} status ${healed.status} should be healed`);
-  }
+  // Nothing is left to move the second time.
+  assert.equal((await settle()).moved, false);
+  assert.equal(notices.length, 1);
+  assert.equal(store.listEvents("task-project.moved").length, 1);
 });
 
 test("connected cross-project scenario: coordinator in proj_coord, task in proj_task, transient failure → watchdog reissue", async () => {
@@ -232,19 +213,11 @@ test("connected cross-project scenario: coordinator in proj_coord, task in proj_
   });
   store.setStatus(staleRow.id, "failed");
 
-  // Server-level resolution: resolveTaskProjectId with tracker and heal: true heals DB and returns authoritative task projectId
-  const resolvedPid = await resolveTaskProjectId(store, "CROSS-1", {
-    tracker: {
-      getTask: async () => ({
-        id: "t-cross-1",
-        key: "CROSS-1",
-        title: "cross task",
-        status: "todo",
-        projectId: "proj_task",
-      }),
-    },
-    heal: true,
-  });
+  // The tracker names the project; the stale row moves with the task.
+  const { projectId: resolvedPid } = await settleTaskProject(
+    { store, bbCli: cli },
+    { taskKey: "CROSS-1", caller: "delegate" },
+  );
   assert.equal(resolvedPid, "proj_task");
   assert.equal(store.get(staleRow.id)!.project_id, "proj_task");
 
@@ -345,7 +318,7 @@ test("connected cross-project scenario: coordinator in proj_coord, task in proj_
   }
 });
 
-test("watchdog reissue: heals historical delegations and resolves task projectId from tracker when absent from task_queue", async () => {
+test("watchdog reissue: moves historical delegations to the tracker project when the task has no queue row", async () => {
   const db = new Database(":memory:");
   for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
@@ -359,7 +332,8 @@ test("watchdog reissue: heals historical delegations and resolves task projectId
     },
     routes: {
       "route-primary": { preset: "p-primary", provider: "acp-primary" },
-      "route-fallback": { preset: "p-fallback", provider: "acp-fallback" },
+      // §58.7: a moved chain takes only trusted routes.
+      "route-fallback": { preset: "p-fallback", provider: "acp-fallback", trust: "trusted-cloud" },
     },
   });
   const policy = parsePolicy(POLICY_TEXT, new Set(["p-primary", "p-fallback"]));
@@ -458,7 +432,7 @@ test("watchdog reissue: heals historical delegations and resolves task projectId
     "error",
   );
 
-  // Watchdog reissue must resolve task project from tracker, heal DB rows, and reissue with proj_task
+  // Watchdog reissue must resolve task project from tracker, move the DB rows, and reissue with proj_task
   assert.ok(dispatchedRow, "expected fresh delegation to be dispatched");
   assert.equal(dispatchedRow.project_id, "proj_task");
 
@@ -466,7 +440,7 @@ test("watchdog reissue: heals historical delegations and resolves task projectId
   assert.ok(fresh, "expected reissue row in store");
   assert.equal(fresh.project_id, "proj_task");
 
-  // Historical rows must be healed to proj_task in DB
+  // Historical rows must be moved to proj_task in DB
   assert.equal(store.get(oldRow.id)!.project_id, "proj_task");
   assert.equal(store.get(activeRow.id)!.project_id, "proj_task");
 });

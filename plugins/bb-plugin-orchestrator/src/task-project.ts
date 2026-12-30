@@ -1,12 +1,18 @@
 /**
- * §49 (r34.73, PLUG-596): authoritative task project confirmation via
- * `bb tasks show <key|ulid> --json`, shared stored-project lookup (skipping
- * tracker project IDs on `unlinked`), and post-write history healing.
+ * §49 (r34.73, PLUG-596) + §58 (r34.90, PLUG-601): authoritative task project
+ * confirmation via `bb tasks show <key|ulid> --json`, the single settlement
+ * every command gets its task project from, and the shared stored-project
+ * lookup (skipping tracker project IDs on `unlinked`).
  */
 import type { BbCli } from "./bb-cli.js";
 import { OrchestratorError } from "./errors.js";
 import { T_RU, type T } from "./i18n/index.js";
-import type { DelegationRow, DelegationStore, TaskQueueRow } from "./store.js";
+import type {
+  DelegationRow,
+  DelegationStore,
+  MoveTaskProjectResult,
+  TaskQueueRow,
+} from "./store.js";
 
 export const CONFIRM_MAX_ATTEMPTS = 3;
 export const CONFIRM_ATTEMPT_TIMEOUT_MS = 10_000;
@@ -16,16 +22,17 @@ export const CONFIRM_MIN_REMAINING_MS = 2_000;
 
 const TASK_KEY_RE = /^[A-Za-z][A-Za-z0-9]*-[0-9]+$/;
 
-const TERMINAL_STATUSES = new Set([
-  "done",
-  "failed",
-  "cancelled",
-  "reissued",
-  "stalled",
-  "quota",
-]);
-
-export type TaskProjectCaller = "delegate" | "enqueue" | "watchdog";
+/** §58.4: who asks for the project — recorded as `caller` in the journal. */
+export type TaskProjectCaller =
+  | "delegate"
+  | "enqueue"
+  | "merge"
+  | "release"
+  | "approve"
+  | "reject"
+  | "resume"
+  | "recover-spec-amend"
+  | "watchdog";
 export type TaskProjectUnavailableReason = "timeout" | "cli" | "invalid-response";
 
 export type ConfirmedTaskProject =
@@ -34,6 +41,8 @@ export type ConfirmedTaskProject =
       taskKey: string;
       projectId: string;
       trackerProjectIds?: readonly string[];
+      /** §58.4: the whole answer, so `release` reads the card once. */
+      card?: Record<string, unknown>;
       attempts: number;
       elapsedMs: number;
     }
@@ -41,6 +50,7 @@ export type ConfirmedTaskProject =
       status: "unlinked";
       taskKey: string;
       trackerProjectIds: readonly string[];
+      card?: Record<string, unknown>;
       attempts: number;
       elapsedMs: number;
     };
@@ -69,6 +79,9 @@ export interface ConfirmTaskProjectOptions {
   log?: { warn?: (msg: string) => void };
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** §58.6 п.5: the watchdog's repeated reads are single attempts. */
+  maxAttempts?: number;
+  attemptTimeoutMs?: number;
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -102,8 +115,19 @@ function nonEmptyTrimmed(v: unknown): string | null {
 }
 
 type SingleAttemptResult =
-  | { status: "confirmed"; taskKey: string; projectId: string; trackerProjectIds: string[] }
-  | { status: "unlinked"; taskKey: string; trackerProjectIds: string[] }
+  | {
+      status: "confirmed";
+      taskKey: string;
+      projectId: string;
+      trackerProjectIds: string[];
+      card: Record<string, unknown>;
+    }
+  | {
+      status: "unlinked";
+      taskKey: string;
+      trackerProjectIds: string[];
+      card: Record<string, unknown>;
+    }
   | { status: "not-found" }
   | { status: "unavailable"; reason: TaskProjectUnavailableReason };
 
@@ -177,10 +201,16 @@ async function runConfirmAttempt(
 
   const linked = nonEmptyTrimmed(parsed.project.linkedBbProjectId);
   if (linked) {
-    return { status: "confirmed", taskKey, projectId: linked, trackerProjectIds: trackerIds };
+    return {
+      status: "confirmed",
+      taskKey,
+      projectId: linked,
+      trackerProjectIds: trackerIds,
+      card: parsed,
+    };
   }
 
-  return { status: "unlinked", taskKey, trackerProjectIds: trackerIds };
+  return { status: "unlinked", taskKey, trackerProjectIds: trackerIds, card: parsed };
 }
 
 /**
@@ -190,9 +220,8 @@ async function runConfirmAttempt(
  * Retries only `unavailable` (up to 3 attempts, 10 s per attempt, 1 s pause,
  * 20 s total budget; no new attempt when < 2 s remain after pause).
  * Records `task-project.retried` when `confirmed`/`unlinked` succeeds after
- * retry. Does NOT write `task-project.unavailable` (callers record it only
- * when refusing with `task-project-unavailable`, §49.1 п.6 / §49.3 п.2б) and
- * never mutates project history (`healTaskProject`).
+ * retry. Does NOT write `task-project.unavailable` (callers record it when
+ * they refuse or start waiting) and never changes the task's records.
  */
 export async function confirmTaskProject(
   bbCli: BbCli,
@@ -206,14 +235,16 @@ export async function confirmTaskProject(
 
   let attempts = 0;
   let lastReason: TaskProjectUnavailableReason = "cli";
+  const maxAttempts = opts?.maxAttempts ?? CONFIRM_MAX_ATTEMPTS;
+  const attemptTimeoutMs = opts?.attemptTimeoutMs ?? CONFIRM_ATTEMPT_TIMEOUT_MS;
 
-  for (let attempt = 1; attempt <= CONFIRM_MAX_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const elapsedBefore = Math.max(0, now() - start);
     const remaining = CONFIRM_TOTAL_BUDGET_MS - elapsedBefore;
     if (attempt > 1 && remaining < CONFIRM_MIN_REMAINING_MS) {
       break;
     }
-    const timeoutMs = Math.min(CONFIRM_ATTEMPT_TIMEOUT_MS, Math.max(1, remaining));
+    const timeoutMs = Math.min(attemptTimeoutMs, Math.max(1, remaining));
     attempts = attempt;
 
     const single = await runConfirmAttempt(bbCli, trimmed, timeoutMs, opts?.log);
@@ -232,6 +263,7 @@ export async function confirmTaskProject(
         taskKey: single.taskKey,
         projectId: single.projectId,
         trackerProjectIds: single.trackerProjectIds,
+        card: single.card,
         attempts,
         elapsedMs,
       };
@@ -249,6 +281,7 @@ export async function confirmTaskProject(
         status: "unlinked",
         taskKey: single.taskKey,
         trackerProjectIds: single.trackerProjectIds,
+        card: single.card,
         attempts,
         elapsedMs,
       };
@@ -264,7 +297,7 @@ export async function confirmTaskProject(
     }
 
     lastReason = single.reason;
-    if (attempt >= CONFIRM_MAX_ATTEMPTS) break;
+    if (attempt >= maxAttempts) break;
 
     const remainingAfterAttempt = CONFIRM_TOTAL_BUDGET_MS - Math.max(0, now() - start);
     if (remainingAfterAttempt - CONFIRM_RETRY_DELAY_MS < CONFIRM_MIN_REMAINING_MS) {
@@ -289,7 +322,8 @@ export function formatElapsedSeconds(elapsedMs: number): string {
   return String(rounded);
 }
 
-/** §49.1 п.6: record one `task-project.unavailable` event on refusal. */
+/** §49.1 п.6: record one `task-project.unavailable` event — per refusal, or
+ * per wait of the watchdog (§58.6 п.6). */
 export function recordTaskProjectUnavailable(
   store: Pick<DelegationStore, "recordTaskEvent"> | undefined,
   fields: {
@@ -314,28 +348,20 @@ export function recordTaskProjectUnavailable(
   );
 }
 
-/** §49.1 п.4 & §49.3 п.2г: structured `task-project-unavailable` refusal. */
+/** §49.1 п.4: structured `task-project-unavailable` refusal of a command. */
 export function taskProjectUnavailableError(
   taskKey: string,
   outcome: Pick<TaskProjectUnavailableOutcome, "reason" | "attempts" | "elapsedMs">,
-  caller: TaskProjectCaller,
   t: T = T_RU,
 ): OrchestratorError {
-  const params = {
-    task: taskKey,
-    attempts: outcome.attempts,
-    seconds: formatElapsedSeconds(outcome.elapsedMs),
-  };
-  const messageKey =
-    caller === "watchdog" ? "tp.unavailableWatchdog" : "tp.unavailableCommand";
-  const hintKey =
-    caller === "watchdog"
-      ? "tp.unavailableWatchdogHint"
-      : "tp.unavailableCommandHint";
   return new OrchestratorError(
     "task-project-unavailable",
-    t(messageKey, params),
-    t(hintKey),
+    t("tp.unavailableCommand", {
+      task: taskKey,
+      attempts: outcome.attempts,
+      seconds: formatElapsedSeconds(outcome.elapsedMs),
+    }),
+    t("tp.unavailableCommandHint"),
     {
       reason: outcome.reason,
       attempts: outcome.attempts,
@@ -363,14 +389,14 @@ export function taskNotFoundError(
   );
 }
 
-/** Single-line coordinator notification for watchdog `task-project-unavailable` / `task-not-found`. */
+/** Single-line coordinator notification for watchdog `task-not-found`. */
 export function formatWatchdogTaskProjectLine(error: OrchestratorError): string {
   const base = `${error.code}: ${error.message}`;
   return error.hint ? `${base} — ${error.hint}` : base;
 }
 
 /**
- * Confirm a task's project for a caller (`delegate` / `enqueue`) or throw
+ * Confirm a task's project for a command that always reads the card, or throw
  * `task-project-unavailable` (recording `task-project.unavailable`) or
  * `task-not-found` (recording no `task-project.*` event).
  */
@@ -397,7 +423,7 @@ export async function confirmTaskProjectOrThrow(
       },
       now(),
     );
-    throw taskProjectUnavailableError(taskKeyOrId, outcome, opts.caller, t);
+    throw taskProjectUnavailableError(taskKeyOrId, outcome, t);
   }
   if (outcome.status === "not-found") {
     throw taskNotFoundError(taskKeyOrId, opts.caller, t);
@@ -619,55 +645,158 @@ export function formatProjectMismatchWarning(
   return `orchestrator: task ${taskKey} project mismatch: working ${workingProjectId}, tracker ${trackerProjectId}; using working project ${workingProjectId}; public routes closed`;
 }
 
-/**
- * §49.2 п.7: pre-write predicate matching §32.2 п.2 for post-write history
- * healing (`store.healTaskProject`). Must be evaluated BEFORE the write:
- * - `task_queue` row has no project (`project_id` and `payload.project_id` empty);
- * - no active delegation with a project;
- * - historical completed delegation project exists and differs from `confirmedProjectId`.
- */
-export function canHealTaskProjectHistory(
-  store: Partial<
-    Pick<
-      DelegationStore,
-      "getTask" | "activeByTaskKey" | "latestDoneResultByTask" | "delegationsByTask"
-    >
-  >,
+/** §58.4: the recorded project, for commands that never ask the tracker. */
+export function recordedTaskProjectId(
+  store: Parameters<typeof storedTaskProjectId>[0],
   taskKey: string,
-  confirmedProjectId: string,
-): boolean {
-  if (!confirmedProjectId) return false;
-  if (taskQueueProjectId(store.getTask?.(taskKey))) return false;
-  if (nonEmptyTrimmed(store.activeByTaskKey?.(taskKey)?.project_id)) return false;
-
-  const done = store.latestDoneResultByTask?.(taskKey);
-  let donePid = nonEmptyTrimmed(done?.project_id);
-  if (!donePid) {
-    const all = store.delegationsByTask?.(taskKey) ?? [];
-    for (const d of all) {
-      if (TERMINAL_STATUSES.has(d.status)) {
-        const pid = nonEmptyTrimmed(d.project_id);
-        if (pid) {
-          donePid = pid;
-          break;
-        }
-      }
-    }
-  }
-  return Boolean(donePid && donePid !== confirmedProjectId);
+): string | null {
+  return storedTaskProjectId(store, taskKey, { includeDelegations: true });
 }
 
-/** §49.2 п.7: best-effort post-write history healing; never fails a succeeded op. */
-export function healTaskProjectSafe(
-  store: Partial<Pick<DelegationStore, "healTaskProject">>,
-  taskKey: string,
-  projectId: string,
-  log?: { warn?: (msg: string) => void },
-): void {
+export interface SettleTaskProjectDeps {
+  store: Pick<
+    DelegationStore,
+    | "getTask"
+    | "activeByTaskKey"
+    | "delegationsByTask"
+    | "moveTaskProject"
+    | "setTaskProjectSource"
+    | "recordTaskEvent"
+  >;
+  bbCli: BbCli;
+  /** §58.3 п.8: one line to the task's coordinator after a move. */
+  notifyCoordinator?: (threadId: string, text: string) => Promise<void>;
+  log?: { warn?: (msg: string) => void };
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  t?: T;
+}
+
+/** §58.2: what a command learns about its task's project. */
+export interface SettledTaskProject {
+  taskKey: string;
+  /** The caller's project never stands in; null — no project anywhere. */
+  projectId: string | null;
+  /** Null — the row's source is `tracker` and the tracker was not asked. */
+  outcome: TaskProjectOutcome | null;
+  moved: boolean;
+  /** The records disagree with the tracker, but live work holds the move. */
+  postponed: boolean;
+}
+
+/**
+ * §58.2 (r34.90, PLUG-601): the only way a command gets the project of an
+ * existing task. A row confirmed by the tracker answers without a request;
+ * otherwise the tracker is asked (or the outcome the command already has is
+ * used), and records that disagree move to the tracker's project (§58.3).
+ */
+export async function settleTaskProject(
+  deps: SettleTaskProjectDeps,
+  input: { taskKey: string; caller: TaskProjectCaller; outcome?: TaskProjectOutcome },
+): Promise<SettledTaskProject> {
+  const { store } = deps;
+  if (!input.outcome) {
+    const row = store.getTask(input.taskKey);
+    const projectId = taskQueueProjectId(row);
+    if (row?.project_source === "tracker" && projectId) {
+      return { taskKey: row.task_key, projectId, outcome: null, moved: false, postponed: false };
+    }
+  }
+  const outcome = input.outcome ?? (await confirmTaskProject(deps.bbCli, input.taskKey, deps));
+  return applyTaskProjectOutcome(deps, { ...input, outcome });
+}
+
+/** §58.2 п.3: what the records become for an answer already at hand. */
+export async function applyTaskProjectOutcome(
+  deps: Omit<SettleTaskProjectDeps, "bbCli">,
+  input: { taskKey: string; caller: TaskProjectCaller; outcome: TaskProjectOutcome },
+): Promise<SettledTaskProject> {
+  const { store } = deps;
+  const { outcome } = input;
+  if (outcome.status === "confirmed") {
+    const { taskKey, projectId } = outcome;
+    const move = store.moveTaskProject(
+      {
+        taskKey,
+        projectId,
+        trackerProjectIds: outcome.trackerProjectIds,
+        caller: input.caller,
+      },
+      (deps.now ?? Date.now)(),
+    );
+    if (move.status === "moved") await reportProjectMove(deps, move);
+    const recorded = move.status === "postponed" ? taskQueueProjectId(store.getTask(taskKey)) : null;
+    if (recorded) {
+      deps.log?.warn?.(formatProjectMismatchWarning(taskKey, recorded, projectId));
+    }
+    return {
+      taskKey,
+      projectId: recorded ?? projectId,
+      outcome,
+      moved: move.status === "moved",
+      postponed: recorded !== null,
+    };
+  }
+  const taskKey = outcome.status === "unlinked" ? outcome.taskKey : input.taskKey.trim().toUpperCase();
+  if (outcome.status === "unlinked") store.setTaskProjectSource(taskKey, "unknown");
+  return {
+    taskKey,
+    projectId: storedTaskProjectId(store, taskKey, {
+      skipIds: outcome.status === "unlinked" ? outcome.trackerProjectIds : undefined,
+      includeDelegations: true,
+    }),
+    outcome,
+    moved: false,
+    postponed: false,
+  };
+}
+
+/** §58.4: `settleTaskProject` for commands that refuse on tracker silence. */
+export async function settleTaskProjectOrThrow(
+  deps: SettleTaskProjectDeps,
+  input: Parameters<typeof settleTaskProject>[1],
+): Promise<SettledTaskProject> {
+  const settled = await settleTaskProject(deps, input);
+  const { outcome } = settled;
+  if (outcome?.status === "unavailable") {
+    recordTaskProjectUnavailable(
+      deps.store,
+      {
+        taskKey: input.taskKey,
+        reason: outcome.reason,
+        attempts: outcome.attempts,
+        elapsedMs: outcome.elapsedMs,
+        caller: input.caller,
+      },
+      (deps.now ?? Date.now)(),
+    );
+    throw taskProjectUnavailableError(input.taskKey, outcome, deps.t);
+  }
+  return settled;
+}
+
+/** §58.3 п.8: the move is already committed — a failed notice is only logged. */
+async function reportProjectMove(
+  deps: Omit<SettleTaskProjectDeps, "bbCli">,
+  move: MoveTaskProjectResult,
+): Promise<void> {
+  const t = deps.t ?? T_RU;
+  const text =
+    t("tp.moved", {
+      task: move.taskKey,
+      from: move.from.join(", "),
+      to: move.to,
+      n: move.delegations,
+      contract: t(move.contract ? "tp.yes" : "tp.no"),
+    }) + (move.contract ? `; ${t("tp.movedContract")}` : "");
+  if (!move.coordinatorThreadId || !deps.notifyCoordinator) {
+    deps.log?.warn?.(`orchestrator: ${text}`);
+    return;
+  }
   try {
-    store.healTaskProject?.(taskKey, projectId);
+    await deps.notifyCoordinator(move.coordinatorThreadId, text);
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    log?.warn?.(`orchestrator: healTaskProject(${taskKey}, ${projectId}) failed: ${msg}`);
+    const why = e instanceof Error ? e.message : String(e);
+    deps.log?.warn?.(`orchestrator: notify ${move.coordinatorThreadId}: ${why}; ${text}`);
   }
 }

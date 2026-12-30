@@ -84,7 +84,7 @@ const RANGES_VIA_MIGRATION = process.env.PLUG576_RANGES_VIA_MIGRATION === "1";
 const RANGES_MIG_IDX = MIGRATIONS.findIndex((m) =>
   m.includes("CREATE TABLE IF NOT EXISTS task_spec_accepted_ranges"),
 );
-const pendingRangesMigration = new WeakMap<DelegationStore, () => void>();
+const pendingRangesMigration = new WeakMap<DelegationStore, { db: InstanceType<typeof Database>; run: () => void }>();
 let migratedRangeRecords = 0;
 
 function makeStore(): DelegationStore {
@@ -96,8 +96,11 @@ function makeStore(): DelegationStore {
   assert.ok(RANGES_MIG_IDX > 0, "migration for task_spec_accepted_ranges must exist");
   for (const m of MIGRATIONS.slice(0, RANGES_MIG_IDX)) db.exec(m);
   const store = new DelegationStore(db);
-  pendingRangesMigration.set(store, () => {
-    for (const m of MIGRATIONS.slice(RANGES_MIG_IDX)) db.exec(m);
+  pendingRangesMigration.set(store, {
+    db,
+    run: () => {
+      for (const m of MIGRATIONS.slice(RANGES_MIG_IDX)) db.exec(m);
+    },
   });
   return store;
 }
@@ -115,14 +118,37 @@ function seedContract(
   },
 ): void {
   const taskKey = opts.taskKey ?? "DEMO-1";
-  store.insertTask({
-    taskKey,
-    projectId: "proj-demo",
-    coordinatorThreadId: "coord-demo",
-    route: opts.kind === "bugfix" ? "fix" : "feature",
-    level: "medium",
-    confirmationMode: "auto",
-  });
+  const pendingMig = pendingRangesMigration.get(store);
+  if (pendingMig) {
+    // Pre-project_source schema (before PLUG-601 migration): insert the row without project_source.
+    const ts = Date.now();
+    pendingMig.db
+      .prepare(
+        `INSERT INTO task_queue (
+          task_key, project_id, coordinator_thread_id, route, level,
+          node, status, confirmation_mode, entered_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'start', 'queued', 'auto', ?, ?, ?)`,
+      )
+      .run(
+        taskKey,
+        "proj-demo",
+        "coord-demo",
+        opts.kind === "bugfix" ? "fix" : "feature",
+        "medium",
+        ts,
+        ts,
+        ts,
+      );
+  } else {
+    store.insertTask({
+      taskKey,
+      projectId: "proj-demo",
+      coordinatorThreadId: "coord-demo",
+      route: opts.kind === "bugfix" ? "fix" : "feature",
+      level: "medium",
+      confirmationMode: "auto",
+    });
+  }
   store.saveSpecContract({
     taskKey,
     projectId: "proj-demo",
@@ -134,10 +160,9 @@ function seedContract(
     approvalId: `appr:proj-demo:${taskKey}:${opts.specSha}:1`,
     preparedBaseSha: opts.preparedBaseSha ?? null,
   });
-  const runMigration = pendingRangesMigration.get(store);
-  if (runMigration) {
+  if (pendingMig) {
     pendingRangesMigration.delete(store);
-    runMigration();
+    pendingMig.run();
     const ranges = store.listSpecAcceptedRanges(taskKey);
     const prepared = (opts.preparedBaseSha ?? "").trim();
     if ((opts.kind ?? "behavior_change") === "behavior_change" && prepared && opts.specSha.trim()) {

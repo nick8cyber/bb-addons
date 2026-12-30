@@ -854,6 +854,10 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
   COORDINATOR_WAITS_MIGRATION,
   // §54.5 п.1 (r34.82, PLUG-629): manual acknowledgement timestamp for rescues.
   `ALTER TABLE janitor_rescues ADD COLUMN acked_at INTEGER`,
+  // §58.1 (r34.90, PLUG-601): who confirmed the row's project. Rows written
+  // before this migration, open or closed, stay `unknown`.
+  `ALTER TABLE task_queue ADD COLUMN project_source TEXT NOT NULL DEFAULT 'unknown'
+     CHECK (project_source IN ('tracker', 'unknown'))`,
 ];
 
 /**
@@ -1414,9 +1418,72 @@ export const PASSIVE_ALARM_STATUSES = new Set<TaskStatus>([
   "cancelled",
 ]);
 
+/** §58.1: `tracker` — the row's project was confirmed by the tracker. */
+export type TaskProjectSource = "tracker" | "unknown";
+
+/** §58.3: outcome of `moveTaskProject`. */
+export interface MoveTaskProjectResult {
+  /** `moved` — at least one non-empty project changed; `unchanged` — the
+   * records already match (the source may have been confirmed); `postponed` —
+   * a live delegation or release holds the move. */
+  status: "moved" | "unchanged" | "postponed";
+  taskKey: string;
+  from: string[];
+  to: string;
+  delegations: number;
+  releases: number;
+  /** The accepted spec contract moved with the task. */
+  contract: boolean;
+  /** Who gets the notice: the queue row's coordinator, else the newest delegation's. */
+  coordinatorThreadId: string | null;
+}
+
+/** §58.6 п.4: the durable «waiting for the tracker» mark. */
+export interface TaskProjectWait {
+  since: number;
+  /** The silence itself put the row into the busy-route queue. */
+  queued: boolean;
+  /** The one long-wait notice has been sent. */
+  noticed: boolean;
+}
+
+export const PROJECT_MOVED_STEP = "project-moved";
+export const TASK_PROJECT_WAIT_STEP = "task-project-wait";
+
+type JsonObject = Record<string, unknown>;
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonObject(raw: string | null | undefined): JsonObject | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isJsonObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function trimmedId(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** `appr:<project>:…` / `appr:transition:<project>:…` cut around the project. */
+function splitApprovalProject(
+  approvalId: unknown,
+): { head: string; project: string; tail: string } | null {
+  if (typeof approvalId !== "string") return null;
+  const match = /^(appr:(?:transition:)?)([^:]+)(:.*)$/s.exec(approvalId);
+  return match ? { head: match[1]!, project: match[2]!, tail: match[3]! } : null;
+}
+
 export interface TaskQueueRow {
   task_key: string;
   project_id: string;
+  /** §58.1; absent only on synthesized rows. */
+  project_source?: TaskProjectSource;
   coordinator_thread_id: string;
   route: TaskRoute;
   level: TaskLevel;
@@ -2422,6 +2489,7 @@ export class DelegationStore {
         (e) =>
           e?.step !== "reissue-pending" &&
           e?.step !== "reissue-decision-pending" &&
+          e?.step !== TASK_PROJECT_WAIT_STEP &&
           e?.step !== "chain-exhausted",
       );
       kept.push({ step: "chain-exhausted", message: `${reason}@${at}` });
@@ -2550,6 +2618,7 @@ export class DelegationStore {
       errors = errors.filter(
         (e) =>
           e?.step !== "queue-waiting" &&
+          e?.step !== TASK_PROJECT_WAIT_STEP &&
           e?.step !== "coordinator-cancel-pending" &&
           e?.step !== "coordinator-cancel",
       );
@@ -4910,7 +4979,8 @@ export class DelegationStore {
             const kept = (parsed as { step?: string }[]).filter(
               (e) =>
                 e?.step !== "reissue-pending" &&
-                e?.step !== "reissue-decision-pending",
+                e?.step !== "reissue-decision-pending" &&
+                e?.step !== TASK_PROJECT_WAIT_STEP,
             );
             if (kept.length !== parsed.length) {
               this.db
@@ -5168,7 +5238,8 @@ export class DelegationStore {
           e?.step !== "coordinator-cancel-pending" &&
           e?.step !== "coordinator-cancel" &&
           e?.step !== "reissue-pending" &&
-          e?.step !== "queue-waiting",
+          e?.step !== "queue-waiting" &&
+          e?.step !== TASK_PROJECT_WAIT_STEP,
       );
       errors.push({ step: "coordinator-cancel", message: actor });
       const at = Date.now();
@@ -8236,22 +8307,17 @@ export class DelegationStore {
     return row?.publish_branch ?? null;
   }
 
-  /** §17.3 (Б4): all delegations the §14 merge recorded into this branch
-   * — every task's of THIS project, not only the released one (ревью
-   * PLUG-214: a row from another project with the same `merged_into`,
-   * or a stale row whose merge commit is gone, must not block the
-   * gate with «отсутствует в копии»). */
-  mergedDelegationsInto(
-    branch: string,
-    projectId: string | null,
-  ): DelegationRow[] {
+  /** §17.3 (Б4) + §58.5: every delegation the §14 merge recorded into this
+   * branch, whatever its project — the project of a record may change, the
+   * commit does not. Rows of another repository with a branch of the same
+   * name are told apart by the caller: their commit is absent in its copy. */
+  mergedDelegationsInto(branch: string): DelegationRow[] {
     return this.db
       .prepare(
         `SELECT * FROM delegations
-         WHERE merge_status = 'merged' AND merged_into = ?
-           AND project_id IS ?`,
+         WHERE merge_status = 'merged' AND merged_into = ?`,
       )
-      .all(branch, projectId) as DelegationRow[];
+      .all(branch) as DelegationRow[];
   }
 
   /**
@@ -9097,6 +9163,7 @@ export class DelegationStore {
     input: {
       taskKey: string;
       projectId: string;
+      projectSource?: TaskProjectSource;
       coordinatorThreadId: string;
       route: TaskRoute;
       level: TaskLevel;
@@ -9122,14 +9189,15 @@ export class DelegationStore {
       this.db
         .prepare(
           `INSERT INTO task_queue (
-            task_key, project_id, coordinator_thread_id, route, level,
+            task_key, project_id, project_source, coordinator_thread_id, route, level,
             node, status, priority, depends_on, confirmation_mode, branch,
             release_note, payload, entered_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'start', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, 'start', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           key,
           input.projectId,
+          input.projectSource ?? "unknown",
           input.coordinatorThreadId,
           input.route,
           input.level,
@@ -9165,6 +9233,7 @@ export class DelegationStore {
     input: {
       taskKey: string;
       projectId?: string;
+      projectSource?: TaskProjectSource;
       coordinatorThreadId?: string;
       route: TaskRoute;
       level: TaskLevel;
@@ -9199,7 +9268,7 @@ export class DelegationStore {
       this.db
         .prepare(
           `UPDATE task_queue SET
-            project_id = ?,
+            project_id = ?, project_source = ?,
             route = ?, level = ?, priority = ?, depends_on = ?, confirmation_mode = ?,
             branch = ?, release_note = ?, payload = ?,
             node = 'start', status = 'queued',
@@ -9212,6 +9281,7 @@ export class DelegationStore {
         )
         .run(
           projectId,
+          input.projectSource ?? "unknown",
           input.route,
           input.level,
           priority,
@@ -9254,6 +9324,9 @@ export class DelegationStore {
     const setClauses: string[] = ["updated_at = ?"];
     const values: unknown[] = [now];
     for (const [k, v] of Object.entries(updates)) {
+      // §58.1 п.5: the project and its source change only through the
+      // enqueue/adopt writes and `moveTaskProject`.
+      if (k === "project_id" || k === "project_source") continue;
       if (k !== "task_key" && k !== "updated_at" && v !== undefined) {
         setClauses.push(`${k} = ?`);
         values.push(v);
@@ -9779,6 +9852,7 @@ export class DelegationStore {
     input: {
       taskKey: string;
       projectId: string;
+      projectSource?: TaskProjectSource;
       coordinatorThreadId: string;
       route: TaskRoute;
       level: TaskLevel;
@@ -9810,14 +9884,15 @@ export class DelegationStore {
         this.db
           .prepare(
             `INSERT INTO task_queue (
-              task_key, project_id, coordinator_thread_id, route, level,
+              task_key, project_id, project_source, coordinator_thread_id, route, level,
               node, status, priority, depends_on, confirmation_mode, branch,
               release_note, payload, entered_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 100, NULL, ?, ?, NULL, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, NULL, ?, ?, NULL, ?, ?, ?, ?)`,
           )
           .run(
             key,
             input.projectId,
+            input.projectSource ?? "unknown",
             input.coordinatorThreadId,
             input.route,
             input.level,
@@ -9834,7 +9909,7 @@ export class DelegationStore {
         this.db
           .prepare(
             `UPDATE task_queue SET
-              project_id = ?, coordinator_thread_id = ?, route = ?, level = ?,
+              project_id = ?, project_source = ?, coordinator_thread_id = ?, route = ?, level = ?,
               node = ?, status = ?, priority = 100, depends_on = NULL,
               confirmation_mode = ?, branch = ?, release_note = NULL, payload = ?,
               interaction_id = NULL, spec_sha = NULL, acceptance_sha = NULL, result_sha = NULL,
@@ -9846,6 +9921,7 @@ export class DelegationStore {
           )
           .run(
             input.projectId,
+            input.projectSource ?? "unknown",
             input.coordinatorThreadId,
             input.route,
             input.level,
@@ -10219,14 +10295,299 @@ export class DelegationStore {
     return null;
   }
 
-  healTaskProject(taskKey: string, projectId: string): void {
-    const key = normalizeTaskKey(taskKey);
+  /** §58.1 п.2–3: confirm the recorded project, or withdraw the confirmation. */
+  setTaskProjectSource(taskKey: string, source: TaskProjectSource): void {
     this.db
-      .prepare(
-        `UPDATE delegations SET project_id = ? WHERE task_key = ? AND level <> 'release-audit'
-           AND status IN ('done', 'failed', 'cancelled', 'reissued', 'stalled', 'quota')`,
-      )
-      .run(projectId, key);
+      .prepare(`UPDATE task_queue SET project_source = ? WHERE task_key = ? AND project_source <> ?`)
+      .run(source, normalizeTaskKey(taskKey), source);
+  }
+
+  /**
+   * §58.3 (r34.90, PLUG-601): move every record of the task to the project
+   * the tracker named — the queue row, the accepted contract with the project
+   * segment of its approval id, delegations and releases — in one
+   * transaction. Conditions and the current project are read inside it, so a
+   * second caller finds nothing to do. Timestamps, node, status and counters
+   * keep their values: the gates order approvals by them.
+   */
+  moveTaskProject(
+    input: {
+      taskKey: string;
+      projectId: string;
+      /** Tracker-side project ids of the answer: never a bb project. */
+      trackerProjectIds?: readonly string[];
+      caller: string;
+    },
+    now: number = Date.now(),
+  ): MoveTaskProjectResult {
+    return this.db.transaction((): MoveTaskProjectResult => {
+      const key = normalizeTaskKey(input.taskKey);
+      const to = input.projectId.trim();
+      const task = this.getTask(key);
+      const payload = parseJsonObject(task?.payload);
+      const rowProject = trimmedId(task?.project_id) ?? trimmedId(payload?.project_id);
+      const result = (
+        status: MoveTaskProjectResult["status"],
+        extra: Partial<MoveTaskProjectResult> = {},
+      ): MoveTaskProjectResult => ({
+        status,
+        taskKey: key,
+        from: [],
+        to,
+        delegations: 0,
+        releases: 0,
+        contract: false,
+        coordinatorThreadId: null,
+        ...extra,
+      });
+
+      if (task && rowProject === to) {
+        if (task.project_id !== to || task.project_source !== "tracker") {
+          this.db
+            .prepare(`UPDATE task_queue SET project_id = ?, project_source = 'tracker' WHERE task_key = ?`)
+            .run(to, key);
+        }
+        return result("unchanged");
+      }
+
+      // п.1: a live round would record its result under the old project.
+      const busy = this.db
+        .prepare(
+          `SELECT 1 AS x FROM delegations WHERE task_key = ? AND status IN ('dispatching', 'running')
+           UNION ALL
+           SELECT 1 FROM releases WHERE task_key = ? AND status IN ('auditing', 'publishing')
+           LIMIT 1`,
+        )
+        .get(key, key);
+      if (busy) return result("postponed");
+
+      // п.2: ids to replace. Without a queue project any recorded one is.
+      const anyProject = !rowProject;
+      const wrong = new Set<string>();
+      for (const id of [task?.project_id, payload?.project_id, ...(input.trackerProjectIds ?? [])]) {
+        const clean = trimmedId(id);
+        if (clean && clean !== to) wrong.add(clean);
+      }
+      const replaceable = (id: unknown): boolean => {
+        const clean = trimmedId(id);
+        return clean !== null && clean !== to && (anyProject || wrong.has(clean));
+      };
+      const from = new Set<string>();
+      const take = (id: unknown): boolean => {
+        if (!replaceable(id)) return false;
+        from.add(trimmedId(id)!);
+        return true;
+      };
+      const moveApproval = (approvalId: unknown): string | null => {
+        const parsed = splitApprovalProject(approvalId);
+        if (!parsed || parsed.project === "proj" || !take(parsed.project)) return null;
+        return `${parsed.head}${to}${parsed.tail}`;
+      };
+      let contract = false;
+
+      if (task) {
+        take(task.project_id);
+        let nextPayload = task.payload;
+        if (payload) {
+          let changed = false;
+          if ("project_id" in payload) {
+            take(payload.project_id);
+            if (payload.project_id !== to) {
+              payload.project_id = to;
+              changed = true;
+            }
+          }
+          const nested = [payload.spec_contract, payload.specContract].filter(isJsonObject);
+          for (const target of [payload, ...nested]) {
+            for (const field of ["approval_id", "approvalId"]) {
+              const moved = moveApproval(target[field]);
+              if (moved) {
+                target[field] = moved;
+                contract = true;
+                changed = true;
+              }
+            }
+          }
+          for (const target of nested) {
+            for (const field of ["project_id", "projectId"]) {
+              if (take(target[field])) {
+                target[field] = to;
+                changed = true;
+              }
+            }
+          }
+          if (changed) nextPayload = JSON.stringify(payload);
+        }
+        this.db
+          .prepare(
+            `UPDATE task_queue SET project_id = ?, project_source = 'tracker', payload = ? WHERE task_key = ?`,
+          )
+          .run(to, nextPayload, key);
+      }
+
+      const stored = this.getSpecContract(key);
+      if (stored) {
+        const approval = moveApproval(stored.approval_id);
+        const projectMoved = take(stored.project_id);
+        const fill = trimmedId(stored.project_id) === null;
+        if (approval || projectMoved || fill) {
+          this.db
+            .prepare(`UPDATE task_spec_contracts SET project_id = ?, approval_id = ? WHERE task_key = ?`)
+            .run(projectMoved || fill ? to : stored.project_id, approval ?? stored.approval_id, key);
+        }
+        if (approval || (projectMoved && trimmedId(stored.approval_id))) contract = true;
+      }
+
+      let delegations = 0;
+      const rows = this.db
+        .prepare(`SELECT * FROM delegations WHERE task_key = ? AND level <> 'release-audit' ORDER BY id`)
+        .all(key) as DelegationRow[];
+      for (const row of rows) {
+        const own = trimmedId(row.project_id);
+        // A project outside the set is a repository project recorded on
+        // purpose (merge autofix, §41.6 п.2).
+        if (own && own !== to && !replaceable(own)) continue;
+        const attach = parseJsonObject(row.attach);
+        let nextAttach = row.attach;
+        if (attach?.kind === "spec_review" && attach.projectId !== to &&
+            (trimmedId(attach.projectId) === null || replaceable(attach.projectId))) {
+          take(attach.projectId);
+          nextAttach = JSON.stringify({ ...attach, projectId: to });
+        }
+        if (own === to && nextAttach === row.attach) continue;
+        let errors = row.setup_errors;
+        if (own && own !== to) {
+          take(own);
+          delegations++;
+          errors = JSON.stringify([
+            ...(this.setupErrorsOf(row) ?? []),
+            { step: PROJECT_MOVED_STEP, message: JSON.stringify({ from: own, to }) },
+          ]);
+        }
+        this.db
+          .prepare(`UPDATE delegations SET project_id = ?, attach = ?, setup_errors = ? WHERE id = ?`)
+          .run(to, nextAttach, errors, row.id);
+      }
+
+      let releases = 0;
+      const releaseRows = this.db
+        .prepare(`SELECT id, project_id FROM releases WHERE task_key = ?`)
+        .all(key) as { id: number; project_id: string | null }[];
+      for (const row of releaseRows) {
+        if (!take(row.project_id)) continue;
+        this.db.prepare(`UPDATE releases SET project_id = ? WHERE id = ?`).run(to, row.id);
+        releases++;
+      }
+
+      if (from.size === 0) return result("unchanged");
+      const moved = result("moved", {
+        from: [...from],
+        delegations,
+        releases,
+        contract,
+        coordinatorThreadId:
+          trimmedId(task?.coordinator_thread_id) ?? trimmedId(rows.at(-1)?.coordinator_thread_id),
+      });
+      this.emitEvent(
+        "task-project.moved",
+        {
+          taskKey: key,
+          from: moved.from,
+          to,
+          caller: input.caller,
+          delegations,
+          releases,
+          contract,
+        },
+        now,
+      );
+      return moved;
+    })();
+  }
+
+  /** §58.7 п.1: the row or a predecessor of its reissue chain was moved to
+   * another project — its materials may come from the old repository. */
+  chainProjectMoved(row: DelegationRow): boolean {
+    const seen = new Set<number>();
+    let cur: DelegationRow | undefined = this.get(row.id) ?? row;
+    while (cur && !seen.has(cur.id)) {
+      if (this.findSetupError(cur, PROJECT_MOVED_STEP)) return true;
+      seen.add(cur.id);
+      cur = cur.reissue_of != null ? this.get(cur.reissue_of) : undefined;
+    }
+    return false;
+  }
+
+  /** §58.6 п.4: the parsed wait mark of a row, or null. */
+  taskProjectWait(row: DelegationRow): TaskProjectWait | null {
+    const mark = this.findSetupError(row, TASK_PROJECT_WAIT_STEP);
+    if (!mark) return null;
+    const doc = parseJsonObject(mark.message);
+    return {
+      since: typeof doc?.since === "number" ? doc.since : row.updated_at,
+      queued: doc?.queued === true,
+      noticed: doc?.noticed === true,
+    };
+  }
+
+  /**
+   * §58.6 п.1–2, п.4: the tracker is silent — keep the chain open. An
+   * unspawned `dispatching` row joins the busy-route queue (its mark proves
+   * there is no thread); a finished row keeps its outcome and stays
+   * reissue-undecided. `started` — this call opened the wait. Null — the row
+   * is no longer the watchdog's to hold.
+   */
+  waitForTaskProject(id: number, now: number): { started: boolean } | null {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      if (!row || this.findSetupError(row, "coordinator-cancel") ||
+          this.findSetupError(row, "coordinator-cancel-pending")) return null;
+      const existing = this.taskProjectWait(row);
+      let queued = false;
+      if (row.status === "dispatching") {
+        if (row.thread_id != null) return null;
+        if (row.queued_at == null) {
+          this.setQueuedAt(id, now);
+          queued = true;
+        }
+      } else if (row.status === "stalled" || row.status === "quota" || row.status === "failed") {
+        if (!this.findSetupError(row, "reissue-decision-pending")) {
+          this.setSetupError(id, "reissue-decision-pending", "watchdog");
+        }
+      } else {
+        return null;
+      }
+      if (existing) return { started: false };
+      this.setSetupError(
+        id,
+        TASK_PROJECT_WAIT_STEP,
+        JSON.stringify({ since: now, queued, noticed: false }),
+      );
+      return { started: true };
+    })();
+  }
+
+  /** §58.6 п.6: claim the single long-wait notice of this wait. */
+  claimTaskProjectWaitNotice(id: number): boolean {
+    return this.db.transaction(() => {
+      const row = this.get(id);
+      const wait = row && this.taskProjectWait(row);
+      if (!wait || wait.noticed) return false;
+      this.setSetupError(id, TASK_PROJECT_WAIT_STEP, JSON.stringify({ ...wait, noticed: true }));
+      return true;
+    })();
+  }
+
+  /** §58.6 п.3–4: the tracker answered. A queue place the silence gave is
+   * taken anew, so the wait is never charged to `routeBusyWaitSeconds`. */
+  endTaskProjectWait(id: number, now: number): void {
+    this.db.transaction(() => {
+      const row = this.get(id);
+      const wait = row && this.taskProjectWait(row);
+      if (!row || !wait) return;
+      this.removeSetupErrors(id, TASK_PROJECT_WAIT_STEP);
+      if (wait.queued && row.queued_at != null) this.setQueuedAt(id, now);
+    })();
   }
 
   /** §24.1: Active coordinator worktrees for hooks doctor */

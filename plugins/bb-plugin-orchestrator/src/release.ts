@@ -172,7 +172,14 @@ import {
 } from "./zero-leak-gate.js";
 import { sandboxAdmission } from "./zero-leak-sandbox.js";
 import {
+  confirmTaskProjectOrThrow,
+  settleTaskProject,
+  type SettledTaskProject,
+  type SettleTaskProjectDeps,
+} from "./task-project.js";
+import {
   ACTIVE_STATUSES,
+  PROJECT_MOVED_STEP,
   RELEASE_CLEANUP_PREFIX,
   normalizeTaskKey,
 } from "./store.js";
@@ -420,6 +427,8 @@ export interface ReleaseDeps {
   bbCli: BbCli;
   cmd: CmdRunner;
   threads: ReleaseThreads;
+  /** orchestrator §58.3 п.8: one line to the task's coordinator after a move. */
+  notifyCoordinator?: (threadId: string, text: string) => Promise<void>;
   /** orchestrator §47.7 п.1 (PLUG-558): detach a confirmed-gone coordinator. */
   markCoordinatorGone?(threadId: string): boolean | void;
   /** The §4.3–4.6 dispatch steps deps (audit dispatch shares them). */
@@ -531,6 +540,8 @@ export interface ReleaseInput {
    * блокировку unmerged-ui и перевести незамерженные UI-фичи того же
    * плагина в `dropped`. */
   forceDropUnmerged?: string;
+  /** §58.2 п.6: the CLI's settlement; absent — step 1 settles itself. */
+  taskProject?: SettledTaskProject;
 }
 
 export interface ReleaseResult {
@@ -1097,30 +1108,39 @@ export async function writeLeaksSnapshot(
 
 const TASK_KEY_RE = /^[A-Za-z][A-Za-z0-9]*-[0-9]+$/;
 
+/** §58.4: one card read gives the key, the comments and the project. The
+ * CLI settles before the graph gate and passes the answer in. */
 async function resolveTask(
   deps: ReleaseDeps,
-  input: string,
-): Promise<{ key: string; show: TaskShow }> {
-  let key = input.trim();
-  const show = await runJson<TaskShow>(deps.bbCli, [
-    "tasks",
-    "show",
-    key,
-    "--json",
-  ]).catch((e) => {
+  input: Pick<ReleaseInput, "taskKey" | "taskProject">,
+): Promise<{ key: string; show: TaskShow; taskProjectId: string | null }> {
+  const settled = input.taskProject ?? (await settleReleaseProject(deps, input.taskKey));
+  const { outcome } = settled;
+  const card = outcome?.status === "confirmed" || outcome?.status === "unlinked" ? outcome.card : null;
+  if (!card || !TASK_KEY_RE.test(settled.taskKey)) {
     throw new OrchestratorError(
       "task-not-found",
-      `cannot resolve task "${input}": ${message(e)}`,
-    );
-  });
-  if (show.task?.key) key = show.task.key;
-  if (!TASK_KEY_RE.test(key)) {
-    throw new OrchestratorError(
-      "task-not-found",
-      `cannot resolve task "${input}" to a key`,
+      `cannot resolve task "${input.taskKey}" to a key`,
     );
   }
-  return { key: key.toUpperCase(), show };
+  return {
+    key: settled.taskKey.toUpperCase(),
+    show: card as TaskShow,
+    taskProjectId: settled.projectId,
+  };
+}
+
+/** release §2 «Проект задачи»: read the card with retries, move foreign
+ * records, refuse on silence (`task-project-unavailable`). */
+export async function settleReleaseProject(
+  deps: SettleTaskProjectDeps,
+  taskKey: string,
+): Promise<SettledTaskProject> {
+  const outcome = await confirmTaskProjectOrThrow(deps.bbCli, taskKey.trim(), {
+    ...deps,
+    caller: "release",
+  });
+  return settleTaskProject(deps, { taskKey: outcome.taskKey, caller: "release", outcome });
 }
 
 /** Step-1 review verdict (§16.7 r25): the auditor ends its report with a
@@ -1379,12 +1399,12 @@ async function configuredTargetBranchHint(
   try {
     const cfg = deps.loadReleaseConfig().config;
     if (!cfg) return undefined;
-    if (repo && projectId) {
+    if (repo) {
       try {
         const settingsProject = await settingsProjectId(
           deps,
           repo,
-          projectId,
+          projectId ?? "",
           cfg,
         );
         return resolveProject(cfg, settingsProject).target.branch;
@@ -1408,9 +1428,11 @@ async function acceptTask(
 ): Promise<{
   taskKey: string;
   executor: DelegationRow;
+  /** §58.2: the settled task project; null — none in the tracker or records. */
+  taskProjectId: string | null;
 }> {
   const t = deps.t ?? T_RU;
-  const { key, show } = await resolveTask(deps, input.taskKey);
+  const { key, show, taskProjectId } = await resolveTask(deps, input);
   const missing: string[] = [];
 
   // §2.3 r24: levels carry a `role` — executors do the work, auditor
@@ -1585,7 +1607,7 @@ async function acceptTask(
         sha: requiredSha,
         targetBranch: await configuredTargetBranchHint(
           deps,
-          executor.project_id ?? input.caller.projectId,
+          executor.project_id ?? taskProjectId,
           repo,
         ),
       });
@@ -1630,6 +1652,7 @@ async function acceptTask(
   return {
     taskKey: key,
     executor: executor!,
+    taskProjectId,
   };
 }
 
@@ -3915,7 +3938,7 @@ export async function runRelease(
   assertInstalledHookFresh(deps);
 
   // Step 1 — приёмка.
-  const { taskKey, executor } = await acceptTask(input, deps);
+  const { taskKey, executor, taskProjectId } = await acceptTask(input, deps);
   if (deps.store.activeReleaseByTask(taskKey)) {
     throw new OrchestratorError(
       "release-in-progress",
@@ -3953,6 +3976,7 @@ export async function runRelease(
       cfg.config!,
       taskKey,
       executor,
+      executor.project_id ?? taskProjectId ?? "",
     );
   }
   // §16.6: publish the branch that holds the task's result — a merged
@@ -4012,13 +4036,16 @@ export async function runRelease(
   // the repo must not pick up the parent's settings. The merged and
   // executor copies are worktrees of one repo, so either copy's
   // `--git-common-dir` lands on the same main checkout.
-  const delegationProjectId = executor.project_id ?? input.caller.projectId;
+  const recordedProjectId = executor.project_id ?? taskProjectId ?? "";
   const settingsProject = await settingsProjectId(
     deps,
     repo,
-    delegationProjectId,
+    recordedProjectId,
     cfg.config,
   );
+  // §58.5: the task without a project anywhere is recorded under the
+  // repository's, never the caller's.
+  const delegationProjectId = recordedProjectId || settingsProject;
   if (delegationProjectId && settingsProject !== delegationProjectId) {
     deps.log?.warn?.(
       `orchestrator release: repository project ${settingsProject} differs from task project ${delegationProjectId}; using ${settingsProject}`,
@@ -4209,6 +4236,7 @@ export async function runRelease(
         policyLoad: effectivePolicyLoad as PolicyLoad & { policy: Policy },
         settingsProjectId: settingsProject,
         delegationProjectId,
+        taskProjectId,
         copyRestore,
         lockCtx: { lockPath, owner, gitDir },
       },
@@ -4572,18 +4600,13 @@ async function reviewGate(
     branch: string;
     tipSha: string;
     policy: Policy;
-    /** The released project — merged-delegation rows are scoped to it
-     * (ревью PLUG-214 мелко). */
-    projectId: string | null;
-    /** The COORDINATOR's bb project — legacy merged delegation rows may be
-     * stored under it before PLUG-395. */
-    callerProjectId?: string | null;
+    /** The released project: its own merge records must be in the copy. */
+    projectId: string;
   },
 ): Promise<void> {
   const t = deps.t ?? T_RU;
-  const { taskKey, executor, project, repo, branch, tipSha, policy } = ctx;
+  const { taskKey, executor, project, repo, branch, tipSha, policy, projectId } = ctx;
   const pipeline = deps.store.pipelineShasForRepo(repo);
-  const projectId = executor.project_id ?? ctx.projectId;
 
   if (executor.merge_status !== "merged") {
     const need = executor.result_sha!;
@@ -4716,23 +4739,18 @@ async function reviewGate(
   // Recorded merges that still need a review: the merge commit is on
   // the published tip AND unreachable from the published refs. A
   // recorded `merged_sha` absent from the copy is a clear refusal, not
-  // a bare `rev-list` error.
+  // a bare `rev-list` error — for the task's own rows and the project's
+  // never-moved ones. Any other row without its commit here was merged in
+  // another repository with a branch of the same name (§58.5): skipping it
+  // hides nothing, an unexplained commit still refuses below.
   const unpublished: DelegationRow[] = [];
-  const seenIds = new Set<number>();
-  const mergedRows: DelegationRow[] = [];
-  for (const r of [
-    ...deps.store.mergedDelegationsInto(branch, projectId),
-    ...(ctx.callerProjectId && ctx.callerProjectId !== projectId
-      ? deps.store.mergedDelegationsInto(branch, ctx.callerProjectId)
-      : []),
-  ]) {
-    if (seenIds.has(r.id)) continue;
-    seenIds.add(r.id);
-    mergedRows.push(r);
-  }
-  for (const row of mergedRows) {
+  for (const row of deps.store.mergedDelegationsInto(branch)) {
     if (!row.merged_sha) continue;
     if (!(await shaExists(deps, repo, row.merged_sha))) {
+      const mustExist =
+        row.task_key === taskKey ||
+        (row.project_id === projectId && !deps.store.findSetupError(row, PROJECT_MOVED_STEP));
+      if (!mustExist) continue;
       throw new OrchestratorError(
         "release-refused",
         t("rel.mergeCommitMissing", {
@@ -4873,9 +4891,9 @@ async function runReleaseMergedUpstream(
   config: ReleaseConfig,
   taskKey: string,
   executor: DelegationRow,
+  delegationProjectId: string,
 ): Promise<ReleaseResult> {
   const t = deps.t ?? T_RU;
-  const delegationProjectId = executor.project_id ?? input.caller.projectId;
 
   // Репозиторий — собственная копия проекта; копия исполнителя и
   // координатора не нужны.
@@ -4905,7 +4923,7 @@ async function runReleaseMergedUpstream(
   if (!repo) {
     throw new OrchestratorError(
       "no-repo",
-      t("rel.upstreamNoRepo", { project: delegationProjectId }),
+      t("rel.upstreamNoRepo", { project: delegationProjectId || "—" }),
     );
   }
   const settingsProject = await settingsProjectId(
@@ -5214,6 +5232,8 @@ async function runReleaseSteps(
     /** §6 (r7): the resolved settings project — reported in the result. */
     settingsProjectId: string;
     delegationProjectId: string;
+    /** The project the graph mode follows; null — the global mode. */
+    taskProjectId: string | null;
     copyRestore?: ReleaseCopyRestore;
     lockCtx: { lockPath: string; owner: string; gitDir: string };
   },
@@ -5223,7 +5243,7 @@ async function runReleaseSteps(
 ): Promise<ReleaseResult> {
   const t = deps.t ?? T_RU;
   const now = deps.now ?? (() => Date.now());
-  const { taskKey, executor, project, repo, branch, policyLoad } = ctx;
+  const { taskKey, executor, project, repo, branch, policyLoad, taskProjectId } = ctx;
 
   // Step 1 (продолжение приёмки) — гейт ревью по публикуемым SHA до
   // действий конвейера (§17.3, ревью PLUG-210 Б1/Б4): свежие refs origin
@@ -5266,8 +5286,7 @@ async function runReleaseSteps(
     branch,
     tipSha: preSyncSha,
     policy: policyLoad.policy,
-    projectId: executor.project_id ?? input.caller.projectId,
-    callerProjectId: input.caller.projectId ?? null,
+    projectId: ctx.delegationProjectId,
   });
 
   // §2 r10 п.0: target identity = the repo's MAIN worktree dir
@@ -5292,7 +5311,7 @@ async function runReleaseSteps(
   try {
     release = deps.store.insertRelease({
       taskKey,
-      projectId: executor.project_id ?? input.caller.projectId,
+      projectId: ctx.delegationProjectId,
       coordinatorThreadId: input.caller.threadId,
       repoPath: repo,
       branch,
@@ -5414,11 +5433,11 @@ async function runReleaseSteps(
     // §2 / §31.9: verify accepted spec documents on exact postSyncSha
     const effectiveWorkGraphMode =
       typeof deps.workGraphMode === "function"
-        ? (deps.workGraphMode as any)(executor.project_id)
+        ? (deps.workGraphMode as any)(taskProjectId)
         : deps.workGraphMode ??
           (deps.stepsDeps?.workGraphMode
             ? typeof deps.stepsDeps.workGraphMode === "function"
-              ? (deps.stepsDeps.workGraphMode as any)(executor.project_id)
+              ? (deps.stepsDeps.workGraphMode as any)(taskProjectId)
               : deps.stepsDeps.workGraphMode
             : undefined);
 
@@ -5796,8 +5815,7 @@ async function runReleaseSteps(
     const hasUntrustedOperatorMetadata =
       Boolean(input.forceDropUnmerged || input.noDocs || input.noAdr || input.kb || input.noKb) ||
       commits.some((c) => DOCS_TRAILER_RE.test(c.body) || ADR_TRAILER_RE.test(c.body));
-    const auditProjectId =
-      ctx.settingsProjectId ?? ctx.delegationProjectId ?? input.caller.projectId;
+    const auditProjectId = ctx.settingsProjectId ?? ctx.delegationProjectId;
     const releaseOrigin = normalizeGitOrigin(
       await git(deps, repo, ["remote", "get-url", "origin"]).catch(() => ""),
     );

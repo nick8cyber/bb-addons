@@ -1934,6 +1934,7 @@ test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, lite
     T0,
   );
   await assertGraphAllowsDirectAction(gateStore, "SPEC-A", "strict", {
+    resolvedProjectId: "proj_alpha",
     command: "delegate",
     level: "spec",
     policyForProject: policyFor,
@@ -1941,6 +1942,7 @@ test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, lite
   await assert.rejects(
     () =>
       assertGraphAllowsDirectAction(gateStore, "SPEC-A", "strict", {
+        resolvedProjectId: "proj_alpha",
         command: "delegate",
         level: "spec-alpha",
         policyForProject: policyFor,
@@ -1976,6 +1978,7 @@ test("PLUG-532 (P6) project maxReviewRounds & isSpecLevel in reject/resume, lite
   await assert.rejects(
     () =>
       assertGraphAllowsDirectAction(gateStore, "SPEC-B", "strict", {
+        resolvedProjectId: "proj_beta",
         command: "delegate",
         level: "spec-alpha",
         policyForProject: policyFor,

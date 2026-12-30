@@ -5,6 +5,7 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createPlugin } from "../server.js";
 import type { CmdRunner } from "../src/cmd.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
+import { recordedTaskProjectId, settleTaskProject } from "../src/task-project.js";
 import { makeTempDir } from "./helpers/temp.js";
 import {
   parseWorkGraphProjects,
@@ -12,7 +13,6 @@ import {
   normalizeWorkGraphMode,
   computeEffectiveWorkGraphMode,
   shouldShowApprovalMenu,
-  resolveTaskProjectId,
   assertGraphAllowsDirectAction,
   runRunQueue,
   runEnqueue,
@@ -73,57 +73,59 @@ test("parseWorkGraphProjects & resolveWorkGraphMode helper unit tests", () => {
   assert.equal(resolveWorkGraphMode(undefined, undefined, map), "off");
 });
 
-test("3-step order of task project resolution: 1. task_queue -> 2. delegations -> 3. tracker", async () => {
+test("order of task project sources (§58.2): confirmed queue row -> tracker; recorded: queue row -> delegations", async () => {
   const store = createTestStore();
-  const t0 = 1_000_000;
-
-  // Step 3 alone: only tracker has the project
-  const trackerOnly = {
-    getTask: (k: string) => (k === "TASK-3" ? { projectId: "proj_from_tracker" } : null),
-  };
-  assert.equal(await resolveTaskProjectId(store, "TASK-3", trackerOnly), "proj_from_tracker");
-
-  // Step 2 over step 3: delegations beats tracker
-  store.insert({
-    taskKey: "TASK-2",
-    taskId: "id_2",
-    projectId: "proj_from_delegation",
-    coordinatorThreadId: "thr_coord",
-    level: "simple",
-    route: "simple",
-    preset: "preset_1",
-    provider: "provider_1",
-    round: 1,
-  });
-  const trackerOverride = {
-    getTask: (k: string) => ({ projectId: "proj_from_tracker_ignored" }),
-  };
-  assert.equal(await resolveTaskProjectId(store, "TASK-2", trackerOverride), "proj_from_delegation");
-
-  // Step 1 over step 2 & 3: task_queue beats both
-  store.insertTask(
-    {
-      taskKey: "TASK-1",
-      projectId: "proj_from_queue",
-      coordinatorThreadId: "thr_coord",
-      route: "simple",
-      level: "simple",
-      confirmationMode: "auto",
+  const asked: string[] = [];
+  const bbCli = {
+    run: async (args: string[]) => {
+      asked.push(args[2]!);
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          task: { key: args[2] },
+          project: { id: "trk_1", linkedBbProjectId: "proj_a" },
+        }),
+        stderr: "",
+      };
     },
-    t0,
-  );
-  store.insert({
+  };
+  const settle = async (taskKey: string) =>
+    (await settleTaskProject({ store, bbCli }, { taskKey, caller: "merge" })).projectId;
+  const history = (taskKey: string) =>
+    store.insert({
+      taskKey,
+      projectId: "proj_b",
+      coordinatorThreadId: "thr_demo_1",
+      level: "simple",
+      route: "simple",
+      preset: "preset_1",
+      provider: "provider_1",
+      round: 1,
+    });
+
+  // Only the tracker knows the project.
+  assert.equal(recordedTaskProjectId(store, "TASK-3"), null);
+  assert.equal(await settle("TASK-3"), "proj_a");
+
+  // The history serves commands that do not ask; the tracker beats it.
+  history("TASK-2");
+  assert.equal(recordedTaskProjectId(store, "TASK-2"), "proj_b");
+  assert.equal(await settle("TASK-2"), "proj_a");
+
+  // A confirmed queue row answers without a request.
+  store.insertTask({
     taskKey: "TASK-1",
-    taskId: "id_1",
-    projectId: "proj_from_del_ignored",
-    coordinatorThreadId: "thr_coord",
-    level: "simple",
+    projectId: "proj_c",
+    projectSource: "tracker",
+    coordinatorThreadId: "thr_demo_1",
     route: "simple",
-    preset: "preset_1",
-    provider: "provider_1",
-    round: 1,
+    level: "simple",
+    confirmationMode: "auto",
   });
-  assert.equal(await resolveTaskProjectId(store, "TASK-1", trackerOverride), "proj_from_queue");
+  history("TASK-1");
+  assert.equal(recordedTaskProjectId(store, "TASK-1"), "proj_c");
+  assert.equal(await settle("TASK-1"), "proj_c");
+  assert.deepEqual(asked, ["TASK-3", "TASK-2"]);
 });
 
 test("1) Тест изоляции strict и off: Проект A в strict, Проект B в off", async () => {
@@ -132,20 +134,13 @@ test("1) Тест изоляции strict и off: Проект A в strict, Пр
     proj_a: "strict" as const,
     proj_b: "off" as const,
   };
-  const tracker = {
-    getTask: (key: string) => {
-      if (key === "TASK-B") return { projectId: "proj_b" };
-      if (key === "TASK-A") return { projectId: "proj_a" };
-      return null;
-    },
-  };
 
   // Direct action on Task B (project B is in off): succeeds without error
   await assert.doesNotReject(async () => {
     await assertGraphAllowsDirectAction(store, "TASK-B", "off", {
       command: "delegate",
       projectsMap,
-      tracker,
+      resolvedProjectId: "proj_b",
     });
   });
 
@@ -155,7 +150,7 @@ test("1) Тест изоляции strict и off: Проект A в strict, Пр
       await assertGraphAllowsDirectAction(store, "TASK-A", "off", {
         command: "delegate",
         projectsMap,
-        tracker,
+        resolvedProjectId: "proj_a",
       });
     },
     (e: any) => e.code === "graph-required",
@@ -168,29 +163,22 @@ test("2) Тест тишины наблюдателя при off: прямой �
     proj_b: "off" as const,
     proj_a: "shadow" as const,
   };
-  const tracker = {
-    getTask: (key: string) => {
-      if (key === "TASK-B") return { projectId: "proj_b" };
-      if (key === "TASK-A") return { projectId: "proj_a" };
-      return null;
-    },
-  };
 
   // Direct calls on Task B in off mode
   await assertGraphAllowsDirectAction(store, "TASK-B", "shadow", {
     command: "delegate",
     projectsMap,
-    tracker,
+    resolvedProjectId: "proj_b",
   });
   await assertGraphAllowsDirectAction(store, "TASK-B", "shadow", {
     command: "merge",
     projectsMap,
-    tracker,
+    resolvedProjectId: "proj_b",
   });
   await assertGraphAllowsDirectAction(store, "TASK-B", "shadow", {
     command: "release",
     projectsMap,
-    tracker,
+    resolvedProjectId: "proj_b",
   });
 
   // Absolutely no transitions written for TASK-B
@@ -203,13 +191,13 @@ test("2) Тест тишины наблюдателя при off: прямой �
   await assertGraphAllowsDirectAction(store, "TASK-A", "shadow", {
     command: "delegate",
     projectsMap,
-    tracker,
+    resolvedProjectId: "proj_a",
   });
   assert.equal(store.listTransitions("TASK-A").length, 0);
   await assertGraphAllowsDirectAction(store, "TASK-A", "shadow", {
     command: "merge",
     projectsMap,
-    tracker,
+    resolvedProjectId: "proj_a",
   });
   const transitionsA = store.listTransitions("TASK-A");
   assert.equal(transitionsA.length, 1);
@@ -229,6 +217,7 @@ test("3) Тест неопределённого проекта: задача б
   await assert.rejects(
     async () => {
       await assertGraphAllowsDirectAction(store, "UNDETERMINED-1", "strict", {
+        resolvedProjectId: null,
         command: "delegate",
         log,
       });
@@ -246,6 +235,7 @@ test("3) Тест неопределённого проекта: задача б
   warnings.length = 0;
   await assert.doesNotReject(async () => {
     await assertGraphAllowsDirectAction(store, "UNDETERMINED-2", "off", {
+      resolvedProjectId: null,
       command: "delegate",
       log,
     });
@@ -265,9 +255,6 @@ test("4) Тест наследования от глобального режи�
     proj_b: "off" as const,
     // proj_c is deliberately omitted
   };
-  const tracker = {
-    getTask: (key: string) => (key === "TASK-C" ? { projectId: "proj_c" } : null),
-  };
 
   // With global mode strict, Task C inherits strict -> blocks with graph-required
   await assert.rejects(
@@ -275,7 +262,7 @@ test("4) Тест наследования от глобального режи�
       await assertGraphAllowsDirectAction(store, "TASK-C", "strict", {
         command: "delegate",
         projectsMap,
-        tracker,
+        resolvedProjectId: "proj_c",
       });
     },
     (e: any) => e.code === "graph-required",
@@ -286,72 +273,36 @@ test("4) Тест наследования от глобального режи�
     await assertGraphAllowsDirectAction(store, "TASK-C", "off", {
       command: "delegate",
       projectsMap,
-      tracker,
+      resolvedProjectId: "proj_c",
     });
   });
 });
 
-test("5) Тест на асинхронный resolveTaskProjectId с bbCli/tracker и унифицированный приоритет полей", async () => {
+test("5) проект задачи — только linkedBbProjectId ответа; id проекта трекера проектом bb не считается", async () => {
   const store = createTestStore();
+  const settle = (card: Record<string, unknown>) =>
+    settleTaskProject(
+      {
+        store,
+        bbCli: {
+          run: async (args: string[]) => {
+            assert.deepEqual(args, ["tasks", "show", "CLI-1", "--json"]);
+            return { exitCode: 0, stdout: JSON.stringify(card), stderr: "" };
+          },
+        },
+      },
+      { taskKey: "CLI-1", caller: "merge" },
+    );
 
-  // A. Async tracker returning Promise
-  const trackerAsync = {
-    getTask: async (k: string) => {
-      await new Promise((r) => setTimeout(r, 1));
-      return { task: { projectId: "proj_from_async_tracker" } };
-    },
-  };
-  assert.equal(
-    await resolveTaskProjectId(store, "ASYNC-1", trackerAsync),
-    "proj_from_async_tracker",
-  );
+  const linked = await settle({
+    task: { projectId: "trk_1" },
+    project: { linkedBbProjectId: "proj_a", id: "trk_2" },
+  });
+  assert.equal(linked.projectId, "proj_a");
 
-  // B. Async bbCli mock runner
-  const fakeBbCli = {
-    run: async (args: string[]) => {
-      assert.deepEqual(args, ["tasks", "show", "CLI-1", "--json"]);
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
-          task: { projectId: "01JTASKULID00000000000000" },
-          project: { linkedBbProjectId: "proj_linked", id: "01JPROJULID0000000000000" },
-        }),
-        stderr: "",
-      };
-    },
-  };
-  assert.equal(
-    await resolveTaskProjectId(store, "CLI-1", { bbCli: fakeBbCli }),
-    "proj_linked",
-  );
-
-  // C. Unified field priority: project.linkedBbProjectId ?? task.projectId ?? project.id
-  // 1) project.linkedBbProjectId wins over task.projectId (tracker ULID) and project.id
-  const trackerPrio1 = {
-    getTask: () => ({
-      task: { projectId: "01JTRACKERULID11111111111" },
-      project: { linkedBbProjectId: "p1", id: "01JPROJULID1111111111111" },
-    }),
-  };
-  assert.equal(await resolveTaskProjectId(store, "PRIO-1", trackerPrio1), "p1");
-
-  // 2) task.projectId wins over project.id when linkedBbProjectId is absent
-  const trackerPrio2 = {
-    getTask: () => ({
-      task: { projectId: "p2" },
-      project: { id: "p3" },
-    }),
-  };
-  assert.equal(await resolveTaskProjectId(store, "PRIO-2", trackerPrio2), "p2");
-
-  // 3) project.id wins when higher priority fields are absent
-  const trackerPrio3 = {
-    getTask: () => ({
-      task: {},
-      project: { id: "p3" },
-    }),
-  };
-  assert.equal(await resolveTaskProjectId(store, "PRIO-3", trackerPrio3), "p3");
+  const unlinked = await settle({ task: { projectId: "trk_1" }, project: { id: "trk_2" } });
+  assert.equal(unlinked.outcome?.status, "unlinked");
+  assert.equal(unlinked.projectId, null);
 });
 
 test("6) Тест на enqueue задачи без ctx.projectId (проект берётся из трекера и сохраняется в task_queue.project_id)", async () => {
@@ -399,7 +350,7 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
     reason: "done",
   });
 
-  // Re-enqueue (resetTaskForEnqueue) keeps the recorded project_id of the closed queue row (§49.2 п.6)
+  // Re-enqueue (resetTaskForEnqueue) moves the closed queue row to the confirmed tracker project (§58.2 / R5)
   const res2 = await runEnqueue(
     { taskKey: "NO-CTX-1" },
     {
@@ -420,13 +371,23 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
   assert.equal(res2.reissued, true);
   assert.equal(
     res2.task.project_id,
-    "proj_tracker_target",
-    "Re-enqueue must keep recorded project_id of the closed queue row, not the new confirmed one",
+    "proj_updated",
+    "Re-enqueue must move the closed queue row to the confirmed tracker project (§58.2 / R5)",
+  );
+  assert.equal(
+    res2.task.project_source,
+    "tracker",
+    "Re-enqueue must mark project_source as tracker",
   );
   assert.equal(
     store.getTask("NO-CTX-1")?.project_id,
-    "proj_tracker_target",
-    "Database record must keep recorded project_id",
+    "proj_updated",
+    "Database record must store the confirmed tracker project_id",
+  );
+  assert.equal(
+    store.getTask("NO-CTX-1")?.project_source,
+    "tracker",
+    "Database record must mark project_source as tracker",
   );
 });
 

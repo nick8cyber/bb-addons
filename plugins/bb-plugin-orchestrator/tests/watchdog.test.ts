@@ -134,7 +134,7 @@ function makeHarness(
               title: "do it",
               status: "todo",
             },
-            project: { name: "p", linkedBbProjectId: "proj_bb" },
+            project: { name: "p", linkedBbProjectId: "proj_main" },
             subtasks: [],
             attachments: [],
             comments: [],
@@ -466,6 +466,7 @@ function makeHarness(
 
   const insertActive = (input: {
     taskKey?: string;
+    projectId?: string;
     level?: string;
     route?: string;
     preset?: string;
@@ -479,7 +480,7 @@ function makeHarness(
     const row = store.insert({
       taskKey: input.taskKey ?? "PLUG-1",
       coordinatorThreadId: "thr_coord",
-      projectId: "proj_main",
+      projectId: input.projectId ?? "proj_main",
       level: input.level ?? "simple",
       route: input.route ?? "simple",
       preset: input.preset ?? "simple",
@@ -8295,9 +8296,21 @@ test("Б4 reissue (snapshot-sandbox): an existing sandbox hold on the public res
       mkdirSync(join(source, ".git"), { recursive: true });
       const h = makeHarness({
         policyText: POLICY_SANDBOX_REISSUE,
-        cli: (args) => args.join(" ") === "project list --json"
-          ? ok(JSON.stringify([{ id: "proj_bb", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]))
-          : undefined,
+        cli: (args) => {
+          if (args.join(" ") === "project list --json") {
+            return ok(JSON.stringify([{ id: "proj_bb", sources: [{ type: "local_path", path: source, isDefault: true, hostId: "host_1" }] }]));
+          }
+          if (args.join(" ").startsWith("tasks show")) {
+            return ok(JSON.stringify({
+              task: { id: "t-1", key: args[2] ?? "PLUG-1", title: "do it", status: "todo" },
+              project: { name: "p", linkedBbProjectId: "proj_bb" },
+              subtasks: [],
+              attachments: [],
+              comments: [],
+            }));
+          }
+          return undefined;
+        },
       });
       (h.stepsDeps.threads as { get?: unknown }).get = async () => ({
         id: "thr_coord",
@@ -8312,7 +8325,7 @@ test("Б4 reissue (snapshot-sandbox): an existing sandbox hold on the public res
         `${SANDBOX_UNAVAILABLE_REASON_PREFIX} previous probe failed`,
         "sandbox",
       );
-      const row = h.insertActive({ threadId: "thr_e1", route: "simple" });
+      const row = h.insertActive({ projectId: "proj_bb", threadId: "thr_e1", route: "simple" });
       h.threadDtos.set("thr_e1", dto("thr_e1", "active"));
       h.eventLog.set("thr_e1", [ev(1, "turn/started", T0)]);
       await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 1 });
@@ -9171,7 +9184,7 @@ test("PLUG-555 §44.5: автоперевыпуск сторожа на --level 
         return ok(
           JSON.stringify({
             task: { id: `id_${taskKey}`, key: taskKey, title: "spec task", status: "todo" },
-            project: { name: "p", linkedBbProjectId: "proj_bb" },
+            project: { name: "p", linkedBbProjectId: "proj_main" },
             subtasks: [],
             attachments: [],
             comments: [],
