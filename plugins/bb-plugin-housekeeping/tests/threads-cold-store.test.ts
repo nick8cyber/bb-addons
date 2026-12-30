@@ -13,7 +13,13 @@ import type { SdkThreadsApi } from "../src/modules/threads-delete-archived.js";
 import { JournalStore } from "../src/db.js";
 import { createTestDb } from "./mock-db.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
-import { emptyProtectionSnapshot, type ThreadProtectionSnapshot } from "../src/protection.js";
+import {
+  createRpcThreadProtectionProvider,
+  emptyProtectionSnapshot,
+  type ThreadProtectionSnapshot,
+} from "../src/protection.js";
+import { runThreadsDeleteArchived } from "../src/modules/threads-delete-archived.js";
+import { runThreadsArchiveIdle } from "../src/modules/threads-archive-idle.js";
 import type { HousekeepingConfig } from "../src/types.js";
 import { BLOCKED_BY_RETAINED_DEPENDENT } from "../src/thread-graph.js";
 
@@ -1097,4 +1103,191 @@ test("B15: disabled protection flags do not block cold deletion; maxPerRun=1 pic
   );
   assert.equal(rApp.itemsActioned, 1);
   assert.deepEqual(rpcApp.deletedColdIds, ["t-earliest"]);
+});
+
+test("R8: end-to-end runThreadsColdStore/deleteArchived/archiveIdle with real createRpcThreadProtectionProvider", async () => {
+  const makeProtection = (recordedAtMs: number) =>
+    createRpcThreadProtectionProvider({
+      checkAutomationTargets: false,
+      pluginsApi: {
+        callRpc: async (args) => {
+          assert.equal(args.pluginId, "orchestrator");
+          assert.equal(args.method, "housekeepingProtection");
+          return args.outputSchema.parse({
+            undeliveredRescueThreadIds: ["t-1"],
+            undeliveredRescueRecordedAtMs: { "t-1": recordedAtMs },
+          });
+        },
+      },
+    });
+
+  const archivedRows = [{ id: "t-1", archivedAt: NOW - 30 * DAY, status: "idle" }];
+  const coldPageWithOldFile = [
+    {
+      threads: [{ threadId: "t-1", projectId: "proj_demo", state: "stored" as const, storedAt: NOW - 120 * DAY }],
+      hasMore: false,
+    },
+  ];
+
+  // 1) Age = 7d - 1ms -> held in Phase 1 (0 CLI launches) and Phase 2 (0 deleteColdThread)
+  const launchedUnder = new Array<{ bin: string; args: string[]; timeout: number }>();
+  const rpcUnder = makeRetentionRpc({ coldPages: coldPageWithOldFile });
+  const resUnder = await runThreadsColdStore(
+    makeConfig(
+      { mode: "apply", coldDeleteAfterDays: 90 },
+      { orchestratorRescueColdStoreGraceDays: 7, automationTargets: false, orchestratorRescue: true },
+    ),
+    {
+      sdkThreads: makeSdk(archivedRows),
+      pluginsApi: rpcUnder.api,
+      journal: makeJournal(),
+      nowMs: () => NOW,
+      protectionProvider: makeProtection(NOW - (7 * DAY - 1)),
+      mockBackupCheck: okBackup,
+      cliRunner: okCliRunner(launchedUnder),
+    },
+    "apply",
+  );
+  assert.equal(resUnder.status, "ok");
+  assert.equal(launchedUnder.length, 0);
+  assert.deepEqual(rpcUnder.deletedColdIds, []);
+
+  // 2) Age = exactly 7d -> transferred in Phase 1, NOT deleted in Phase 2
+  const launchedExact = new Array<{ bin: string; args: string[]; timeout: number }>();
+  const rpcExact = makeRetentionRpc({ coldPages: coldPageWithOldFile });
+  const resExact = await runThreadsColdStore(
+    makeConfig(
+      { mode: "apply", coldDeleteAfterDays: 90 },
+      { orchestratorRescueColdStoreGraceDays: 7, automationTargets: false, orchestratorRescue: true },
+    ),
+    {
+      sdkThreads: makeSdk(archivedRows),
+      pluginsApi: rpcExact.api,
+      journal: makeJournal(),
+      nowMs: () => NOW,
+      protectionProvider: makeProtection(NOW - 7 * DAY),
+      mockBackupCheck: okBackup,
+      cliRunner: okCliRunner(launchedExact),
+    },
+    "apply",
+  );
+  assert.equal(resExact.status, "ok");
+  assert.deepEqual(
+    launchedExact.map((c) => c.args[3]),
+    ["t-1"],
+  );
+  assert.deepEqual(rpcExact.deletedColdIds, []);
+
+  // 3) Age = 100d -> runThreadsDeleteArchived still vetoes deletion
+  let deleteCalled = false;
+  const deleteConfig: HousekeepingConfig = {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    protect: {
+      ...DEFAULT_CONFIG.protect,
+      automationTargets: false,
+      orchestratorRescue: true,
+      orchestratorRescueColdStoreGraceDays: 7,
+    },
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.coldStore": {
+        ...DEFAULT_CONFIG.modules["threads.coldStore"],
+        enabled: false,
+        mode: "report",
+      },
+      "threads.deleteArchived": {
+        ...DEFAULT_CONFIG.modules["threads.deleteArchived"],
+        enabled: true,
+        mode: "apply",
+        afterDays: 30,
+      },
+    },
+  };
+  const delSdk: SdkThreadsApi = {
+    ...makeSdk([{ id: "t-1", archivedAt: NOW - 100 * DAY, status: "idle" }]),
+    delete: async () => {
+      deleteCalled = true;
+    },
+  };
+  const resDel = await runThreadsDeleteArchived(
+    deleteConfig,
+    {
+      sdkThreads: delSdk,
+      journal: makeJournal(),
+      nowMs: () => NOW,
+      protectionProvider: makeProtection(NOW - 100 * DAY),
+      mockBackupCheck: okBackup,
+    },
+    "apply",
+  );
+  assert.equal(resDel.status, "ok");
+  assert.equal(resDel.itemsActioned, 0);
+  assert.equal(deleteCalled, false);
+  assert.equal(resDel.skippedReasons?.["Thread has undelivered orchestrator rescue work"], 1);
+
+  // 4) Age = 100d (non-archived hidden thread) -> runThreadsArchiveIdle still vetoes archiving
+  let archiveCalled = false;
+  const archiveConfig: HousekeepingConfig = {
+    ...DEFAULT_CONFIG,
+    enabled: true,
+    protect: {
+      ...DEFAULT_CONFIG.protect,
+      automationTargets: false,
+      orchestratorRescue: true,
+      orchestratorRescueColdStoreGraceDays: 7,
+    },
+    modules: {
+      ...DEFAULT_CONFIG.modules,
+      "threads.archiveIdle": {
+        ...DEFAULT_CONFIG.modules["threads.archiveIdle"],
+        enabled: true,
+        mode: "apply",
+        idleDays: 30,
+        archiveRootThreads: true,
+      },
+    },
+  };
+  const archRes = await runThreadsArchiveIdle(
+    archiveConfig,
+    {
+      sdkThreads: {
+        list: async (args) => {
+          if (args?.archived === true) return [];
+          return [
+            {
+              id: "t-1",
+              archivedAt: null,
+              visibility: "hidden",
+              status: "idle",
+              updatedAt: NOW - 100 * DAY,
+            },
+          ].slice(args?.offset ?? 0, (args?.offset ?? 0) + (args?.limit ?? 500));
+        },
+        get: async () => ({
+          id: "t-1",
+          archivedAt: null,
+          visibility: "hidden",
+          status: "idle",
+          updatedAt: NOW - 100 * DAY,
+        }),
+        archive: async () => {
+          archiveCalled = true;
+        },
+        experimental_listDescendants: async () => ({}),
+      },
+      journal: makeJournal(),
+      nowMs: () => NOW,
+      protectionProvider: makeProtection(NOW - 100 * DAY),
+      eventReader: {
+        getEventCount: async () => 0,
+        getEventCounts: async (ids) => new Map(ids.map((id) => [id, 0])),
+      },
+    },
+    "apply",
+  );
+  assert.equal(archRes.status, "ok");
+  assert.equal(archRes.itemsActioned, 0);
+  assert.equal(archiveCalled, false);
+  assert.equal(archRes.skippedReasons?.["Thread has undelivered orchestrator rescue work"], 1);
 });

@@ -7,9 +7,10 @@ export interface ThreadProtectionSnapshot {
   orchestratorRescues: Set<string>;
   /**
    * Optional timestamp (ms since epoch) of the newest undelivered rescue record
-   * per thread (§8). Left empty by the RPC provider until the orchestrator
-   * contract exposes a documented timestamp field; never guessed from unknown
-   * response fields or thread metadata.
+   * per thread (§8), populated from `undeliveredRescueRecordedAtMs` in
+   * `orchestrator.housekeepingProtection` (`orchestrator §54.3`). Left absent
+   * when the field is missing, the thread lacks an own entry, or the value is
+   * not a positive finite number; never guessed from unknown fields or thread metadata.
    */
   orchestratorRescueRecordedAt?: Map<string, number>;
   /** Reasons protection data is unavailable; any entry means fail-closed (§8). */
@@ -73,6 +74,7 @@ export const automationsOverviewOutputSchema = z
 export const housekeepingRescueOutputSchema = z
   .object({
     undeliveredRescueThreadIds: z.array(z.string()),
+    undeliveredRescueRecordedAtMs: z.record(z.string(), z.number()).optional(),
   })
   .passthrough();
 
@@ -286,6 +288,7 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
       const chunks: string[][] = [];
       for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) chunks.push(uniqueIds.slice(i, i + CHUNK_SIZE));
       if (chunks.length === 0) chunks.push([]);
+      const unknownAgeIds = new Set<string>();
       for (const chunk of chunks) {
         try {
           const raw = await deps.pluginsApi.callRpc({
@@ -294,11 +297,28 @@ export function createRpcThreadProtectionProvider(deps: ProtectionProviderOption
             input: { threadIds: chunk },
             outputSchema: housekeepingRescueOutputSchema,
           });
-          const { undeliveredRescueThreadIds } = housekeepingRescueOutputSchema.parse(raw);
+          const { undeliveredRescueThreadIds, undeliveredRescueRecordedAtMs } =
+            housekeepingRescueOutputSchema.parse(raw);
           // The response may contain ids outside the request (an empty list means
           // "no filter" on the orchestrator side); they are protected as usual.
+          // Only own properties matching undeliveredRescueThreadIds are read;
+          // any unknown/invalid age poisons the id across all chunks (sticky fail-closed).
           for (const id of undeliveredRescueThreadIds) {
             snapshot.orchestratorRescues.add(id);
+            const hasOwnTs =
+              undeliveredRescueRecordedAtMs !== undefined &&
+              Object.hasOwn(undeliveredRescueRecordedAtMs, id);
+            const ts = hasOwnTs ? undeliveredRescueRecordedAtMs[id] : undefined;
+            if (ts === undefined || !Number.isFinite(ts) || ts <= 0) {
+              unknownAgeIds.add(id);
+              snapshot.orchestratorRescueRecordedAt?.delete(id);
+            } else if (!unknownAgeIds.has(id)) {
+              const prev = snapshot.orchestratorRescueRecordedAt?.get(id);
+              snapshot.orchestratorRescueRecordedAt?.set(
+                id,
+                prev === undefined ? ts : Math.max(prev, ts),
+              );
+            }
           }
         } catch (err) {
           snapshot.unavailable.push(`Orchestrator rescue data is unavailable: ${String(err)}`);

@@ -506,3 +506,310 @@ test("C4: current orchestrator response (with or without extra createdAt/created
     assert.equal(veto.allowed, false);
   }
 });
+
+test("R1: undeliveredRescueRecordedAtMs populates snapshot.orchestratorRescueRecordedAt", async () => {
+  const ts = Date.UTC(2026, 11, 10, 8, 30, 0);
+  const provider = createRpcThreadProtectionProvider({
+    checkAutomationTargets: false,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        undeliveredRescueThreadIds: ["t-1"],
+        undeliveredRescueRecordedAtMs: { "t-1": ts },
+      })),
+    },
+  });
+
+  const snapshot = await provider(["t-1"]);
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.equal(snapshot.orchestratorRescues.has("t-1"), true);
+  assert.equal(snapshot.orchestratorRescueRecordedAt?.get("t-1"), ts);
+});
+
+test("R3: zero, negative, or missing own key in undeliveredRescueRecordedAtMs keeps thread held fail-closed", async () => {
+  const { evaluateThreadVeto } = await import("../src/veto.js");
+  const { DEFAULT_CONFIG } = await import("../src/config.js");
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+
+  const provider = createRpcThreadProtectionProvider({
+    checkAutomationTargets: false,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        undeliveredRescueThreadIds: ["t-zero", "t-neg", "t-missing"],
+        undeliveredRescueRecordedAtMs: {
+          "t-zero": 0,
+          "t-neg": -1000,
+        },
+      })),
+    },
+  });
+
+  const snapshot = await provider(["t-zero", "t-neg", "t-missing"]);
+  assert.deepEqual(snapshot.unavailable, []);
+
+  for (const id of ["t-zero", "t-neg", "t-missing"]) {
+    assert.equal(snapshot.orchestratorRescues.has(id), true, id);
+    assert.equal(snapshot.orchestratorRescueRecordedAt?.has(id), false, id);
+    const veto = evaluateThreadVeto(
+      {
+        threadId: id,
+        hasOrchestratorRescue: snapshot.orchestratorRescues.has(id),
+        orchestratorRescueRecordedAt: snapshot.orchestratorRescueRecordedAt?.get(id) ?? null,
+      },
+      DEFAULT_CONFIG.protect,
+      { action: "cold-store", nowMs: now },
+    );
+    assert.equal(veto.allowed, false, id);
+  }
+});
+
+test("R4: future timestamp is preserved in snapshot and keeps thread held fail-closed", async () => {
+  const { evaluateThreadVeto } = await import("../src/veto.js");
+  const { DEFAULT_CONFIG } = await import("../src/config.js");
+  const now = Date.now();
+  const futureTs = now + 24 * 3600 * 1000;
+
+  const provider = createRpcThreadProtectionProvider({
+    checkAutomationTargets: false,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        undeliveredRescueThreadIds: ["t-1"],
+        undeliveredRescueRecordedAtMs: { "t-1": futureTs },
+      })),
+    },
+  });
+
+  const snapshot = await provider(["t-1"]);
+  assert.deepEqual(snapshot.unavailable, []);
+  assert.equal(snapshot.orchestratorRescueRecordedAt?.get("t-1"), futureTs);
+
+  const veto = evaluateThreadVeto(
+    {
+      threadId: "t-1",
+      hasOrchestratorRescue: snapshot.orchestratorRescues.has("t-1"),
+      orchestratorRescueRecordedAt: snapshot.orchestratorRescueRecordedAt?.get("t-1") ?? null,
+    },
+    DEFAULT_CONFIG.protect,
+    { action: "cold-store", nowMs: now },
+  );
+  assert.equal(veto.allowed, false);
+});
+
+test("R5: ignores extra keys not in undeliveredRescueThreadIds and never reads inherited prototype properties", async () => {
+  const { evaluateThreadVeto } = await import("../src/veto.js");
+  const { DEFAULT_CONFIG } = await import("../src/config.js");
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const oldTs = now - 30 * 24 * 3600 * 1000;
+  const protoKey = "tProtoRescueTest";
+
+  // R5a: extra key outside undeliveredRescueThreadIds
+  const providerA = createRpcThreadProtectionProvider({
+    checkAutomationTargets: false,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        undeliveredRescueThreadIds: ["t-1"],
+        undeliveredRescueRecordedAtMs: { "t-1": oldTs, "t-extra": oldTs },
+      })),
+    },
+  });
+  const snapA = await providerA(["t-1", "t-extra"]);
+  assert.deepEqual(snapA.unavailable, []);
+  assert.equal(snapA.orchestratorRescues.has("t-extra"), false);
+  assert.equal(snapA.orchestratorRescueRecordedAt?.has("t-extra"), false);
+  assert.equal(snapA.orchestratorRescueRecordedAt?.get("t-1"), oldTs);
+
+  // R5b: Object.prototype names without own keys
+  const providerB = createRpcThreadProtectionProvider({
+    checkAutomationTargets: false,
+    pluginsApi: {
+      callRpc: sdkLikeCallRpc(() => ({
+        undeliveredRescueThreadIds: ["toString", "constructor"],
+        undeliveredRescueRecordedAtMs: {},
+      })),
+    },
+  });
+  const snapB = await providerB(["toString", "constructor"]);
+  assert.deepEqual(snapB.unavailable, []);
+  for (const id of ["toString", "constructor"]) {
+    assert.equal(snapB.orchestratorRescues.has(id), true, id);
+    assert.equal(snapB.orchestratorRescueRecordedAt?.has(id), false, id);
+    const veto = evaluateThreadVeto(
+      {
+        threadId: id,
+        hasOrchestratorRescue: snapB.orchestratorRescues.has(id),
+        orchestratorRescueRecordedAt: snapB.orchestratorRescueRecordedAt?.get(id) ?? null,
+      },
+      DEFAULT_CONFIG.protect,
+      { action: "cold-store", nowMs: now },
+    );
+    assert.equal(veto.allowed, false, id);
+  }
+
+  // R5c: non-enumerable numeric property on Object.prototype must not be read (catches M2)
+  Object.defineProperty(Object.prototype, protoKey, {
+    value: oldTs,
+    configurable: true,
+  });
+  try {
+    const providerC = createRpcThreadProtectionProvider({
+      checkAutomationTargets: false,
+      pluginsApi: {
+        callRpc: sdkLikeCallRpc(() => ({
+          undeliveredRescueThreadIds: [protoKey],
+          undeliveredRescueRecordedAtMs: {},
+        })),
+      },
+    });
+    const snapC = await providerC([protoKey]);
+    assert.deepEqual(snapC.unavailable, []);
+    assert.equal(snapC.orchestratorRescues.has(protoKey), true);
+    assert.equal(snapC.orchestratorRescueRecordedAt?.has(protoKey), false);
+    const veto = evaluateThreadVeto(
+      {
+        threadId: protoKey,
+        hasOrchestratorRescue: snapC.orchestratorRescues.has(protoKey),
+        orchestratorRescueRecordedAt: snapC.orchestratorRescueRecordedAt?.get(protoKey) ?? null,
+      },
+      DEFAULT_CONFIG.protect,
+      { action: "cold-store", nowMs: now },
+    );
+    assert.equal(veto.allowed, false);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[protoKey];
+  }
+});
+
+test("R6: invalid undeliveredRescueRecordedAtMs shapes fail schema validation and fail closed", async () => {
+  const invalidValues: Array<{ label: string; value: unknown }> = [
+    { label: "null", value: null },
+    { label: "array", value: [] },
+    { label: "string", value: "bad" },
+    { label: "string-value", value: { "t-1": "123" } },
+    { label: "NaN", value: { "t-1": Number.NaN } },
+    { label: "Infinity", value: { "t-1": Number.POSITIVE_INFINITY } },
+  ];
+
+  for (const { label, value } of invalidValues) {
+    const provider = createRpcThreadProtectionProvider({
+      checkAutomationTargets: false,
+      pluginsApi: {
+        callRpc: sdkLikeCallRpc(() => ({
+          undeliveredRescueThreadIds: ["t-1"],
+          undeliveredRescueRecordedAtMs: value,
+        })),
+      },
+    });
+    const snapshot = await provider(["t-1"]);
+    assert.equal(snapshot.checked.orchestrator, true, label);
+    assert.ok(snapshot.unavailable.length > 0, label);
+    assert.ok(
+      snapshot.unavailable.some((r) => r.includes("Orchestrator rescue data is unavailable")),
+      label,
+    );
+    assert.equal(snapshot.orchestratorRescueRecordedAt?.size ?? 0, 0, label);
+  }
+});
+
+test("R7: cross-chunk merge takes Math.max, preserves future timestamp, and sticks unknown age fail-closed", async () => {
+  const { evaluateThreadVeto } = await import("../src/veto.js");
+  const { DEFAULT_CONFIG } = await import("../src/config.js");
+  const now = Date.now();
+  const tsOlder = now - 30 * 24 * 3600 * 1000;
+  const tsNewer = now - 10 * 24 * 3600 * 1000;
+  const tsFuture = now + 24 * 3600 * 1000;
+
+  // > 500 ids forces 2 chunks
+  const ids = Array.from({ length: 501 }, (_, i) => `t-chunk-${i}`);
+
+  async function runTwoChunks(
+    first: { ids: string[]; map?: Record<string, number> },
+    second: { ids: string[]; map?: Record<string, number> },
+  ) {
+    let callIdx = 0;
+    const provider = createRpcThreadProtectionProvider({
+      checkAutomationTargets: false,
+      pluginsApi: {
+        callRpc: sdkLikeCallRpc(() => {
+          const resp = callIdx++ === 0 ? first : second;
+          return {
+            undeliveredRescueThreadIds: resp.ids,
+            ...(resp.map !== undefined ? { undeliveredRescueRecordedAtMs: resp.map } : {}),
+          };
+        }),
+      },
+    });
+    const snapshot = await provider(ids);
+    assert.equal(callIdx, 2);
+    assert.deepEqual(snapshot.unavailable, []);
+    return snapshot;
+  }
+
+  // R7a: two positive timestamps, both orders -> Math.max
+  const snapA1 = await runTwoChunks(
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+    { ids: ["t-1"], map: { "t-1": tsNewer } },
+  );
+  assert.equal(snapA1.orchestratorRescueRecordedAt?.get("t-1"), tsNewer);
+
+  const snapA2 = await runTwoChunks(
+    { ids: ["t-1"], map: { "t-1": tsNewer } },
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+  );
+  assert.equal(snapA2.orchestratorRescueRecordedAt?.get("t-1"), tsNewer);
+
+  // R7b: valid -> 0 and 0 -> valid -> absent & held
+  const snapB1 = await runTwoChunks(
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+    { ids: ["t-1"], map: { "t-1": 0 } },
+  );
+  const snapB2 = await runTwoChunks(
+    { ids: ["t-1"], map: { "t-1": 0 } },
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+  );
+
+  // R7c: present -> missing key and missing key -> present -> absent & held
+  const snapC1 = await runTwoChunks(
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+    { ids: ["t-1"], map: {} },
+  );
+  const snapC2 = await runTwoChunks(
+    { ids: ["t-1"], map: {} },
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+  );
+
+  for (const [label, snap] of [
+    ["valid->0", snapB1],
+    ["0->valid", snapB2],
+    ["present->missing", snapC1],
+    ["missing->present", snapC2],
+  ] as const) {
+    assert.equal(snap.orchestratorRescues.has("t-1"), true, label);
+    assert.equal(snap.orchestratorRescueRecordedAt?.has("t-1"), false, label);
+    const veto = evaluateThreadVeto(
+      {
+        threadId: "t-1",
+        hasOrchestratorRescue: snap.orchestratorRescues.has("t-1"),
+        orchestratorRescueRecordedAt: snap.orchestratorRescueRecordedAt?.get("t-1") ?? null,
+      },
+      DEFAULT_CONFIG.protect,
+      { action: "cold-store", nowMs: now },
+    );
+    assert.equal(veto.allowed, false, label);
+  }
+
+  // R7d: past in first chunk, future in second -> future preserved & held
+  const snapD = await runTwoChunks(
+    { ids: ["t-1"], map: { "t-1": tsOlder } },
+    { ids: ["t-1"], map: { "t-1": tsFuture } },
+  );
+  assert.equal(snapD.orchestratorRescueRecordedAt?.get("t-1"), tsFuture);
+  const vetoD = evaluateThreadVeto(
+    {
+      threadId: "t-1",
+      hasOrchestratorRescue: snapD.orchestratorRescues.has("t-1"),
+      orchestratorRescueRecordedAt: snapD.orchestratorRescueRecordedAt?.get("t-1") ?? null,
+    },
+    DEFAULT_CONFIG.protect,
+    { action: "cold-store", nowMs: now },
+  );
+  assert.equal(vetoD.allowed, false);
+});
