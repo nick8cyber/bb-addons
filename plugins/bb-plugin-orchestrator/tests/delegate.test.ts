@@ -4755,3 +4755,443 @@ test("PLUG-579 (R23, R27, R28, R29): post-code amend cycle blocking-paths hints 
     assert.match(err!.hint ?? "", /подготовь чистый документационный диапазон/);
   }
 });
+
+// ── §57.5 п.3, §57.6 (r34.89, PLUG-607): the target branch moved ahead ─────
+
+const P607_DOC = "docs/specs/sample-feature.md";
+const P607_OTHER = "docs/specs/other-feature.md";
+
+/**
+ * main: base → DEMO-2 changed the foreign contract document.
+ * task: accepted spec → merge of main → a new revision of the spec.
+ */
+function setupPlug607Repo() {
+  const { repo } = makeClone();
+  const put = (files: Record<string, string>, message: string) => {
+    mkdirSync(join(repo, "docs/specs"), { recursive: true });
+    for (const [path, text] of Object.entries(files)) writeFileSync(join(repo, path), text);
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", message]);
+    return gitR(repo, ["rev-parse", "HEAD"]);
+  };
+  const root = put({ [P607_DOC]: "# Sample\n", [P607_OTHER]: "# Other\n" }, "docs: base");
+  gitR(repo, ["checkout", "-qb", "demo-task"]);
+  const accepted = put({ [P607_DOC]: "# Sample\n\nRule 1.\n" }, "docs: accepted");
+  gitR(repo, ["checkout", "-q", "main"]);
+  const target = put({ [P607_OTHER]: "# Other\n\nChanged by DEMO-2.\n" }, "docs: demo 2");
+  gitR(repo, ["push", "-q", "origin", "main"]);
+  gitR(repo, ["checkout", "-q", "demo-task"]);
+  gitR(repo, ["merge", "-q", "--no-edit", "main"]);
+  const head = put({ [P607_DOC]: "# Sample\n\nRule 1.\n\nRule 2.\n" }, "docs: next revision");
+  return { repo, root, accepted, target, head, put };
+}
+
+function acceptPlug607Spec(store: DelegationStore, key: string, specSha: string, node?: string) {
+  store.insertTask({
+    taskKey: key,
+    projectId: "proj_bb",
+    coordinatorThreadId: "thr_coord",
+    route: "feature",
+    level: "complex",
+  } as any);
+  store.saveSpecContract({
+    taskKey: key,
+    projectId: "proj_bb",
+    kind: "behavior_change",
+    specPath: `${P607_DOC},${P607_OTHER}`,
+    specSha,
+    approvalId: `appr:proj_bb:${key}:${specSha}:1`,
+  });
+  if (node) store.updateTask(key, { node, status: "running" } as any);
+}
+
+const promptOf = (spawnArgs: unknown[]) =>
+  String((spawnArgs[0] as { prompt?: unknown } | undefined)?.prompt ?? "");
+
+test("PLUG-607 R23/R26/R27: a spec review carries the accepted revision wherever it sits", async () => {
+  const s = setupPlug607Repo();
+  gitR(s.repo, ["checkout", "-qb", "demo-side", s.root]);
+  const side = s.put({ [P607_DOC]: "# Sample\n\nSide.\n" }, "docs: side");
+  gitR(s.repo, ["checkout", "-q", "demo-task"]);
+  const rows: Array<{ name: string; specSha: string; expected: Record<string, unknown> }> = [
+    { name: "equal", specSha: s.target, expected: { contractBaseSha: s.target } },
+    {
+      name: "in-base", specSha: s.root,
+      expected: { contractBaseSha: s.root, driftPaths: [P607_OTHER] },
+    },
+    {
+      name: "in-head", specSha: s.accepted,
+      expected: { contractBaseSha: s.accepted, driftPaths: [P607_OTHER] },
+    },
+    { name: "aside", specSha: side, expected: {} },
+  ];
+  const ways: Array<{ name: string; node?: string; kind?: "spec_review" }> = [
+    { name: "kind", kind: "spec_review" },
+    { name: "node", node: "spec_review" },
+    { name: "bare" },
+  ];
+  for (const row of rows) {
+    for (const way of ways) {
+      const label = `${row.name}/${way.name}`;
+      const { deps, store, spawnArgs } = specReviewDeps(s.repo);
+      acceptPlug607Spec(store, "DEMO-1", row.specSha, way.node);
+      const res = await runDelegate(
+        {
+          taskKey: "DEMO-1", level: "review", kind: way.kind,
+          baseSha: s.target, from: s.head, caller: COORDINATOR,
+        } as any,
+        deps,
+      );
+      const attach = attachOf(store.get(res.delegationId)!);
+      assert.equal(attach.kind, "spec_review", label);
+      const carried = Object.fromEntries(
+        ["contractBaseSha", "driftPaths"].filter((k) => k in attach).map((k) => [k, attach[k]]),
+      );
+      assert.deepEqual(carried, row.expected, label);
+      assert.equal(
+        promptOf(spawnArgs).includes(`git diff ${row.specSha} ${s.head} -- ${P607_OTHER}`),
+        "driftPaths" in row.expected,
+        label,
+      );
+    }
+  }
+});
+
+test("PLUG-607 R28: a git failure stops an explicit spec review, a bare one loses only the fields", async () => {
+  const s = setupPlug607Repo();
+  const setup = () => {
+    const made = specReviewDeps(s.repo);
+    const real = createCmd();
+    made.deps.cmd = {
+      run: (file, args, o) =>
+        args[0] === "merge-base" && args[1] === "--is-ancestor" &&
+        args[2] === s.accepted && args[3] === s.head
+          ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "", timedOut: true })
+          : real.run(file, args, o),
+    };
+    acceptPlug607Spec(made.store, "DEMO-1", s.accepted);
+    return made;
+  };
+  const input = {
+    taskKey: "DEMO-1", level: "review", baseSha: s.target, from: s.head, caller: COORDINATOR,
+  };
+  const err = await runDelegate({ ...input, kind: "spec_review" } as any, setup().deps).then(
+    () => null,
+    (e) => e as OrchestratorError,
+  );
+  assert.equal(err?.code, "spec-review-invalid-range");
+  assert.equal(err?.details?.reason, "git-error");
+  const bare = setup();
+  const res = await runDelegate(input as any, bare.deps);
+  const attach = attachOf(bare.store.get(res.delegationId)!);
+  assert.equal(attach.kind, "spec_review");
+  assert.equal("contractBaseSha" in attach, false);
+});
+
+test("PLUG-607 R21/R22: an executor hears about resolve-header only when main is ahead", async () => {
+  const s = setupPlug607Repo();
+  // published, so that the §22.2 base check has nothing to refuse
+  gitR(s.repo, [
+    "push", "-q", "origin", `${s.accepted}:refs/heads/demo-old`, `${s.head}:refs/heads/demo-new`,
+  ]);
+  const line = /bb orchestrator resolve-header/;
+  const prompt = async (params: Record<string, unknown>, cmd?: ReturnType<typeof createCmd>) => {
+    const { deps, spawnArgs } = specReviewDeps(s.repo);
+    if (cmd) deps.cmd = cmd;
+    const res = await runDelegate(
+      { taskKey: "DEMO-1", level: "simple", caller: COORDINATOR, ...params } as any,
+      deps,
+    );
+    assert.equal(res.status, "running");
+    return promptOf(spawnArgs);
+  };
+  assert.match(await prompt({ from: s.accepted }), line);
+  assert.doesNotMatch(await prompt({ from: s.head }), line);
+  assert.doesNotMatch(await prompt({ from: s.accepted, noCode: true }), line);
+  assert.doesNotMatch(await prompt({}), line);
+  assert.doesNotMatch(await prompt({ from: s.accepted, level: "review", kind: "review" }), line);
+  const real = createCmd();
+  const broken = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "merge-base" && args[1] === "--is-ancestor"
+        ? Promise.resolve({ exitCode: 128, stdout: "", stderr: "fatal" })
+        : real.run(file, args, o),
+  };
+  assert.doesNotMatch(await prompt({ from: s.accepted }, broken), line);
+});
+
+test("PLUG-607 R29: own branch edits outside the review range are filtered out while target edits stay", async () => {
+  const { repo } = makeClone();
+  const put = (files: Record<string, string>, message: string) => {
+    mkdirSync(join(repo, "docs/specs"), { recursive: true });
+    for (const [path, text] of Object.entries(files)) writeFileSync(join(repo, path), text);
+    gitR(repo, ["add", "."]);
+    gitR(repo, ["commit", "-qm", message]);
+    return gitR(repo, ["rev-parse", "HEAD"]);
+  };
+  const bothDoc = "docs/specs/shared-feature.md";
+  const ownDoc = "docs/specs/own-feature.md";
+  const root = put(
+    {
+      [P607_DOC]: "# Sample\n",
+      [P607_OTHER]: "# Other\n",
+      [ownDoc]: "# Own\n",
+      [bothDoc]: "# Shared\n\n## A\n\nBase A.\n\n## B\n\nBase B.\n",
+    },
+    "docs: base",
+  );
+  gitR(repo, ["checkout", "-qb", "demo-task"]);
+  const accepted = put({ [P607_DOC]: "# Sample\n\nRule 1.\n" }, "docs: accepted");
+  // Row 2 branch edits: ownOnlyEdit touches only ownDoc; row2TaskEdit also touches bothDoc §A.
+  const ownOnlyEdit = put(
+    { [ownDoc]: "# Own\n\nEdited by task outside range.\n" },
+    "docs: task own edit",
+  );
+  put(
+    { [bothDoc]: "# Shared\n\n## A\n\nEdited by task.\n\n## B\n\nBase B.\n" },
+    "docs: task shared edit",
+  );
+
+  // Separate pre-merge branch for Row 3 (does not contain `accepted`), also editing ownDoc & bothDoc §A.
+  gitR(repo, ["checkout", "-qb", "demo-row3-base", root]);
+  put(
+    {
+      [ownDoc]: "# Own\n\nEdited on branch outside range.\n",
+      [bothDoc]: "# Shared\n\n## A\n\nEdited on branch.\n\n## B\n\nBase B.\n",
+    },
+    "docs: branch edits outside row3 range",
+  );
+
+  // Target branch (`origin/main`) changes only P607_OTHER and bothDoc §B.
+  gitR(repo, ["checkout", "-q", "main"]);
+  put(
+    {
+      [P607_OTHER]: "# Other\n\nChanged by DEMO-2.\n",
+      [bothDoc]: "# Shared\n\n## A\n\nBase A.\n\n## B\n\nChanged by DEMO-2.\n",
+    },
+    "docs: demo 2",
+  );
+  gitR(repo, ["push", "-q", "origin", "main"]);
+
+  // Row 2 merge + new spec revision.
+  gitR(repo, ["checkout", "-q", "demo-task"]);
+  gitR(repo, ["merge", "-q", "--no-edit", "main"]);
+  const row2Base = gitR(repo, ["rev-parse", "HEAD"]);
+  const row2Head = put({ [P607_DOC]: "# Sample\n\nRule 1.\n\nRule 2.\n" }, "docs: row2 next revision");
+
+  // Row 3 base merges `main` into `demo-row3-base` (still does NOT contain `accepted`).
+  gitR(repo, ["checkout", "-q", "demo-row3-base"]);
+  gitR(repo, ["merge", "-q", "--no-edit", "main"]);
+  const row3Base = gitR(repo, ["rev-parse", "HEAD"]);
+  // Row 3 head merges `accepted` and `row3Base` and adds a new spec revision.
+  gitR(repo, ["checkout", "-qb", "demo-row3-head", accepted]);
+  gitR(repo, ["merge", "-q", "--no-edit", "demo-row3-base"]);
+  const row3Head = put({ [P607_DOC]: "# Sample\n\nRule 1.\n\nRule 2.\n" }, "docs: row3 next revision");
+
+  const runReview = async (specSha: string, baseSha: string, headSha: string, specPath: string) => {
+    const { deps, store, spawnArgs } = specReviewDeps(repo);
+    store.insertTask({
+      taskKey: "DEMO-1",
+      projectId: "proj_bb",
+      coordinatorThreadId: "thr_coord",
+      route: "feature",
+      level: "complex",
+    } as any);
+    store.saveSpecContract({
+      taskKey: "DEMO-1",
+      projectId: "proj_bb",
+      kind: "behavior_change",
+      specPath,
+      specSha,
+      approvalId: `appr:proj_bb:DEMO-1:${specSha}:1`,
+    });
+    const res = await runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha,
+        from: headSha,
+        caller: COORDINATOR,
+      } as any,
+      deps,
+    );
+    return { attach: attachOf(store.get(res.delegationId)!), prompt: promptOf(spawnArgs) };
+  };
+
+  // Row 3 (S1=accepted NOT ancestor of row3Base, ancestor of row3Head): ownDoc dropped.
+  const row3OwnOnly = await runReview(accepted, row3Base, row3Head, `${P607_DOC},${ownDoc}`);
+  assert.equal(row3OwnOnly.attach.contractBaseSha, accepted);
+  assert.equal("driftPaths" in row3OwnOnly.attach, false);
+  assert.doesNotMatch(row3OwnOnly.prompt, new RegExp(`git diff ${accepted} ${row3Head} -- .*${ownDoc}`));
+
+  // Row 3 mixed: ownDoc dropped; target-changed P607_OTHER and bothDoc (edited on both sides) kept.
+  const row3Mixed = await runReview(
+    accepted,
+    row3Base,
+    row3Head,
+    `${P607_DOC},${ownDoc},${P607_OTHER},${bothDoc}`,
+  );
+  assert.equal(row3Mixed.attach.contractBaseSha, accepted);
+  assert.deepEqual(row3Mixed.attach.driftPaths, [P607_OTHER, bothDoc]);
+  assert.doesNotMatch(row3Mixed.prompt, new RegExp(ownDoc));
+
+  // Row 2 (S1=accepted ancestor of ownOnlyEdit): only ownDoc changed → dropped.
+  const row2OwnOnly = await runReview(accepted, ownOnlyEdit, row2Head, `${P607_DOC},${ownDoc}`);
+  assert.equal(row2OwnOnly.attach.contractBaseSha, accepted);
+  assert.equal("driftPaths" in row2OwnOnly.attach, false);
+
+  // Row 2 mixed (S1=accepted ancestor of row2Base): ownDoc dropped, P607_OTHER and bothDoc kept.
+  const row2Mixed = await runReview(
+    accepted,
+    row2Base,
+    row2Head,
+    `${P607_DOC},${ownDoc},${P607_OTHER},${bothDoc}`,
+  );
+  assert.equal(row2Mixed.attach.contractBaseSha, accepted);
+  assert.deepEqual([...(row2Mixed.attach.driftPaths as string[])].sort(), [P607_OTHER, bothDoc].sort());
+  assert.doesNotMatch(row2Mixed.prompt, new RegExp(ownDoc));
+});
+
+test("PLUG-607 R30: missing target ref, ambiguous base and M0===V yield empty drift; git errors fail explicit review", async () => {
+  const s = setupPlug607Repo();
+  const real = createCmd();
+  const runExplicit = async (
+    repo: string,
+    specSha: string,
+    baseSha: string,
+    headSha: string,
+    cmdOverride?: ReturnType<typeof createCmd>,
+  ) => {
+    const { deps, store } = specReviewDeps(repo);
+    if (cmdOverride) deps.cmd = cmdOverride;
+    acceptPlug607Spec(store, "DEMO-1", specSha);
+    return runDelegate(
+      {
+        taskKey: "DEMO-1",
+        level: "review",
+        kind: "spec_review",
+        baseSha,
+        from: headSha,
+        caller: COORDINATOR,
+      } as any,
+      deps,
+    ).then(
+      (res) => ({ ok: true as const, attach: attachOf(store.get(res.delegationId)!) }),
+      (err: unknown) => ({ ok: false as const, err: err as OrchestratorError }),
+    );
+  };
+
+  // 1. Missing refs/remotes/origin/main → empty drift, dispatch succeeds.
+  gitR(s.repo, ["update-ref", "-d", "refs/remotes/origin/main"]);
+  const noRef = await runExplicit(s.repo, s.accepted, s.target, s.head);
+  assert.equal(noRef.ok, true);
+  assert.equal(noRef.attach.contractBaseSha, s.accepted);
+  assert.equal("driftPaths" in noRef.attach, false);
+  gitR(s.repo, ["update-ref", "refs/remotes/origin/main", s.target]);
+
+  // 2. Ambiguous base between H and origin/main (criss-cross merge, 2 merge-bases).
+  const cross = setupPlug607Repo();
+  gitR(cross.repo, ["checkout", "-qb", "cross-main", cross.target]);
+  gitR(cross.repo, ["merge", "-q", "--no-edit", cross.accepted]);
+  const crossMain = gitR(cross.repo, ["rev-parse", "HEAD"]);
+  gitR(cross.repo, ["update-ref", "refs/remotes/origin/main", crossMain]);
+  const ambigH = await runExplicit(cross.repo, cross.accepted, cross.target, cross.head);
+  assert.equal(ambigH.ok, true);
+  assert.equal(ambigH.attach.contractBaseSha, cross.accepted);
+  assert.equal("driftPaths" in ambigH.attach, false);
+
+  // 3. Ambiguous base between S1 and V (0 merge-bases from merge-base --all S1 V).
+  const zeroMbCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "merge-base" && args[1] === "--all" &&
+      args[2] === s.accepted && args[3] === s.target
+        ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "" })
+        : real.run(file, args, o),
+  };
+  const zeroBaseRes = await runExplicit(s.repo, s.accepted, s.target, s.head, zeroMbCmd);
+  assert.equal(zeroBaseRes.ok, true);
+  assert.equal(zeroBaseRes.attach.contractBaseSha, s.accepted);
+  assert.equal("driftPaths" in zeroBaseRes.attach, false);
+
+  // 4. Ambiguous base between S1 and V (2 merge-bases mocked on merge-base --all S1 V).
+  const twoMbCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "merge-base" && args[1] === "--all" &&
+      args[2] === s.accepted && args[3] === s.target
+        ? Promise.resolve({ exitCode: 0, stdout: `${s.root}\n${s.target}\n`, stderr: "" })
+        : real.run(file, args, o),
+  };
+  const twoMb = await runExplicit(s.repo, s.accepted, s.target, s.head, twoMbCmd);
+  assert.equal(twoMb.ok, true);
+  assert.equal(twoMb.attach.contractBaseSha, s.accepted);
+  assert.equal("driftPaths" in twoMb.attach, false);
+
+  // 5. M0 === V (main was not moved ahead after acceptance).
+  const eq = setupPlug607Repo();
+  gitR(eq.repo, ["update-ref", "refs/remotes/origin/main", eq.root]);
+  const eqRes = await runExplicit(eq.repo, eq.accepted, eq.target, eq.head);
+  assert.equal(eqRes.ok, true);
+  assert.equal(eqRes.attach.contractBaseSha, eq.accepted);
+  assert.equal("driftPaths" in eqRes.attach, false);
+
+  // 6. Real git failure/timeout at every filter step → git-error.
+  const refTimeoutCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet" &&
+      args[3] === "refs/remotes/origin/main^{commit}"
+        ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "", timedOut: true })
+        : real.run(file, args, o),
+  };
+  const refFail = await runExplicit(s.repo, s.accepted, s.target, s.head, refTimeoutCmd);
+  assert.equal(refFail.ok, false);
+  assert.equal(refFail.err.code, "spec-review-invalid-range");
+  assert.equal(refFail.err.details?.reason, "git-error");
+
+  const refSpawnErrCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "rev-parse" && args[1] === "--verify" && args[2] === "--quiet" &&
+      args[3] === "refs/remotes/origin/main^{commit}"
+        ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "", spawnError: "EAGAIN" })
+        : real.run(file, args, o),
+  };
+  const refSpawnFail = await runExplicit(s.repo, s.accepted, s.target, s.head, refSpawnErrCmd);
+  assert.equal(refSpawnFail.ok, false);
+  assert.equal(refSpawnFail.err.details?.reason, "git-error");
+
+  // resolveGateTargetBase returns `unavailable` while the ref exists.
+  const targetUnavailCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "merge-base" && args[1] === "--is-ancestor" &&
+      args[2] === s.target && args[3] === s.head
+        ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "", timedOut: true })
+        : real.run(file, args, o),
+  };
+  const targetUnavail = await runExplicit(s.repo, s.accepted, s.target, s.head, targetUnavailCmd);
+  assert.equal(targetUnavail.ok, false);
+  assert.equal(targetUnavail.err.details?.reason, "git-error");
+
+  // merge-base --all S1 V fails.
+  const mbFailCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "merge-base" && args[1] === "--all" &&
+      args[2] === s.accepted && args[3] === s.target
+        ? Promise.resolve({ exitCode: 128, stdout: "", stderr: "fatal" })
+        : real.run(file, args, o),
+  };
+  const mbFail = await runExplicit(s.repo, s.accepted, s.target, s.head, mbFailCmd);
+  assert.equal(mbFail.ok, false);
+  assert.equal(mbFail.err.details?.reason, "git-error");
+
+  // git diff --name-only --no-renames -z M0 V fails.
+  const diffFailCmd = {
+    run: (file: string, args: string[], o?: any) =>
+      args[0] === "diff" && args.includes("-z") &&
+      args.includes(s.root) && args.includes(s.target)
+        ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "", timedOut: true })
+        : real.run(file, args, o),
+  };
+  const diffFail = await runExplicit(s.repo, s.accepted, s.target, s.head, diffFailCmd);
+  assert.equal(diffFail.ok, false);
+  assert.equal(diffFail.err.details?.reason, "git-error");
+});

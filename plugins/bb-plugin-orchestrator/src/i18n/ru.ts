@@ -59,6 +59,9 @@ export const RU: Record<string, string> = {
   // §20.2: a tool-enabled dispatch lists the attached paths only —
   // the reader opens them itself.
   "instr.attachList": "Приложенные файлы (прочитай в репозитории): {list}",
+  // §57.5 п.3 (r34.89, PLUG-607)
+  "instr.targetAhead":
+    "Основная ветка ушла вперёд. Если вливаешь её и конфликтует шапка документа, выполни `bb orchestrator resolve-header`, руками `updated:` и `revision:` не правь. Команда отказала — остановись и спроси координатора.",
   "instr.noCode":
     "задача без кода: файлы репозитория не менять, не коммитить; итог — отчёт",
   // §53.5 п.2 (PLUG-631): the executor of a no-code task only.
@@ -311,6 +314,39 @@ export const RU: Record<string, string> = {
     "release {taskKey}: после rebase на ветке {branch} коммиты вне " +
     "проверенного диапазона: {list}",
   "rel.mergeConflict": "merge {target}: конфликт — сведи вручную",
+  // §57.4 п.3 (r34.89, PLUG-607)
+  "rel.mergeConflictFiles": "вне шапки документа: {files}",
+  "rel.headerMergeFailed": "шапку свести не удалось: {reason}",
+  "rel.headerMergeCommitFailed": "коммит сведённой шапки отклонён: {out}",
+  "rel.headerMergeCommitDiffers": "в коммите не то содержимое, что сведено",
+  // §57.3, §57.5 (r34.89, PLUG-607)
+  "hdr.body-conflict": "конфликт в теле документа",
+  "hdr.no-header-conflict": "в шапке конфликта нет",
+  "hdr.date-format": "дата не в виде ГГГГ-ММ-ДД",
+  "hdr.revision-format": "номер ревизии не разобран",
+  "hdr.revision-parts": "в номерах ревизии разное число частей",
+  "hdr.quotes": "кавычки значения `revision:` различаются",
+  "hdr.line-endings": "переводы строк различаются",
+  "hdr.not-single-insert": "одна из сторон переписала или удалила часть прежней записи",
+  "hdr.different-places": "записи добавлены в разные места строки",
+  "hdr.revision-mismatch": "номера ревизии в строках шапки расходятся",
+  "hdr.self-check": "итог не прошёл сверку документа",
+  "hdr.too-large": "файл слишком большой",
+  "hdr.not-text": "файл не текстовый",
+  "hdr.too-many-conflicts": "слишком много конфликтов",
+  "hdr.git-error": "сбой git",
+  "hdr.writeFailed": "не удалось записать файлы или добавить их в индекс",
+  "hdr.refusedHint": "файлы не изменены; остановись и спроси координатора",
+  "hdr.noCopy": "у треда нет рабочей копии",
+  "hdr.otherHost": "рабочая копия на другом хосте",
+  "hdr.copyLocked": "рабочая копия занята замком плагина",
+  "hdr.noMerge": "незаконченного слияния нет",
+  "hdr.octopus": "вливается не один коммит",
+  "hdr.notTarget": "вливается не основная ветка (origin/{target})",
+  "hdr.edited": "файл уже правили: {path}",
+  "hdr.notDocument": "не документ .md",
+  "hdr.missingVersion": "нет одной из трёх версий файла или это не обычный файл",
+  "hdr.bodyLeft": "остались конфликты тела: {n}",
   "rel.checksCommitsDuring":
     "release {taskKey}: во время проверок на ветку {branch} легли " +
     "коммиты сверх проверенной вершины: {list}",
@@ -981,6 +1017,14 @@ export const RU: Record<string, string> = {
     "Остановить исполнителя и пометить делегирование отменённым",
   "cli.helpMergeS":
     "Влить итог завершённого захода в рабочую копию координатора (§14)",
+  "cli.helpResolveHeaderS":
+    "свести шапку документов (updated:, revision:) при незаконченном вливании основной ветки",
+  "cli.resolveHeaderNoThread":
+    "resolve-header работает только из треда bb (BB_THREAD_ID отсутствует)",
+  "cli.resolveHeaderResolved": "сведено: {path} r{from} -> r{to}",
+  "cli.resolveHeaderPartial": "шапка сведена, остальное вручную: {path} ({reason})",
+  "cli.resolveHeaderRemaining": "осталось: {path} ({reason})",
+  "cli.resolveHeaderNone": "конфликтов нет",
   "cli.helpPolicyS": "Показать или проверить заданную политику",
   "cli.helpProjectConfigS": "Показать, проверить или изменить попроектные переопределения",
   "cli.helpInstructionsS":

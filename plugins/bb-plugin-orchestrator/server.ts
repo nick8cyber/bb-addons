@@ -53,7 +53,7 @@ import {
   type PolicyLoad,
   canonicalQuotaGroup,
 } from "./src/policy.js";
-import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
+import { collectSpecPostCodeEvidence, findVerifiedCodeTip, gateTargetBranch, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
 import {
   ALLOW_REMOTE_WORKERS_DEFAULT_ACCEPTED_JSON,
   WORKER_POOL_DEFAULT_ACCEPTED_JSON,
@@ -271,6 +271,7 @@ import {
   migrateExecSettingConfirmations,
 } from "./src/trust.js";
 import { isEnvironmentGone, runMerge } from "./src/merge.js";
+import { runResolveHeader } from "./src/header-merge.js";
 import {
   abortActiveReleaseChecks,
   assertInstalledHookFresh,
@@ -6865,6 +6866,7 @@ export async function createPlugin(
     runJson<{
       id?: string;
       path?: string;
+      hostId?: string | null;
       branchName?: string;
       mergeBaseBranch?: string | null;
       baseBranch?: string | { name?: string } | null;
@@ -7790,6 +7792,35 @@ export async function createPlugin(
       markCoordinatorAction: (threadId) =>
         watchdog.markCoordinatorAction(threadId),
       log: bb.log,
+      t,
+    });
+
+  /** §57.5: `resolve-header` works in the caller thread's own copy. */
+  const resolveHeader = (threadId: string) =>
+    runResolveHeader(threadId, {
+      cmd,
+      store,
+      environment: async (id) => {
+        const thread = (await bb.sdk.threads.get({ threadId: id })) as {
+          environmentId?: string | null;
+        };
+        return thread.environmentId ? await environmentFacts(thread.environmentId) : null;
+      },
+      localHostId,
+      targetBranch: async (id) => {
+        const thread = (await bb.sdk.threads.get({ threadId: id }).catch(() => null)) as {
+          projectId?: string | null;
+        } | null;
+        const projectId = store.byThreadId(id)?.project_id ?? thread?.projectId;
+        const project =
+          projectId && releaseConfig.config
+            ? resolveProject(releaseConfig.config, projectId)
+            : null;
+        return gateTargetBranch(project);
+      },
+      instanceId: orchInstanceId,
+      instanceState,
+      now,
       t,
     });
 
@@ -10109,6 +10140,11 @@ export async function createPlugin(
           "bb orchestrator merge <KEY|delegationId> [--into <branch>] [--no-autofix] [--dry-run] [--mark-merged [sha]] [--json]",
       },
       {
+        name: "resolve-header",
+        summary: t("cli.helpResolveHeaderS"),
+        usage: "bb orchestrator resolve-header [--json]",
+      },
+      {
         name: "policy",
         summary: t("cli.helpPolicyS"),
         usage: "bb orchestrator policy [show|validate] [--project <id>] [--json]",
@@ -12079,6 +12115,38 @@ export async function createPlugin(
               }) +
               (res.warning ? `\nwarning: ${res.warning}` : "") +
               "\n",
+          };
+        }
+
+        // §57.5 (r34.89, PLUG-607): the executor's own unfinished merge.
+        if (cmd === "resolve-header") {
+          if (!ctx.threadId) {
+            throw new OrchestratorError(
+              "no-caller-thread",
+              t("cli.resolveHeaderNoThread"),
+              t("cli.mergeNoThreadHint"),
+            );
+          }
+          const res = await resolveHeader(ctx.threadId);
+          if (json) return jsonOk(res);
+          const lines = [
+            ...res.resolved.map((f) =>
+              t("cli.resolveHeaderResolved", {
+                path: f.path,
+                from: f.oldRev ?? "—",
+                to: f.newRev ?? "—",
+              }),
+            ),
+            ...res.remaining.map((f) =>
+              t(
+                f.headerResolved ? "cli.resolveHeaderPartial" : "cli.resolveHeaderRemaining",
+                { path: f.path, reason: f.reason },
+              ),
+            ),
+          ];
+          return {
+            exitCode: 0,
+            stdout: (lines.length > 0 ? lines.join("\n") : t("cli.resolveHeaderNone")) + "\n",
           };
         }
 

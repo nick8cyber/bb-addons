@@ -104,8 +104,12 @@ import {
   inspectSpecReviewRange,
   isShaMatch,
   resolveSpecContractBaseline,
+  computeSpecContractDrift,
   computeSpecDriftPaths,
+  gateTargetBranch,
+  resolveGateTargetBase,
   type SpecContract,
+  type SpecContractDrift,
   type SpecReviewRangeResult,
   resolveSpecAmendBaselineSha,
   findVerifiedCodeTip,
@@ -2114,6 +2118,28 @@ export async function runDelegate(
       return winRes.window;
     };
 
+    /** §57.6 п.1: null — the task has no accepted contract to compare with. */
+    const contractDriftForSpecReview = async (): Promise<SpecContractDrift | null> => {
+      const baseline = resolveSpecContractBaseline(store, taskKey);
+      if (!baseline || !deps.cmd || !deps.repoRoot || !specBaseSha || !specHeadSha) return null;
+      const proj = taskProjectId && deps.resolveProject
+        ? await Promise.resolve(deps.resolveProject(taskProjectId)).catch(() => null)
+        : (deps.project ?? null);
+      return computeSpecContractDrift(deps.cmd, deps.repoRoot, {
+        contractSha: baseline.specSha,
+        baseSha: specBaseSha,
+        headSha: specHeadSha,
+        specPath: baseline.specPath,
+        adrPath: baseline.adrPath,
+        targetBranch: gateTargetBranch(proj),
+      });
+    };
+    const applyContractDrift = (drift: SpecContractDrift | null): void => {
+      if (!drift?.ok || !drift.contractBaseSha) return;
+      specContractBaseSha = drift.contractBaseSha;
+      specDriftPaths = drift.paths;
+    };
+
     let inferredSpecReview = false;
     if (isExplicitSpecReview) {
       await runSpecAmendAutoRecovery();
@@ -2259,6 +2285,22 @@ export async function runDelegate(
         }
       }
       specAcceptedWindow = await computeWindowForSpecReview(rangeCheck);
+      if (!preSpecAmendSha) {
+        // §57.6 (PLUG-607): without these fields an OK would leave the task on
+        // its previous accepted revision.
+        const drift = await contractDriftForSpecReview();
+        if (drift && !drift.ok) {
+          throw specReviewInvalidRangeError({
+            taskKey,
+            reason: "git-error",
+            detail: "не удалось сравнить принятую редакцию договора с диапазоном ревью",
+            baseSha: specBaseSha,
+            headSha: specHeadSha,
+            rangeResult: rangeCheck,
+          });
+        }
+        applyContractDrift(drift);
+      }
     } else if (
       params.kind !== "review" &&
       isReview &&
@@ -2326,13 +2368,17 @@ export async function runDelegate(
             specPaths = [...resolved.range.specPaths];
             repoIdentity = identity;
             await throwIfSpecReviewAmendBaseMismatch(resolved.range);
-            const baseline = resolveSpecContractBaseline(store, taskKey);
-            if (baseline && specBaseSha && baseline.specSha !== specBaseSha) {
-              const drift = await computeSpecDriftPaths(deps.cmd, deps.repoRoot, baseline.specSha, specBaseSha).catch(() => null);
-              if (drift?.ok) {
-                specContractBaseSha = baseline.specSha;
-                specDriftPaths = drift.paths;
+            if (preSpecAmendSha) {
+              const baseline = resolveSpecContractBaseline(store, taskKey);
+              if (baseline && specBaseSha && baseline.specSha !== specBaseSha) {
+                const drift = await computeSpecDriftPaths(deps.cmd, deps.repoRoot, baseline.specSha, specBaseSha).catch(() => null);
+                if (drift?.ok) {
+                  specContractBaseSha = baseline.specSha;
+                  specDriftPaths = drift.paths;
+                }
               }
+            } else {
+              applyContractDrift(await contractDriftForSpecReview());
             }
             specAcceptedWindow = await computeWindowForSpecReview(resolved.range);
           }
@@ -3158,7 +3204,7 @@ export async function dispatchToRoute(
               : "спецификации задачи";
           specReviewPrompt = `Диапазон проверки спецификации: ${att.baseSha}..${att.headSha}, документы: ${docsList}.\nУбедись, что проверяются исключительно изменения спецификации/документации в указанном диапазоне и нет изменений кода.`;
           if (att.contractBaseSha && Array.isArray(att.driftPaths) && att.driftPaths.length > 0) {
-            specReviewPrompt += `\nПринятая редакция: ${att.contractBaseSha}. Дополнительно проверь полный дифф документов, изменённых кодовыми коммитами после принятия: git diff ${att.contractBaseSha} ${att.headSha} -- ${att.driftPaths.join(" ")}`;
+            specReviewPrompt += `\nПринятая редакция: ${att.contractBaseSha}. Дополнительно проверь полный дифф документов, изменённых после принятия вне диапазона (принятые правки задачи не должны пропасть): git diff ${att.contractBaseSha} ${att.headSha} -- ${att.driftPaths.join(" ")}`;
           }
           const windowBlock = formatAcceptedWindowPrompt(att.acceptedWindow);
           if (windowBlock) {
@@ -3173,6 +3219,13 @@ export async function dispatchToRoute(
       contractForTask.mechanicalBasis
         ? `Внимание: задача заявлена как механическая работа без изменения поведения (§31.9).\nЗаявленное основание: "${contractForTask.mechanicalBasis}".\nПроверь по фактическому диффу, что изменения действительно носят исключительно механический характер и не изменяют поведение системы.`
         : undefined;
+    // §57.5 п.3 (PLUG-607): the round starts from a commit the target branch
+    // has moved past — merging it may conflict in a document header.
+    const targetAheadLine =
+      role === "executor" && row.no_code !== 1 && rowRolePackRev?.git_mode !== "none" &&
+      row.continue_from && (await isTargetAhead(row, row.continue_from, rowProjectId, deps))
+        ? t("instr.targetAhead")
+        : undefined;
     const dispatchInstructions = attachDispatchInstructions(row.attach);
     const extra =
       [
@@ -3181,6 +3234,7 @@ export async function dispatchToRoute(
         attachLine?.trim(),
         specReviewPrompt?.trim(),
         mechanicalPrompt?.trim(),
+        targetAheadLine,
       ]
         .filter(Boolean)
         .join("\n\n") || undefined;
@@ -3255,6 +3309,34 @@ export async function dispatchToRoute(
       `spawn-schema-rejected: ${message(e)}`,
       "dispatch-failed",
     );
+  }
+}
+
+/** §57.5 п.3: the published target is not merged into `baseSha`. No ref, no
+ * local copy or no answer from git — false: the dispatch goes on unchanged. */
+async function isTargetAhead(
+  row: DelegationRow,
+  baseSha: string,
+  projectId: string | null | undefined,
+  deps: Pick<DispatchStepsDeps, "cmd" | "repoRoot" | "resolveRepoRoot" | "project" | "resolveProject">,
+): Promise<boolean> {
+  if (!deps.cmd) return false;
+  try {
+    const cwd = deps.repoRoot ?? (await deps.resolveRepoRoot?.(row));
+    if (!cwd) return false;
+    const project =
+      projectId && deps.resolveProject
+        ? await deps.resolveProject(projectId)
+        : deps.project;
+    const target = await resolveGateTargetBase({
+      cmd: deps.cmd,
+      cwd,
+      targetRef: `refs/remotes/origin/${gateTargetBranch(project)}`,
+      checkedSha: baseSha,
+    });
+    return target.kind === "merged-part" || target.kind === "ambiguous";
+  } catch {
+    return false;
   }
 }
 

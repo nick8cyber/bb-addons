@@ -727,6 +727,139 @@ export async function computeSpecDriftPaths(
   }
 }
 
+/** §57 (PLUG-607): git gave no answer (timeout, signal, failed spawn, code other than 0/1). */
+function gitGaveNoAnswer(res: Awaited<ReturnType<CmdRunner["run"]>> | null): boolean {
+  if (!res) return true;
+  return (
+    Boolean(res.timedOut || res.signal || res.spawnError) ||
+    (res.exitCode !== 0 && res.exitCode !== 1)
+  );
+}
+
+export type SpecContractDrift =
+  | {
+      ok: true;
+      /** Absent when the accepted revision is not an ancestor of the reviewed head. */
+      contractBaseSha?: string;
+      paths: string[];
+    }
+  | { ok: false; reason: "git-error" };
+
+/**
+ * §57.6 (r34.89, PLUG-607): `contractBaseSha` / `driftPaths` of a spec review
+ * outside the post-code amendment cycle — where the accepted revision sits
+ * relative to the reviewed range `baseSha..headSha`.
+ */
+export async function computeSpecContractDrift(
+  cmd: CmdRunner,
+  repoRoot: string,
+  params: {
+    contractSha: string;
+    baseSha: string;
+    headSha: string;
+    specPath?: string | null;
+    adrPath?: string | null;
+    /** §44.1 п.1 target branch name without `refs/remotes/origin/` / `origin/`. */
+    targetBranch?: string | null;
+  },
+): Promise<SpecContractDrift> {
+  const { contractSha, baseSha, headSha } = params;
+  const gitError: SpecContractDrift = { ok: false, reason: "git-error" };
+  if (contractSha.toLowerCase() === baseSha.toLowerCase()) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  const run = (args: string[]) =>
+    cmd.run("git", args, { cwd: repoRoot }).catch(() => null);
+  const changedBetween = async (
+    from: string,
+    to: string,
+    paths: string[],
+  ): Promise<Set<string> | null> => {
+    const res = await run([
+      "diff", "--name-only", "--no-renames", "-z", from, to, "--",
+      ...paths.map((path) => `:(literal)${path}`),
+    ]);
+    if (!res || gitGaveNoAnswer(res) || res.exitCode !== 0) return null;
+    return new Set(res.stdout.split("\0").filter(Boolean));
+  };
+
+  const inBase = await run(["merge-base", "--is-ancestor", contractSha, baseSha]);
+  if (!inBase || gitGaveNoAnswer(inBase)) return gitError;
+  let candidates: string[];
+  if (inBase.exitCode === 0) {
+    const drift = await computeSpecDriftPaths(cmd, repoRoot, contractSha, baseSha);
+    if (!drift.ok) return gitError;
+    candidates = drift.paths;
+  } else {
+    const inHead = await run(["merge-base", "--is-ancestor", contractSha, headSha]);
+    if (!inHead || gitGaveNoAnswer(inHead)) return gitError;
+    if (inHead.exitCode === 1) return { ok: true, paths: [] };
+
+    const contractPaths = [
+      ...new Set([...splitDocPaths(params.specPath), ...splitDocPaths(params.adrPath)]),
+    ];
+    // Without a pathspec `git diff -- ` would list the whole tree.
+    if (contractPaths.length === 0) {
+      return { ok: true, contractBaseSha: contractSha, paths: [] };
+    }
+    const sinceAccepted = await changedBetween(contractSha, headSha, contractPaths);
+    const inRange = await changedBetween(baseSha, headSha, contractPaths);
+    if (!sinceAccepted || !inRange) return gitError;
+    candidates = contractPaths.filter((path) => sinceAccepted.has(path) && !inRange.has(path));
+  }
+
+  // §57.6 п.1: keep only files changed by the part of the target branch merged into H.
+  if (candidates.length === 0) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  const targetRef = `refs/remotes/origin/${gateTargetBranch(undefined, params.targetBranch)}`;
+  // Check ref absence before resolveGateTargetBase, whose `unavailable` merges
+  // missing ref and git failure.
+  const refCheck = await run(["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`]);
+  if (!refCheck || refCheck.timedOut || refCheck.signal || refCheck.spawnError) {
+    return gitError;
+  }
+  if (refCheck.exitCode === 1) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  if (refCheck.exitCode !== 0) return gitError;
+
+  const target = await resolveGateTargetBase({
+    cmd,
+    cwd: repoRoot,
+    targetRef,
+    checkedSha: headSha,
+  });
+  if (target.kind === "ambiguous") {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  if (target.kind === "unavailable") return gitError;
+  const targetBaseSha = target.sha;
+
+  const mbRes = await run(["merge-base", "--all", contractSha, targetBaseSha]);
+  if (!mbRes || gitGaveNoAnswer(mbRes)) return gitError;
+  const shaRe = /^[0-9a-f]{40,64}$/;
+  const bases = [
+    ...new Set(
+      mbRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (!bases.every((sha) => shaRe.test(sha))) return gitError;
+  if (bases.length !== 1 || bases[0] === targetBaseSha.toLowerCase()) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  const targetChanged = await changedBetween(bases[0]!, targetBaseSha, candidates);
+  if (!targetChanged) return gitError;
+  return {
+    ok: true,
+    contractBaseSha: contractSha,
+    paths: candidates.filter((path) => targetChanged.has(path)),
+  };
+}
+
 export interface AcceptedSpecReview {
   delegation: any;
   reviewedSha: string;
@@ -1325,6 +1458,74 @@ export type ThreeWayDocVerifyResult =
 export const MAX_THREE_WAY_BLOB_BYTES = 4 * 1024 * 1024;
 /** Предел числа конфликтных ханков git merge-file --diff3 (32). */
 export const MAX_THREE_WAY_CONFLICT_HUNKS = 32;
+
+/** §44.1 п.1: the branch the project publishes to, without the `origin/` prefix. */
+export function gateTargetBranch(
+  project?: { target?: { branch?: string | null } | null } | null,
+  mergeBaseBranch?: string | null,
+): string {
+  const raw =
+    project?.target?.branch ??
+    ((project as { mergeBaseBranch?: string | null } | null | undefined)?.mergeBaseBranch) ??
+    mergeBaseBranch ??
+    "main";
+  return (
+    raw
+      .trim()
+      .replace(/^refs\/remotes\/origin\//, "")
+      .replace(/^origin\//, "") || "main"
+  );
+}
+
+export type GateTargetBase =
+  /** The target tip is merged into the checked commit. */
+  | { kind: "tip"; sha: string }
+  /** The target moved ahead: `sha` is its part the checked commit already has. */
+  | { kind: "merged-part"; sha: string }
+  /** The target moved ahead and its merged part is not a single commit. */
+  | { kind: "ambiguous"; mergeBases: number }
+  /** No target ref or no answer from git. */
+  | { kind: "unavailable" };
+
+/**
+ * §57.2 п.1 (r34.89, PLUG-607): what the pre-code gate checks the documents
+ * against — the target tip, or the only common ancestor of the checked commit
+ * and the target when the target moved ahead. Never fetches.
+ */
+export async function resolveGateTargetBase(params: {
+  cmd: CmdRunner;
+  cwd: string;
+  targetRef: string;
+  checkedSha: string;
+}): Promise<GateTargetBase> {
+  const { cmd, cwd, targetRef, checkedSha } = params;
+  const run = (args: string[]) => cmd.run("git", args, { cwd }).catch(() => null);
+  const shaRe = /^[0-9a-f]{40,64}$/;
+
+  const tipRes = await run(["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`]);
+  const tip = tipRes?.stdout.trim().toLowerCase() ?? "";
+  if (!tipRes || gitGaveNoAnswer(tipRes) || tipRes.exitCode !== 0 || !shaRe.test(tip)) {
+    return { kind: "unavailable" };
+  }
+  const merged = await run(["merge-base", "--is-ancestor", tip, checkedSha]);
+  if (!merged || gitGaveNoAnswer(merged)) return { kind: "unavailable" };
+  if (merged.exitCode === 0) return { kind: "tip", sha: tip };
+
+  const basesRes = await run(["merge-base", "--all", checkedSha, tip]);
+  if (!basesRes || gitGaveNoAnswer(basesRes)) return { kind: "unavailable" };
+  const bases = [
+    ...new Set(
+      basesRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (!bases.every((sha) => shaRe.test(sha))) return { kind: "unavailable" };
+  return bases.length === 1
+    ? { kind: "merged-part", sha: bases[0]! }
+    : { kind: "ambiguous", mergeBases: bases.length };
+}
 
 /** Check if spec-before-code enforcement is active for this invocation */
 export function isSpecBeforeCodeEnforced(params: {
@@ -2758,22 +2959,29 @@ export async function verifySpecBeforeCodeGate(
       ) {
         return { enabled: false, fullRemoteBaseSha: null, remoteCache };
       }
-      const rawTarget =
-        input.project?.target?.branch ??
-        ((input.project as any)?.mergeBaseBranch as string | undefined) ??
-        input.mergeBaseBranch ??
-        "main";
-      const targetBranch =
-        rawTarget
-          .trim()
-          .replace(/^refs\/remotes\/origin\//, "")
-          .replace(/^origin\//, "") || "main";
+      const targetBranch = gateTargetBranch(input.project, input.mergeBaseBranch);
+      // §57.2 (r34.89, PLUG-607): the target moved ahead — its merged part takes
+      // the place of the tip; the unmerged rest is checked by the release docs-gate.
+      const targetBase = await resolveGateTargetBase({
+        cmd,
+        cwd,
+        targetRef: `refs/remotes/origin/${targetBranch}`,
+        checkedSha: baseSha,
+      });
+      if (targetBase.kind === "ambiguous") {
+        gateLog?.info?.(
+          `orchestrator: three-way gate ${input.taskKey}: strict (merge-bases: ${targetBase.mergeBases})`,
+        );
+      }
+      if (targetBase.kind === "ambiguous" || targetBase.kind === "unavailable") {
+        return { enabled: false, fullRemoteBaseSha: null, remoteCache };
+      }
       const ctx = await resolveThreeWayRemoteContext({
         cmd,
         cwd,
         specSha,
         publishedSha: baseSha,
-        remoteBaseSha: `refs/remotes/origin/${targetBranch}`,
+        remoteBaseSha: targetBase.sha,
         cache: remoteCache,
       });
       if (!ctx.ok) {
@@ -2838,6 +3046,11 @@ export async function verifySpecBeforeCodeGate(
             contract.specSection,
           );
         }
+      }
+      if (targetBase.kind === "merged-part") {
+        gateLog?.info?.(
+          `orchestrator: three-way gate ${input.taskKey}: target ahead, base ${targetBase.sha.slice(0, 7)}`,
+        );
       }
       return {
         enabled: true,
@@ -3939,23 +4152,23 @@ async function readGitTreeEntry(
   };
 }
 
-interface SplitLinesExact {
+export interface SplitLinesExact {
   lines: string[];
   endsWithNewline: boolean;
 }
 
-function splitLinesExact(text: string): SplitLinesExact {
+export function splitLinesExact(text: string): SplitLinesExact {
   if (text.length === 0) return { lines: [], endsWithNewline: false };
   const endsWithNewline = text.endsWith("\n");
   const body = endsWithNewline ? text.slice(0, -1) : text;
   return { lines: body.split("\n"), endsWithNewline };
 }
 
-function stripTrailingCR(line: string): string {
+export function stripTrailingCR(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
-function computeSafeMarkerSize(...texts: string[]): number {
+export function computeSafeMarkerSize(...texts: string[]): number {
   let maxRun = 0;
   for (const text of texts) {
     const lines = text.split(/\r?\n/);
@@ -4083,10 +4296,10 @@ const REVISION_TOKEN_RE_SRC =
 const REVISION_TOKEN_FIRST_RE = new RegExp(REVISION_TOKEN_RE_SRC, "iu");
 const REVISION_TOKEN_GLOBAL_RE = new RegExp(REVISION_TOKEN_RE_SRC, "giu");
 const VALID_REV_NUM_RE = /^\d+(?:\.\d+)*$/;
-const PREAMBLE_STATUS_PREFIX_RE = /^(?:текущее состояние|current state|> ревизия|> revision)/iu;
+export const PREAMBLE_STATUS_PREFIX_RE = /^(?:текущее состояние|current state|> ревизия|> revision)/iu;
 const PREAMBLE_LABEL_COLON_RE =
   /^(\s*(?:текущее состояние|current state|> ревизия|> revision)\s*:\s*)/iu;
-const HEADER_TAIL_SEP_RE = /^(\)?\s*[:—–-]\s+)/;
+export const HEADER_TAIL_SEP_RE = /^(\)?\s*[:—–-]\s+)/;
 const MAX_TOKEN_LCS_CELLS = 4_000_000;
 /** §44.4 п.1 (PLUG-555): маркер цепочки ревизий (строчными, пробел + U+2014 + пробел, на границе токена). */
 const REVISION_CHAIN_MARKER_SPLIT_SRC =
@@ -4157,20 +4370,20 @@ export function tokenizeHeaderLine(text: string): string[] {
   return tokens;
 }
 
-interface TokenEdit {
+export interface TokenEdit {
   start: number;
   end: number;
   replacement: string[];
 }
 
-interface NormalizedTokenEdit extends TokenEdit {
+export interface NormalizedTokenEdit extends TokenEdit {
   isPureInsert: boolean;
   pMin: number;
   pMax: number;
   insAtMin: string[];
 }
 
-function diffTokensMinimal(base: string[], side: string[]): TokenEdit[] | null {
+export function diffTokensMinimal(base: string[], side: string[]): TokenEdit[] | null {
   let prefix = 0;
   const minLen = Math.min(base.length, side.length);
   while (prefix < minLen && base[prefix] === side[prefix]) prefix++;
@@ -4260,7 +4473,7 @@ function diffTokensMinimal(base: string[], side: string[]): TokenEdit[] | null {
   return edits;
 }
 
-function normalizeTokenEdits(
+export function normalizeTokenEdits(
   base: string[],
   edits: TokenEdit[],
 ): NormalizedTokenEdit[] {
@@ -4304,7 +4517,7 @@ function normalizeTokenEdits(
   });
 }
 
-function shiftedInsertionTokens(edit: NormalizedTokenEdit, pos: number): string[] {
+export function shiftedInsertionTokens(edit: NormalizedTokenEdit, pos: number): string[] {
   const len = edit.insAtMin.length;
   if (len === 0) return [];
   const shift = ((pos - edit.pMin) % len + len) % len;
@@ -4741,7 +4954,7 @@ function verifyAdditiveTokensThreeWay(
   return matchTokenSegmentsWithNotes(segments, resolvedTokens, allowedNoteBits);
 }
 
-function replaceStrictRevisionInDelta(
+export function replaceStrictRevisionInDelta(
   deltaText: string,
   oldRev: string,
   newRev: string,
@@ -4801,9 +5014,9 @@ function renumberDeltaFragments(
   return out.join("");
 }
 
-type FrontmatterRevisionQuote = '"' | "'" | "";
+export type FrontmatterRevisionQuote = '"' | "'" | "";
 
-interface FrontmatterRevisionValueSplit {
+export interface FrontmatterRevisionValueSplit {
   prefix: string;
   quote: FrontmatterRevisionQuote;
   inner: string;
@@ -4814,7 +5027,7 @@ interface FrontmatterRevisionValueSplit {
  * Возвращает `null`, если строка не начинается с `revision:` либо значение
  * начинается с `"`/`'`, но не образует корректную пару внешних кавычек.
  */
-function parseFrontmatterRevisionValue(line: string): FrontmatterRevisionValueSplit | null {
+export function parseFrontmatterRevisionValue(line: string): FrontmatterRevisionValueSplit | null {
   const m = line.match(/^(\s*revision:\s*)([\s\S]*)$/);
   if (!m) return null;
   const prefix = m[1];
@@ -4843,13 +5056,13 @@ function parseFrontmatterRevisionValue(line: string): FrontmatterRevisionValueSp
   return null;
 }
 
-interface LeadingRevisionSplit {
+export interface LeadingRevisionSplit {
   head: string;
   rev: string;
   tail: string;
 }
 
-function extractLeadingRevision(
+export function extractLeadingRevision(
   line: string,
   zone: AdditiveHeaderLineZone,
 ): LeadingRevisionSplit | null {
@@ -4906,7 +5119,7 @@ interface FileRenumbering {
   revSet: ReadonlySet<string>;
 }
 
-interface SideLineSets {
+export interface SideLineSets {
   base: ReadonlySet<string>;
   spec: ReadonlySet<string>;
   target: ReadonlySet<string>;
@@ -4933,7 +5146,7 @@ function extractUnambiguousRenumbering(
   };
 }
 
-function isLineOwnedBySide(
+export function isLineOwnedBySide(
   line: string,
   side: "spec" | "target",
   sets: SideLineSets | null,
@@ -5283,7 +5496,7 @@ function linesMatchAt(haystack: string[], start: number, needle: string[]): bool
   return true;
 }
 
-function stripCommonPrefixSuffixTriple(
+export function stripCommonPrefixSuffixTriple(
   base: string[],
   spec: string[],
   target: string[],
@@ -5316,7 +5529,7 @@ function stripCommonPrefixSuffixTriple(
   };
 }
 
-function detectFrontmatterEnd(lines: string[]): number {
+export function detectFrontmatterEnd(lines: string[]): number {
   if (lines.length < 2 || stripTrailingCR(lines[0]) !== "---") return -1;
   for (let i = 1; i < lines.length; i++) {
     if (stripTrailingCR(lines[i]) === "---") return i;
@@ -5324,14 +5537,14 @@ function detectFrontmatterEnd(lines: string[]): number {
   return -1;
 }
 
-function detectFirstH2Index(lines: string[], startIndex: number): number {
+export function detectFirstH2Index(lines: string[], startIndex: number): number {
   for (let i = startIndex; i < lines.length; i++) {
     if (/^##\s/.test(stripTrailingCR(lines[i]))) return i;
   }
   return lines.length;
 }
 
-function extractYamlKey(line: string): string | null {
+export function extractYamlKey(line: string): string | null {
   const m = stripTrailingCR(line).match(/^([A-Za-z0-9_-]+)\s*:/);
   return m ? m[1] : null;
 }
