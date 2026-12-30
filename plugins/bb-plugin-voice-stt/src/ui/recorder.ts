@@ -9,10 +9,13 @@
  * сокете — новая сессия с реплеем; реконнект не удался за 5 с → WAV →
  * файловая цепочка через RPC liveFallback.
  */
+import { GEMINI_BURST_BYTES } from "../pace.js";
 import { pcmToWav } from "../wav.js";
 import {
   MicCapture,
   RECORDER_STOP_TIMEOUT_MS,
+  isDesktop,
+  resetWebAudioBroken,
   type CaptureEvent,
   type MicCaptureLike,
 } from "./capture.js";
@@ -23,6 +26,10 @@ const HOLD_MS = 400;
 const MAX_RECORD_MS = 5 * 60_000;
 const READY_TIMEOUT_MS = 8_000;
 const RECONNECT_TIMEOUT_MS = 2_000;
+/** Задержка перед попыткой живого реконнекта посреди записи (§4.3г). */
+export const MID_RECORD_RECONNECT_MS = 400;
+/** Максимум попыток живого реконнекта за одну запись (§4.3г). */
+export const MAX_MID_RECORD_RECONNECTS = 2;
 const DONE_DISMISS_MS = 1_600;
 /** По умолчанию микрофон остаётся тёплым 30 с после записи. */
 export const DEFAULT_WARM_MS = 30_000;
@@ -93,6 +100,8 @@ const IDLE_VIEW: RecorderView = {
 /** Минимум хендла композера для синглтона (структурно = PluginComposerApi). */
 export interface ComposerTarget {
   readonly key: string;
+  readonly text?: string;
+  readonly draft?: { readonly text?: string };
   insert(parts: string, options?: { at?: "cursor" | "end" }): void;
   focus?(): void;
 }
@@ -191,10 +200,97 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
   let view: RecorderView = { ...IDLE_VIEW };
   /** Плашка результата/ошибки — новое нажатие её закрывает и стартует запись. */
   const isSettled = (): boolean => view.phase === "done" || view.phase === "error";
+  const isActivePhase = (): boolean =>
+    view.phase === "recording" || view.phase === "reconnecting" || view.phase === "finishing";
+
+  /** Screen Wake Lock: держим экран включённым во время записи и финализации (§3.3). */
+  interface WakeLockSentinelLike {
+    released?: boolean;
+    release(): Promise<void>;
+    addEventListener?(type: "release", listener: () => void): void;
+  }
+  let wakeLock: WakeLockSentinelLike | null = null;
+  let wakeLockPending = false;
+  let wakeLockWanted = false;
+
+  const releaseWakeLock = (): void => {
+    wakeLockWanted = false;
+    const sentinel = wakeLock;
+    wakeLock = null;
+    if (sentinel !== null) {
+      try {
+        void sentinel.release().catch(() => {});
+      } catch {
+        // тихо гасим
+      }
+    }
+  };
+
+  const acquireWakeLock = (): void => {
+    wakeLockWanted = true;
+    if (wakeLock !== null && wakeLock.released === true) {
+      wakeLock = null;
+    }
+    if (wakeLock !== null || wakeLockPending) return;
+    if (typeof navigator === "undefined") return;
+    const wl = (
+      navigator as unknown as {
+        wakeLock?: { request?: (type: "screen") => Promise<WakeLockSentinelLike> };
+      }
+    ).wakeLock;
+    if (!wl || typeof wl.request !== "function") return;
+    wakeLockPending = true;
+    let req: Promise<WakeLockSentinelLike>;
+    try {
+      req = Promise.resolve(wl.request("screen"));
+    } catch {
+      wakeLockPending = false;
+      return;
+    }
+    void req
+      .then((sentinel) => {
+        wakeLockPending = false;
+        if (!sentinel) return;
+        if (!wakeLockWanted || !isActivePhase()) {
+          try {
+            void sentinel.release().catch(() => {});
+          } catch {
+            // тихо гасим
+          }
+          return;
+        }
+        wakeLock = sentinel;
+        try {
+          sentinel.addEventListener?.("release", () => {
+            if (wakeLock === sentinel) wakeLock = null;
+          });
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {
+        wakeLockPending = false;
+      });
+  };
+
   if (listenPagehide && typeof document !== "undefined") {
-    // Ушли со вкладки/из приложения — тёплый микрофон гасим (приватность, iOS всё равно отнимет).
+    // Ушли со вкладки/из приложения — в idle гасим тёплый микрофон и Wake Lock;
+    // при возвращении сбрасываем webAudioBroken в idle и перезахватываем Wake Lock в активной записи (§3.3, §8.0).
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden" && view.phase === "idle") capture.stop();
+      if (document.visibilityState === "hidden") {
+        if (view.phase === "idle") {
+          capture.stop();
+          releaseWakeLock();
+        }
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        if (view.phase === "idle") {
+          resetWebAudioBroken();
+        } else if (isActivePhase()) {
+          acquireWakeLock();
+        }
+      }
     });
   }
   const listeners = new Set<Listener>();
@@ -214,8 +310,16 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
   let pointerReleaseAttached = false;
   let pagehideAttached = false;
   let readySeen = false;
+  /** Счётчик попыток живого реконнекта за текущую запись (§4.3г). */
+  let midRecordReconnects = 0;
   /** Имеет смысл пробовать реплей при мёртвом сокете (hello уходил, старт не деградировал), §4.3а. */
   let canReplay = false;
+
+  const pcmByteLength = (): number => {
+    let total = 0;
+    for (const chunk of pcm) total += chunk.byteLength;
+    return total;
+  };
   /** Снимок записи в памяти вкладки на время finishing/error (§4.3б). */
   let retryPayload: RetryPayload | null = null;
   /** Опция stop({ warm }): false гасит микрофон без прогрева после flush/finish (§3.3). */
@@ -464,8 +568,8 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     });
   };
 
-  /** Тёплый микрофон после записи (мс); 0 — выключать сразу. */
-  let warmMs = DEFAULT_WARM_MS;
+  /** Тёплый микрофон после записи (мс); на телефоне по умолчанию 0 (§8.0). */
+  let warmMs = isDesktop() ? DEFAULT_WARM_MS : 0;
   let standby: Promise<void> | null = null;
   /**
    * Предзахват включён — ставится ДО capture.start: тёплый микрофон отдаёт
@@ -517,8 +621,16 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     const t = now();
     if (!view.micLive) {
       lastLevelAt = t;
+      // Долгое включение Bluetooth/AirPods: сдвигаем старт секундомера на первый звук (§3.2).
+      const startedAt =
+        view.startedAt !== null && t - view.startedAt > 500 ? t : view.startedAt;
       // Звук пошёл — сообщения сторожа больше не актуальны.
-      patch({ level, micLive: true, ...(view.notice !== null && MIC_NOTICES.has(view.notice) ? { notice: null } : {}) });
+      patch({
+        level,
+        micLive: true,
+        startedAt,
+        ...(view.notice !== null && MIC_NOTICES.has(view.notice) ? { notice: null } : {}),
+      });
     } else if (t - lastLevelAt > 90) {
       lastLevelAt = t;
       patch({ level });
@@ -526,6 +638,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
   };
 
   const teardown = (opts?: { stopMic?: boolean; keepKeys?: boolean }): void => {
+    releaseWakeLock();
     finishGen += 1;
     fileFallbackActiveGen = null;
     const a = attempt;
@@ -624,12 +737,19 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     let inserted = false;
     if (target !== null) {
       try {
-        target.insert(text, { at: "end" });
+        const live = targetResolver?.() ?? null;
+        const textSource = live !== null && live.key === target.key ? live : target;
+        const existing = textSource.text ?? textSource.draft?.text ?? "";
+        const toInsert =
+          existing !== "" && !/\s$/u.test(existing) && !/^\s/u.test(text) ? ` ${text}` : text;
+        target.insert(toInsert, { at: "end" });
         inserted = true;
-        try {
-          target.focus?.();
-        } catch {
-          // фокус — best effort
+        if (isDesktop()) {
+          try {
+            target.focus?.();
+          } catch {
+            // фокус — best effort
+          }
         }
       } catch {
         inserted = false;
@@ -801,7 +921,10 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     }
     if (frame.type === "ready") {
       readySeen = true;
-      patch({ notice: null });
+      patch({
+        ...(view.phase === "reconnecting" ? { phase: "recording" } : {}),
+        notice: null,
+      });
       return;
     }
     if (frame.type === "interim") {
@@ -825,6 +948,10 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         return;
       }
       if (view.phase === "recording" || view.phase === "reconnecting") {
+        if (frame.code === "busy") {
+          // Сервер шлёт error/busy перед закрытием 4009 — решение принимает onclose (§4.3г п. 8).
+          return;
+        }
         // Серверная сессия умерла посреди записи — у нас есть весь PCM,
         // на отпускании уйдём реплеем/файлом (§4.3а).
         a.dead = true;
@@ -840,13 +967,49 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     }
   };
 
+  /** Обрыв живого сокета во время записи: до 2 попыток реконнекта при буфере ≤ 30 с (§4.3г). */
+  const handleMidRecordDrop = (a: Attempt, codeOrError: string): void => {
+    if (recMode || flushing) return;
+    if (pcmByteLength() <= GEMINI_BURST_BYTES && midRecordReconnects < MAX_MID_RECORD_RECONNECTS) {
+      midRecordReconnects += 1;
+      reportDiag(
+        `socket closed (${codeOrError}) → reconnect ${midRecordReconnects}/${MAX_MID_RECORD_RECONNECTS}`,
+      );
+      patch({ phase: "reconnecting", notice: "переподключение…" });
+      arm(() => {
+        if (
+          attempt === a &&
+          (view.phase === "recording" || view.phase === "reconnecting") &&
+          !recMode &&
+          !flushing
+        ) {
+          openSocket();
+        }
+      }, MID_RECORD_RECONNECT_MS);
+      return;
+    }
+    const why = midRecordReconnects >= MAX_MID_RECORD_RECONNECTS ? "attempts" : "size";
+    canReplay = false;
+    reportDiag(`socket closed (${codeOrError}) → local buffer: ${why}`);
+    patch({
+      phase: "reconnecting",
+      notice: "связь прервалась — пишу локально, распознаю в конце",
+    });
+  };
+
   const openSocket = (): void => {
+    readySeen = false;
     const a: Attempt = { sock: null, helloSent: false, dead: false };
     attempt = a;
     arm(() => {
-      // §4.3а / §8: отсутствие ready сверх readyTimeoutMs не обрывает запись —
+      // §4.3а / §4.3г п. 4: отсутствие ready сверх readyTimeoutMs не обрывает запись —
       // закрываем только сокет и пишем локально в pcm[].
-      if (attempt === a && !a.dead && view.phase === "recording" && !readySeen) {
+      if (
+        attempt === a &&
+        !a.dead &&
+        (view.phase === "recording" || view.phase === "reconnecting") &&
+        !readySeen
+      ) {
         if (a.helloSent) sendJson(a, { type: "cancel", reason: "ready timeout → local buffer" });
         a.dead = true;
         canReplay = false;
@@ -907,26 +1070,25 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       })();
     };
     sock.onmessage = (ev) => onServerMessage(a, ev.data);
-    sock.onclose = () => {
+    sock.onclose = (ev) => {
       if (a.dead || attempt !== a) return;
       a.dead = true;
-      if (view.phase === "recording") {
-        // Обрыв посреди записи: захват идёт дальше локально (§4.3а).
-        patch({ phase: "reconnecting", notice: "переподключение…" });
+      if (view.phase === "recording" || view.phase === "reconnecting") {
+        handleMidRecordDrop(a, String(ev.code));
         return;
       }
       if (view.phase === "finishing") {
-        if (canReplay) void replayAndFinish();
+        if (canReplay && pcmByteLength() <= GEMINI_BURST_BYTES) void replayAndFinish();
         else void fileFallback();
       }
     };
     sock.onerror = () => {
       if (a.dead || attempt !== a) return;
       a.dead = true;
-      if (view.phase === "recording") {
-        patch({ phase: "reconnecting", notice: "переподключение…" });
+      if (view.phase === "recording" || view.phase === "reconnecting") {
+        handleMidRecordDrop(a, "error");
       } else if (view.phase === "finishing") {
-        if (canReplay) void replayAndFinish();
+        if (canReplay && pcmByteLength() <= GEMINI_BURST_BYTES) void replayAndFinish();
         else void fileFallback();
       } else {
         fail("не удалось подключиться к серверу живого ввода");
@@ -953,8 +1115,9 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     },
     /** Сколько держать микрофон тёплым после записи (настройка micWarmSeconds). */
     setWarmMs(ms: number): void {
-      warmMs = Number.isFinite(ms) ? Math.max(0, Math.min(ms, 600_000)) : DEFAULT_WARM_MS;
-      if (warmMs === 0 && view.phase === "idle") capture.stop();
+      const fallback = isDesktop() ? DEFAULT_WARM_MS : 0;
+      warmMs = Number.isFinite(ms) ? Math.max(0, Math.min(ms, 600_000)) : fallback;
+      if (warmMs === 0 && view.phase === "idle" && !standbyOn) capture.stop();
     },
     /** Выключить тёплый микрофон (смена устройства в настройках). */
     releaseMic(): void {
@@ -970,7 +1133,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       return liveEnabled;
     },
     isActive(): boolean {
-      return view.phase === "recording" || view.phase === "reconnecting" || view.phase === "finishing";
+      return isActivePhase();
     },
 
     /** Резолвер «primary/focused» композера — ставит ComposersBridge. */
@@ -1045,6 +1208,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       fileFallbackActiveGen = null;
       retryPayload = null;
       canReplay = false;
+      midRecordReconnects = 0;
       stopWarm = true;
       pressHeld = pointerId !== undefined;
       activePointerId = pointerId ?? null;
@@ -1073,6 +1237,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         ignorePulse: view.ignorePulse,
         micLive: pcm.length > 0,
       });
+      acquireWakeLock();
       if (pcm.length > 0) sendDiag(`mic first audio ${firstAudioAt - pressAt}ms after press (pre-roll ${pcm.length} chunks)`);
       capture.unlock(); // синхронно в нажатии — требование iOS (§3.3)
       attachWindowHooks();
@@ -1299,11 +1464,11 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         sendJson(a, { type: "end" });
         // Вачдог финала: тишина от сервера сверх бюджета → WAV-фоллбэк.
         armFinishWatchdog();
-      } else if (canReplay) {
-        // Сокет оборвался после hello — реплей всей записи в новую сессию (§4.3а).
+      } else if (canReplay && pcmBytes.byteLength <= GEMINI_BURST_BYTES) {
+        // Сокет оборвался после hello (и буфер ≤ 30 с) — реплей всей записи в новую сессию (§4.3а).
         void replayAndFinish();
       } else {
-        // hello не уходил, таймаут ready или сбой liveToken — сразу WAV-фоллбэк (§4.3а).
+        // hello не уходил, таймаут ready, сбой liveToken или буфер > 30 с — сразу WAV-фоллбэк (§4.3а).
         if (a && !a.dead) {
           a.dead = true;
           try {
@@ -1332,6 +1497,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         holdArmed: false,
         canRetry: false,
       });
+      acquireWakeLock();
       attachWindowHooks();
       void (async () => {
         try {
@@ -1379,6 +1545,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
 
     /** Esc/явная отмена: без вставки и без отправки на движки (§3.3). */
     cancel(reason = "user"): void {
+      releaseWakeLock();
       finishGen += 1;
       fileFallbackActiveGen = null;
       const a = attempt;
@@ -1394,6 +1561,7 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
         recorder.cancel("dismiss");
         return;
       }
+      releaseWakeLock();
       finishGen += 1;
       fileFallbackActiveGen = null;
       if (standby !== null || standbyOn) {

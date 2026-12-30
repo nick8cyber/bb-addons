@@ -1,3 +1,4 @@
+import { GEMINI_BURST_BYTES } from "../src/pace.js";
 import {
   MicCapture,
   type CaptureEvent,
@@ -7,6 +8,8 @@ import {
 } from "../src/ui/capture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_WARM_MS,
+  MID_RECORD_RECONNECT_MS,
   createVoiceRecorder,
   dragDiscardsRetry,
   type ComposerTarget,
@@ -80,9 +83,11 @@ class FakeCapture implements MicCaptureLike {
     this.cb = null;
   }
   parked = 0;
-  park(): void {
+  parkMs: number[] = [];
+  park(ms: number): void {
     // Тёплый микрофон: в запись больше не пишем (как у MicCapture).
     this.parked += 1;
+    this.parkMs.push(ms);
     this.cb = null;
   }
   streaming = false;
@@ -1543,5 +1548,669 @@ describe("zero-loss dictation v0.1.29 (§3.2, §3.3, §4.1, §4.3а, §4.3б, P1
     r2.recorder.prime();
     expect(r2.capture.started).toBe(starts2 + 2);
     r2.recorder.unprime();
+  });
+});
+
+describe("voiceRecorder 0.1.31 (PLUG-642, R1–R14)", () => {
+  const IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
+  const MAC_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15";
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const stubPhone = (extra: Record<string, unknown> = {}) => {
+    vi.stubGlobal("navigator", { userAgent: IPHONE_UA, maxTouchPoints: 5, ...extra });
+  };
+  const stubDesktop = (extra: Record<string, unknown> = {}) => {
+    vi.stubGlobal("navigator", { userAgent: MAC_UA, maxTouchPoints: 0, ...extra });
+  };
+
+  it("R1: default warmMs is 0 on phone and 30_000 on desktop; explicit setWarmMs(5000) works on phone", async () => {
+    vi.useFakeTimers();
+
+    // Телефон без вызова setWarmMs → park(0).
+    stubPhone();
+    const rPhone = makeRecorder();
+    rPhone.recorder.pressStart(new FakeComposer());
+    rPhone.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rPhone.capture.emit();
+    rPhone.recorder.stop();
+    expect(rPhone.capture.parkMs.at(-1)).toBe(0);
+    rPhone.recorder.cancel();
+
+    // Явный setWarmMs(5000) на телефоне → park(5000).
+    rPhone.recorder.setWarmMs(5_000);
+    rPhone.recorder.pressStart(new FakeComposer());
+    rPhone.socks[1].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rPhone.capture.emit();
+    rPhone.recorder.stop();
+    expect(rPhone.capture.parkMs.at(-1)).toBe(5_000);
+    rPhone.recorder.cancel();
+
+    // Десктоп без вызова setWarmMs → park(30000).
+    stubDesktop();
+    const rDesk = makeRecorder();
+    rDesk.recorder.pressStart(new FakeComposer());
+    rDesk.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rDesk.capture.emit();
+    rDesk.recorder.stop();
+    expect(rDesk.capture.parkMs.at(-1)).toBe(DEFAULT_WARM_MS);
+    rDesk.recorder.cancel();
+  });
+
+  it("R2: setWarmMs(0) during prime() does not stop capture and preserves pre-roll audio", async () => {
+    vi.useFakeTimers();
+    stubPhone();
+    const r = makeRecorder();
+
+    r.recorder.prime();
+    const stoppedBefore = r.capture.stopped;
+    r.capture.emit(1600);
+
+    // Повторное монтирование SettingsBridge вызывает setWarmMs(0) во время предзахвата.
+    r.recorder.setWarmMs(0);
+    expect(r.capture.stopped).toBe(stoppedBefore);
+
+    r.recorder.pressStart(new FakeComposer());
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.socks[0].binary()).toHaveLength(1);
+    expect(r.socks[0].binary()[0]!.byteLength).toBe(1600);
+    r.recorder.cancel();
+  });
+
+  it("R3: Screen Wake Lock acquires on start/retry/visible, releases everywhere with zero leaks, and ignores errors/missing API", async () => {
+    vi.useFakeTimers();
+
+    interface FakeSentinel {
+      released: boolean;
+      releaseCalls: number;
+      release(): Promise<void>;
+      addEventListener(type: "release", fn: () => void): void;
+      fireExternalRelease(): void;
+    }
+
+    const createWakeLockMock = () => {
+      const sentinels: FakeSentinel[] = [];
+      let nextReject: Error | null = null;
+      let pendingResolve: ((s: FakeSentinel) => void) | null = null;
+      let deferNext = false;
+
+      const makeSentinel = (): FakeSentinel => {
+        const listeners: Array<() => void> = [];
+        const s: FakeSentinel = {
+          released: false,
+          releaseCalls: 0,
+          async release() {
+            this.releaseCalls += 1;
+            if (!this.released) {
+              this.released = true;
+              for (const fn of listeners) fn();
+            }
+          },
+          addEventListener(_type, fn) {
+            listeners.push(fn);
+          },
+          fireExternalRelease() {
+            this.released = true;
+            for (const fn of listeners) fn();
+          },
+        };
+        sentinels.push(s);
+        return s;
+      };
+
+      const request = vi.fn(async (_type: "screen") => {
+        if (nextReject !== null) {
+          const err = nextReject;
+          nextReject = null;
+          throw err;
+        }
+        if (deferNext) {
+          deferNext = false;
+          return await new Promise<FakeSentinel>((resolve) => {
+            pendingResolve = resolve;
+          });
+        }
+        return makeSentinel();
+      });
+
+      return {
+        sentinels,
+        request,
+        setNextReject: (e: Error) => {
+          nextReject = e;
+        },
+        setDeferNext: () => {
+          deferNext = true;
+        },
+        resolveDeferred: () => {
+          const s = makeSentinel();
+          pendingResolve?.(s);
+          pendingResolve = null;
+          return s;
+        },
+      };
+    };
+
+    const docListeners: Array<() => void> = [];
+    let visibilityState: "visible" | "hidden" = "visible";
+    vi.stubGlobal("document", {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener(type: string, fn: () => void) {
+        if (type === "visibilitychange") docListeners.push(fn);
+      },
+    });
+    const emitVisibility = (next: "visible" | "hidden") => {
+      visibilityState = next;
+      for (const fn of docListeners) fn();
+    };
+
+    const wl = createWakeLockMock();
+    stubDesktop({ wakeLock: { request: wl.request } });
+    const r = makeRecorder({ listenPagehide: true });
+
+    // (a) старт → финал.
+    r.recorder.pressStart(new FakeComposer());
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wl.request).toHaveBeenCalledTimes(1);
+    expect(wl.sentinels[0]!.released).toBe(false);
+    r.capture.emit();
+    r.recorder.stop();
+    r.socks[0].simulateMessage({ type: "final", text: "ok", engine: "gemini-live" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (b) ошибка → retry() → финал.
+    r.responses.liveFallback = { ok: false, code: "request_failed", message: "net" };
+    r.recorder.pressStart(new FakeComposer());
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    r.recorder.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.recorder.getSnapshot().phase).toBe("error");
+    expect(r.recorder.getSnapshot().canRetry).toBe(true);
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    const reqBeforeRetry = wl.request.mock.calls.length;
+    r.responses.liveFallback = { ok: true, text: "после повтора", engine: "codex" };
+    r.recorder.retry();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wl.request.mock.calls.length).toBe(reqBeforeRetry + 1);
+    expect(r.recorder.getSnapshot().phase).toBe("done");
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (c) отмена.
+    r.recorder.pressStart(new FakeComposer());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wl.sentinels.at(-1)!.released).toBe(false);
+    r.recorder.cancel();
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (d) visible во время записи (браузер снял wakeLock в фоне → перезахват на visible).
+    r.recorder.pressStart(new FakeComposer());
+    await vi.advanceTimersByTimeAsync(0);
+    const held = wl.sentinels.at(-1)!;
+    const reqBeforeVis = wl.request.mock.calls.length;
+    held.fireExternalRelease();
+    emitVisibility("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(wl.request.mock.calls.length).toBe(reqBeforeVis + 1);
+    expect(wl.sentinels.at(-1)!.released).toBe(false);
+    r.recorder.cancel();
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (e) hidden в idle.
+    emitVisibility("hidden");
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (f) запрос завершился ПОСЛЕ отмены → полученный объект немедленно освобождается.
+    wl.setDeferNext();
+    r.recorder.pressStart(new FakeComposer());
+    r.recorder.cancel();
+    const late = wl.resolveDeferred();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(late.released).toBe(true);
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (g) запрос отклонён → запись не страдает.
+    wl.setNextReject(new Error("NotAllowedError"));
+    r.recorder.pressStart(new FakeComposer());
+    r.socks.at(-1)!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.recorder.getSnapshot().phase).toBe("recording");
+    r.recorder.cancel();
+    expect(wl.sentinels.every((s) => s.released)).toBe(true);
+
+    // (h) API wakeLock отсутствует → запись не страдает.
+    stubDesktop({});
+    const rNoApi = makeRecorder();
+    rNoApi.recorder.pressStart(new FakeComposer());
+    rNoApi.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rNoApi.capture.emit();
+    rNoApi.recorder.stop();
+    rNoApi.socks[0].simulateMessage({ type: "final", text: "без wl", engine: "gemini-live" });
+    expect(rNoApi.recorder.getSnapshot().phase).toBe("done");
+  });
+
+  it("R4: first audio chunk shifts startedAt iff elapsed > 500ms (501 shifts, 500 keeps)", async () => {
+    vi.useFakeTimers();
+
+    // 500 мс — startedAt прежний.
+    let clock = 10_000;
+    const r500 = makeRecorder({ now: () => clock });
+    r500.recorder.pressStart(new FakeComposer());
+    expect(r500.recorder.getSnapshot().startedAt).toBe(10_000);
+    clock = 10_500;
+    r500.capture.emit();
+    expect(r500.recorder.getSnapshot().micLive).toBe(true);
+    expect(r500.recorder.getSnapshot().startedAt).toBe(10_000);
+    r500.recorder.cancel();
+
+    // 501 мс — startedAt сдвинут.
+    clock = 20_000;
+    const r501 = makeRecorder({ now: () => clock });
+    r501.recorder.pressStart(new FakeComposer());
+    expect(r501.recorder.getSnapshot().startedAt).toBe(20_000);
+    clock = 20_501;
+    r501.capture.emit();
+    expect(r501.recorder.getSnapshot().micLive).toBe(true);
+    expect(r501.recorder.getSnapshot().startedAt).toBe(20_501);
+    r501.recorder.cancel();
+  });
+
+  it("R5: smart space insertion handles consecutive inserts, whitespace endings, leading space, and plain composers", async () => {
+    vi.useFakeTimers();
+    stubDesktop();
+    const r = makeRecorder();
+
+    const deliverText = async (composer: ComposerTarget, text: string) => {
+      r.recorder.pressStart(composer);
+      const sock = r.socks.at(-1)!;
+      sock.open();
+      await vi.advanceTimersByTimeAsync(0);
+      r.capture.emit();
+      r.recorder.stop();
+      sock.simulateMessage({ type: "final", text, engine: "gemini-live" });
+    };
+
+    // Две вставки подряд в черновик с обновляемым text.
+    const stateful: ComposerTarget & { text: string; inserted: string[] } = {
+      key: "c-stateful",
+      text: "",
+      inserted: [],
+      insert(part) {
+        this.inserted.push(part);
+        this.text += part;
+      },
+    };
+    await deliverText(stateful, "привет");
+    await deliverText(stateful, "мир");
+    expect(stateful.inserted).toEqual(["привет", " мир"]);
+    expect(stateful.text).toBe("привет мир");
+
+    // Черновик кончается пробелом или \n (через draft.text) → без лишнего пробела.
+    const trailingSpace: ComposerTarget & { inserted: string[] } = {
+      key: "c-sp",
+      draft: { text: "привет " },
+      inserted: [],
+      insert(part) {
+        this.inserted.push(part);
+      },
+    };
+    await deliverText(trailingSpace, "мир");
+    expect(trailingSpace.inserted).toEqual(["мир"]);
+
+    const trailingNl: ComposerTarget & { inserted: string[] } = {
+      key: "c-nl",
+      text: "строка\n",
+      inserted: [],
+      insert(part) {
+        this.inserted.push(part);
+      },
+    };
+    await deliverText(trailingNl, "вторая");
+    expect(trailingNl.inserted).toEqual(["вторая"]);
+
+    // Распознанный текст уже начинается с пробела → без двойного пробела.
+    const leadingSp: ComposerTarget & { inserted: string[] } = {
+      key: "c-lead",
+      text: "привет",
+      inserted: [],
+      insert(part) {
+        this.inserted.push(part);
+      },
+    };
+    await deliverText(leadingSp, " мир");
+    expect(leadingSp.inserted).toEqual([" мир"]);
+
+    // FakeComposer без text и draft → вставляется как есть.
+    const plain = new FakeComposer();
+    await deliverText(plain, "чисто");
+    expect(plain.inserted).toEqual([{ text: "чисто", at: "end" }]);
+  });
+
+  it("R6: reads fresh draft text from resolver only when key matches, always inserting into original target", async () => {
+    vi.useFakeTimers();
+    stubDesktop();
+    const r = makeRecorder();
+
+    const originalInserts: string[] = [];
+    const original: ComposerTarget = {
+      key: "thread-1",
+      text: "", // устаревший снимок на момент pressStart
+      insert(part) {
+        originalInserts.push(part);
+      },
+    };
+    const freshSameKeyInserts: string[] = [];
+    const freshSameKey: ComposerTarget = {
+      key: "thread-1",
+      text: "набрано руками",
+      insert(part) {
+        freshSameKeyInserts.push(part);
+      },
+    };
+    const foreign: ComposerTarget = {
+      key: "thread-2",
+      text: "чужой черновик",
+      insert() {
+        throw new Error("foreign insert must not be called");
+      },
+    };
+
+    // 1. Резолвер возвращает свежий хендл с тем же key → пробел по свежему тексту, вставка в original.
+    r.recorder.setTargetResolver(() => freshSameKey);
+    r.recorder.pressStart(original);
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    r.recorder.stop();
+    r.socks[0].simulateMessage({ type: "final", text: "диктовка", engine: "gemini-live" });
+    expect(originalInserts).toEqual([" диктовка"]);
+    expect(freshSameKeyInserts).toEqual([]);
+
+    // 2. Резолвер возвращает композер с другим key → чужой текст не читается, вставка в original.
+    r.recorder.setTargetResolver(() => foreign);
+    r.recorder.pressStart(original);
+    r.socks[1].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    r.recorder.stop();
+    r.socks[1].simulateMessage({ type: "final", text: "второй", engine: "gemini-live" });
+    expect(originalInserts).toEqual([" диктовка", "второй"]);
+  });
+
+  it("R7: focus() is suppressed on phone and called on desktop", async () => {
+    vi.useFakeTimers();
+
+    // Телефон: focus не вызывается.
+    stubPhone();
+    const rPhone = makeRecorder();
+    const cPhone = new FakeComposer();
+    rPhone.recorder.pressStart(cPhone);
+    rPhone.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rPhone.capture.emit();
+    rPhone.recorder.stop();
+    rPhone.socks[0].simulateMessage({ type: "final", text: "телефон", engine: "gemini-live" });
+    expect(cPhone.inserted).toEqual([{ text: "телефон", at: "end" }]);
+    expect(cPhone.focused).toBe(0);
+
+    // Десктоп: focus вызывается.
+    stubDesktop();
+    const rDesk = makeRecorder();
+    const cDesk = new FakeComposer();
+    rDesk.recorder.pressStart(cDesk);
+    rDesk.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rDesk.capture.emit();
+    rDesk.recorder.stop();
+    rDesk.socks[0].simulateMessage({ type: "final", text: "десктоп", engine: "gemini-live" });
+    expect(cDesk.inserted).toEqual([{ text: "десктоп", at: "end" }]);
+    expect(cDesk.focused).toBe(1);
+  });
+
+  it("R8: mid-record drop reconnects at 400ms, replays pcm[] in order, resumes live chunks and interims on ready", async () => {
+    vi.useFakeTimers();
+    const r = makeRecorder();
+    r.recorder.pressStart(new FakeComposer());
+    const s0 = r.socks[0];
+    s0.open();
+    await vi.advanceTimersByTimeAsync(0);
+    s0.simulateMessage({ type: "ready" });
+    s0.simulateMessage({ type: "interim", text: "начало" });
+
+    // Два чанка до обрыва.
+    r.capture.emit(1600);
+    r.capture.emit(3200);
+    s0.simulateClose(1006);
+
+    expect(r.recorder.getSnapshot().phase).toBe("reconnecting");
+    expect(r.recorder.getSnapshot().notice).toBe("переподключение…");
+    expect(r.socks).toHaveLength(1);
+
+    // До 400 мс нового сокета нет.
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS - 1);
+    expect(r.socks).toHaveLength(1);
+
+    // На 400 мс открывается новый сокет.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(r.socks).toHaveLength(2);
+    const s1 = r.socks[1];
+    s1.open();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(s1.json()[0]).toEqual({ type: "hello", token: "tok-1" });
+    expect(s1.binary().map((b) => b.byteLength)).toEqual([1600, 3200]);
+
+    // Живой чанк уходит следом.
+    r.capture.emit(800);
+    expect(s1.binary().map((b) => b.byteLength)).toEqual([1600, 3200, 800]);
+
+    // ready возвращает фазу recording и снимает notice; интеримы продолжаются.
+    s1.simulateMessage({ type: "ready" });
+    expect(r.recorder.getSnapshot().phase).toBe("recording");
+    expect(r.recorder.getSnapshot().notice).toBeNull();
+    expect(r.recorder.getSnapshot().interim).toBe("начало");
+
+    s1.simulateMessage({ type: "interim", text: "начало продолжение" });
+    expect(r.recorder.getSnapshot().interim).toBe("начало продолжение");
+
+    r.recorder.cancel();
+  });
+
+  it("R9: second reconnect failing via onerror+onclose in reconnecting keeps recording alive, caps at 2 attempts, and stops straight to single liveFallback", async () => {
+    vi.useFakeTimers();
+    const r = makeRecorder();
+    r.recorder.pressStart(new FakeComposer());
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit(3200);
+
+    // Обрыв #0 → попытка реконнекта 1/2.
+    r.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(r.socks).toHaveLength(2);
+
+    // Попытка #1 падает → попытка реконнекта 2/2.
+    r.socks[1].onerror?.({});
+    r.socks[1].simulateClose(1006); // парный close не должен считаться второй раз
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(r.socks).toHaveLength(3);
+    expect(r.recorder.getSnapshot().phase).toBe("reconnecting");
+
+    // Попытка #2 падает через onerror в reconnecting, за ней onclose.
+    r.socks[2].onerror?.({});
+    r.socks[2].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS * 3);
+
+    // Запись жива, новых сокетов нет (попыток реконнекта ровно две), notice о локальной записи.
+    expect(r.socks).toHaveLength(3);
+    expect(r.recorder.getSnapshot().phase).toBe("reconnecting");
+    expect(r.recorder.getSnapshot().notice).toBe("связь прервалась — пишу локально, распознаю в конце");
+
+    // stop() идёт напрямую в один liveFallback без реплея.
+    r.recorder.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.socks).toHaveLength(3);
+    expect(r.rpcCalls.filter((c) => c.method === "liveFallback")).toHaveLength(1);
+    expect(r.recorder.getSnapshot().phase).toBe("done");
+  });
+
+  it("R10: mid-record drop reconnects at 960_000 B and goes straight to local buffer at 960_002 B", async () => {
+    vi.useFakeTimers();
+
+    // Ровно 960 000 Б → реконнект.
+    const rOk = makeRecorder();
+    rOk.recorder.pressStart(new FakeComposer());
+    rOk.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rOk.capture.emit(GEMINI_BURST_BYTES);
+    rOk.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(rOk.socks).toHaveLength(2);
+    rOk.recorder.cancel();
+
+    // 960 002 Б → сразу локальный буфер, без реконнекта.
+    const rBig = makeRecorder();
+    rBig.recorder.pressStart(new FakeComposer());
+    rBig.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rBig.capture.emit(GEMINI_BURST_BYTES + 2);
+    rBig.socks[0].simulateClose(1006);
+    expect(rBig.recorder.getSnapshot().notice).toBe("связь прервалась — пишу локально, распознаю в конце");
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS * 2);
+    expect(rBig.socks).toHaveLength(1);
+    rBig.recorder.cancel();
+  });
+
+  it("R11: error frame with code busy before close 4009 still arms the next reconnect attempt", async () => {
+    vi.useFakeTimers();
+    const r = makeRecorder();
+    r.recorder.pressStart(new FakeComposer());
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit(3200);
+
+    // Первый обрыв → попытка #1.
+    r.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(r.socks).toHaveLength(2);
+
+    // На попытке #1 сервер шлёт error/busy, затем закрывает 4009 → взводится попытка #2.
+    r.socks[1].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.socks[1].simulateMessage({ type: "error", code: "busy", message: "another live dictation is in progress" });
+    r.socks[1].simulateClose(4009);
+
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(r.socks).toHaveLength(3);
+    r.recorder.cancel();
+  });
+
+  it("R12: stop(), cancel(), or entering recMode within 400ms prevents mid-record reconnect timer from opening a socket", async () => {
+    vi.useFakeTimers();
+
+    // (a) stop() в пределах 400 мс → реплей (1 новый сокет), таймер реконнекта лишнего сокета не открывает.
+    const rStop = makeRecorder();
+    rStop.recorder.pressStart(new FakeComposer());
+    rStop.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rStop.capture.emit(3200);
+    rStop.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(100);
+    rStop.recorder.stop();
+    expect(rStop.socks).toHaveLength(2);
+    rStop.socks[1].open();
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(rStop.socks).toHaveLength(2);
+    rStop.recorder.cancel();
+
+    // (b) cancel() в пределах 400 мс → таймер ничего не открывает.
+    const rCancel = makeRecorder();
+    rCancel.recorder.pressStart(new FakeComposer());
+    rCancel.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rCancel.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(100);
+    rCancel.recorder.cancel();
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(rCancel.socks).toHaveLength(1);
+
+    // (c) переход в recMode в пределах 400 мс → таймер ничего не открывает.
+    const rRec = makeRecorder();
+    rRec.recorder.pressStart(new FakeComposer());
+    rRec.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    rRec.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(100);
+    rRec.capture.fireFallback();
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(rRec.socks).toHaveLength(1);
+    rRec.recorder.cancel();
+  });
+
+  it("R13: drop in finishing with pcm[] > 960_000 B and canReplay === true goes straight to fileFallback without replay", async () => {
+    vi.useFakeTimers();
+    const r = makeRecorder();
+    const composer = new FakeComposer();
+    r.recorder.pressStart(composer);
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0); // helloSent = true → canReplay = true
+    r.capture.emit(GEMINI_BURST_BYTES + 3200);
+
+    r.recorder.stop();
+    expect(r.recorder.getSnapshot().phase).toBe("finishing");
+    r.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(r.socks).toHaveLength(1); // реплея не было
+    expect(r.rpcCalls.filter((c) => c.method === "liveFallback")).toHaveLength(1);
+    expect(composer.inserted).toEqual([{ text: "фоллбэк", at: "end" }]);
+  });
+
+  it("R14: ready timeout on 2nd attempt falls back to local buffer and sends full speech in liveFallback", async () => {
+    vi.useFakeTimers();
+    const r = makeRecorder({ readyTimeoutMs: 300 });
+    const composer = new FakeComposer();
+    r.recorder.pressStart(composer);
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.socks[0].simulateMessage({ type: "ready" });
+    r.capture.emit(3200);
+
+    // Обрыв → попытка #1 (в фазе reconnecting), ready на ней не приходит.
+    r.socks[0].simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(MID_RECORD_RECONNECT_MS);
+    expect(r.socks).toHaveLength(2);
+    r.socks[1].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit(6400);
+
+    // Истекает readyTimeoutMs в фазе reconnecting.
+    await vi.advanceTimersByTimeAsync(300);
+    expect(r.recorder.getSnapshot().phase).toBe("reconnecting");
+    expect(r.recorder.getSnapshot().notice).toBe("сервер занят — пишу локально, распознаю в конце");
+    expect(r.socks[1].closed).toBe(true);
+
+    // stop() шлёт весь накопленный PCM (3200 + 6400 Б + 44 Б WAV-заголовка) в liveFallback.
+    r.recorder.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.socks).toHaveLength(2); // без реплея
+    const fb = r.rpcCalls.find((c) => c.method === "liveFallback");
+    expect(fb).toBeDefined();
+    const wavBytes = Buffer.from(String((fb!.input as { audioBase64: string }).audioBase64), "base64");
+    expect(wavBytes.byteLength).toBe(44 + 3200 + 6400);
+    expect(composer.inserted).toEqual([{ text: "фоллбэк", at: "end" }]);
   });
 });

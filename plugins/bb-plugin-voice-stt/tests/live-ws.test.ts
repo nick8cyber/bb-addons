@@ -3,6 +3,8 @@ import { AiServiceFailure, type TranscribeOutput } from "../src/contract.js";
 import { LiveTokenStore } from "../src/live-token.js";
 import {
   BUSY_CLOSE_CODE,
+  LIVE_IDLE_TIMEOUT_MS,
+  STALE_CONN_IDLE_MS,
   UNAUTHORIZED_CLOSE_CODE,
   createLiveVoiceHandler,
   pcmRms,
@@ -389,6 +391,132 @@ describe("live-ws (§4, §9)", () => {
     sessions[0].callbacks.onInterim("x");
     await handler.onMessage?.(sock, JSON.stringify({ type: "end" }));
     expect(sock.sent.every((f) => !f.includes(token))).toBe(true);
+  });
+
+  it("S1: stale open socket rejects takeover at 11_999ms and allows takeover at 12_000ms without late onClose harming new session", async () => {
+    expect(STALE_CONN_IDLE_MS).toBe(12_000);
+    const { tokens, sessions, deps } = makeDeps();
+    const route = makeRoute(deps);
+
+    const first = route();
+    await hello(deps, first.handler, first.sock, tokens.issue());
+
+    // 11 999 мс тишины — ещё живой, новому 4009 busy.
+    await vi.advanceTimersByTimeAsync(11_999);
+    const rejected = route();
+    await hello(deps, rejected.handler, rejected.sock, tokens.issue());
+    expect(rejected.sock.closeCode).toBe(BUSY_CLOSE_CODE);
+    expect(rejected.sock.frames().at(-1)).toMatchObject({ type: "error", code: "busy" });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].cancelled).toBe(false);
+
+    // Ещё 1 мс (12 000 мс тишины) — вытеснение: старая сессия отменена, старый сокет закрыт.
+    await vi.advanceTimersByTimeAsync(1);
+    const second = route();
+    await hello(deps, second.handler, second.sock, tokens.issue());
+    expect(second.sock.closeCode).toBeUndefined();
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0].cancelled).toBe(true);
+    expect(first.sock.closed).toBe(true);
+    expect(first.sock.closeCode).toBe(BUSY_CLOSE_CODE);
+
+    // Позднее onClose старого сокета не трогает новую сессию.
+    await first.handler.onClose?.(first.sock, { code: BUSY_CLOSE_CODE, reason: "taken over" });
+    expect(sessions[1].cancelled).toBe(false);
+    await second.handler.onMessage?.(second.sock, new Uint8Array(speechPcm()));
+    expect(sessions[1].pushed).toHaveLength(1);
+
+    await second.handler.onClose?.(second.sock, { code: 1000, reason: "" });
+  });
+
+  it("S2: recent diag frame blocks takeover and finishing connection blocks takeover even after 20s", async () => {
+    const { tokens, sessions, deps } = makeDeps();
+    const route = makeRoute(deps);
+
+    // 1. Старый сокет прислал только diag 5 с назад (спустя 10 с от hello).
+    const first = route();
+    await hello(deps, first.handler, first.sock, tokens.issue());
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first.handler.onMessage?.(first.sock, JSON.stringify({ type: "diag", msg: "ping" }));
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    const probe1 = route();
+    await hello(deps, probe1.handler, probe1.sock, tokens.issue());
+    expect(probe1.sock.closeCode).toBe(BUSY_CLOSE_CODE);
+    expect(sessions[0].cancelled).toBe(false);
+
+    // 2. Старый сокет переходит в finishing и молчит 20 с — новому всё равно 4009.
+    let resolveEnd!: (text: string) => void;
+    sessions[0].end = () =>
+      new Promise<string>((resolve) => {
+        resolveEnd = resolve;
+      });
+    await first.handler.onMessage?.(first.sock, new Uint8Array(speechPcm()));
+    const endPromise = first.handler.onMessage?.(first.sock, JSON.stringify({ type: "end" }));
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const probe2 = route();
+    await hello(deps, probe2.handler, probe2.sock, tokens.issue());
+    expect(probe2.sock.closeCode).toBe(BUSY_CLOSE_CODE);
+    expect(sessions[0].cancelled).toBe(false);
+
+    resolveEnd("готово");
+    await endPromise;
+  });
+
+  it("S3: 45s idle watchdog closes with 4009 without error frame, frees slot, and resets on incoming frame", async () => {
+    expect(LIVE_IDLE_TIMEOUT_MS).toBe(45_000);
+    const { tokens, sessions, deps } = makeDeps();
+    const route = makeRoute(deps);
+
+    // 1. Без кадров: открыт на 44 999 мс, закрыт на 45 000 мс без error-кадра.
+    const first = route();
+    await hello(deps, first.handler, first.sock, tokens.issue());
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(first.sock.closed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(first.sock.closed).toBe(true);
+    expect(first.sock.closeCode).toBe(BUSY_CLOSE_CODE);
+    expect(first.sock.frames().some((f) => f.type === "error")).toBe(false);
+    expect(sessions[0].cancelled).toBe(true);
+
+    // Следующий hello принимается свободно.
+    const second = route();
+    await hello(deps, second.handler, second.sock, tokens.issue());
+    expect(second.sock.closeCode).toBeUndefined();
+
+    // 2. Кадр на 40-й секунде сбрасывает отсчёт: на 84 999 мс ещё открыт, на 85 000 мс закрыт.
+    await vi.advanceTimersByTimeAsync(40_000);
+    await second.handler.onMessage?.(second.sock, JSON.stringify({ type: "diag", msg: "alive" }));
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(second.sock.closed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(second.sock.closed).toBe(true);
+    expect(second.sock.closeCode).toBe(BUSY_CLOSE_CODE);
+  });
+
+  it("S4: idle watchdog does not fire while waiting for final after end (> 45s)", async () => {
+    const { tokens, sessions, deps } = makeDeps();
+    const { handler, sock } = connect(deps);
+    await hello(deps, handler, sock, tokens.issue());
+
+    let resolveEnd!: (text: string) => void;
+    sessions[0].end = () =>
+      new Promise<string>((resolve) => {
+        resolveEnd = resolve;
+      });
+    await handler.onMessage?.(sock, new Uint8Array(speechPcm()));
+    const finishP = handler.onMessage?.(sock, JSON.stringify({ type: "end" }));
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sock.closed).toBe(false);
+    expect(sessions[0].cancelled).toBe(false);
+
+    resolveEnd("долгий финал");
+    await finishP;
+    expect(sock.frames().at(-1)).toMatchObject({ type: "final", text: "долгий финал" });
   });
 });
 

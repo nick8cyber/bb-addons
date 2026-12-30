@@ -20,6 +20,52 @@ export function groqResponseFormat(model: string): "verbose_json" | "json" {
   return VERBOSE_JSON_MODELS.has(model) ? "verbose_json" : "json";
 }
 
+function ciWord(word: string): string {
+  return word.replace(/[а-яёa-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
+}
+
+function ciPhrase(phrase: string): string {
+  return phrase
+    .split(/\s+/)
+    .map((w) => ciWord(w))
+    .join("\\s+");
+}
+
+const KORREKTOR_CI = ciWord("корректор");
+/** Слово имени автора с заглавной буквы или инициал; не съедает «Корректор» и многоточия. */
+const AUTHOR_WORD = `(?!${KORREKTOR_CI}(?=$|[\\s.,!?…:;–—-]))[\\p{Lu}](?:[\\p{L}\\p{Nd}'-]|\\.(?=[\\p{L}\\p{Nd}]))*(?:\\.(?!\\.))?`;
+/** Имя автора: 0–3 слова с заглавной буквы или инициала (спека §8). */
+const AUTHOR_NAME = `(?:[\\s:–—-]+${AUTHOR_WORD}){0,3}`;
+const SUBTITLE_VERB = `(?:${ciWord("сделал")}|${ciWord("создавал")}|${ciWord("подготовил")})(?:${ciWord("а")}|${ciWord("и")})?`;
+
+const WHISPER_SILENCE_STAMP = [
+  ciPhrase("продолжение следует"),
+  ciPhrase("спасибо за просмотр"),
+  `(?:${ciPhrase("thank you")}|${ciWord("thanks")})\\s+${ciPhrase("for watching")}`,
+  `${ciWord("субтитры")}\\s+${SUBTITLE_VERB}${AUTHOR_NAME}`,
+  `${ciPhrase("редактор субтитров")}${AUTHOR_NAME}(?:[\\s.,!?…:;–—-]+${KORREKTOR_CI}${AUTHOR_NAME})?`,
+].join("|");
+
+const EDGE_SEP = "[\\s.,!?…]*";
+const BETWEEN_SEP = "[\\s.,!?…]+";
+
+/** Полное совпадение: весь текст после trim состоит только из одного или нескольких штампов тишины. */
+const WHISPER_SILENCE_RE = new RegExp(
+  `^${EDGE_SEP}(?:${WHISPER_SILENCE_STAMP})(?:${BETWEEN_SEP}(?:${WHISPER_SILENCE_STAMP}))*${EDGE_SEP}$`,
+  "u",
+);
+
+/**
+ * Подавление галлюцинаций тишины Whisper (спека §8, PLUG-642): если весь
+ * ответ после trim — один или несколько штампов подряд, возвращает `""`,
+ * иначе возвращает текст без изменений.
+ */
+export function stripWhisperSilenceHallucination(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed === "") return text;
+  return WHISPER_SILENCE_RE.test(trimmed) ? "" : text;
+}
+
 function groqHttpErrorCode(status: number): [FailureCode, string] {
   if (status === 401) return ["auth_required", "groq_auth_failed"];
   if (status === 429) return ["rate_limited", "groq_rate_limited"];
@@ -146,7 +192,7 @@ export async function transcribeGroq(options: TranscribeGroqOptions): Promise<st
         "Groq transcription response did not include transcript text.",
       );
     }
-    return text;
+    return stripWhisperSilenceHallucination(text);
   } catch (e) {
     if (e instanceof AiServiceFailure) throw e;
     if (options.signal?.aborted) {

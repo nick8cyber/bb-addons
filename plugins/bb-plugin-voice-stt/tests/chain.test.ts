@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runTranscribeChain, type ChainDeps } from "../src/chain.js";
+import { GEMINI_FILE_MAX_AUDIO_MS, runTranscribeChain, type ChainDeps } from "../src/chain.js";
 import { AiServiceFailure, type TranscribeInput } from "../src/contract.js";
 
 const tempDir = mkdtempSync(join(tmpdir(), "voice-stt-chain-"));
@@ -287,5 +287,146 @@ describe("runTranscribeChain (§5)", () => {
     expect(result).toEqual({ ok: true, text: "после очистки tmp", engine: "gemini-live" });
     expect(existsSync(missingDir)).toBe(true);
     rmSync(missingDir, { recursive: true, force: true });
+  });
+
+  it("S5: scales Gemini sessionMs with pacing budget for 10/30/60/90s recordings", async () => {
+    const cases: Array<[number, number]> = [
+      [10_000, 21_000],
+      [30_000, 27_000],
+      [60_000, 45_000],
+      [90_000, 58_000],
+    ];
+    for (const [audioMs, expectedTimeoutMs] of cases) {
+      let seenTimeout = 0;
+      const result = await runTranscribeChain(
+        baseInput(),
+        ctx,
+        okDeps({
+          decodePcm: async () => Buffer.alloc(audioMs * 32, 1),
+          gemini: async (o) => {
+            seenTimeout = o.timeoutMs;
+            return "ok";
+          },
+        }),
+      );
+      expect(result).toEqual({ ok: true, text: "ok", engine: "gemini-live" });
+      expect(seenTimeout).toBe(expectedTimeoutMs);
+    }
+  });
+
+  it("S6: skips Gemini for recordings > 90s when a batch fallback is available, otherwise tries Gemini", async () => {
+    expect(GEMINI_FILE_MAX_AUDIO_MS).toBe(90_000);
+
+    // 1. 90 000 мс — Gemini вызывается.
+    let geminiCalls = 0;
+    await runTranscribeChain(
+      baseInput(),
+      ctx,
+      okDeps({
+        decodePcm: async () => Buffer.alloc(90_000 * 32, 1),
+        gemini: async () => {
+          geminiCalls += 1;
+          return "ok 90s";
+        },
+      }),
+    );
+    expect(geminiCalls).toBe(1);
+
+    // 2. 90 001 мс с Codex — Gemini не вызывается, причина дословно по спеке.
+    geminiCalls = 0;
+    const logs: string[] = [];
+    const resCodexFail = await runTranscribeChain(
+      baseInput({ config: { ...baseInput().config, groqApiKey: null } }),
+      { ...ctx, log: (m) => logs.push(m) },
+      okDeps({
+        decodePcm: async () => Buffer.alloc(90_001 * 32, 1),
+        gemini: async () => {
+          geminiCalls += 1;
+          return "must not run";
+        },
+        codex: async () => fail("auth_required", "no codex"),
+      }),
+    );
+    expect(geminiCalls).toBe(0);
+    expect(resCodexFail.ok).toBe(false);
+    if (!resCodexFail.ok) {
+      expect(resCodexFail.code).toBe("auth_required");
+      expect(resCodexFail.message).toContain(
+        "gemini-live: skipped (recording > 90s exceeds live stream pace budget)",
+      );
+    }
+    expect(logs).toContain("gemini-live: skipped (recording > 90s exceeds live stream pace budget)");
+
+    // 3. 90 001 мс с skipStages: ["codex"] и ключом Groq — Gemini не вызывается.
+    geminiCalls = 0;
+    const resGroq = await runTranscribeChain(
+      baseInput({ skipStages: ["codex"] }),
+      ctx,
+      okDeps({
+        decodePcm: async () => Buffer.alloc(90_001 * 32, 1),
+        gemini: async () => {
+          geminiCalls += 1;
+          return "must not run";
+        },
+        groq: async () => "groq 91s",
+      }),
+    );
+    expect(geminiCalls).toBe(0);
+    expect(resGroq).toEqual({ ok: true, text: "groq 91s", engine: "groq" });
+
+    // 4. 90 001 мс с skipStages: ["codex"] и БЕЗ ключа Groq — Gemini вызывается.
+    geminiCalls = 0;
+    const resNoFallback = await runTranscribeChain(
+      baseInput({
+        skipStages: ["codex"],
+        config: { ...baseInput().config, groqApiKey: null },
+      }),
+      ctx,
+      okDeps({
+        decodePcm: async () => Buffer.alloc(90_001 * 32, 1),
+        gemini: async () => {
+          geminiCalls += 1;
+          return "gemini only";
+        },
+      }),
+    );
+    expect(geminiCalls).toBe(1);
+    expect(resNoFallback).toEqual({ ok: true, text: "gemini only", engine: "gemini-live" });
+  });
+
+  it("S7: Input stream rate exceeded breaks key loop immediately without trying 2nd key; other failures still rotate", async () => {
+    const rateKeys: string[] = [];
+    const res1 = await runTranscribeChain(
+      baseInput(),
+      ctx,
+      okDeps({
+        gemini: async (o) => {
+          rateKeys.push(o.apiKey);
+          return fail(
+            "service_unavailable",
+            "Gemini live socket closed before the final transcript: socket closed (1011): Input stream rate exceeded",
+          );
+        },
+        codex: async () => "codex fallback",
+      }),
+    );
+    expect(rateKeys).toEqual(["key-one"]);
+    expect(res1).toEqual({ ok: true, text: "codex fallback", engine: "codex" });
+
+    // Прочий сбой по-прежнему ротирует на второй ключ.
+    const otherKeys: string[] = [];
+    const res2 = await runTranscribeChain(
+      baseInput(),
+      ctx,
+      okDeps({
+        gemini: async (o) => {
+          otherKeys.push(o.apiKey);
+          if (otherKeys.length === 1) return fail("service_unavailable", "socket closed (1006)");
+          return "second key ok";
+        },
+      }),
+    );
+    expect(otherKeys).toEqual(["key-one", "key-two"]);
+    expect(res2).toEqual({ ok: true, text: "second key ok", engine: "gemini-live" });
   });
 });

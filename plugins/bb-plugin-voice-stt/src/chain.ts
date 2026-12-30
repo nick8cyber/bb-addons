@@ -29,6 +29,9 @@ import {
 import { transcribeGeminiLive, type GeminiLiveSessionOptions } from "./gemini-live.js";
 import { transcribeGroq, type TranscribeGroqOptions } from "./groq.js";
 
+/** Порог длительности аудио, сверх которого файловый путь обходит Gemini Live при наличии батч-фоллбэка (спека §5). */
+export const GEMINI_FILE_MAX_AUDIO_MS = 90_000;
+
 export interface ChainContext {
   signal: AbortSignal;
   tempDir: string;
@@ -142,58 +145,68 @@ export async function runTranscribeChain(
         failures.push({ stage: "gemini-live", code: failure.code });
       }
       if (pcm !== null) {
-        let keyFailure: { code: FailureCode; message: string } | null = null;
-        let emptyTranscript = false;
-        for (const [index, key] of cfg.geminiKeys.entries()) {
-          if (remaining() < STAGE_MIN_REMAINING_MS) {
-            keyFailure = {
-              code: "timeout",
-              message: `key ${index + 1}: skipped (less than ${STAGE_MIN_REMAINING_MS}ms left)`,
-            };
-            break;
-          }
-          try {
-            // Бюджет ключ-сессии масштабируется длиной аудио (спека §5):
-            // min(15 + 0.4·audioSec, 55) с — файл ушёл пачкой, транскрипт
-            // догоняет потоком примерно пропорционально длительности.
-            const audioMs = pcm.length / 32;
-            const sessionMs = Math.min(15_000 + audioMs * 0.4, 55_000);
-            const text = (
-              await gemini({
-                apiKey: key,
-                model: cfg.geminiLiveModel,
-                pcm,
-                language: cfg.language,
-                transcriptionMode: cfg.transcriptionMode,
-                hint: input.hint,
-                timeoutMs: budget(sessionMs),
-                signal: context.signal,
-                log,
-              })
-            ).trim();
-            if (text !== "") {
-              log(`gemini-live: key ${index + 1} produced ${text.length} characters`);
-              return { ok: true, text, engine: "gemini-live" };
+        const audioMs = pcm.length / 32;
+        const hasBatchFallback =
+          !skipStages.has("codex") || (!skipStages.has("groq") && cfg.groqApiKey !== null);
+        if (audioMs > GEMINI_FILE_MAX_AUDIO_MS && hasBatchFallback) {
+          const reason = "gemini-live: skipped (recording > 90s exceeds live stream pace budget)";
+          reasons.push(reason);
+          log(reason);
+        } else {
+          let keyFailure: { code: FailureCode; message: string } | null = null;
+          let emptyTranscript = false;
+          for (const [index, key] of cfg.geminiKeys.entries()) {
+            if (remaining() < STAGE_MIN_REMAINING_MS) {
+              keyFailure = {
+                code: "timeout",
+                message: `key ${index + 1}: skipped (less than ${STAGE_MIN_REMAINING_MS}ms left)`,
+              };
+              break;
             }
-            // Пустой финал (тишина) — мягкий провал стадии, без смены ключа (ADR-0002).
-            emptyTranscript = true;
-            break;
-          } catch (e) {
-            const failure = toFailureResult(e);
-            // Страховка §6.1/§10: значение ключа не должно всплыть в причинах.
-            keyFailure = {
-              code: failure.code,
-              message: maskSecretValue(failure.message, key),
-            };
-            log(`gemini-live: key ${index + 1} failed: ${keyFailure.message}`);
+            try {
+              // Бюджет ключ-сессии масштабируется длиной аудио с учётом пейсинга (спека §5, §6.7).
+              const paceMs = Math.max(0, audioMs - 30_000) * 0.8;
+              const sessionMs = Math.min(15_000 + Math.max(audioMs * 0.4, paceMs + 6_000), 58_000);
+              const text = (
+                await gemini({
+                  apiKey: key,
+                  model: cfg.geminiLiveModel,
+                  pcm,
+                  language: cfg.language,
+                  transcriptionMode: cfg.transcriptionMode,
+                  hint: input.hint,
+                  timeoutMs: budget(sessionMs),
+                  signal: context.signal,
+                  log,
+                })
+              ).trim();
+              if (text !== "") {
+                log(`gemini-live: key ${index + 1} produced ${text.length} characters`);
+                return { ok: true, text, engine: "gemini-live" };
+              }
+              // Пустой финал (тишина) — мягкий провал стадии, без смены ключа (ADR-0002).
+              emptyTranscript = true;
+              break;
+            } catch (e) {
+              const failure = toFailureResult(e);
+              // Страховка §6.1/§10: значение ключа не должно всплыть в причинах.
+              keyFailure = {
+                code: failure.code,
+                message: maskSecretValue(failure.message, key),
+              };
+              log(`gemini-live: key ${index + 1} failed: ${keyFailure.message}`);
+              if (/Input stream rate exceeded/i.test(keyFailure.message)) {
+                break;
+              }
+            }
           }
+          const reason =
+            emptyTranscript && keyFailure === null
+              ? "gemini-live: empty transcript (silence)"
+              : `gemini-live: ${keyFailure?.message ?? "failed"}`;
+          reasons.push(reason);
+          failures.push({ stage: "gemini-live", code: keyFailure?.code ?? "invalid_response" });
         }
-        const reason =
-          emptyTranscript && keyFailure === null
-            ? "gemini-live: empty transcript (silence)"
-            : `gemini-live: ${keyFailure?.message ?? "failed"}`;
-        reasons.push(reason);
-        failures.push({ stage: "gemini-live", code: keyFailure?.code ?? "invalid_response" });
       }
     }
 
