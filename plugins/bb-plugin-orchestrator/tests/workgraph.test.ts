@@ -4270,6 +4270,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
   // 1. Прямой delegate --level spec разрешён в strict (исключение шага 2)
   await assertGraphAllowsDirectAction(store, key, "strict", {
     command: "delegate",
+    resolvedProjectId: "proj_1",
     level: "spec",
   });
 
@@ -4278,6 +4279,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "delegate",
+        resolvedProjectId: "proj_1",
         level: "complex",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4288,6 +4290,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "merge",
+        resolvedProjectId: "proj_1",
         level: "spec",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4296,6 +4299,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "release",
+        resolvedProjectId: "proj_1",
       }),
     (err: any) => err.code === "graph-managed",
   );
@@ -4306,6 +4310,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "delegate",
+        resolvedProjectId: "proj_1",
         level: "spec",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4316,6 +4321,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "delegate",
+        resolvedProjectId: "proj_1",
         level: "spec",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4327,6 +4333,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "delegate",
+        resolvedProjectId: "proj_1",
         level: "spec",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4348,6 +4355,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "delegate",
+        resolvedProjectId: "proj_1",
         level: "spec",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4360,6 +4368,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
     async () =>
       await assertGraphAllowsDirectAction(store, key, "strict", {
         command: "delegate",
+        resolvedProjectId: "proj_1",
         level: "spec",
       }),
     (err: any) => err.code === "graph-managed",
@@ -4370,6 +4379,7 @@ test("§32.1 п.1 PLUG-441: assertGraphAllowsDirectAction allows delegate --leve
   assert.equal(store.hasActiveDelegation(key), false);
   await assertGraphAllowsDirectAction(store, key, "strict", {
     command: "delegate",
+    resolvedProjectId: "proj_1",
     level: "spec",
   });
 });
@@ -4512,7 +4522,7 @@ test("§31.9 п.5 PLUG-441: Tool orchestrator_delegate allows --level spec in st
 
 test("§31.9 п.5 PLUG-441: RPC ownerReject pushes step 2 command to coordinator thread", async () => {
   const key = "PLUG-RS6";
-  const host = await hostWith({ workGraph: "strict" });
+  const host = await hostWith({ workGraph: "strict" }, proj1TasksShowCli());
   const db = (host.bb.storage as any).database();
   const store = new DelegationStore(db);
 

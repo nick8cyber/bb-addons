@@ -14,13 +14,14 @@ import {
   type ProjectPolicyLoad,
 } from "./project-config.js";
 import type { CmdRunner } from "./cmd.js";
-import { createBbCli, type BbCli } from "./bb-cli.js";
+import type { BbCli } from "./bb-cli.js";
 import type {
   ConfirmationMode,
   DelegationStore,
   DelegationRow,
   TaskLevel,
   TaskNode,
+  TaskProjectSource,
   TaskQueueRow,
   TaskRoute,
   TaskStatus,
@@ -64,9 +65,8 @@ import {
 } from "./spec-check.js";
 import { readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
 import {
-  canHealTaskProjectHistory,
-  formatProjectMismatchWarning,
-  healTaskProjectSafe,
+  applyTaskProjectOutcome,
+  isTaskProjectMismatch,
   taskQueueProjectId,
   workingTaskProject,
   type ConfirmedTaskProject,
@@ -313,199 +313,6 @@ export function matchesNodeLevel(
   }
 }
 
-export interface TaskTrackerResult {
-  task?: {
-    projectId?: string | null;
-    project?: { id?: string | null; linkedBbProjectId?: string | null } | null;
-    [key: string]: unknown;
-  } | null;
-  projectId?: string | null;
-  project?: { id?: string | null; linkedBbProjectId?: string | null } | null;
-  [key: string]: unknown;
-}
-
-export interface TaskTrackerLike {
-  getTask(taskKey: string):
-    | Promise<TaskTrackerResult | null>
-    | TaskTrackerResult
-    | null;
-}
-
-export type TaskTrackerOrOptions =
-  | TaskTrackerLike
-  | {
-      tracker?: TaskTrackerLike | null;
-      bbCli?: BbCli | null;
-      cmd?: CmdRunner | null;
-      onConflict?: "recover" | "refuse";
-      heal?: boolean;
-      log?: { warn?: (msg: string) => void };
-    }
-  | null;
-
-function extractProjectIdFromRecord(res: any): string | null {
-  if (!res || typeof res !== "object") return null;
-  const taskObj = res.task ?? res;
-  const projObj = res.project ?? taskObj.project;
-  const pid =
-    projObj?.linkedBbProjectId ??
-    taskObj.projectId ??
-    projObj?.id;
-  if (typeof pid === "string" && pid.trim()) {
-    return pid.trim();
-  }
-  return null;
-}
-
-/**
- * §32.2 п.2 (PLUG-395): Task Project Resolution:
- * 1) task_queue: project_id column (or payload.project_id);
- * 2) delegations: project_id column from active delegation in-flight;
- * 3) tracker: metadata query via tracker API bb tasks / tracker.getTask(taskKey) -> task.projectId;
- * 4) conflict resolution: if trackerPid !== donePid:
- *    - onConflict === "refuse" throws task-project-conflict;
- *    - onConflict === "recover" (default) logs warning; if heal === true, heals historical rows in delegations;
- * 5) delegations: historical completed delegation fallback if tracker unavailable.
- */
-export async function resolveTaskProjectId(
-  store: DelegationStore,
-  taskKey: string,
-  options?: TaskTrackerOrOptions,
-): Promise<string | null> {
-  const key = normalizeTaskKey(taskKey);
-
-  // 1) task_queue: project_id column or payload.project_id
-  const task = store.getTask(key);
-  if (task) {
-    if (task.project_id && task.project_id.trim()) {
-      return task.project_id.trim();
-    }
-    const payload = parsePayload(task.payload);
-    if (typeof payload.project_id === "string" && payload.project_id.trim()) {
-      return payload.project_id.trim();
-    }
-  }
-
-  // 2) delegations: active delegation in-flight strictly wins
-  const active = store.activeByTaskKey?.(key);
-  if (active?.project_id && active.project_id.trim()) {
-    return active.project_id.trim();
-  }
-
-  // Check for historical non-active delegation across all terminal statuses
-  const TERMINAL_STATUSES = new Set([
-    "done",
-    "failed",
-    "cancelled",
-    "reissued",
-    "stalled",
-    "quota",
-  ]);
-  const done = store.latestDoneResultByTask?.(key);
-  let donePid = done?.project_id?.trim();
-  if (!donePid) {
-    const all = store.delegationsByTask?.(key);
-    if (all && all.length > 0) {
-      for (const d of all) {
-        if (TERMINAL_STATUSES.has(d.status) && d.project_id && d.project_id.trim()) {
-          donePid = d.project_id.trim();
-          break;
-        }
-      }
-    }
-  }
-
-  // 3) tracker: metadata via tracker API bb tasks / tracker.getTask(taskKey)
-  let tracker: TaskTrackerLike | undefined | null;
-  let bbCli: BbCli | undefined | null;
-  let cmd: CmdRunner | undefined | null;
-  let onConflict: "recover" | "refuse" | undefined;
-  let heal: boolean | undefined;
-  let log: { warn?: (msg: string) => void } | undefined;
-  if (options) {
-    if ("getTask" in options && typeof (options as any).getTask === "function") {
-      tracker = options as TaskTrackerLike;
-    } else {
-      const opts = options as {
-        tracker?: TaskTrackerLike | null;
-        bbCli?: BbCli | null;
-        cmd?: CmdRunner | null;
-        onConflict?: "recover" | "refuse";
-        heal?: boolean;
-        log?: { warn?: (msg: string) => void };
-      };
-      tracker = opts.tracker;
-      bbCli = opts.bbCli;
-      cmd = opts.cmd;
-      onConflict = opts.onConflict;
-      heal = opts.heal;
-      log = opts.log;
-    }
-  }
-
-  let trackerPid: string | null = null;
-  if (tracker) {
-    try {
-      const res = await tracker.getTask(key);
-      trackerPid = extractProjectIdFromRecord(res);
-    } catch {}
-  } else if (bbCli) {
-    try {
-      const res = await bbCli.run(["tasks", "show", key, "--json"], { timeoutMs: 10_000 });
-      if (res.exitCode === 0 && res.stdout) {
-        const parsed = JSON.parse(res.stdout);
-        trackerPid = extractProjectIdFromRecord(parsed);
-      }
-    } catch {}
-  } else if (cmd) {
-    try {
-      const res = await cmd.run("bb", ["tasks", "show", key, "--json"], { timeoutMs: 10_000 });
-      if (res.exitCode === 0 && res.stdout) {
-        const parsed = JSON.parse(res.stdout);
-        trackerPid = extractProjectIdFromRecord(parsed);
-      }
-    } catch {}
-  } else if (typeof process !== "undefined" && process.env?.PATH) {
-    try {
-      const defaultCli = createBbCli();
-      const res = await defaultCli.run(["tasks", "show", key, "--json"], { timeoutMs: 10_000 });
-      if (res.exitCode === 0 && res.stdout) {
-        const parsed = JSON.parse(res.stdout);
-        trackerPid = extractProjectIdFromRecord(parsed);
-      }
-    } catch {}
-  }
-
-  // Conflict handling: historical done delegation vs tracker
-  if (trackerPid) {
-    if (donePid && donePid !== trackerPid) {
-      if (onConflict === "refuse") {
-        throw new OrchestratorError(
-          "task-project-conflict",
-          `task-project-conflict: задача ${key} имеет проект ${donePid} в истории завершённых делегирований, но трекер задач указывает проект ${trackerPid}`,
-          `Укажите проект задачи явно или поставьте задачу в очередь через bb orchestrator enqueue`,
-        );
-      }
-      // Standard recovery: tracker is the authoritative system of record
-      log?.warn?.(
-        `orchestrator: task ${key} project conflict: historical delegation has ${donePid}, tracker has ${trackerPid}; recovering to tracker project ${trackerPid}`,
-      );
-      if (heal) {
-        try {
-          store.healTaskProject?.(key, trackerPid);
-        } catch {}
-      }
-    }
-    return trackerPid;
-  }
-
-  if (donePid) {
-    return donePid;
-  }
-
-  return null;
-}
-
 export interface DirectActionOptions {
   command?: "delegate" | "merge" | "release";
   /** §32.5.1 (PLUG-398): проверка без действия (`merge --dry-run`) — в shadow ничего не пишет */
@@ -518,15 +325,11 @@ export interface DirectActionOptions {
   policy?: Policy | null;
   /** §41.7: optional sync per-project policy lookup for project-scoped spec/review rules. */
   policyForProject?: (projectId?: string | null) => Policy | null;
-  projectId?: string | null;
-  /** custom-roles §12.1 п.4: pre-resolved canonical task project. When the
-   * key is present (even null), do not resolve the project again. */
-  resolvedProjectId?: string | null;
+  /** §58.2 п.5: the project the command settled; null — the global mode.
+   * The gate never looks the project up itself. */
+  resolvedProjectId: string | null;
   projectsMap?: Record<string, WorkGraphMode>;
   getWorkGraphMode?: (projectId?: string | null) => WorkGraphMode;
-  tracker?: TaskTrackerLike | null;
-  bbCli?: BbCli | null;
-  cmd?: CmdRunner | null;
   log?: { warn?: (msg: string) => void; info?: (msg: string) => void };
 }
 
@@ -535,7 +338,7 @@ export async function assertGraphAllowsDirectAction(
   store: DelegationStore,
   taskKey: string,
   mode: WorkGraphMode | ((projectId?: string | null) => WorkGraphMode),
-  action?: DirectActionOptions,
+  action: DirectActionOptions,
 ): Promise<void> {
   const key = normalizeTaskKey(taskKey);
 
@@ -543,22 +346,14 @@ export async function assertGraphAllowsDirectAction(
   const globalMode: WorkGraphMode =
     typeof mode === "function" ? mode(undefined) : normalizeWorkGraphMode(mode);
 
-  // 2. Resolve task projectId using 3-step order — unless the caller
-  // already resolved it from the canonical task key (custom-roles §12.1).
-  const projectId = action && "resolvedProjectId" in action
-    ? action.resolvedProjectId ?? null
-    : await resolveTaskProjectId(store, key, {
-        tracker: action?.tracker,
-        bbCli: action?.bbCli,
-        cmd: action?.cmd,
-        log: action?.log,
-      });
+  // 2. The task project the command settled (§58.2)
+  const projectId = action.resolvedProjectId;
 
   let effectiveMode: WorkGraphMode;
   if (!projectId) {
     effectiveMode = globalMode;
     const warnMsg = `orchestrator: task ${key} project undetermined; falling back to global workGraph mode (${globalMode})`;
-    if (action?.log?.warn) {
+    if (action.log?.warn) {
       action.log.warn(warnMsg);
     } else {
       console.warn(warnMsg);
@@ -566,9 +361,9 @@ export async function assertGraphAllowsDirectAction(
   } else {
     if (typeof mode === "function") {
       effectiveMode = mode(projectId);
-    } else if (action?.getWorkGraphMode) {
+    } else if (action.getWorkGraphMode) {
       effectiveMode = action.getWorkGraphMode(projectId);
-    } else if (action?.projectsMap) {
+    } else if (action.projectsMap) {
       effectiveMode = resolveWorkGraphMode(
         projectId,
         globalMode,
@@ -591,12 +386,12 @@ export async function assertGraphAllowsDirectAction(
   // проекта (§32.5.1 п. 6).
   if (effectiveMode === "shadow") {
     try {
-      const command = action?.command ?? "delegate";
+      const command = action.command ?? "delegate";
       // §32.5.1 п. 1: release-audit — полное молчание (0 строк, включая
       // task-not-enqueued), даже при неопределённом проекте.
-      if (command === "delegate" && action?.level === "release-audit") return;
+      if (command === "delegate" && action.level === "release-audit") return;
       // `merge --dry-run` — не действие: строки не пишутся.
-      if (action?.dryRun) return;
+      if (action.dryRun) return;
       // Единственное место записи `task-not-enqueued` для merge/release вне
       // очереди: наблюдатель после действия её не дублирует.
       const task = store.getTask(key);
@@ -611,7 +406,7 @@ export async function assertGraphAllowsDirectAction(
         // ни в каком случае — одна строка `closed-task-action` на действие;
         // раздачу решает наблюдатель после действия по статусу трекера.
         recordClosedTaskAction(store, key, command, {
-          delegationId: action?.delegationId ?? null,
+          delegationId: action.delegationId ?? null,
           projectId,
         });
       }
@@ -640,10 +435,10 @@ export async function assertGraphAllowsDirectAction(
     // §32.1 п.1, §31.9 п.5 (r34.18 / PLUG-441): исключение восстановления узла spec
     // Прямой delegate <KEY> --level spec в strict разрешён исключительно при одновременном выполнении условий:
     // task.node === 'spec', task.status === 'running' и нет активного делегирования (!store.hasActiveDelegation(key)).
-    const command = action?.command ?? "delegate";
+    const command = action.command ?? "delegate";
     if (
       command === "delegate" &&
-      action?.level === "spec" &&
+      action.level === "spec" &&
       task.node === "spec" &&
       task.status === "running" &&
       !store.hasActiveDelegation(key)
@@ -1056,6 +851,11 @@ export interface EnqueueCommandInput {
   attach?: string[];
 }
 
+/** §58.1 п.2: `tracker` only when the tracker named exactly this project. */
+function projectSourceOf(outcome: ConfirmedTaskProject, projectId: string): TaskProjectSource {
+  return outcome.status === "confirmed" && outcome.projectId === projectId ? "tracker" : "unknown";
+}
+
 export async function runEnqueue(
   input: EnqueueCommandInput,
   deps: {
@@ -1066,6 +866,10 @@ export async function runEnqueue(
     workGraphMode: WorkGraphMode;
     /** §49.2 п.6: authoritative tracker project confirmation (`confirmed` or `unlinked`). */
     confirmedProject: ConfirmedTaskProject;
+    /** §58.2 п.6: the handler already settled this outcome. */
+    projectSettled?: boolean;
+    /** §58.3 п.8: one line to the task's coordinator after a move. */
+    notifyCoordinator?: (threadId: string, text: string) => Promise<void>;
     repoRoot?: string;
     mergeBaseBranch?: string | null;
     now?: () => number;
@@ -1108,21 +912,24 @@ export async function runEnqueue(
     );
   }
   const taskKey = normalizeTaskKey(deps.confirmedProject.taskKey || rawInputKey);
+  if (!deps.projectSettled) {
+    await applyTaskProjectOutcome(deps, {
+      taskKey,
+      caller: "enqueue",
+      outcome: deps.confirmedProject,
+    });
+  }
   const existing = deps.store.getTask(taskKey);
 
   // §49.2 п.6–7 + §41.4 п.3: derive working project via `workingTaskProject`
-  // (never `resolveTaskProjectId` or `ctx.projectId`). `enqueue` skips tracker
-  // project IDs on `confirmed` only when choosing mode/policy/repo copy.
+  // (never `ctx.projectId`). `enqueue` skips tracker project IDs on
+  // `confirmed` only when choosing mode/policy/repo copy — they stay in the
+  // row while live work postpones the move (§58.3 п.1).
   const working = workingTaskProject(deps.store, taskKey, deps.confirmedProject, {
     taskRow: existing,
     skipTrackerIdsOnConfirmed: true,
   });
   const knownProjectId: string | null = working.projectId;
-  if (deps.confirmedProject.status === "confirmed" && working.mismatched && knownProjectId) {
-    deps.log?.warn?.(
-      formatProjectMismatchWarning(taskKey, knownProjectId, deps.confirmedProject.projectId),
-    );
-  }
 
   if (deps.loadPolicyForProject) {
     const pLoad = await deps.loadPolicyForProject(knownProjectId);
@@ -1613,10 +1420,9 @@ export async function runEnqueue(
     deps.policy?.timing?.queueStallMinutes ?? 30;
   const initialNodeAlarmAt = now + queueStallMinutes * 60_000;
 
-  // §49.2 п.6 (r34.76–r34.77): never overwrite an already recorded queue row
-  // project (including a legacy tracker project ID or `payload.project_id`).
-  // Confirmed project is written only when creating a new row or resetting a
-  // closed row whose project is empty.
+  // §58.1: the project and its source are written together. A recorded
+  // project that still differs here is a postponed move (§58.3 п.1) — it
+  // stays, unconfirmed.
   if (existing) {
     const existingRowProject = taskQueueProjectId(existing);
     const projectIdToWrite =
@@ -1624,19 +1430,12 @@ export async function runEnqueue(
       (deps.confirmedProject.status === "confirmed"
         ? deps.confirmedProject.projectId
         : existing.project_id);
-    const shouldHeal =
-      deps.confirmedProject.status === "confirmed" &&
-      projectIdToWrite === deps.confirmedProject.projectId &&
-      canHealTaskProjectHistory(
-        deps.store,
-        taskKey,
-        deps.confirmedProject.projectId,
-      );
     // Reissue / reset
     const task = deps.store.resetTaskForEnqueue(
       {
         taskKey,
         projectId: projectIdToWrite,
+        projectSource: projectSourceOf(deps.confirmedProject, projectIdToWrite),
         route,
         level,
         priority,
@@ -1649,14 +1448,6 @@ export async function runEnqueue(
       },
       now,
     );
-    if (shouldHeal && deps.confirmedProject.status === "confirmed") {
-      healTaskProjectSafe(
-        deps.store,
-        taskKey,
-        deps.confirmedProject.projectId,
-        deps.log,
-      );
-    }
     deps.store.updateTask(taskKey, { node_alarm_at: initialNodeAlarmAt });
     task.node_alarm_at = initialNodeAlarmAt;
     return { ok: true, task, reissued: true };
@@ -1667,18 +1458,11 @@ export async function runEnqueue(
     deps.confirmedProject.status === "confirmed"
       ? deps.confirmedProject.projectId
       : "";
-  const shouldHeal =
-    deps.confirmedProject.status === "confirmed" &&
-    projectIdToWrite === deps.confirmedProject.projectId &&
-    canHealTaskProjectHistory(
-      deps.store,
-      taskKey,
-      deps.confirmedProject.projectId,
-    );
   const task = deps.store.insertTask(
     {
       taskKey,
       projectId: projectIdToWrite,
+      projectSource: projectSourceOf(deps.confirmedProject, projectIdToWrite),
       coordinatorThreadId: deps.ctx.threadId ?? "",
       route,
       level,
@@ -1692,14 +1476,6 @@ export async function runEnqueue(
     },
     now,
   );
-  if (shouldHeal && deps.confirmedProject.status === "confirmed") {
-    healTaskProjectSafe(
-      deps.store,
-      taskKey,
-      deps.confirmedProject.projectId,
-      deps.log,
-    );
-  }
   deps.store.updateTask(taskKey, { node_alarm_at: initialNodeAlarmAt });
   task.node_alarm_at = initialNodeAlarmAt;
   return { ok: true, task };
@@ -1713,7 +1489,9 @@ export async function runDequeue(
     cmd: CmdRunner;
     ctx: PluginCliContext;
     workGraphMode: WorkGraphMode;
-    repoRoot: string;
+    /** §58.5: a copy of the recorded project; null — no Git call at all. */
+    repoRoot: string | null;
+    log?: { warn?: (msg: string) => void };
     now?: () => number;
   },
 ): Promise<{ ok: boolean; task: TaskQueueRow }> {
@@ -1748,7 +1526,11 @@ export async function runDequeue(
     );
   }
 
-  if (resolution.action?.archiveBranch) {
+  if (deps.repoRoot === null) {
+    deps.log?.warn?.(
+      `orchestrator: dequeue ${key}: no local copy of project ${task.project_id || "—"}; branch ${task.branch ?? "—"} is left as is`,
+    );
+  } else if (resolution.action?.archiveBranch) {
     await archiveAndCleanupTaskBranch(deps.cmd, deps.repoRoot, task.branch, key, deps.store);
   }
 
@@ -1768,7 +1550,7 @@ export async function runDequeue(
     now,
     actor: "owner",
     verifiedCodeTip: await verifiedCodeTipForSpecTransition(
-      { store: deps.store, cmd: deps.cmd, repoRoot: deps.repoRoot },
+      { store: deps.store, cmd: deps.cmd, repoRoot: deps.repoRoot ?? undefined },
       task,
       payloadObj,
       resolution,
@@ -2955,8 +2737,12 @@ async function resolveApproveContractForTask(params: {
   deps: {
     ctx: PluginCliContext;
     cmd?: CmdRunner;
+    repoRoot?: string;
     project?: any;
     resolveProject?: (projectId: string) => Promise<any> | any;
+    resolveTaskRepoContext?: (
+      task: TaskQueueRow,
+    ) => Promise<{ repoRoot: string } | null> | { repoRoot: string } | null;
   };
 }): Promise<SpecContract | null> {
   const { key, store, payloadObj, task, deps } = params;
@@ -2967,10 +2753,16 @@ async function resolveApproveContractForTask(params: {
     approvedContract.specPath.includes("/acceptance/")
   ) {
     const targetSha = params.targetShaOverride ?? task.spec_sha;
+    const hasScopedRepoResolver = typeof deps.resolveTaskRepoContext === "function";
+    const tRepo = hasScopedRepoResolver
+      ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
+      : null;
     const proj = task.project_id && deps.resolveProject
       ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
       : deps.project ?? null;
-    const repoRoot = deps.ctx?.cwd ?? proj?.repoPath ?? proj?.repoRoot ?? process.cwd();
+    const repoRoot = hasScopedRepoResolver
+      ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+      : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd ?? process.cwd());
     if (targetSha && !targetSha.startsWith("sha-") && repoRoot) {
       try {
         const cmdRunner = deps.cmd ?? {
@@ -3083,6 +2875,7 @@ export async function runApprove(
   }
 
   const now = deps.now ? deps.now() : Date.now();
+  const hasScopedRepoResolver = typeof deps.resolveTaskRepoContext === "function";
 
   // PLUG-432 manual path: on owner_gate(pre_code) in a post-code amendment
   // cycle the contract must be provable before approve moves the task.  The
@@ -3100,9 +2893,8 @@ export async function runApprove(
         `spec-gate-violation: правка спецификации задачи ${key} не имеет доказанной базы или вершины`,
       );
     }
-    const hasScopedRepoResolver = typeof (deps as any).resolveTaskRepoContext === "function";
     const tRepo = hasScopedRepoResolver
-      ? await Promise.resolve((deps as any).resolveTaskRepoContext(task)).catch(() => null)
+      ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
       : null;
     const proj = task.project_id && (deps as any).resolveProject
       ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
@@ -3308,14 +3100,15 @@ export async function runApprove(
         deps,
       });
       if (preContract && preContract.kind === "behavior_change") {
-        const tRepo = typeof deps.resolveTaskRepoContext === "function"
-          ? await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null)
+        const tRepo = hasScopedRepoResolver
+          ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
           : null;
         const proj = task.project_id && typeof deps.resolveProject === "function"
           ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
           : deps.project ?? null;
-        const repoRoot =
-          tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
+        const repoRoot = hasScopedRepoResolver
+          ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+          : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd);
         const cmdRunner: CmdRunner | undefined = deps.cmd ?? (deps.ctx as any)?.cmd;
 
         let preSpecSha: string | undefined = (task.spec_sha ||
@@ -3469,13 +3262,15 @@ export async function runApprove(
           (payloadObj?.spec_sha ?? payloadObj?.specSha) ||
           task.acceptance_sha) as string | undefined;
         if (!specSha || specSha === "base") {
-          const tRepo = deps.resolveTaskRepoContext
-            ? await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null)
+          const tRepo = hasScopedRepoResolver
+            ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
             : null;
           const proj = task.project_id && deps.resolveProject
             ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
             : deps.project ?? null;
-          const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
+          const repoRoot = hasScopedRepoResolver
+            ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+            : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd);
           const cmdRunner = deps.cmd ?? (deps.ctx as any)?.cmd;
           if (cmdRunner && repoRoot) {
             try {
@@ -6948,12 +6743,15 @@ async function checkWorkgraphZeroLeakAdmission(
     // snapshot-sandbox mode (no cache); otherwise only quota holds count.
     const sandbox = await sandboxAdmission(deps.store, load.policy, { now: deps.now });
     const projectId = await readLinkedTaskProjectId(deps.bbCli, task.task_key);
+    // §58.5: the node's policy and materials are the row project's.
+    const unconfirmedRepository = isTaskProjectMismatch(taskQueueProjectId(task), projectId);
     const bbCli = deps.bbCli;
     const picked = await pickVerifiedRoute(load.policy, level, {
       unavailableRoutes: new Set(load.unavailableRoutes),
       heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now(), sandbox.holdScope),
       zeroLeak: {
         projectId,
+        unconfirmedRepository,
         privacy: inputs.privacy,
         touchesConfidentialPaths: inputs.touchesConfidentialPaths,
         sandboxAvailable: sandbox.available,

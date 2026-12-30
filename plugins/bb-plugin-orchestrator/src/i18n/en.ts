@@ -855,9 +855,17 @@ export const EN: Record<string, string> = {
   "tp.unavailableCommand":
     "tracker did not respond, project for task {task} could not be determined (attempts: {attempts}, {seconds} s); command was not executed",
   "tp.unavailableCommandHint": "retry the same command in a minute",
-  "tp.unavailableWatchdog":
-    "tracker did not respond, project for task {task} could not be determined (attempts: {attempts}, {seconds} s); delegation closed, no automatic retry will run",
-  "tp.unavailableWatchdogHint": "retry `delegate`",
+  "tp.moved":
+    "project of task {task} corrected in the records: {from} → {to} (from the tracker); delegations moved: {n}, spec approval: {contract}",
+  "tp.movedContract":
+    "if the accepted revision is not in the project's repository, a new `spec_review` is needed",
+  "tp.yes": "yes",
+  "tp.no": "no",
+  "tp.waiting":
+    "the tracker has not responded for {minutes} min, project of task {task} is undetermined; delegation #{id} is waiting and will continue on its own; to cancel — `bb orchestrator cancel {id}`",
+  "tp.changed":
+    "project of task {task} changed while the delegation was being prepared: {from} → {to}; nothing was recorded",
+  "tp.changedHint": "retry the same command",
   "tp.notFoundWatchdog":
     "task {task} was not found in the tracker; delegation closed, no automatic retry will run",
   "tp.notFoundWatchdogHint":

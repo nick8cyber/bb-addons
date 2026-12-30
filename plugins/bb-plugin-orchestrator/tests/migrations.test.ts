@@ -112,6 +112,7 @@ test("migrations create the §7 schema", () => {
     "payload",
     "priority",
     "project_id",
+    "project_source",
     "release_attempts",
     "release_note",
     "result_sha",
@@ -1071,14 +1072,13 @@ test("PLUG-631 (§53.4) the tail migration adds coordinator_waits and leaves the
   db.close();
 });
 
-test("PLUG-629 (§54.5, R25): tail migration adds janitor_rescues.acked_at after coordinator_waits, preserving existing rows with NULL", () => {
+test("PLUG-629 (§54.5, R25): migration adds janitor_rescues.acked_at after coordinator_waits, preserving existing rows with NULL", () => {
   const waitsIdx = MIGRATIONS.findIndex((m) => m === COORDINATOR_WAITS_MIGRATION);
   const idx = MIGRATIONS.findIndex((m) =>
     m.includes("ALTER TABLE janitor_rescues ADD COLUMN acked_at INTEGER"),
   );
   assert.ok(waitsIdx > 0, "coordinator_waits migration present");
   assert.equal(idx, waitsIdx + 1, `acked_at migration must immediately follow coordinator_waits (got ${idx} vs ${waitsIdx})`);
-  assert.equal(idx, MIGRATIONS.length - 1, "acked_at migration must be at the tail of MIGRATIONS");
   const db = new Database(":memory:");
   for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
   db.prepare(

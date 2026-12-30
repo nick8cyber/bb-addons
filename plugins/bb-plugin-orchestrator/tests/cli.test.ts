@@ -2808,6 +2808,7 @@ test("PLUG-480 acceptance 9/13: recover-spec-amend CLI and RPC repair a stuck cy
     store.insertTask({
       taskKey: key,
       projectId: "proj_main",
+      projectSource: "tracker",
       coordinatorThreadId: "thr_coord",
       route: "feature",
       level: "complex",
@@ -3057,6 +3058,7 @@ test("PLUG-480 review regression: recover-spec-amend rejects wrong cwd and missi
     store.insertTask({
       taskKey: key,
       projectId: "proj_main",
+      projectSource: "tracker",
       coordinatorThreadId: "thr_coord",
       route: "feature",
       level: "complex",

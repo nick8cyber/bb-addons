@@ -235,6 +235,7 @@ function makeRealReleaseDeps(
           exitCode: 0,
           stdout: JSON.stringify({
             task: { key: args[2], title: "Task", status: "in_review" },
+            project: { id: "trk_1", linkedBbProjectId: projectId },
             comments: [
               {
                 id: "c1",
@@ -461,6 +462,7 @@ function makeSelfReloadDeps(
           exitCode: 0,
           stdout: JSON.stringify({
             task: { key: args[2], title: "Task", status: "in_review" },
+            project: { id: "trk_1", linkedBbProjectId: "proj_main" },
             comments: [
               {
                 id: "c1",
@@ -788,6 +790,7 @@ test("§48.6 п.1 & п.14: исходный инцидент дословно (c
           exitCode: 0,
           stdout: JSON.stringify({
             task: { key: args[2], title: "Task", status: "in_review" },
+            project: { id: "trk_1", linkedBbProjectId: "proj_other" },
             comments: [
               {
                 id: "c1",

@@ -15,6 +15,7 @@ import type {
   DelegationStore,
   TaskLevel,
   TaskNode,
+  TaskProjectSource,
   TaskQueueRow,
   TaskRoute,
   TaskStatus,
@@ -927,6 +928,8 @@ export function shadowFollow(
 export interface AdoptInput {
   taskKey: string;
   projectId: string;
+  /** orchestrator §58.1 п.2: `tracker` when the tracker named `projectId`. */
+  projectSource?: TaskProjectSource;
   coordinatorThreadId: string;
   level: string;
   reviewKind?: "spec_review" | "review" | null;
@@ -1038,6 +1041,7 @@ export function shadowAdopt(store: DelegationStore, input: AdoptInput): TaskQueu
     {
       taskKey: input.taskKey,
       projectId: input.projectId,
+      projectSource: input.projectSource,
       coordinatorThreadId: input.coordinatorThreadId,
       route,
       level,

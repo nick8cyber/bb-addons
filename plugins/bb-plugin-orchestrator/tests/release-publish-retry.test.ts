@@ -275,7 +275,11 @@ function world(
         if (args[0] === "tasks" && args[1] === "comment") comments.push(args.at(-1)!);
         if (args[0] === "tasks" && args[1] === "update") statuses.push(args.at(-1)!);
         if (args[0] === "tasks" && args[1] === "show") {
-          return ok(JSON.stringify({ task: { key: args[2], title: "Demo" }, comments: verdicts }));
+          return ok(JSON.stringify({
+            task: { key: args[2], title: "Demo" },
+            project: { id: "trk_1", linkedBbProjectId: PROJECT },
+            comments: verdicts,
+          }));
         }
         if (args[0] === "project" && args[1] === "list") return ok(projectList);
         return ok("{}");
