@@ -43,6 +43,7 @@ import {
   prepareRemoteDelegation,
   pullRemoteDelegationIntoQuarantine,
   reportRemoteDelegationToTracker,
+  runGitAsync,
   startDelegationCheckpointLoop,
 } from "../src/remote-delegate.js";
 import { buildSeedPrompt, dispatchToRoute, type DispatchStepsDeps } from "../src/delegate.js";
@@ -2913,4 +2914,242 @@ test("PLUG-608 (§50.6 п.6г): a remote reissue is built on the pinned base aft
   } finally {
     db.close();
   }
+});
+
+test("PLUG-579 (§56.6 п.3, R17, R25, R26): remote spec checkpoint, final with bundle, final without bundle, targetBranch/log defaults, runGitAsync timeout 124", async () => {
+  // R26: runGitAsync timeout kills process and returns exitCode 124, and merges opts.env
+  {
+    const tmp = makeTempDir("orch-579-timeout-");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const envRes = await runGitAsync(
+      repo,
+      ["-c", 'alias.envcheck=!printf "%s" "$GIT_TERMINAL_PROMPT"', "envcheck"],
+      { timeoutMs: 5_000, env: { GIT_TERMINAL_PROMPT: "0" } },
+    );
+    assert.equal(envRes.exitCode, 0);
+    assert.equal(envRes.stdout, "0");
+    const t0 = Date.now();
+    const res = await runGitAsync(repo, ["-c", "alias.slow=!sleep 5", "slow"], {
+      timeoutMs: 120,
+      env: { GIT_TERMINAL_PROMPT: "0" },
+    });
+    assert.equal(res.exitCode, 124);
+    assert.ok(Date.now() - t0 < 3000, "timeout must abort promptly");
+  }
+
+  // Helper to run R17 & R25 scenarios on a primary repo with a real bare origin
+  const runScenario = async (opts: {
+    targetBranch: string;
+    passTargetBranch?: string;
+    passLog?: boolean;
+    addOwnCode: boolean;
+    mode: "checkpoint" | "final-with-bundle" | "final-no-bundle";
+  }) => {
+    const tmp = makeTempDir(`orch-579-rem-${opts.mode}-`);
+    const origin = join(tmp, "origin.git");
+    const maintainer = join(tmp, "maintainer");
+    const repo = join(tmp, "primary");
+    execFileSync("git", ["init", "-q", "--bare", "-b", opts.targetBranch, origin], { env: GIT_ENV });
+    execFileSync("git", ["clone", "-q", origin, maintainer], { env: GIT_ENV });
+    git(maintainer, ["config", "user.name", "Maintainer"]);
+    git(maintainer, ["config", "user.email", "maint@example.invalid"]);
+    commitFile(maintainer, "docs/spec.md", "# v0\n", "init");
+    git(maintainer, ["push", "-q", "origin", opts.targetBranch]);
+
+    execFileSync("git", ["clone", "-q", origin, repo], { env: GIT_ENV });
+    git(repo, ["config", "user.name", "Primary"]);
+    git(repo, ["config", "user.email", "primary@example.invalid"]);
+
+    // Previous spec round `prevBase` on branch `prev`
+    git(repo, ["checkout", "-q", "-b", "prev"]);
+    const prevBase = commitFile(repo, "docs/spec.md", "# v1\n", "prev spec");
+    git(repo, ["checkout", "-q", opts.targetBranch]);
+
+    // Target branch advances on origin with code file
+    const targetTip = commitFile(maintainer, "src/main-added.ts", "export const m = 1;\n", "target code");
+    git(maintainer, ["push", "-q", "origin", opts.targetBranch]);
+    git(repo, ["fetch", "-q", "origin"]);
+    git(repo, ["merge", "-q", "--ff-only", `origin/${opts.targetBranch}`]);
+
+    // Build the worker's merge commit in a scratch branch on repo first? No —
+    // prepareRemoteDelegation streams `prevBase` (and `targetTip` via baseSha) to worker,
+    // and we simulate the worker merging `targetTip` on top of `prevBase`!
+    const { db, store } = initStore();
+    const runtime = createWorkerHostRuntime({
+      kernelBootId: "k579",
+      daemonInstanceId: "d579",
+      probeBwrap: async () => true,
+      probeSandboxDetailed: async () => ({ available: true, stderr: "", loopbackIsolated: true }),
+    });
+    const wdata = join(tmp, "wdata");
+    const wtmp = join(tmp, "wtmp");
+    mkdirSync(wdata, { recursive: true });
+    mkdirSync(wtmp, { recursive: true });
+    const ctx = makeFakeHostContext(wdata, wtmp);
+    const hostClient = makeWorkerHostClient({ "worker-a": { runtime, ctx } });
+    const pool = new WorkerPoolHealth({
+      hostClient,
+      readAcceptedPoolRaw: () =>
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 4 }]),
+      readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
+    });
+    await pool.pingNode("worker-a");
+    const remoteProber = createRemoteSandboxProber(pool);
+    const probeRemoteSandbox = (t: { targetHostId: string; projectId: string | null; bypassCache: boolean }) =>
+      probeSandboxForTarget(t, "primary-host", undefined, { remoteProber });
+
+    const infos: string[] = [];
+    const warns: string[] = [];
+    try {
+      const row = store.insert({
+        taskKey: "DEMO-1",
+        projectId: "proj_a",
+        coordinatorThreadId: "thr_c",
+        level: "spec",
+        route: "r1",
+        preset: "p1",
+        provider: "codex",
+        continueFrom: prevBase,
+      });
+      // Base of remote delegation is prevBase; worker merges targetTip (by adding origin in worker for the test)
+      const prep = await prepareRemoteDelegation({
+        store,
+        workerPoolHealth: pool,
+        delegationId: row.id,
+        taskKey: "DEMO-1",
+        projectId: "proj_a",
+        repoPath: repo,
+        repoKey: sha256Hex("proj_a:repo-579"),
+        baseSha: prevBase,
+        continueFrom: prevBase,
+        targetBranch: opts.targetBranch,
+        probeRemoteSandbox,
+      });
+      assert.equal(prep.mode, "remote", prep.mode === "local" ? JSON.stringify(prep) : undefined);
+      // Worker merges origin/<targetBranch> on top of prevBase, then writes docs (and optionally own code)
+      git(prep.workspacePath, ["fetch", "-q", origin, `+refs/heads/${opts.targetBranch}:refs/remotes/origin/${opts.targetBranch}`]);
+      git(prep.workspacePath, ["merge", "-q", "--no-edit", `origin/${opts.targetBranch}`]);
+      commitFile(prep.workspacePath, "docs/spec.md", "# v2\n", "writer spec update");
+      if (opts.addOwnCode) {
+        commitFile(prep.workspacePath, "src/writer-own.ts", "export const w = 1;\n", "writer code");
+      }
+
+      const logOpt = opts.passLog
+        ? { info: (m: string) => infos.push(m), warn: (m: string) => warns.push(m) }
+        : undefined;
+
+      if (opts.mode === "final-no-bundle") {
+        // First pull commits into primary via a non-spec checkpoint (or matching R1 checkpoint)
+        // so last_pulled_sha == headSha and the final pull arrives with hasBundle=false & commits > 0.
+        const prePull = await pullRemoteDelegationIntoQuarantine({
+          store,
+          hostClient,
+          repoPath: repo,
+          delegationId: row.id,
+          taskKey: "DEMO-1",
+          threadId: "thr_579",
+          hostId: "worker-a",
+          nodeId: "worker-a",
+          epoch: prep.epoch,
+          baseSha: prevBase,
+          continueFromSha: prevBase,
+          bundleMaxBytes: 10 * 1024 * 1024,
+          final: false,
+          isSpecOnly: false,
+        });
+        assert.equal(prePull.ok, true, "pre-pull to seed last_pulled_sha");
+        const finalRes = await pullRemoteDelegationIntoQuarantine({
+          store,
+          hostClient,
+          repoPath: repo,
+          delegationId: row.id,
+          taskKey: "DEMO-1",
+          threadId: "thr_579",
+          hostId: "worker-a",
+          nodeId: "worker-a",
+          epoch: prep.epoch,
+          baseSha: prevBase,
+          continueFromSha: prevBase,
+          bundleMaxBytes: 10 * 1024 * 1024,
+          final: true,
+          isSpecOnly: true,
+          ...(opts.passTargetBranch !== undefined ? { targetBranch: opts.passTargetBranch } : {}),
+          ...(logOpt ? { log: logOpt } : {}),
+        });
+        return { res: finalRes, infos, warns, targetTip };
+      }
+
+      const res = await pullRemoteDelegationIntoQuarantine({
+        store,
+        hostClient,
+        repoPath: repo,
+        delegationId: row.id,
+        taskKey: "DEMO-1",
+        threadId: "thr_579",
+        hostId: "worker-a",
+        nodeId: "worker-a",
+        epoch: prep.epoch,
+        baseSha: prevBase,
+        continueFromSha: prevBase,
+        bundleMaxBytes: 10 * 1024 * 1024,
+        final: opts.mode === "final-with-bundle",
+        isSpecOnly: true,
+        ...(opts.passTargetBranch !== undefined ? { targetBranch: opts.passTargetBranch } : {}),
+        ...(logOpt ? { log: logOpt } : {}),
+      });
+      return { res, infos, warns, targetTip };
+    } finally {
+      await runtime.dispose();
+      db.close();
+    }
+  };
+
+  // R17: R1 (accepted) and R7 (spec-code-violation, only writer's file) on all 3 paths
+  for (const mode of ["checkpoint", "final-with-bundle", "final-no-bundle"] as const) {
+    const okRun = await runScenario({
+      targetBranch: "main",
+      passTargetBranch: "main",
+      passLog: true,
+      addOwnCode: false,
+      mode,
+    });
+    assert.equal(okRun.res.ok, true, `R17 R1 ${mode} must pass`);
+    assert.ok(
+      okRun.infos.some((m) => m.includes(`origin/main @${okRun.targetTip.slice(0, 7)}`)),
+      `R17 ${mode} logs info`,
+    );
+
+    const badRun = await runScenario({
+      targetBranch: "main",
+      passTargetBranch: "main",
+      passLog: true,
+      addOwnCode: true,
+      mode,
+    });
+    assert.equal(badRun.res.ok, false, `R17 R7 ${mode} must fail`);
+    if (!badRun.res.ok) {
+      assert.equal(badRun.res.kind, "spec-code-violation");
+      assert.deepEqual(badRun.res.codePaths, ["src/writer-own.ts"]);
+    }
+  }
+
+  // R25a: targetBranch and log omitted -> defaults to origin/main silently without error
+  const defaultRun = await runScenario({
+    targetBranch: "main",
+    addOwnCode: false,
+    mode: "final-with-bundle",
+  });
+  assert.equal(defaultRun.res.ok, true, "R25 omitted targetBranch & log defaults to origin/main");
+
+  // R25b: targetBranch = "dev" (non-main) -> reconciles against origin/dev
+  const devRun = await runScenario({
+    targetBranch: "dev",
+    passTargetBranch: "dev",
+    passLog: true,
+    addOwnCode: false,
+    mode: "final-with-bundle",
+  });
+  assert.equal(devRun.res.ok, true, "R25 non-main targetBranch=dev passes");
+  assert.ok(devRun.infos.some((m) => m.includes("origin/dev @")));
 });

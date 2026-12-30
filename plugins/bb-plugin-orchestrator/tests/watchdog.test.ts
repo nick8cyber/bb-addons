@@ -11410,3 +11410,472 @@ test("PLUG-623 §55.5 (R11): executor idle quota via category after stream read 
   assert.equal(h2.store.get(row2.id)!.status, "running");
   assert.equal(h2.sends.filter((s) => s.threadId === "thr_demo_exec").length, 1);
 });
+
+// ── §56.6 п.2 (PLUG-579): watchdog local & remote spec-round own-code ──
+
+function makeSpecOriginRepos(targetBranch = "main") {
+  const root = makeTempDir("wd-579-");
+  const origin = join(root, "origin.git");
+  const maint = join(root, "maint");
+  const work = join(root, "work");
+  execFileSync("git", ["init", "-q", "--bare", "-b", targetBranch, origin]);
+  execFileSync("git", ["clone", "-q", origin, maint]);
+  git(maint, ["config", "user.name", "Maint"]);
+  git(maint, ["config", "user.email", "maint@example.invalid"]);
+  mkdirSync(join(maint, "docs/specs"), { recursive: true });
+  mkdirSync(join(maint, "src"), { recursive: true });
+  writeFileSync(join(maint, "docs/specs/demo.md"), "# v0\n");
+  writeFileSync(join(maint, "src/base.ts"), "export const b = 1;\n");
+  git(maint, ["add", "."]);
+  git(maint, ["commit", "-qm", "init"]);
+  git(maint, ["push", "-q", "origin", targetBranch]);
+
+  execFileSync("git", ["clone", "-q", origin, work]);
+  git(work, ["config", "user.name", "Writer"]);
+  git(work, ["config", "user.email", "writer@example.invalid"]);
+
+  const advanceTarget = (rel: string, content: string, msg: string) => {
+    const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+    if (dir) mkdirSync(join(maint, dir), { recursive: true });
+    writeFileSync(join(maint, rel), content);
+    git(maint, ["add", "."]);
+    git(maint, ["commit", "-qm", msg]);
+    git(maint, ["push", "-q", "origin", targetBranch]);
+    return git(maint, ["rev-parse", "HEAD"]);
+  };
+  return { root, origin, maint, work, targetBranch, advanceTarget };
+}
+
+test("PLUG-579 (§56.6 п.2, R1, R2, R7, R16, R26, R30): evaluateIdle local spec round with merged target, writer code, env.mergeBaseBranch, cmd fetch & fallback, target.branch priority", async () => {
+  const SPEC_POLICY_579 = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_bb", "proj_main"],
+    firstResponseSeconds: 30,
+    maxRunSeconds: 300,
+    levels: {
+      spec: { role: "spec", chain: ["simple", "simple-alt"], autoFallback: true },
+      simple: { chain: ["simple"], autoFallback: false },
+    },
+    routes: {
+      simple: { preset: "simple", provider: "acp-opencode" },
+      "simple-alt": { preset: "simple-alt", provider: "agy" },
+    },
+  });
+
+  // R1 + R26 (fetch via deps.cmd with timeoutMs: 30_000 & GIT_TERMINAL_PROMPT=0):
+  {
+    const f = makeSpecOriginRepos("main");
+    git(f.work, ["checkout", "-qb", "demo-1-r1"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# v1\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r1"]);
+    const prevBase = git(f.work, ["rev-parse", "HEAD"]);
+    const targetTip = f.advanceTarget("src/main-added.ts", "export const m = 1;\n", "main code");
+    git(f.work, ["fetch", "-q", "origin"]);
+    git(f.work, ["merge", "-q", "--no-edit", "origin/main"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# v2\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r2 docs"]);
+    const head = git(f.work, ["rev-parse", "HEAD"]);
+
+    const cmdCalls: Array<{ file: string; args: string[]; opts: any }> = [];
+    const infos: string[] = [];
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      round: roundDeps(f.work),
+      deps: {
+        cmd: {
+          run: async (file, args, opts) => {
+            cmdCalls.push({ file, args, opts });
+            const res = spawnSync(file, args, { encoding: "utf8", env: { ...process.env, ...opts?.env } });
+            return { exitCode: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+          },
+        },
+        log: { info: (m) => infos.push(m), warn: () => {} },
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_spec",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.setAttach(row.id, withContinueBase(null, prevBase));
+    h.db.prepare("UPDATE delegations SET continue_from = ? WHERE id = ?").run(prevBase, row.id);
+    h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_spec", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_spec", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done", "R1 must complete as done");
+    assert.equal(fresh.result_sha, head, "R1 must record result_sha");
+    assert.equal(cmdCalls.length, 1, "R26 fetch must go via deps.cmd once");
+    assert.equal(cmdCalls[0]!.file, "git");
+    assert.deepEqual(cmdCalls[0]!.args, [
+      "-C",
+      f.work,
+      "fetch",
+      "--no-tags",
+      "origin",
+      "+refs/heads/main:refs/remotes/origin/main",
+    ]);
+    assert.equal(cmdCalls[0]!.opts?.timeoutMs, 30_000);
+    assert.equal(cmdCalls[0]!.opts?.env?.GIT_TERMINAL_PROMPT, "0");
+    assert.ok(
+      infos.some((m) => m.includes(`orchestrator: spec round #${row.id}: 1 code paths came from origin/main @${targetTip.slice(0, 7)}`)),
+      `expected info log, got: ${infos.join(" | ")}`,
+    );
+  }
+
+  // R7 + R26 fallback (without deps.cmd -> fetch runs via deps.round.gitResult):
+  {
+    const f = makeSpecOriginRepos("main");
+    git(f.work, ["checkout", "-qb", "demo-1-r7"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# v1\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r1"]);
+    const prevBase = git(f.work, ["rev-parse", "HEAD"]);
+    f.advanceTarget("src/main-only.ts", "export const m = 1;\n", "main code");
+    git(f.work, ["fetch", "-q", "origin"]);
+    git(f.work, ["merge", "-q", "--no-edit", "origin/main"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# v2\n");
+    writeFileSync(join(f.work, "src/writer-only.ts"), "export const w = 1;\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r2 with writer code"]);
+
+    const baseRound = roundDeps(f.work);
+    const gitResultCalls: string[][] = [];
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      round: {
+        ...baseRound,
+        gitResult: async (repo, args) => {
+          gitResultCalls.push(args);
+          return baseRound.gitResult(repo, args);
+        },
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_spec",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.setAttach(row.id, withContinueBase(null, prevBase));
+    h.db.prepare("UPDATE delegations SET continue_from = ? WHERE id = ?").run(prevBase, row.id);
+    h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_spec", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_spec", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "failed", "R7 must fail");
+    assert.equal(fresh.result_sha, null);
+    assert.equal(h.store.delegationsByTask("DEMO-1").length, 1, "no autoFallback reissue");
+    assert.match(fresh.setup_errors ?? "", /spec-code-violation/);
+    assert.match(fresh.setup_errors ?? "", /src\/writer-only\.ts/);
+    assert.doesNotMatch(fresh.setup_errors ?? "", /src\/main-only\.ts/);
+    assert.ok(
+      gitResultCalls.some((a) => a[0] === "fetch" && a.includes("+refs/heads/main:refs/remotes/origin/main")),
+      "without deps.cmd, fetch must fall back to deps.round.gitResult",
+    );
+  }
+
+  // R2: fresh copy from new origin/main with previous base S merged in, docs only -> done
+  {
+    const f = makeSpecOriginRepos("main");
+    git(f.work, ["checkout", "-qb", "prev-round"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# r1\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r1"]);
+    const prevBase = git(f.work, ["rev-parse", "HEAD"]);
+    f.advanceTarget("src/main-r2.ts", "export const r2 = 1;\n", "main r2");
+    git(f.work, ["fetch", "-q", "origin"]);
+    git(f.work, ["checkout", "-qb", "demo-1-r2", "origin/main"]);
+    git(f.work, ["merge", "-q", "--no-edit", prevBase]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# r2\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r2 docs"]);
+    const head = git(f.work, ["rev-parse", "HEAD"]);
+
+    const h = makeHarness({ policyText: SPEC_POLICY_579, round: roundDeps(f.work) });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_spec",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.setAttach(row.id, withContinueBase(null, prevBase));
+    h.db.prepare("UPDATE delegations SET continue_from = ? WHERE id = ?").run(prevBase, row.id);
+    h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_spec", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_spec", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done");
+    assert.equal(fresh.result_sha, head);
+  }
+
+  // R16: env.mergeBaseBranch pointing to writer's branch must NOT forgive writer's code
+  {
+    const f = makeSpecOriginRepos("main");
+    git(f.work, ["checkout", "-qb", "writer-branch"]);
+    writeFileSync(join(f.work, "src/sneaky.ts"), "export const s = 1;\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "sneaky code"]);
+    git(f.work, ["push", "-q", "origin", "writer-branch"]);
+    git(f.work, ["fetch", "-q", "origin"]);
+
+    const baseRound = roundDeps(f.work);
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      round: {
+        ...baseRound,
+        environment: async () => ({
+          id: "env_w",
+          path: f.work,
+          branchName: "writer-branch",
+          mergeBaseBranch: "writer-branch",
+        }),
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_spec",
+      level: "spec",
+      route: "simple",
+    });
+    h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_spec", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_spec", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "failed", "R16 env.mergeBaseBranch must not forgive code");
+    assert.match(fresh.setup_errors ?? "", /spec-code-violation/);
+    assert.match(fresh.setup_errors ?? "", /src\/sneaky\.ts/);
+  }
+
+  // R30: project target.branch ("dev") outranks project mergeBaseBranch ("other")
+  {
+    const f = makeSpecOriginRepos("dev");
+    git(f.work, ["checkout", "-qb", "demo-1-dev"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# dev r1\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r1"]);
+    const prevBase = git(f.work, ["rev-parse", "HEAD"]);
+    f.advanceTarget("src/dev-code.ts", "export const d = 1;\n", "dev code");
+    git(f.work, ["fetch", "-q", "origin"]);
+    git(f.work, ["merge", "-q", "--no-edit", "origin/dev"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# dev r2\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r2"]);
+    const head = git(f.work, ["rev-parse", "HEAD"]);
+
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      round: roundDeps(f.work),
+      deps: {
+        resolveProject: () => ({ target: { action: "pr", branch: "dev" }, mergeBaseBranch: "other" } as never),
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_spec",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.setAttach(row.id, withContinueBase(null, prevBase));
+    h.db.prepare("UPDATE delegations SET continue_from = ? WHERE id = ?").run(prevBase, row.id);
+    h.threadDtos.set("thr_spec", dto("thr_spec", "idle"));
+    h.threadDtos.set("thr_coord", dto("thr_coord", "idle"));
+    h.eventLog.set("thr_spec", [
+      ev(1, "turn/started", T0),
+      ev(2, "turn/completed", T0 + 10, { status: "completed" }),
+    ]);
+    await idleOnce(h, "thr_spec", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done", "R30 target.branch=dev must take precedence over mergeBaseBranch");
+    assert.equal(fresh.result_sha, head);
+  }
+});
+
+test("PLUG-579 (§56.6 п.2): all 3 remote pullRemoteDelegationIntoQuarantine calls in watchdog pass targetBranch and log", async () => {
+  const SPEC_POLICY_579 = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj_bb", "proj_main"],
+    firstResponseSeconds: 30,
+    maxRunSeconds: 300,
+    levels: {
+      spec: { role: "spec", chain: ["simple"], autoFallback: false },
+      simple: { chain: ["simple"], autoFallback: false },
+    },
+    routes: { simple: { preset: "simple", provider: "acp-opencode" } },
+  });
+
+  // Build primary repo with non-main targetBranch "dev" and a bundle merging origin/dev + docs edit.
+  const makeRemoteDevRepo = () => {
+    const f = makeSpecOriginRepos("dev");
+    git(f.work, ["checkout", "-qb", "prev"]);
+    writeFileSync(join(f.work, "docs/specs/demo.md"), "# r1\n");
+    git(f.work, ["add", "."]);
+    git(f.work, ["commit", "-qm", "r1"]);
+    const prevBase = git(f.work, ["rev-parse", "HEAD"]);
+    const devTip = f.advanceTarget("src/dev-remote.ts", "export const d = 1;\n", "dev code");
+    git(f.work, ["fetch", "-q", "origin"]);
+    // Build worker branch in a separate clone so primary repo doesn't already have the merge commit
+    const worker = join(f.root, "worker");
+    execFileSync("git", ["clone", "-q", f.work, worker]);
+    git(worker, ["config", "user.name", "Worker"]);
+    git(worker, ["config", "user.email", "worker@example.invalid"]);
+    git(worker, ["checkout", "-qb", "bb/demo-1-d1/a1", prevBase]);
+    git(worker, ["fetch", "-q", f.origin, "+refs/heads/dev:refs/remotes/origin/dev"]);
+    git(worker, ["merge", "-q", "--no-edit", "origin/dev"]);
+    writeFileSync(join(worker, "docs/specs/demo.md"), "# r2 remote\n");
+    git(worker, ["add", "."]);
+    git(worker, ["commit", "-qm", "r2 remote docs"]);
+    const headSha = git(worker, ["rev-parse", "HEAD"]);
+    const bundle = makeBundle(worker, prevBase);
+    return { repo: f.work, prevBase, headSha, devTip, bundle };
+  };
+
+  // Call site 1: evaluateIdle final remote pull (unpinned spec round)
+  {
+    const { repo, prevBase, headSha, devTip, bundle } = makeRemoteDevRepo();
+    const host = fakeRemotePullHost({ headSha, bundle });
+    const infos: string[] = [];
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      workerPoolHealth: fakeWorkerPool(host.client, makeTempDir("rem-579-1-")),
+      resolveRepoRoot: async () => repo,
+      deps: {
+        resolveProject: () => ({ target: { action: "pr", branch: "dev" }, mergeBaseBranch: "other" } as never),
+        log: { info: (m) => infos.push(m), warn: () => {} },
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_e1",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.setAttach(row.id, withContinueBase(null, prevBase));
+    h.db.prepare("UPDATE delegations SET continue_from = ? WHERE id = ?").run(prevBase, row.id);
+    h.store.allocateRemoteEpoch({
+      taskKey: "DEMO-1",
+      delegationId: row.id,
+      hostId: "host_w",
+      nodeId: "node_w",
+      baseSha: prevBase,
+      workspacePath: "/remote/work",
+      bootId: "boot-test",
+    });
+    h.outputs.set("thr_e1", "done");
+    idleRemoteFinalEvents(h, "thr_e1");
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done", "call site 1 (evaluateIdle) must reconcile against targetBranch=dev");
+    assert.equal(fresh.result_sha, headSha);
+    assert.ok(infos.some((m) => m.includes(`origin/dev @${devTip.slice(0, 7)}`)), "call site 1 logs via deps.log");
+  }
+
+  // Call site 2: finalizeRemoteRolePackRound (pinned spec round)
+  {
+    const { repo, prevBase, headSha, devTip, bundle } = makeRemoteDevRepo();
+    const host = fakeRemotePullHost({ headSha, bundle });
+    const infos: string[] = [];
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      workerPoolHealth: fakeWorkerPool(host.client, makeTempDir("rem-579-2-")),
+      resolveRepoRoot: async () => repo,
+      rolePackGate: { env: gateEnv() },
+      deps: {
+        resolveProject: () => ({ target: { action: "pr", branch: "dev" }, mergeBaseBranch: "other" } as never),
+        log: { info: (m) => infos.push(m), warn: () => {} },
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_e1",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.allocateRemoteEpoch({
+      taskKey: "DEMO-1",
+      delegationId: row.id,
+      hostId: "host_w",
+      nodeId: "node_w",
+      baseSha: prevBase,
+      workspacePath: "/remote/work",
+      bootId: "boot-test",
+    });
+    // Use git: "worktree" so the role-pack path gate itself allows the merged dev code while the spec check exercises targetBranch/log.
+    await pinRolePack(h, row.id, { extends: "executor", git: "worktree" }, prevBase);
+    h.outputs.set("thr_e1", "done pinned");
+    idleRemoteFinalEvents(h, "thr_e1");
+    await idleOnce(h, "thr_e1", 2);
+    const fresh = h.store.get(row.id)!;
+    assert.equal(fresh.status, "done", "call site 2 (finalizeRemoteRolePackRound) must reconcile against targetBranch=dev");
+    assert.equal(fresh.result_sha, headSha);
+    assert.ok(infos.some((m) => m.includes(`origin/dev @${devTip.slice(0, 7)}`)), "call site 2 logs via deps.log");
+  }
+
+  // Call site 3: startRemoteCheckpoints (background checkpoint loop)
+  {
+    const { repo, prevBase, headSha, devTip, bundle } = makeRemoteDevRepo();
+    const host = fakeRemotePullHost({ headSha, bundle });
+    const infos: string[] = [];
+    const h = makeHarness({
+      policyText: SPEC_POLICY_579,
+      workerPoolHealth: fakeWorkerPool(host.client, makeTempDir("rem-579-3-")),
+      resolveRepoRoot: async () => repo,
+      deps: {
+        resolveProject: () => ({ target: { action: "pr", branch: "dev" }, mergeBaseBranch: "other" } as never),
+        log: { info: (m) => infos.push(m), warn: () => {} },
+        remoteCheckpointIntervalMs: 20,
+        allowUnclampedCheckpointIntervalForTest: true,
+      },
+    });
+    const row = h.insertActive({
+      taskKey: "DEMO-1",
+      threadId: "thr_e1",
+      level: "spec",
+      route: "simple",
+    });
+    h.store.setAttach(row.id, withContinueBase(null, prevBase));
+    h.db.prepare("UPDATE delegations SET continue_from = ? WHERE id = ?").run(prevBase, row.id);
+    h.store.allocateRemoteEpoch({
+      taskKey: "DEMO-1",
+      delegationId: row.id,
+      hostId: "host_w",
+      nodeId: "node_w",
+      baseSha: prevBase,
+      workspacePath: "/remote/work",
+      bootId: "boot-test",
+    });
+    h.wd.startRemoteCheckpoints(h.store.get(row.id)!);
+    const deadline = Date.now() + 5_000;
+    while (
+      Date.now() < deadline &&
+      !infos.some((m) => m.includes(`origin/dev @${devTip.slice(0, 7)}`))
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await h.wd.stopAllRemoteCheckpoints();
+    assert.ok(
+      infos.some((m) => m.includes(`origin/dev @${devTip.slice(0, 7)}`)),
+      "call site 3 (startRemoteCheckpoints) must pass targetBranch=dev and deps.log",
+    );
+    assert.equal(h.store.getRemoteEpoch("DEMO-1")?.last_pulled_sha, headSha);
+  }
+});

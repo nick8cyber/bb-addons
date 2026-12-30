@@ -191,6 +191,58 @@ function isSpecCodePath(p) {
   );
 }
 
+// §56.4 (PLUG-579): during a single-parent merge commit (e.g. after resolving
+// a doc conflict), only files conflicted in `merge-tree HEAD MERGE_HEAD` or
+// differing between the clean merge tree `E` and the index count as the spec
+// writer's own changes. Missing/multi-commit MERGE_HEAD or any git failure
+// falls back to the caller's staged path list.
+function readSpecMergePaths(fallbackPaths) {
+  const mhPathRes = git(["rev-parse", "--git-path", "MERGE_HEAD"]);
+  if (mhPathRes.status !== 0 || !mhPathRes.stdout) return fallbackPaths();
+  const mhPath = mhPathRes.stdout.trim();
+  if (!mhPath) return fallbackPaths();
+  let mhText;
+  try {
+    mhText = readFileSync(mhPath, "utf8");
+  } catch {
+    return fallbackPaths();
+  }
+  const mergeHeads = mhText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (mergeHeads.length !== 1) return fallbackPaths();
+  const mtRes = git([
+    "merge-tree",
+    "--write-tree",
+    "--name-only",
+    "--no-messages",
+    "-z",
+    "HEAD",
+    mergeHeads[0],
+  ]);
+  if (mtRes.status !== 0 && mtRes.status !== 1) return fallbackPaths();
+  const mtParts = (mtRes.stdout ?? "").split("\0");
+  const expectedTree = (mtParts[0] ?? "").trim();
+  if (!/^[0-9a-f]{40}$/i.test(expectedTree)) return fallbackPaths();
+  const conflicts = [];
+  for (const p of mtParts.slice(1)) {
+    if (!p) break;
+    conflicts.push(p);
+  }
+  const diffRes = git([
+    "diff",
+    "--cached",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    expectedTree,
+  ]);
+  if (diffRes.status !== 0) return fallbackPaths();
+  const diffPaths = (diffRes.stdout ?? "").split("\0").filter((p) => p.length > 0);
+  return [...new Set([...conflicts, ...diffPaths])];
+}
+
 // ── §24 п.2 (б) & §24.1 п.4–5: Роли агентов ──────────────────────────
 // The plugin database is opened read-only. Unavailable or unreadable —
 // a warning and rule (а) only; "no role" is a different, normal state.
@@ -243,7 +295,7 @@ if (threadId && lib) {
             specOnly = specOnly || attach?.specOnly === true;
           } catch {}
           if (specOnly && specPaths) {
-            const offenders = [...new Set(specPaths().filter((p) => isSpecCodePath(p)))];
+            const offenders = [...new Set(readSpecMergePaths(specPaths).filter((p) => isSpecCodePath(p)))];
             if (offenders.length > 0) {
               refuse("specNoCode", { paths: offenders.slice(0, 5).join(", ") });
             }
@@ -333,7 +385,7 @@ if (threadId && lib) {
         if (pack.archetype === "orchestrator") {
           coordinatorPaths(pack.paths);
         } else if (pack.archetype === "executor" && specOnly) {
-          const offenders = [...new Set(pack.paths.filter((p) => isSpecCodePath(p)))];
+          const offenders = [...new Set(readSpecMergePaths(() => pack.paths).filter((p) => isSpecCodePath(p)))];
           if (offenders.length > 0) {
             refuse("specNoCode", { paths: offenders.slice(0, 5).join(", ") });
           }

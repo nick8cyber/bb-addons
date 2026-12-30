@@ -18,7 +18,6 @@ import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BbCli } from "./bb-cli.js";
-import { isCodePath } from "./spec-gate.js";
 import type { DelegationRow, DelegationStore, RolePackRevisionRow } from "./store.js";
 import {
   checkRolePackPin,
@@ -52,7 +51,7 @@ import {
   type WorkerPoolHealth,
   type WorkerPoolHostClient,
 } from "./worker-pool.js";
-import { resultContainsBase } from "./round-base.js";
+import { resultContainsBase, specRoundOwnCode } from "./round-base.js";
 import { attachContinueBase, withContinueBase } from "./zero-leak-gate.js";
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import type { SandboxProbeResult } from "./zero-leak-sandbox.js";
@@ -85,24 +84,58 @@ export async function withTaskKeyMutex<T>(
   }
 }
 
+export interface RunGitAsyncOptions {
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
 export function runGitAsync(
   repoPath: string,
   args: readonly string[],
+  opts?: RunGitAsyncOptions,
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   return new Promise((resolvePromise) => {
     const child = spawn("git", ["-C", repoPath, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
+      ...(opts?.env ? { env: { ...process.env, ...opts.env } } : {}),
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
+    let settled = false;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (res: { exitCode: number | null; stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolvePromise(res);
+    };
+    if (opts?.timeoutMs !== undefined && opts.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish({
+          exitCode: 124,
+          stdout: Buffer.concat(out).toString("utf8"),
+          stderr:
+            Buffer.concat(err).toString("utf8") ||
+            `git timed out after ${opts.timeoutMs}ms`,
+        });
+      }, opts.timeoutMs);
+      timer.unref?.();
+    }
     child.stdout?.on("data", (d: Buffer) => out.push(d));
     child.stderr?.on("data", (d: Buffer) => err.push(d));
     child.once("error", (e) => {
-      resolvePromise({ exitCode: 127, stdout: "", stderr: e.message });
+      finish({ exitCode: 127, stdout: "", stderr: e.message });
     });
     child.once("close", (code) => {
-      resolvePromise({
-        exitCode: code,
+      finish({
+        exitCode: timedOut ? 124 : code,
         stdout: Buffer.concat(out).toString("utf8"),
         stderr: Buffer.concat(err).toString("utf8"),
       });
@@ -509,6 +542,10 @@ export interface PullRemoteDelegationInput {
   cacheRoot?: string;
   final: boolean;
   isSpecOnly: boolean;
+  /** §56.3 п.2 (PLUG-579): target branch without `origin/`; empty/omitted → `"main"`. */
+  targetBranch?: string;
+  /** §56.3 п.2 (PLUG-579): optional logger for spec-round reconciliation notices. */
+  log?: { info?(message: string): void; warn?(message: string): void };
   recordEvent?: (kind: string, payload: Record<string, unknown>) => void;
   signal?: AbortSignal;
   tempDir?: string;
@@ -593,30 +630,30 @@ async function collectSpecCodePathsInRange(
   repoPath: string,
   countAnchor: string,
   tipSha: string,
+  opts?: {
+    targetBranch?: string;
+    log?: { info?(message: string): void; warn?(message: string): void };
+    delegationId?: number;
+  },
 ): Promise<string[]> {
   if (countAnchor === tipSha) return [];
-  const files = new Set<string>();
-  const addLines = (out: string) => {
-    for (const line of out.split("\n")) {
-      const clean = line.trim();
-      if (clean) files.add(clean);
-    }
-  };
-  const diffRes = await runGitAsync(repoPath, [
-    "diff",
-    "--name-only",
-    `${countAnchor}..${tipSha}`,
-  ]);
-  if (diffRes.exitCode === 0) addLines(diffRes.stdout);
-  const logRes = await runGitAsync(repoPath, [
-    "log",
-    "--no-merges",
-    "--name-only",
-    "--pretty=format:",
-    `${countAnchor}..${tipSha}`,
-  ]);
-  if (logRes.exitCode === 0) addLines(logRes.stdout);
-  return [...files].filter((p) => isCodePath(p));
+  const targetBranch =
+    (opts?.targetBranch?.trim() || "main").replace(/^origin\//, "").trim() || "main";
+  const refspec = `+refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`;
+  const res = await specRoundOwnCode({
+    run: (args) => runGitAsync(repoPath, args),
+    start: countAnchor,
+    head: tipSha,
+    targetBranch,
+    fetchTarget: () =>
+      runGitAsync(repoPath, ["fetch", "--no-tags", "origin", refspec], {
+        timeoutMs: 30_000,
+        env: { GIT_TERMINAL_PROMPT: "0" },
+      }),
+    log: opts?.log,
+    delegationId: opts?.delegationId,
+  });
+  return res.codePaths;
 }
 
 /**
@@ -925,6 +962,11 @@ export async function pullRemoteDelegationIntoQuarantine(
               input.repoPath,
               countAnchor,
               expectedTip,
+              {
+                targetBranch: input.targetBranch,
+                log: input.log,
+                delegationId: input.delegationId,
+              },
             );
             if (codePaths.length > 0) {
               return {
@@ -1269,6 +1311,11 @@ export async function pullRemoteDelegationIntoQuarantine(
           input.repoPath,
           countAnchor,
           quarantineTip,
+          {
+            targetBranch: input.targetBranch,
+            log: input.log,
+            delegationId: input.delegationId,
+          },
         );
         if (codePaths.length > 0) {
           return {

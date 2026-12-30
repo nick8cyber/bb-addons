@@ -880,6 +880,7 @@ function specReviewInvalidRangeError(args: {
   headSha?: string;
   rangeResult?: SpecReviewRangeResult;
   nextCommand?: string;
+  hint?: string;
 }): OrchestratorError {
   const range = args.baseSha && args.headSha
     ? ` диапазона ${args.baseSha}..${args.headSha}`
@@ -887,7 +888,7 @@ function specReviewInvalidRangeError(args: {
   const orderedBlocking = args.rangeResult
     ? [...new Set([...args.rangeResult.codePaths, ...args.rangeResult.blockingPaths])]
     : [];
-  const hint = args.nextCommand ?? (args.reason === "blocking-paths" || args.reason === "no-spec-files"
+  const hint = args.hint ?? args.nextCommand ?? (args.reason === "blocking-paths" || args.reason === "no-spec-files"
     ? `подготовь чистый документационный диапазон только с нормативной спецификацией/ADR; при необходимости выпусти отдельный коммит спецификации: bb orchestrator delegate ${args.taskKey} --level spec`
     : `передай существующие коммиты одного репозитория в --base-sha и --from; диапазон обязан содержать нормативные файлы спецификации/ADR и не содержать код`);
   const blockingDetail = orderedBlocking.length
@@ -1940,20 +1941,28 @@ export async function runDelegate(
       storedSpecContract?.approval_id && storedSpecContract.approval_id.trim(),
     );
 
-    const mergeBaseCandidate = async (): Promise<string | undefined> => {
-      if (!deps.cmd || !deps.repoRoot || !specHeadSha) return undefined;
+    // §56.5 п.2 (PLUG-579): target branch priority aligns with §56.1:
+    // `target.branch` → `mergeBaseBranch` → project `baseBranch` → policy `baseBranch` → `main`.
+    const resolveReviewTargetBranch = async (): Promise<string> => {
       const proj = taskProjectId && deps.resolveProject
         ? await Promise.resolve(deps.resolveProject(taskProjectId)).catch(() => null)
         : (deps.project ?? null);
-      const baseBranch =
-        ((proj as any)?.mergeBaseBranch as string | undefined) ??
-        ((proj as any)?.baseBranch as string | undefined) ??
-        ((proj as any)?.target?.branch as string | undefined) ??
-        ((policy as any)?.baseBranch as string | undefined) ??
+      const nonEmpty = (v: unknown): string | undefined =>
+        typeof v === "string" && v.trim() ? v.trim() : undefined;
+      const raw =
+        nonEmpty((proj as any)?.target?.branch) ??
+        nonEmpty((proj as any)?.mergeBaseBranch) ??
+        nonEmpty((proj as any)?.baseBranch) ??
+        nonEmpty((policy as any)?.baseBranch) ??
         "main";
-      const clean = baseBranch.trim() || "main";
+      return raw.replace(/^origin\//, "").trim() || "main";
+    };
+
+    const mergeBaseCandidate = async (): Promise<string | undefined> => {
+      if (!deps.cmd || !deps.repoRoot || !specHeadSha) return undefined;
+      const clean = await resolveReviewTargetBranch();
       const refs = [
-        clean.startsWith("origin/") ? clean : `origin/${clean}`,
+        `origin/${clean}`,
         ...(clean !== "main" ? ["origin/main"] : []),
         clean,
         ...(clean !== "main" ? ["main"] : []),
@@ -2132,13 +2141,99 @@ export async function runDelegate(
       }
       if (invalidInputs.length > 0) {
         const failure = resolved?.firstFailure;
+        const explicitBaseSha = params.baseSha ? await resolveReviewSha(params.baseSha) : undefined;
+        let detail = invalidInputs.join("; ");
+        let nextCommand: string | undefined;
+        let hint: string | undefined;
+
+        if (failure?.reason === "blocking-paths" && specHeadSha) {
+          if (params.baseSha && !preSpecAmendSha) {
+            // §56.5 п.2 (PLUG-579): stale `--base-sha` outside post-code amend cycle.
+            const mb = await mergeBaseCandidate();
+            if (mb && mb !== explicitBaseSha) {
+              const mbRange = await rangeFor(mb);
+              if (mbRange?.ok) {
+                detail += `; в диапазон попали коммиты основной ветки; верная база — ${mb}`;
+                nextCommand = `bb orchestrator delegate ${taskKey} --level review --kind spec_review --base-sha ${mb} --from ${specHeadSha}`;
+              }
+            }
+          } else if (
+            preSpecAmendSha &&
+            (!params.baseSha ||
+              explicitBaseSha?.toLowerCase() === preSpecAmendSha.toLowerCase()) &&
+            deps.cmd &&
+            deps.repoRoot &&
+            failure.codePaths.length > 0
+          ) {
+            // §56.5 п.3 (а) (PLUG-579): post-code amend cycle with target branch merged in.
+            const targetBranch = await resolveReviewTargetBranch();
+            try {
+              const mainLog = await deps.cmd.run(
+                "git",
+                [
+                  "log",
+                  "--no-merges",
+                  "--format=",
+                  "--name-only",
+                  "--no-renames",
+                  "-z",
+                  `${preSpecAmendSha}..refs/remotes/origin/${targetBranch}`,
+                ],
+                { cwd: deps.repoRoot },
+              );
+              if (mainLog.exitCode === 0 && !mainLog.timedOut) {
+                const mainFiles = new Set(
+                  mainLog.stdout.split("\0").filter((p) => p.length > 0),
+                );
+                if (failure.codePaths.some((p) => mainFiles.has(p))) {
+                  detail += "; в диапазон попали коммиты основной ветки; повтори правку без её влития";
+                  if (delegateGraphMode === "strict") {
+                    const step = taskRow
+                      ? await specAmendNextStep(
+                          {
+                            store,
+                            cmd: deps.cmd,
+                            repoRoot: deps.repoRoot,
+                            policy,
+                            mode: "strict",
+                            now: deps.now,
+                          },
+                          taskRow,
+                          "recovered",
+                          preSpecAmendSha,
+                        )
+                      : { nextCommand: undefined, nextStep: "" };
+                    if (step.nextCommand) {
+                      nextCommand = step.nextCommand;
+                      if (
+                        taskRow?.node === "spec_review" &&
+                        step.nextCommand.startsWith("bb orchestrator reject ")
+                      ) {
+                        detail += `; после возврата выполни bb orchestrator delegate ${taskKey} --level spec --from ${preSpecAmendSha}`;
+                      }
+                    } else if (step.nextStep) {
+                      hint = step.nextStep;
+                    }
+                  } else {
+                    nextCommand = `bb orchestrator delegate ${taskKey} --level spec --from ${preSpecAmendSha}`;
+                  }
+                }
+              }
+            } catch {
+              // git failed — keep the default blocking-paths hint
+            }
+          }
+        }
+
         throw specReviewInvalidRangeError({
           taskKey,
           reason: failure?.reason ?? "missing-range-input",
-          detail: invalidInputs.join("; "),
-          baseSha: specBaseSha ?? (params.baseSha ? await resolveReviewSha(params.baseSha) : undefined),
+          detail,
+          baseSha: specBaseSha ?? explicitBaseSha,
           headSha: specHeadSha,
           rangeResult: failure ?? undefined,
+          nextCommand,
+          hint,
         });
       }
       const rangeCheck = resolved!.range!;

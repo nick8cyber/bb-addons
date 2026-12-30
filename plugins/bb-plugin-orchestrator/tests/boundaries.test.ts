@@ -2163,3 +2163,110 @@ test("§35.8 pre-commit: spec executors cannot commit code paths, docs-only comm
     assert.equal(good.status, 0, `${mode}: ${good.stderr}`);
   }
 });
+
+test("§56.4 (PLUG-579, R18–R20): pre-commit allows merge with doc-only conflict in repo and worktree, blocks extra/conflicted code and multi-parent MERGE_HEAD", async () => {
+  for (const kind of ["repo", "worktree"] as const) {
+    const { tmp, store, env, db, bbDb } = await roleEnv(`orch-579-hook-${kind}-`);
+    store.setThreadRole("thr_spec", "executor", "owner");
+    insertDelegation(db, "thr_spec", "env_own");
+    db.prepare(`UPDATE delegations SET level = 'spec' WHERE thread_id = 'thr_spec'`).run();
+    db.close();
+
+    const mainRepo = join(tmp, "main-repo");
+    initRepo(mainRepo);
+    mkdirSync(join(mainRepo, "docs/specs"), { recursive: true });
+    mkdirSync(join(mainRepo, "src"), { recursive: true });
+    writeFileSync(join(mainRepo, "docs/specs/demo.md"), "line 1\n");
+    writeFileSync(join(mainRepo, "src/app.ts"), "export const v = 1;\n");
+    git(mainRepo, ["add", "."], env);
+    git(mainRepo, ["commit", "-q", "--no-verify", "-m", "base"], env);
+
+    // Prepare target branch commit on main with BOTH a doc change (will conflict) and a code change
+    git(mainRepo, ["checkout", "-q", "-b", "spec-branch"], env);
+    writeFileSync(join(mainRepo, "docs/specs/demo.md"), "writer spec line\n");
+    git(mainRepo, ["add", "docs/specs/demo.md"], env);
+    git(mainRepo, ["commit", "-q", "--no-verify", "-m", "writer doc"], env);
+    const writerTip = git(mainRepo, ["rev-parse", "HEAD"], env).stdout.trim();
+
+    git(mainRepo, ["checkout", "-q", "main"], env);
+    writeFileSync(join(mainRepo, "docs/specs/demo.md"), "main spec line\n");
+    writeFileSync(join(mainRepo, "src/main-code.ts"), "export const m = 2;\n");
+    git(mainRepo, ["add", "."], env);
+    git(mainRepo, ["commit", "-q", "--no-verify", "-m", "main doc+code"], env);
+    const mainTip = git(mainRepo, ["rev-parse", "HEAD"], env).stdout.trim();
+
+    let workCopy = mainRepo;
+    if (kind === "worktree") {
+      workCopy = join(tmp, "wt-spec");
+      git(mainRepo, ["worktree", "add", "-q", workCopy, "spec-branch"], env);
+    } else {
+      git(mainRepo, ["checkout", "-q", "spec-branch"], env);
+    }
+
+    initBbDb(bbDb, [["thr_spec", "env_th"]], [["env_own", workCopy], ["env_th", workCopy]]);
+    const e = { ...env, BB_THREAD_ID: "thr_spec" };
+
+    // R18: merge main with conflict ONLY in docs/specs/demo.md -> commit passes
+    const m1 = git(workCopy, ["merge", "main"], e);
+    assert.notEqual(m1.status, 0, `${kind}: merge must conflict on doc`);
+    writeFileSync(join(workCopy, "docs/specs/demo.md"), "resolved doc\n");
+    git(workCopy, ["add", "docs/specs/demo.md"], e);
+    const c1 = git(workCopy, ["commit", "-q", "-m", "merge main resolve doc"], e);
+    assert.equal(c1.status, 0, `${kind} R18 should pass: ${c1.stderr}`);
+
+    // R19a: reset back, same doc-conflict merge + extra code edit -> specNoCode listing ONLY extra code file
+    git(workCopy, ["reset", "-q", "--hard", writerTip], e);
+    git(workCopy, ["merge", "main"], e);
+    writeFileSync(join(workCopy, "docs/specs/demo.md"), "resolved doc\n");
+    writeFileSync(join(workCopy, "src/extra.ts"), "export const bad = 1;\n");
+    git(workCopy, ["add", "docs/specs/demo.md", "src/extra.ts"], e);
+    const c2 = git(workCopy, ["commit", "-q", "-m", "merge with extra code"], e);
+    assert.notEqual(c2.status, 0, `${kind} R19a must fail`);
+    assert.match(c2.stderr, /исполнитель спеки не коммитит код/);
+    assert.match(c2.stderr, /src\/extra\.ts/);
+    assert.doesNotMatch(c2.stderr, /src\/main-code\.ts/);
+    git(workCopy, ["merge", "--abort"], e);
+
+    // R19b: conflict in code file resolved by writer -> specNoCode with that code file
+    if (kind === "repo") {
+      git(workCopy, ["checkout", "-q", "-b", "code-conflict", writerTip], e);
+      writeFileSync(join(workCopy, "src/app.ts"), "export const v = 10;\n");
+      git(workCopy, ["add", "src/app.ts"], e);
+      git(workCopy, ["commit", "-q", "--no-verify", "-m", "branch edits app"], e);
+      git(workCopy, ["checkout", "-q", "main"], e);
+      writeFileSync(join(workCopy, "src/app.ts"), "export const v = 20;\n");
+      git(workCopy, ["add", "src/app.ts"], e);
+      git(workCopy, ["commit", "-q", "--no-verify", "-m", "main edits app"], e);
+      git(workCopy, ["checkout", "-q", "code-conflict"], e);
+      const mc = git(workCopy, ["merge", "main"], e);
+      assert.notEqual(mc.status, 0);
+      writeFileSync(join(workCopy, "docs/specs/demo.md"), "resolved doc\n");
+      git(workCopy, ["checkout", "--theirs", "--", "src/app.ts"], e);
+      git(workCopy, ["add", "docs/specs/demo.md", "src/app.ts"], e);
+      const cc = git(workCopy, ["commit", "-q", "-m", "resolve code conflict"], e);
+      assert.notEqual(cc.status, 0, "R19b must refuse resolved code conflict");
+      assert.match(cc.stderr, /исполнитель спеки не коммитит код/);
+      assert.match(cc.stderr, /src\/app\.ts/);
+      git(workCopy, ["merge", "--abort"], e);
+
+      // R20: multi-commit MERGE_HEAD falls back to full staged list -> refused
+      git(workCopy, ["checkout", "-q", "spec-branch"], e);
+      git(workCopy, ["reset", "-q", "--hard", writerTip], e);
+      git(workCopy, ["merge", mainTip], e);
+      writeFileSync(join(workCopy, "docs/specs/demo.md"), "resolved\n");
+      git(workCopy, ["add", "docs/specs/demo.md"], e);
+      const mhPath = git(workCopy, ["rev-parse", "--git-path", "MERGE_HEAD"], e).stdout.trim();
+      writeFileSync(join(workCopy, mhPath), `${mainTip}\n${writerTip}\n`);
+      const cm = git(workCopy, ["commit", "-q", "-m", "octopus merge"], e);
+      assert.notEqual(cm.status, 0, "R20 multi-commit MERGE_HEAD must refuse");
+      assert.match(cm.stderr, /исполнитель спеки не коммитит код/);
+      assert.match(cm.stderr, /src\/main-code\.ts/);
+      git(workCopy, ["merge", "--abort"], e);
+
+      // R20b: non-merge code commit still refused as before
+      const bad = commit(workCopy, e, "src/no-merge.ts", "export const nm = 1;\n");
+      assert.notEqual(bad.status, 0);
+      assert.match(bad.stderr, /исполнитель спеки не коммитит код/);
+    }
+  }
+});
