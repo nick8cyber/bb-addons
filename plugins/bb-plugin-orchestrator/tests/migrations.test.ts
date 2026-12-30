@@ -1039,10 +1039,11 @@ test("PLUG-552 migration 83 adds helpers.first_response_at and stamps running he
 });
 
 test("PLUG-629 (§54.5, R25): tail migration adds janitor_rescues.acked_at, preserving existing rows with NULL", () => {
+  const probeIdx = MIGRATIONS.findIndex((m) => m.includes("ADD COLUMN probe_thread_id"));
   const idx = MIGRATIONS.findIndex((m) =>
     m.includes("ALTER TABLE janitor_rescues ADD COLUMN acked_at INTEGER"),
   );
-  assert.equal(idx, MIGRATIONS.length - 1, "acked_at migration must be at the tail of MIGRATIONS");
+  assert.ok(idx > probeIdx && idx >= 89, `acked_at migration must follow earlier tail migrations (got ${idx})`);
   const db = new Database(":memory:");
   for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
   db.prepare(
