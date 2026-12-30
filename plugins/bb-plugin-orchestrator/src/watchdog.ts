@@ -101,7 +101,11 @@ import {
   RESPONSE_EVENT_TYPES,
   firstResponseWindowSeconds,
 } from "./first-response.js";
-import { eventCategory, rejectedStartVerdict } from "./turn-tail.js";
+import {
+  eventCategory,
+  isThreadCommandFailed,
+  rejectedStartVerdict,
+} from "./turn-tail.js";
 import type { CmdRunner } from "./cmd.js";
 import {
   STEP_GUARD_META,
