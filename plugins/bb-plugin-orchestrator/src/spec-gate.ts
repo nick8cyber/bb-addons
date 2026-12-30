@@ -4801,6 +4801,48 @@ function renumberDeltaFragments(
   return out.join("");
 }
 
+type FrontmatterRevisionQuote = '"' | "'" | "";
+
+interface FrontmatterRevisionValueSplit {
+  prefix: string;
+  quote: FrontmatterRevisionQuote;
+  inner: string;
+}
+
+/**
+ * Разбирает значение строки `revision:` во frontmatter (без завершающего `\r`).
+ * Возвращает `null`, если строка не начинается с `revision:` либо значение
+ * начинается с `"`/`'`, но не образует корректную пару внешних кавычек.
+ */
+function parseFrontmatterRevisionValue(line: string): FrontmatterRevisionValueSplit | null {
+  const m = line.match(/^(\s*revision:\s*)([\s\S]*)$/);
+  if (!m) return null;
+  const prefix = m[1];
+  const rest = m[2];
+  const first = rest[0];
+  if (first !== '"' && first !== "'") {
+    return { prefix, quote: "", inner: rest };
+  }
+  let i = 1;
+  while (i < rest.length) {
+    const ch = rest[i];
+    if (first === '"' && ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (first === "'" && ch === "'" && rest[i + 1] === "'") {
+      i += 2;
+      continue;
+    }
+    if (ch === first) {
+      if (i !== rest.length - 1) return null;
+      return { prefix, quote: first, inner: rest.slice(1, i) };
+    }
+    i += 1;
+  }
+  return null;
+}
+
 interface LeadingRevisionSplit {
   head: string;
   rev: string;
@@ -4812,9 +4854,11 @@ function extractLeadingRevision(
   zone: AdditiveHeaderLineZone,
 ): LeadingRevisionSplit | null {
   if (zone === "frontmatter-revision") {
-    const m = line.match(/^(\s*revision:\s*)(\d+(?:\.\d+)*)(?![0-9.])([\s\S]*)$/);
+    const parsed = parseFrontmatterRevisionValue(line);
+    if (!parsed) return null;
+    const m = parsed.inner.match(/^(\d+(?:\.\d+)*)(?![0-9.])([\s\S]*)$/);
     if (!m) return null;
-    return { head: m[1], rev: m[2], tail: m[3] };
+    return { head: `${parsed.prefix}${parsed.quote}`, rev: m[1], tail: m[2] };
   }
   const m = REVISION_TOKEN_FIRST_RE.exec(line);
   if (!m || m.index === undefined) return null;
@@ -4985,13 +5029,28 @@ function evaluateAdditiveHeaderLineMerge(params: {
         resolvedRev: lr?.rev,
       };
     }
+    const pb = parseFrontmatterRevisionValue(b);
+    const ps = parseFrontmatterRevisionValue(s);
+    const pt = parseFrontmatterRevisionValue(t);
+    const pr = parseFrontmatterRevisionValue(r);
+    if (
+      !pb ||
+      !ps ||
+      !pt ||
+      !pr ||
+      pb.quote !== ps.quote ||
+      ps.quote !== pt.quote ||
+      pt.quote !== pr.quote
+    ) {
+      return reject;
+    }
     // Candidate 0: direct additive merge after identical `revision: ` prefix (no renumbering).
     if (
       verifyAdditiveTokensThreeWay(
-        sharedPrefix[0],
-        sharedPrefix[1],
-        sharedPrefix[2],
-        sharedPrefix[3],
+        pb.inner,
+        ps.inner,
+        pt.inner,
+        pr.inner,
         allowedNoteBits,
       )
     ) {
