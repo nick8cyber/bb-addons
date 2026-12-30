@@ -3877,7 +3877,7 @@ test("PLUG-564 (§36.12 test 54) not more often than once an hour", async () => 
     seed564(c, "orch", "orchestrator", T0, 250_000);
     openWork564(c, "orch");
     await c.service.keepAlivePass(); // row created, limits not read yet
-    c.store.keepAliveUpsert({ thread_id: "orch", compact_confirmed_at: c.now() - confirmedAgoMin * MIN, compact_after_tokens: 50_000 }, c.now());
+    c.store.keepAliveUpsert({ thread_id: "orch", compact_confirmed_at: c.now() - confirmedAgoMin * MIN, compact_after_tokens: 200_000 }, c.now());
     await c.service.keepAliveUsageRefresh();
     c.advance(MIN);
     await c.service.keepAlivePass();
@@ -6145,4 +6145,341 @@ test("PLUG-630 (§36.12 test 87) the key header, addresses and observability", a
   ctx.setJudge({ url: JUDGE_DEFAULT_URL, apiKey: `  ${KEY630}\n` });
   await turn630(ctx, "orch", 20, { from: end + MIN });
   assert.equal(new Headers(ctx.calls[0]!.init.headers).get("x-goog-api-key"), KEY630);
+});
+
+test("PLUG-606 (§36.12 test 88) Р3 compacts orchestrator again within the hour when the last compaction helped", async () => {
+  const usage90 = () => usage564(90, null, { fiveResets: new Date(T0 + 5 * 3600_000).toISOString() });
+
+  // 1. Idle chat on pass.
+  const pass = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(pass, "thr_demo_orch", "orchestrator", T0, 160_000);
+  openWork564(pass, "thr_demo_orch");
+  await pass.service.keepAlivePass();
+  pass.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: pass.now(), compact_after_tokens: 60_000 }, pass.now());
+  pass.advance(25 * MIN);
+  await turn564(pass, "thr_demo_orch", 10, { idle: false });
+  await pass.service.keepAliveUsageRefresh();
+  await pass.service.keepAlivePass();
+  assert.deepEqual(pass.compacts, ["thr_demo_orch"], "pass compacts again within the hour");
+  assert.equal(compactEvents(pass)[0]!.trigger, "limit-near");
+  assert.ok(!skipReasons(pass, "thr_demo_orch").includes("size-hourly"));
+  await pass.service.keepAlivePass();
+  assert.equal(pass.compacts.length, 1, "no second compaction on the same turnEnd");
+
+  // 2. Busy chat on turn end.
+  const turn = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(turn, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(turn, "thr_demo_orch");
+  await turn.service.keepAlivePass();
+  turn.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: turn.now(), compact_after_tokens: 60_000 }, turn.now());
+  turn.advance(25 * MIN);
+  await turn.service.keepAliveUsageRefresh();
+  turn.contexts.set("thr_demo_orch", 160_000);
+  await turn564(turn, "thr_demo_orch", 10);
+  assert.deepEqual(turn.compacts, ["thr_demo_orch"], "turn end compacts again within the hour");
+  assert.equal(compactEvents(turn)[0]!.trigger, "limit-near");
+  assert.ok(!skipReasons(turn, "thr_demo_orch").includes("size-hourly"));
+  await turn.service.onThreadIdle({ id: "thr_demo_orch" });
+  assert.equal(turn.compacts.length, 1, "no second compaction on the same turnEnd");
+
+  // 3. Stale HANDOFF: one ask, then compaction at the end of the ask turn.
+  const ask = createCtx({ profiles: prof564(), usage: usage90(), freshHandoff: false });
+  seed564(ask, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(ask, "thr_demo_orch");
+  await ask.service.keepAlivePass();
+  ask.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: ask.now(), compact_after_tokens: 60_000 }, ask.now());
+  ask.advance(25 * MIN);
+  await ask.service.keepAliveUsageRefresh();
+  ask.contexts.set("thr_demo_orch", 160_000);
+  await turn564(ask, "thr_demo_orch", 10);
+  assert.equal(ask.sends.length, 1, "one HANDOFF ask");
+  assert.equal(ask.compacts.length, 0);
+  await askTurn564(ask, "thr_demo_orch", 20, true);
+  assert.deepEqual(ask.compacts, ["thr_demo_orch"], "HANDOFF ask turn end compacts again within the hour");
+  assert.equal(compactEvents(ask)[0]!.trigger, "limit-near");
+  assert.ok(!skipReasons(ask, "thr_demo_orch").includes("size-hourly"));
+  await ask.service.onThreadIdle({ id: "thr_demo_orch" });
+  assert.equal(ask.compacts.length, 1, "no second compaction on the same turnEnd");
+
+  // Running release blocks Р3.
+  const rel = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(rel, "thr_demo_orch", "orchestrator", T0, 160_000);
+  openWork564(rel, "thr_demo_orch");
+  await rel.service.keepAlivePass();
+  rel.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: rel.now(), compact_after_tokens: 60_000 }, rel.now());
+  release564(rel, "thr_demo_orch", "auditing", 1);
+  rel.advance(25 * MIN);
+  await turn564(rel, "thr_demo_orch", 10, { idle: false });
+  await rel.service.keepAliveUsageRefresh();
+  await rel.service.keepAlivePass();
+  assert.equal(rel.compacts.length, 0, "running release still blocks Р3");
+
+  // Non-idle (background agent running) blocks Р3 on pass.
+  const busy = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(busy, "thr_demo_orch", "orchestrator", T0, 160_000, { activeBackgroundAgentCount: 1 });
+  openWork564(busy, "thr_demo_orch");
+  await busy.service.keepAlivePass();
+  busy.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: busy.now(), compact_after_tokens: 60_000 }, busy.now());
+  busy.advance(25 * MIN);
+  await turn564(busy, "thr_demo_orch", 10, { idle: false });
+  await busy.service.keepAliveUsageRefresh();
+  await busy.service.keepAlivePass();
+  assert.equal(busy.compacts.length, 0, "non-simple thread still blocks Р3");
+});
+
+test("PLUG-606 (§36.12 test 89) Р3 hourly block holds for orchestrator when last compaction did not help", async () => {
+  const usage90 = () => usage564(90, null, { fiveResets: new Date(T0 + 5 * 3600_000).toISOString() });
+  for (const [after, expected] of [[74_999, 1], [75_000, 0], [200_000, 0], [null, 0]] as const) {
+    const c = createCtx({ profiles: prof564(), usage: usage90() });
+    seed564(c, "thr_demo_orch", "orchestrator", T0, 160_000);
+    openWork564(c, "thr_demo_orch");
+    await c.service.keepAlivePass();
+    c.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: c.now(), compact_after_tokens: after }, c.now());
+    c.advance(25 * MIN);
+    await turn564(c, "thr_demo_orch", 10, { idle: false });
+    await c.service.keepAliveUsageRefresh();
+    await c.service.keepAlivePass();
+    await c.service.keepAlivePass();
+    assert.equal(c.compacts.length, expected, `25m after=${String(after)}`);
+    const skips = skipReasons(c, "thr_demo_orch").filter((r) => r === "size-hourly");
+    if (expected === 1) {
+      assert.equal(compactEvents(c)[0]!.trigger, "limit-near");
+      assert.equal(skips.length, 0);
+    } else {
+      assert.equal(skips.length, 1, `single size-hourly skip per turnEnd for after=${String(after)}`);
+      c.advance(36 * MIN);
+      const end2 = await turn564(c, "thr_demo_orch", 20, { idle: false });
+      c.store.keepAliveUpsert({ thread_id: "thr_demo_orch", turn_end_at: end2 }, c.now());
+      await c.service.keepAliveUsageRefresh();
+      await c.service.keepAlivePass();
+      assert.deepEqual(c.compacts, ["thr_demo_orch"], `61m after=${String(after)}`);
+      assert.equal(compactEvents(c)[0]!.trigger, "limit-near");
+    }
+  }
+});
+
+test("PLUG-606 (§36.12 test 90) architect Р3 and orchestrator Р1 hourly block stay unconditional", async () => {
+  const usage90 = () => usage564(90, null, { fiveResets: new Date(T0 + 5 * 3600_000).toISOString() });
+
+  // architect on pass → 0, size-hourly; 61m → 1.
+  const ap = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(ap, "thr_demo_arch", "architect", T0, 160_000);
+  openWork564(ap, "thr_demo_arch");
+  await ap.service.keepAlivePass();
+  ap.store.keepAliveUpsert({ thread_id: "thr_demo_arch", compact_confirmed_at: ap.now(), compact_after_tokens: 60_000 }, ap.now());
+  ap.advance(25 * MIN);
+  await turn564(ap, "thr_demo_arch", 10, { idle: false });
+  await ap.service.keepAliveUsageRefresh();
+  await ap.service.keepAlivePass();
+  assert.equal(ap.compacts.length, 0, "architect Р3 on pass blocked");
+  assert.ok(skipReasons(ap, "thr_demo_arch").includes("size-hourly"));
+  ap.advance(36 * MIN);
+  const apEnd2 = await turn564(ap, "thr_demo_arch", 20, { idle: false });
+  ap.store.keepAliveUpsert({ thread_id: "thr_demo_arch", turn_end_at: apEnd2 }, ap.now());
+  await ap.service.keepAliveUsageRefresh();
+  await ap.service.keepAlivePass();
+  assert.deepEqual(ap.compacts, ["thr_demo_arch"], "architect Р3 after 61m");
+  assert.equal(compactEvents(ap)[0]!.trigger, "limit-near");
+
+  // architect on turn end → 0, size-hourly; 61m → 1.
+  const at = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(at, "thr_demo_arch", "architect", T0, 1_500);
+  openWork564(at, "thr_demo_arch");
+  await at.service.keepAlivePass();
+  at.store.keepAliveUpsert({ thread_id: "thr_demo_arch", compact_confirmed_at: at.now(), compact_after_tokens: 60_000 }, at.now());
+  at.advance(25 * MIN);
+  await at.service.keepAliveUsageRefresh();
+  at.contexts.set("thr_demo_arch", 160_000);
+  await turn564(at, "thr_demo_arch", 10);
+  assert.equal(at.compacts.length, 0, "architect Р3 on turn end blocked");
+  assert.ok(skipReasons(at, "thr_demo_arch").includes("size-hourly"));
+  at.advance(36 * MIN);
+  await at.service.keepAliveUsageRefresh();
+  await turn564(at, "thr_demo_arch", 20);
+  assert.deepEqual(at.compacts, ["thr_demo_arch"], "architect Р3 on turn end after 61m");
+  assert.equal(compactEvents(at)[0]!.trigger, "limit-near");
+
+  // orchestrator Р1 in pause at 10% window → 0, size-hourly.
+  const r1 = createCtx({ profiles: prof564(), usage: usage564(10) });
+  seed564(r1, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(r1, "thr_demo_orch");
+  await r1.service.keepAlivePass();
+  r1.store.keepAliveUpsert({ thread_id: "thr_demo_orch", compact_confirmed_at: r1.now(), compact_after_tokens: 60_000 }, r1.now());
+  r1.advance(25 * MIN);
+  await r1.service.keepAliveUsageRefresh();
+  r1.contexts.set("thr_demo_orch", 250_000);
+  await turn564(r1, "thr_demo_orch", 10, { idle: false });
+  r1.advance(10 * MIN);
+  await r1.service.keepAlivePass();
+  assert.equal(r1.compacts.length, 0, "orchestrator Р1 in pause stays blocked within the hour");
+  assert.ok(skipReasons(r1, "thr_demo_orch").includes("size-hourly"));
+});
+
+test("PLUG-606 (§36.12 test 91) non-positive post-compaction size is stored as NULL", async () => {
+  const usage90 = () => usage564(90, null, { fiveResets: new Date(T0 + 5 * 3600_000).toISOString() });
+
+  // usedTokens: 0 → both compact_after_tokens and context_tokens = null; status afterTokens = null; Р3 & Р2 blocked.
+  const zero = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(zero, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(zero, "thr_demo_orch");
+  await zero.service.keepAlivePass();
+  zero.contexts.set("thr_demo_orch", 350_001);
+  await turn564(zero, "thr_demo_orch", 10, { long: true });
+  assert.deepEqual(zero.compacts, ["thr_demo_orch"]);
+  zero.contexts.set("thr_demo_orch", 0);
+  await confirmCompact564(zero, "thr_demo_orch", 20);
+  const zeroRow = zero.store.keepAliveGet("thr_demo_orch")!;
+  assert.equal(zeroRow.compact_after_tokens, null);
+  assert.equal(zeroRow.context_tokens, null);
+  assert.equal(zeroRow.compact_confirmed_at, zero.now());
+  const st = getKeepAliveStatus(zero.store, JSON.stringify({ enabled: true }), JSON.stringify(prof564()), [], t, undefined, zero.now());
+  assert.equal(st.threads.find((th) => th.threadId === "thr_demo_orch")!.size.afterTokens, null);
+
+  zero.advance(25 * MIN);
+  await zero.service.keepAliveUsageRefresh();
+  zero.contexts.set("thr_demo_orch", 160_000);
+  await turn564(zero, "thr_demo_orch", 30);
+  assert.equal(zero.compacts.length, 1, "Р3 blocked after usedTokens=0");
+  assert.ok(skipReasons(zero, "thr_demo_orch").includes("size-hourly"));
+
+  zero.contexts.set("thr_demo_orch", 360_000);
+  await turn564(zero, "thr_demo_orch", 40, { long: true });
+  assert.equal(zero.compacts.length, 1, "Р2 blocked after usedTokens=0");
+
+  // usedTokens: -10 → both NULL.
+  const neg = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(neg, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(neg, "thr_demo_orch");
+  await neg.service.keepAlivePass();
+  neg.contexts.set("thr_demo_orch", 350_001);
+  await turn564(neg, "thr_demo_orch", 10, { long: true });
+  neg.contexts.set("thr_demo_orch", -10);
+  await confirmCompact564(neg, "thr_demo_orch", 20);
+  const negRow = neg.store.keepAliveGet("thr_demo_orch")!;
+  assert.equal(negRow.compact_after_tokens, null);
+  assert.equal(negRow.context_tokens, null);
+
+  // usedTokens: 60_000 → both 60_000.
+  const ok = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(ok, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(ok, "thr_demo_orch");
+  await ok.service.keepAlivePass();
+  ok.contexts.set("thr_demo_orch", 350_001);
+  await turn564(ok, "thr_demo_orch", 10, { long: true });
+  ok.contexts.set("thr_demo_orch", 60_000);
+  await confirmCompact564(ok, "thr_demo_orch", 20);
+  const okRow = ok.store.keepAliveGet("thr_demo_orch")!;
+  assert.equal(okRow.compact_after_tokens, 60_000);
+  assert.equal(okRow.context_tokens, 60_000);
+
+  // usage == null → compact_after_tokens = NULL, context_tokens untouched.
+  const none = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(none, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(none, "thr_demo_orch");
+  await none.service.keepAlivePass();
+  none.contexts.set("thr_demo_orch", 350_001);
+  await turn564(none, "thr_demo_orch", 10, { long: true });
+  none.contexts.delete("thr_demo_orch");
+  await confirmCompact564(none, "thr_demo_orch", 20);
+  const noneRow = none.store.keepAliveGet("thr_demo_orch")!;
+  assert.equal(noneRow.compact_after_tokens, null);
+  assert.equal(noneRow.context_tokens, 350_001, "context_tokens left untouched when usage == null");
+});
+
+test("PLUG-606 (§36.12 test 92) compact_after_tokens refines strictly downwards between compactions", async () => {
+  const usage90 = () => usage564(90, null, { fiveResets: new Date(T0 + 5 * 3600_000).toISOString() });
+
+  // (a1) Refinement on turn end.
+  const endCtx = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(endCtx, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(endCtx, "thr_demo_orch");
+  await endCtx.service.keepAlivePass();
+  endCtx.contexts.set("thr_demo_orch", 350_001);
+  await turn564(endCtx, "thr_demo_orch", 10, { long: true });
+  endCtx.contexts.set("thr_demo_orch", 271_600);
+  await confirmCompact564(endCtx, "thr_demo_orch", 20);
+  assert.equal(endCtx.store.keepAliveGet("thr_demo_orch")!.compact_after_tokens, 271_600);
+
+  endCtx.advance(5 * MIN);
+  endCtx.contexts.set("thr_demo_orch", 58_000);
+  await turn564(endCtx, "thr_demo_orch", 30);
+  const endLowered = endCtx.store.keepAliveGet("thr_demo_orch")!;
+  assert.equal(endLowered.compact_after_tokens, 58_000);
+  assert.equal(endLowered.context_tokens, 58_000);
+
+  endCtx.advance(20 * MIN);
+  await endCtx.service.keepAliveUsageRefresh();
+  endCtx.contexts.set("thr_demo_orch", 160_000);
+  await turn564(endCtx, "thr_demo_orch", 40);
+  assert.equal(endCtx.compacts.length, 2, "Р3 compacts after downward refinement on turn end");
+  assert.equal(compactEvents(endCtx)[1]!.trigger, "limit-near");
+  assert.ok(!skipReasons(endCtx, "thr_demo_orch").includes("size-hourly"));
+
+  // (a2) Refinement on pass (even before minContextTokens check).
+  const passCtx = createCtx({ profiles: prof564({ minContextTokens: 100_000 }), usage: usage90() });
+  seed564(passCtx, "thr_demo_orch", "orchestrator", T0, 100_500);
+  openWork564(passCtx, "thr_demo_orch");
+  await passCtx.service.keepAlivePass();
+  passCtx.contexts.set("thr_demo_orch", 350_001);
+  await turn564(passCtx, "thr_demo_orch", 10, { long: true });
+  passCtx.contexts.set("thr_demo_orch", 271_600);
+  await confirmCompact564(passCtx, "thr_demo_orch", 20);
+  assert.equal(passCtx.store.keepAliveGet("thr_demo_orch")!.compact_after_tokens, 271_600);
+
+  passCtx.advance(5 * MIN);
+  passCtx.contexts.set("thr_demo_orch", 58_000);
+  await passCtx.service.keepAlivePass();
+  const passLowered = passCtx.store.keepAliveGet("thr_demo_orch")!;
+  assert.equal(passLowered.compact_after_tokens, 58_000);
+  assert.equal(passLowered.context_tokens, 58_000);
+
+  passCtx.advance(20 * MIN);
+  await passCtx.service.keepAliveUsageRefresh();
+  passCtx.contexts.set("thr_demo_orch", 160_000);
+  await turn564(passCtx, "thr_demo_orch", 30);
+  assert.equal(passCtx.compacts.length, 2, "Р3 compacts after downward refinement on pass");
+  assert.equal(compactEvents(passCtx)[1]!.trigger, "limit-near");
+  assert.ok(!skipReasons(passCtx, "thr_demo_orch").includes("size-hourly"));
+
+  // (b) Never raises upwards: 45_000 → 160_000 keeps 45_000 and Р3 compacts.
+  const upCtx = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(upCtx, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(upCtx, "thr_demo_orch");
+  await upCtx.service.keepAlivePass();
+  upCtx.contexts.set("thr_demo_orch", 350_001);
+  await turn564(upCtx, "thr_demo_orch", 10, { long: true });
+  upCtx.contexts.set("thr_demo_orch", 45_000);
+  await confirmCompact564(upCtx, "thr_demo_orch", 20);
+  assert.equal(upCtx.store.keepAliveGet("thr_demo_orch")!.compact_after_tokens, 45_000);
+
+  upCtx.advance(25 * MIN);
+  await upCtx.service.keepAliveUsageRefresh();
+  upCtx.contexts.set("thr_demo_orch", 160_000);
+  await turn564(upCtx, "thr_demo_orch", 30);
+  assert.equal(upCtx.store.keepAliveGet("thr_demo_orch")!.compact_after_tokens, 45_000, "compact_after_tokens never rises");
+  assert.equal(upCtx.compacts.length, 2);
+  assert.equal(compactEvents(upCtx)[1]!.trigger, "limit-near");
+
+  // (c) NULL is never filled by a subsequent read.
+  const nullCtx = createCtx({ profiles: prof564(), usage: usage90() });
+  seed564(nullCtx, "thr_demo_orch", "orchestrator", T0, 1_500);
+  openWork564(nullCtx, "thr_demo_orch");
+  await nullCtx.service.keepAlivePass();
+  nullCtx.contexts.set("thr_demo_orch", 350_001);
+  await turn564(nullCtx, "thr_demo_orch", 10, { long: true });
+  nullCtx.contexts.set("thr_demo_orch", 0);
+  await confirmCompact564(nullCtx, "thr_demo_orch", 20);
+  assert.equal(nullCtx.store.keepAliveGet("thr_demo_orch")!.compact_after_tokens, null);
+
+  nullCtx.advance(5 * MIN);
+  nullCtx.contexts.set("thr_demo_orch", 58_000);
+  await turn564(nullCtx, "thr_demo_orch", 30);
+  assert.equal(nullCtx.store.keepAliveGet("thr_demo_orch")!.compact_after_tokens, null, "NULL is not filled by a later read");
+
+  nullCtx.advance(20 * MIN);
+  await nullCtx.service.keepAliveUsageRefresh();
+  nullCtx.contexts.set("thr_demo_orch", 160_000);
+  await turn564(nullCtx, "thr_demo_orch", 40);
+  assert.equal(nullCtx.compacts.length, 1, "Р3 stays blocked when compact_after_tokens remained NULL");
+  assert.ok(skipReasons(nullCtx, "thr_demo_orch").includes("size-hourly"));
 });

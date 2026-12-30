@@ -1227,12 +1227,13 @@ export class KeepAliveService {
     const state = this.store().keepAliveGet(threadId);
     if (!state) return;
     if (confirmed) {
-      let after: number | null = null;
-      try { after = (await this.deps.threads.context({ threadId }))?.usage?.usedTokens ?? null; } catch {}
+      let raw: number | null = null;
+      try { raw = (await this.deps.threads.context({ threadId }))?.usage?.usedTokens ?? null; } catch {}
+      const after = raw != null && Number.isFinite(raw) && raw > 0 ? raw : null;
       this.patch(threadId, state.role, {
         compact_confirmed_at: nowMs,
         compact_after_tokens: after,
-        ...(after != null ? { context_tokens: after } : {}),
+        ...(raw != null ? { context_tokens: after } : {}),
       }, nowMs);
     }
     if (state.overflow_state === "compacting") {
@@ -1755,7 +1756,7 @@ export class KeepAliveService {
     }, nowMs);
   }
 
-  /** §36.4а «Не чаще раза в час» for Р1 and Р3. */
+  /** §36.4а «Не чаще раза в час» for Р1 and Р3 (architect). */
   private hourlyBlocked(state: KeepAliveStateRow, nowMs: number): boolean {
     return state.compact_confirmed_at != null && nowMs - state.compact_confirmed_at < SIZE_HOURLY_MS;
   }
@@ -1764,6 +1765,27 @@ export class KeepAliveService {
   private hourlyBlockedR2(state: KeepAliveStateRow, alwaysAt: number, nowMs: number): boolean {
     if (!this.hourlyBlocked(state, nowMs)) return false;
     return state.compact_after_tokens == null || state.compact_after_tokens >= Math.ceil(alwaysAt / 2);
+  }
+
+  /**
+   * §36.4а «Не чаще раза в час» for Р3 (PLUG-606): orchestrator uses the Р2
+   * effectiveness rule; architect stays unconditional.
+   */
+  private hourlyBlockedR3(state: KeepAliveStateRow, role: string, limitAt: number, nowMs: number): boolean {
+    return role === "orchestrator"
+      ? this.hourlyBlockedR2(state, limitAt, nowMs)
+      : this.hourlyBlocked(state, nowMs);
+  }
+
+  /** §36.8 п.5а (PLUG-606): refine compact_after_tokens strictly downwards on normal context reads. */
+  private lowerCompactAfterTokens(state: KeepAliveStateRow, usedTokens: number): { compact_after_tokens?: number } {
+    return state.compact_confirmed_at != null &&
+      state.compact_after_tokens != null &&
+      Number.isFinite(usedTokens) &&
+      usedTokens > 0 &&
+      usedTokens < state.compact_after_tokens
+      ? { compact_after_tokens: usedTokens }
+      : {};
   }
 
   /**
@@ -2214,7 +2236,11 @@ export class KeepAliveService {
     if (!ctx?.usage) return;
     const used = ctx.usage.usedTokens;
     const size = sizeThresholds(prof.profile, role, ctx.usage.modelContextWindow);
-    state = this.patch(threadId, role, { context_tokens: used, context_window: size?.window ?? null }, nowMs);
+    state = this.patch(threadId, role, {
+      context_tokens: used,
+      context_window: size?.window ?? null,
+      ...this.lowerCompactAfterTokens(state, used),
+    }, nowMs);
     if (!size || size.window == null) {
       if (size) this.emitSkip(state, "window-unknown", nowMs);
       return;
@@ -2231,7 +2257,11 @@ export class KeepAliveService {
       const threshold = trigger === "turn-end" ? size.alwaysAt : trigger === "limit-near" ? (size.limitAt ?? null) : size.pauseAt;
       if (threshold != null && used >= threshold) {
         const architectSkips = resolved === "not-updated" && role === "architect" && trigger !== "turn-end" && used * 100 < FULL_WINDOW_PERCENT * W;
-        const hourly = trigger === "turn-end" ? this.hourlyBlockedR2(state, threshold, nowMs) : this.hourlyBlocked(state, nowMs);
+        const hourly = trigger === "turn-end"
+          ? this.hourlyBlockedR2(state, threshold, nowMs)
+          : trigger === "limit-near"
+            ? this.hourlyBlockedR3(state, role, threshold, nowMs)
+            : this.hourlyBlocked(state, nowMs);
         if (architectSkips) {
           this.emitSkip(state, "handoff-not-updated", nowMs);
         } else if (hourly) {
@@ -2272,7 +2302,7 @@ export class KeepAliveService {
       const enabling = this.limitNearWindows(dto.providerId, prof.model, nowMs);
       if (!this.limitNearApplies(enabling, cold)) return;
       if (this.store().keepAliveRunningRelease?.(threadId, nowMs - RUNNING_RELEASE_MS)) return;
-      if (this.hourlyBlocked(state, nowMs)) { this.emitSkip(state, "size-hourly", nowMs); return; }
+      if (this.hourlyBlockedR3(state, role, size.limitAt, nowMs)) { this.emitSkip(state, "size-hourly", nowMs); return; }
       const gate = this.handoffGate(role, state, used, W, nowMs, "r3");
       if (gate.kind === "skip") { this.emitSkip(state, "handoff-not-updated", nowMs); return; }
       if (gate.kind === "ask") { await this.sendHandoffAsk(threadId, state, "limit-near", nowMs); return; }
@@ -2837,7 +2867,11 @@ export class KeepAliveService {
       if (!ctx?.usage) { this.emitSkip(state, "context-unknown", nowMs); continue; }
       const usedTokens = ctx.usage.usedTokens;
       const sizeT = sizeThresholds(profile, role, ctx.usage.modelContextWindow);
-      state = this.patch(threadId, role, { context_tokens: usedTokens, context_window: sizeT?.window ?? null }, nowMs);
+      state = this.patch(threadId, role, {
+        context_tokens: usedTokens,
+        context_window: sizeT?.window ?? null,
+        ...this.lowerCompactAfterTokens(state, usedTokens),
+      }, nowMs);
       if (usedTokens < profile.minContextTokens) { this.emitSkip(state, "context-small", nowMs); continue; }
       // §36.4а: W unknown → Р1–Р3 do not fire, one window-unknown per turn end.
       if (sizeT && sizeT.window == null) this.emitSkip(state, "window-unknown", nowMs);
@@ -2852,7 +2886,7 @@ export class KeepAliveService {
       if (classA && size && size.limitAt != null && usedTokens >= size.limitAt && state.last_compact_turn_end !== turnEnd) {
         const enabling = this.limitNearWindows(dto.providerId, model, nowMs);
         if (this.limitNearApplies(enabling, cold)) {
-          if (hourly) this.emitSkip(state, "size-hourly", nowMs);
+          if (this.hourlyBlockedR3(state, role, size.limitAt, nowMs)) this.emitSkip(state, "size-hourly", nowMs);
           else if (await this.isSimple(threadId, state, dto, nowMs)) {
             const gate = this.handoffGate(role, state, usedTokens, W, nowMs, "r3");
             if (gate.kind === "skip") this.emitSkip(state, "handoff-not-updated", nowMs);
