@@ -116,14 +116,14 @@ provider is configured and not only here.
 
 | file | what it is |
 | --- | --- |
-| `server.ts` | the provider declaration (`bb.providers.register`), the account RPC and the pick for a new thread |
+| `server.ts` | the provider declaration (`bb.providers.register`), the account RPC for the Info tab and the background-command guide |
 | `host.ts` | the `bb.host` artifact; exports `experimental_providerBridge` and, as the default export, the host RPC (`accountStatus`, `selectAccount`, `skipPreserveWait`) |
 | `src/provider-bridge.ts` | the bridge: JSON-RPC handlers, session/turn state, agy → `thread/delta` translation |
 | `src/agy-cli.ts` | everything that knows agy's argv and its NDJSON dialect |
-| `src/account-status-contract.ts` | account schemas, RPC contracts and the pure functions behind the pill and the `session/replaced` text; bundled into the browser, so no `node:*` imports |
+| `src/account-status-contract.ts` | account schemas, RPC contracts, the pure functions behind the Info row, the model-menu `account` option and the `session/replaced` text; bundled into the browser, so no `node:*` imports |
 | `src/account-status-host.ts` | the Node half: `thread-accounts-state.json`, switch bookkeeping shared by both bridges, the host RPC |
-| `src/AgyAccountStatus.tsx` | the account pill with its popover, the context card row, the context segment and the Info rows |
-| `app.tsx` | the `bb.app` frontend; registers the provider mark inline, the account UI and the settings notice |
+| `src/AgyAccountStatus.tsx` | the Info-tab account row (`AgyAccountInfoRow`) with its popover and the Last account switch row |
+| `app.tsx` | the `bb.app` frontend; registers the provider mark inline, the Info-tab account row and the settings notice |
 | `src/AgySafetySection.tsx` | that section: the setup steps, then what a turn may do without asking and what gets logged |
 | `icons/agy.svg` | the same mark as a file, served to clients as the provider `logoUrl` |
 | `harness.mjs` | protocol suite against the real agy (see below) |
