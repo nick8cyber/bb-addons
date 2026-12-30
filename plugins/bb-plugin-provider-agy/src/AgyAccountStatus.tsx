@@ -1,9 +1,9 @@
 /**
- * Where the pool account is visible (provider-agy-acp §13.7, PLUG-626): the
- * pill in the composer, and — for panes where plugin actions are hidden or
- * there is no composer — the context card row, the segment above the
- * composer and the Info rows. What to say is decided by the pure functions
- * of account-status-contract.ts; the components only draw it.
+ * The pool account in the thread's Info tab (provider-agy-acp §13.7): the row,
+ * its popover and the last switch. What to say is decided by the pure
+ * functions of account-status-contract.ts; the components only draw it. The
+ * chat and the composer show nothing — the short form lives in the model menu
+ * (§13.11).
  *
  * A thread of another provider costs nothing: no request and no DOM.
  */
@@ -11,19 +11,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   experimental_DetailRow as DetailRow,
-  experimental_ThreadContextCardRow as CardRow,
   experimental_copyToClipboard,
   experimental_useRpcMutation,
   experimental_useRpcQuery,
   experimental_useSidebarThreads,
-  experimental_useThreadContextKind,
   experimental_useThreadExtensionState,
-  useComposer,
   useSettings,
-  type ComposerSelection,
-  type ExperimentalThreadContextCardProps,
-  type ExperimentalThreadContextSegmentInput,
-  type ExperimentalThreadContextSegmentProps,
   type ExperimentalThreadInfoProps,
 } from "@get-bb/plugin-sdk/app";
 import {
@@ -61,17 +54,8 @@ const PORTAL_SCOPE = {
     : {}),
 };
 
-/** Which pool to ask about, and where a click on an account goes. */
-interface AccountTarget {
-  threadId: string | null;
-  projectId: string | null;
-  model: string | null;
-  hostId: string | null;
-  environmentId: string | null;
-}
-
 interface AccountView {
-  target: AccountTarget;
+  threadId: string;
   merged: MergedAccountStatus;
   pill: AccountPillView | null;
   nowMs: number;
@@ -110,15 +94,16 @@ function useClock(deadlineOf: (nowMs: number) => number | null, open: boolean) {
 }
 
 function useAccountView(
-  target: AccountTarget,
+  threadId: string,
   live: AgyAccountState | null,
-  options: { enabled?: boolean; open?: boolean } = {},
+  options: { enabled: boolean; open: boolean },
 ): AccountView {
   const query = experimental_useRpcQuery({
     contract: rpcContract,
     method: "accountStatus",
-    input: { ...target },
-    enabled: options.enabled ?? true,
+    // The server fills in the thread's own host and next model.
+    input: { threadId, model: null, hostId: null, environmentId: null },
+    enabled: options.enabled,
   });
   const settings = useSettings();
   const waitMinutes = settings.values?.preserveContextWaitMinutes;
@@ -126,12 +111,10 @@ function useAccountView(
     typeof waitMinutes === "number" && waitMinutes >= 0
       ? waitMinutes * 60_000
       : DEFAULT_PRESERVE_WAIT_MS;
-  const merged = mergeAccountStatus(live, query.data ?? null, {
-    isNewThread: target.threadId === null,
-  });
+  const merged = mergeAccountStatus(live, query.data ?? null);
   const { nowMs, deadlineMs } = useClock(
     (now) => nextDeadlineMs(merged, now),
-    options.open === true,
+    options.open,
   );
   const refetch = (): void => {
     void query.refetch();
@@ -146,7 +129,7 @@ function useAccountView(
     }
   }, [deadlineMs, nowMs]);
   return {
-    target,
+    threadId,
     merged,
     pill: accountPillView(merged, nowMs, preserveWaitMs),
     nowMs,
@@ -156,102 +139,28 @@ function useAccountView(
   };
 }
 
-function useLiveState(threadId: string): AgyAccountState | null {
-  return parseAccountState(
+/**
+ * The slot does not know the thread's provider. A thread the sidebar already
+ * names as somebody else's is not asked about at all; one it does not list
+ * (hidden, child, archived) is sorted out by the server.
+ */
+function useSlotView(threadId: string, open: boolean): AccountView | null {
+  const live = parseAccountState(
     experimental_useThreadExtensionState(threadId, ACCOUNT_STATE_KIND),
   );
-}
-
-/**
- * The same for slots that do not know the thread's provider. A thread the
- * sidebar already names as somebody else's is not asked about at all; one it
- * does not list (hidden, child, archived) is sorted out by the server.
- */
-function useSlotView(threadId: string, open = false): AccountView | null {
-  const live = useLiveState(threadId);
   const sidebar = experimental_useSidebarThreads();
   const row =
     sidebar.status === "ready"
       ? sidebar.threads.find((thread) => thread.id === threadId)
       : undefined;
   const foreign = row !== undefined && row.providerId !== "agy" && live === null;
-  const view = useAccountView(
-    { threadId, projectId: null, model: null, hostId: null, environmentId: null },
-    live,
-    { enabled: !foreign, open },
-  );
+  const view = useAccountView(threadId, live, { enabled: !foreign, open });
   return foreign || !view.isAgyThread || view.pill === null ? null : view;
 }
 
 // ---------------------------------------------------------------------------
-// Composer
+// The row's button and its popover
 // ---------------------------------------------------------------------------
-
-export function AgyAccountComposerAction() {
-  const composer = useComposer();
-  const { selection, scope } = composer;
-  if (selection?.providerId !== "agy") {
-    return null;
-  }
-  const model = selection.model ?? null;
-  return scope.kind === "new-thread" ? (
-    <NewThreadPill
-      target={{
-        threadId: null,
-        projectId: scope.projectId,
-        model,
-        ...placeOf(selection.environment),
-      }}
-    />
-  ) : (
-    <ThreadPill threadId={scope.threadId} model={model} />
-  );
-}
-
-/** The machine or environment the new thread is going to run in. */
-function placeOf(environment: ComposerSelection["environment"]): {
-  hostId: string | null;
-  environmentId: string | null;
-} {
-  switch (environment?.type) {
-    case "host":
-      return { hostId: environment.hostId ?? null, environmentId: null };
-    case "reuse":
-      return { hostId: null, environmentId: environment.environmentId };
-    case "provider":
-      return {
-        hostId:
-          environment.machine?.type === "existing"
-            ? environment.machine.hostId
-            : null,
-        environmentId: null,
-      };
-    default:
-      return { hostId: null, environmentId: null };
-  }
-}
-
-function NewThreadPill({ target }: { target: AccountTarget }) {
-  const [open, setOpen] = useState(false);
-  const view = useAccountView(target, null, { open });
-  return <PillPopover view={view} open={open} onOpenChange={setOpen} />;
-}
-
-function ThreadPill({
-  threadId,
-  model,
-}: {
-  threadId: string;
-  model: string | null;
-}) {
-  const [open, setOpen] = useState(false);
-  const view = useAccountView(
-    { threadId, projectId: null, model, hostId: null, environmentId: null },
-    useLiveState(threadId),
-    { open },
-  );
-  return <PillPopover view={view} open={open} onOpenChange={setOpen} />;
-}
 
 const PILL_TONE: Record<AccountPillView["tone"], string> = {
   ok: "text-muted-foreground",
@@ -386,13 +295,8 @@ function CurrentAccount({ view }: { view: AccountView }) {
   const [copied, setCopied] = useState(false);
   const preferred = merged.preferredAccountLabel;
   const usable = preferredIsUsable(merged);
-  const label = merged.isNewThread
-    ? usable
-      ? preferred
-      : merged.predictedAccountLabel
-    : merged.accountLabel;
+  const label = merged.accountLabel;
   const row = accountOf(merged.accounts, label);
-  const preferredRow = accountOf(merged.accounts, preferred);
   return (
     <section className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
@@ -419,12 +323,7 @@ function CurrentAccount({ view }: { view: AccountView }) {
       {preferred !== null && !usable ? (
         <p className="text-destructive">Выбранный {preferred} недоступен</p>
       ) : null}
-      {merged.isNewThread && usable && preferredRow?.status === "cooling" ? (
-        <p className="text-muted-foreground">
-          Если окно к старту не откроется, тред начнётся на свободном аккаунте.
-        </p>
-      ) : null}
-      {!merged.isNewThread && label !== null ? (
+      {label !== null ? (
         <Line label="Статус">
           {STATUS_TEXT[effectiveStatus(merged, nowMs).status]}
         </Line>
@@ -509,16 +408,14 @@ function useRefusal() {
 }
 
 function ShortWait({ view }: { view: AccountView }) {
-  const { merged, nowMs, target } = view;
+  const { merged, nowMs, threadId } = view;
   const skip = experimental_useRpcMutation({
     contract: rpcContract,
     method: "skipPreserveWait",
   });
   const refusal = useRefusal();
   const { status, untilMs } = effectiveStatus(merged, nowMs);
-  const { threadId } = target;
   if (
-    threadId === null ||
     status !== "waiting-preserve" ||
     untilMs === null ||
     merged.nextCandidateLabel === null
@@ -549,23 +446,20 @@ function ShortWait({ view }: { view: AccountView }) {
 }
 
 function AccountPicker({ view }: { view: AccountView }) {
-  const { merged, target } = view;
+  const { merged, threadId } = view;
   const select = experimental_useRpcMutation({
     contract: rpcContract,
     method: "selectAccount",
   });
   const refusal = useRefusal();
   const preferred = merged.preferredAccountLabel;
-  const locked =
-    select.isPending || (target.threadId === null && target.projectId === null);
+  const locked = select.isPending;
   const choose = (accountLabel: string | null): void => {
-    const { threadId, projectId, hostId, environmentId } = target;
     refusal.run(
       select.mutate({
         threadId,
-        projectId,
-        hostId,
-        environmentId,
+        hostId: null,
+        environmentId: null,
         accountLabel,
       }),
     );
@@ -637,8 +531,7 @@ function AccountPicker({ view }: { view: AccountView }) {
       {refusal.text !== null ? (
         <p className="text-destructive">{refusal.text}</p>
       ) : null}
-      {target.threadId !== null &&
-      preferred !== null &&
+      {preferred !== null &&
       preferred !== merged.accountLabel &&
       preferredIsUsable(merged) ? (
         <p className="text-muted-foreground">
@@ -708,80 +601,8 @@ function AccountBadges({
 }
 
 // ---------------------------------------------------------------------------
-// Slots off the composer
+// The slot
 // ---------------------------------------------------------------------------
-
-export function AgyAccountCardRow({
-  threadId,
-}: ExperimentalThreadContextCardProps) {
-  const [open, setOpen] = useState(false);
-  const view = useSlotView(threadId, open);
-  if (view === null || view.pill === null) {
-    return null;
-  }
-  return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Anchor asChild>
-        <div>
-          <CardRow
-            icon="User"
-            label={view.pill.text}
-            title={view.pill.title}
-            onClick={() => setOpen(true)}
-          />
-        </div>
-      </Popover.Anchor>
-      <DetailsPopover view={view} />
-    </Popover.Root>
-  );
-}
-
-/** The card already says it; the segment is for every pane without one. */
-export function useAgySegmentVisible({
-  threadId,
-}: ExperimentalThreadContextSegmentInput): boolean {
-  const kind = experimental_useThreadContextKind();
-  const view = useSlotView(threadId);
-  return kind !== "card" && view !== null;
-}
-
-export function AgyAccountSegment({
-  threadId,
-  isExpanded,
-  onToggle,
-}: ExperimentalThreadContextSegmentProps) {
-  const view = useSlotView(threadId, isExpanded);
-  if (view === null || view.pill === null) {
-    return null;
-  }
-  return (
-    <button
-      type="button"
-      title={view.pill.title}
-      aria-expanded={isExpanded}
-      onClick={onToggle}
-      className={`inline-flex max-w-full min-w-0 items-center rounded-md px-1.5 text-xs tabular-nums hover:bg-accent hover:text-accent-foreground ${PILL_TONE[view.pill.tone]}`}
-    >
-      <span className="truncate">{view.pill.text}</span>
-    </button>
-  );
-}
-
-export function AgyAccountSegmentDetails({
-  threadId,
-  isExpanded,
-}: ExperimentalThreadContextSegmentProps) {
-  return isExpanded ? <SegmentDetails threadId={threadId} /> : null;
-}
-
-function SegmentDetails({ threadId }: { threadId: string }) {
-  const view = useSlotView(threadId, true);
-  return view === null ? null : (
-    <div className="p-2">
-      <AccountDetails view={view} />
-    </div>
-  );
-}
 
 export function AgyAccountInfoRow({ threadId }: ExperimentalThreadInfoProps) {
   const [open, setOpen] = useState(false);

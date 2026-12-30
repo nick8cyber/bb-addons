@@ -8,7 +8,8 @@
  *   V6   pill/merge/format functions and dist/server.js on a fake `bb`
  *   V7   manual pick in an existing thread, host RPC writers
  *   V8   limits on the picked account
- *   V9   pick for a new thread
+ *   V9   pick for a new thread, as the bridges apply it (who carries it there
+ *        since PLUG-641 — harness-plug641.mjs, W4)
  *   V10  "don't wait"
  *
  * Strictly offline, synthetic labels only. Every scenario runs in a process
@@ -565,7 +566,7 @@ scenario("V1.10", async () => {
   } catch (e) {
     error = String(e);
   }
-  const shown = events.filter((e) => e.type === "thread/extensionState/updated");
+  const shown = events.filter((e) => e.type === "thread/extensionState/updated" && JSON.stringify(e).includes("provider-agy/account-state"));
   check("V1.10/sdk-collector-accepts", error === null && shown.length === h.states().length && shown.length > 0, error ?? events.map((e) => e.type));
   await h.close();
 });
@@ -1212,9 +1213,6 @@ async function openServer({ threads = {}, hosts = [{ id: "h1", type: "persistent
   };
 }
 const agy = (hostId = "h1") => ({ providerId: "agy", environment: { hostId } });
-const created = (id, patch = {}) => ({
-  thread: { id, projectId: "p1", providerId: "agy", parentThreadId: null, originKind: null, originPluginId: null, visibility: "visible", createdAt: Date.now() + 1, ...patch },
-});
 
 scenario("V6-server", async () => {
   {
@@ -1278,70 +1276,9 @@ scenario("V6-server", async () => {
 // V9. The pick for a new thread
 // ---------------------------------------------------------------------------
 
-const PICK = { projectId: "p1", hostId: "h1" };
 const pickOf = (options) => options.preferredAccountLabel;
 
-scenario("V9-server", async () => {
-  {
-    const s = await openServer();
-    const r = await s.select("a2", PICK);
-    check("V9.1/accepted", r.ok && r.preferredAccountLabel === "a2" && r.preferredAccountUpdatedAtMs > 0, r);
-    const shown = await s.status({ projectId: "p1", hostId: "h1" });
-    const elsewhere = await s.status({ projectId: "p1", hostId: "h2" });
-    check("V9.1/shown-in-the-composer", shown.preferredAccountLabel === "a2" && elsewhere.preferredAccountLabel === null, [shown, elsewhere]);
-    s.emit("thread.created", created("t1"));
-    check("V9.1/first-thread-gets-it", pickOf(s.options("t1")) === "a2" && s.options("t1").preferredAccountUpdatedAtMs === r.preferredAccountUpdatedAtMs, s.options("t1"));
-    s.emit("thread.created", created("t2"));
-    check("V9.1/second-does-not", !("preferredAccountLabel" in s.options("t2")) && !("preferredAccountUpdatedAtMs" in s.options("t2")), s.options("t2"));
-  }
-  {
-    const s = await openServer();
-    await s.select("a2", PICK);
-    const strangers = {
-      child: { parentThreadId: "p" }, orchestrator: { originPluginId: "orchestrator" }, advisor: { originPluginId: "advisor" }, handoff: { originPluginId: "handoff" },
-      sidechat: { originPluginId: "side-chat" }, fork: { originKind: "fork" }, hidden: { visibility: "hidden" }, codex: { providerId: "codex" }, elsewhere: { projectId: "p2" }, older: { createdAt: 5 },
-    };
-    for (const [id, patch] of Object.entries(strangers)) s.emit("thread.created", created(id, patch));
-    const took = Object.keys(strangers).filter((id) => "preferredAccountLabel" in s.options(id));
-    check("V9.2/background-threads-take-nothing", took.length === 0, took);
-    s.emit("thread.created", created("mine"));
-    check("V9.2/the-users-thread-does", pickOf(s.options("mine")) === "a2");
-  }
-  {
-    const s = await openServer();
-    await s.select("a2", PICK);
-    check("V9.3/old-thread-takes-nothing", !("preferredAccountLabel" in s.options("old")));
-    s.emit("thread.created", created("t1"));
-    await s.select("a3", PICK);
-    s.emit("thread.created", created("t2"));
-    check("V9.4/bound-at-creation", pickOf(s.options("t1")) === "a2" && pickOf(s.options("t2")) === "a3", [s.options("t1"), s.options("t2")]);
-  }
-  {
-    const s = await openServer();
-    await s.select("a2", PICK);
-    const early = s.options("t1");
-    s.emit("thread.created", created("t1"));
-    check("V9.6/late-event-binds-the-next-turn", !("preferredAccountLabel" in early) && pickOf(s.options("t1")) === "a2");
-  }
-  {
-    const s = await openServer();
-    await s.select("a2", PICK);
-    const realNow = Date.now;
-    Date.now = () => realNow() + 31 * 60_000;
-    s.emit("thread.created", created("late"));
-    Date.now = realNow;
-    check("V9.5/expires", !("preferredAccountLabel" in s.options("late")));
-    await s.select("a2", PICK);
-    const cleared = await s.select(null, PICK);
-    s.emit("thread.created", created("auto"));
-    check("V9.5/auto-clears", cleared.ok && !("preferredAccountLabel" in s.options("auto")), cleared);
-    check("V9.5/no-project", (await s.select("a2", { hostId: "h1" })).reason === "no-project");
-    const refusals = {};
-    for (const label of ["gone", "off", "park", "inst"]) refusals[label] = (await s.select(label, PICK)).reason;
-    check("V9.5/refusals", same(refusals, { gone: "unknown-account", off: "disabled", park: "parked", inst: "install-unavailable" }), refusals);
-    const down = await openServer({ hostCall: () => { throw new Error("down"); } });
-    check("V9.5/host-down", (await down.select("a2", PICK)).reason === "host-unavailable");
-  }
+scenario("V7-server", async () => {
   {
     const s = await openServer({ threads: { mine: agy(), codex: { providerId: "codex", environment: { hostId: "h1" } } } });
     const r = await s.select("a2", { threadId: "mine" });

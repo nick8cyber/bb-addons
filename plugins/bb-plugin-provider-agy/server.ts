@@ -11,8 +11,10 @@
  *
  * Besides the declaration it serves the account RPC (provider-agy-acp §13.6,
  * §13.10): it asks the thread's host for the pool snapshot, remembers the
- * account picked for a thread and hands the pick to the bridge with every
- * command. And it tells agy threads how to treat background commands (§14.1).
+ * account picked in a thread's Info tab and hands the pick to the bridge with
+ * every command. A pick from the model menu does not come through here: bb
+ * keeps it and sends it in `options.sessionOptions` (§13.11). And it tells
+ * agy threads how to treat background commands (§14.1).
  */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
@@ -27,8 +29,6 @@ import {
   rpcContract,
 } from "./src/account-status-contract.js";
 
-/** A pick made in the new-thread composer waits this long for its thread. */
-const NEW_THREAD_CHOICE_TTL_MS = 30 * 60_000;
 const MAX_THREAD_SELECTIONS = 2_000;
 const INVALIDATE_INTERVAL_MS = 400;
 const HOST_CALL_TIMEOUT_MS = 5_000;
@@ -54,10 +54,6 @@ export default function plugin(bb: BbPluginApi) {
   const host = bb.hosts.experimental_client({ contract: agyHostContract });
   /** What the host confirmed per thread; absent means "the server doesn't know". */
   const serverThreadSelections = new Map<string, AccountSelection>();
-  const pendingNewThreadByProject = new Map<
-    string,
-    AccountSelection & { hostId: string }
-  >();
 
   const rememberSelection = (
     threadId: string,
@@ -72,20 +68,6 @@ export default function plugin(bb: BbPluginApi) {
       }
       serverThreadSelections.delete(oldest);
     }
-  };
-
-  const pendingFor = (
-    projectId: string,
-  ): (AccountSelection & { hostId: string }) | null => {
-    const pending = pendingNewThreadByProject.get(projectId);
-    if (pending === undefined) {
-      return null;
-    }
-    if (Date.now() - pending.updatedAtMs > NEW_THREAD_CHOICE_TTL_MS) {
-      pendingNewThreadByProject.delete(projectId);
-      return null;
-    }
-    return pending;
   };
 
   bb.settings.define({
@@ -164,7 +146,6 @@ export default function plugin(bb: BbPluginApi) {
     deriveProviderOptions: (ctx) => ({
       providerSubagentsEnabled: ctx.settings.subagentsDisabled === false,
       providerMemoryEnabled: ctx.settings.memoryEnabled === true,
-      // Read-only here: a new thread's pick is bound in `thread.created`.
       ...selectionOptions(serverThreadSelections.get(ctx.threadId)),
       ...(typeof ctx.settings.preserveContextWaitMinutes === "number" &&
       Number.isFinite(ctx.settings.preserveContextWaitMinutes) &&
@@ -264,7 +245,7 @@ export default function plugin(bb: BbPluginApi) {
     );
   };
 
-  /** The model the thread's next turn will run on, for slots off the composer. */
+  /** The model the thread's next turn will run on; the Info tab has none. */
   const nextTurnModel = async (
     threadId: string,
     signal?: AbortSignal,
@@ -345,9 +326,8 @@ export default function plugin(bb: BbPluginApi) {
         input.model ??
         (threadId === null ? null : await nextTurnModel(threadId, signal));
       let status: AgyAccountStatus;
-      let hostId: string | null;
       try {
-        hostId = await targetHostId(thread?.hostId ?? null, input, signal);
+        const hostId = await targetHostId(thread?.hostId ?? null, input, signal);
         if (hostId === null) {
           return withoutHost(true);
         }
@@ -366,16 +346,8 @@ export default function plugin(bb: BbPluginApi) {
         }
         return withoutHost(true);
       }
-      const pending =
-        threadId === null && input.projectId !== null
-          ? pendingFor(input.projectId)
-          : null;
       const known =
-        threadId !== null
-          ? serverThreadSelections.get(threadId)
-          : pending?.hostId === hostId
-            ? pending
-            : undefined;
+        threadId === null ? undefined : serverThreadSelections.get(threadId);
       return known !== undefined &&
         known.updatedAtMs > (status.preferredAccountUpdatedAtMs ?? -1)
         ? { ...status, ...selectionOptions(known) }
@@ -383,73 +355,14 @@ export default function plugin(bb: BbPluginApi) {
     },
 
     selectAccount: async (input) => {
-      const { threadId, projectId, accountLabel } = input;
-      if (threadId !== null) {
-        return changeThread(threadId, input, "selectAccount", (hostId) =>
-          host.call(
-            "selectAccount",
-            { threadId, accountLabel },
-            { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
-          ),
-        );
-      }
-      if (projectId === null) {
-        return refused("no-project");
-      }
-      if (accountLabel === null) {
-        pendingNewThreadByProject.delete(projectId);
-        invalidator.now();
-        return {
-          ok: true,
-          reason: null,
-          preferredAccountLabel: null,
-          preferredAccountUpdatedAtMs: null,
-        };
-      }
-      let hostId: string | null;
-      let refusal: SelectionRefusal | null;
-      try {
-        hostId = await targetHostId(null, input);
-        if (hostId === null) {
-          return refused("host-unavailable");
-        }
-        const status = await host.call(
-          "accountStatus",
-          { threadId: null, model: null },
+      const { threadId, accountLabel } = input;
+      return changeThread(threadId, input, "selectAccount", (hostId) =>
+        host.call(
+          "selectAccount",
+          { threadId, accountLabel },
           { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
-        );
-        const row = status.accounts.find(
-          (account) => account.label === accountLabel,
-        );
-        refusal = !status.poolConfigured
-          ? "pool-off"
-          : row === undefined
-            ? "unknown-account"
-            : row.status === "disabled" || row.status === "parked"
-              ? row.status
-              : row.status === "unavailable"
-                ? "install-unavailable"
-                : null;
-      } catch (error) {
-        warnHostFailure("selectAccount", error);
-        return refused("host-unavailable");
-      }
-      if (refusal !== null) {
-        return refused(refusal);
-      }
-      const updatedAtMs = Date.now();
-      pendingNewThreadByProject.set(projectId, {
-        accountLabel,
-        hostId,
-        updatedAtMs,
-      });
-      invalidator.now();
-      return {
-        ok: true,
-        reason: null,
-        preferredAccountLabel: accountLabel,
-        preferredAccountUpdatedAtMs: updatedAtMs,
-      };
+        ),
+      );
     },
 
     skipPreserveWait: async ({ threadId }) =>
@@ -464,34 +377,6 @@ export default function plugin(bb: BbPluginApi) {
             { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
           ),
       ),
-  });
-
-  /**
-   * Who gets the pick made in the new-thread composer: a visible root agy
-   * thread that no plugin made and nothing was forked into, created after the
-   * pick. Bound here rather than on the first command, which may come minutes
-   * later — after the next pick, or from an old thread after a plugin reload.
-   */
-  bb.events.on("thread.created", ({ thread }) => {
-    if (
-      thread.providerId !== "agy" ||
-      thread.parentThreadId !== null ||
-      thread.originKind !== null ||
-      thread.originPluginId !== null ||
-      thread.visibility !== "visible"
-    ) {
-      return;
-    }
-    const pending = pendingFor(thread.projectId);
-    if (pending === null || thread.createdAt < pending.updatedAtMs) {
-      return;
-    }
-    pendingNewThreadByProject.delete(thread.projectId);
-    rememberSelection(thread.id, {
-      accountLabel: pending.accountLabel,
-      updatedAtMs: pending.updatedAtMs,
-    });
-    invalidator.soon();
   });
 
   // Not contributeInstructions: its context does not say whose thread it is.

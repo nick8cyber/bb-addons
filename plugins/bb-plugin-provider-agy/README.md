@@ -136,6 +136,7 @@ provider is configured and not only here.
 | `harness-plug626.mjs` | account visibility and the manual pick: live state deltas, `session/replaced` texts, the read-only host RPC, the server, "don't wait". Each scenario runs in its own process, a few at once; `PLUG626_ONLY=V1.3,V7` narrows it, `PLUG626_JOBS=<n>` sets how many run together |
 | `src/orphan-watchdog.ts` | the pure half of the forgotten-command watchdog: thresholds, the wait/nudge/stop verdict, the subagent journal walk, the texts (see "Forgotten background commands") |
 | `harness-plug632.mjs` | the forgotten-command watchdog and the background-command guide: reminder, stop, held requests and their replay, late boundaries, every hands-off case. Each scenario runs in its own process, a few at once; `PLUG632_ONLY=A1,B5` narrows it, `PLUG632_JOBS=<n>` sets how many run together |
+| `harness-plug641.mjs` | the account in the model menu: nothing outside it, the option in `model/list` and in `bb/session-options`, a pick from the menu on both transports, and that bb lets go of a pick — kept or refused — delta by delta and in one batch. Each scenario runs in its own process, a few at once; `PLUG641_ONLY=W3.1,W5` narrows it, `PLUG641_JOBS=<n>` sets how many run together |
 | `scripts/test-harnesses.mjs` | sequential runner for all offline `harness-*.mjs` suites (`npm run test:harnesses`) |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
@@ -859,18 +860,37 @@ second turn that reuses the live child.
 
 ### Seeing and choosing the account
 
-The pill next to the model picker shows which pool account the thread is on;
-in the new-thread composer, which one it would get.
+Nothing about the account sits in the chat or the composer: no pill, no
+banner. It is in two places.
 
-| pill | meaning |
+**The model menu, section `Аккаунт`.** Closed, it takes no room at any width.
+The title is the status as of the last message, the list is the choice:
+
+| title | meaning |
+| --- | --- |
+| `Аккаунт · auto → a1` | a new thread would start on `a1`, whatever the model; plain `Аккаунт` — it depends on the model, see the hint of `auto` |
+| `Аккаунт · a1` | working on `a1` |
+| `Аккаунт · a1 (ждёт сброса 3м 12с)` | the thread is waiting out a short window on the same account |
+| `Аккаунт · a1 (сброс 1ч 12м)` | the quota of `a1` is closed |
+| `Аккаунт · a2 (← a1 · сброс 1ч 12м)` | the thread moved from `a1`, which reopens then |
+| `Аккаунт · a1 (припаркован)` | parked: the account needs a person |
+
+`auto` hands the thread back to the pool and moves nothing. An account picked
+for a new thread is where it starts; in an existing thread the pick goes with
+the next message. A pick that cannot work — cooling, parked, without the model,
+dead on start — goes back to `auto` by itself and is not tried again.
+
+**The Info tab.** `Antigravity account` opens the details, `Last account
+switch` says where the thread came from and why:
+
+| row | meaning |
 | --- | --- |
 | `● Авто: a1` / `📌 a1` | working on `a1`; chosen by the pool / by hand |
-| `● Авто → a1 · 3/5` | a new thread would start on `a1`; 3 of the 5 accounts that fit the model are open |
 | `⏳ a1 · сброс 3м 12с` | the quota is closed or the thread is waiting it out on the same account |
 | `↻ a1 → a2 · сброс 1ч 12м` | the next message moves the thread to `a2` |
 | `● a1 → a2` | the thread moved; the popover says why, when, and when `a1` reopens |
 | `📌 a1 → a2` | picked by hand: moves with the next message, or has already moved (see the tooltip) |
-| `⛔ a1`, `⛔ нет аккаунта` | parked with nowhere to go; nobody can take the model |
+| `⛔ a1` | parked with nowhere to go |
 
 The popover lists the pool with separate `Gemini` and `Claude / 3P` clocks.
 Clicking an open account picks it. An existing thread moves with its next
@@ -880,9 +900,7 @@ a long quota, parking or a model refusal still moves the thread on and returns
 it to "Auto". A keepalive ping or `/compact` leaves the pick for the next turn.
 While a thread waits out a short window, "Не ждать" moves it to a free account.
 
-Where plugin actions are hidden (a compact composer) the same text sits in the
-context row above the composer; wide panes have it in the thread context card
-and the Info tab. `session/replaced` names both accounts and the reason:
+`session/replaced` names both accounts and the reason:
 `Account switched a1 → a2: the quota window closed on a1 (resets at …); …`.
 
 The browser gets account labels — often e-mail addresses — but never tokens,

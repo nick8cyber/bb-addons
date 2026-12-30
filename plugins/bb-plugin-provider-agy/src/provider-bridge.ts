@@ -108,7 +108,10 @@ import {
 } from "./recovery.js";
 import {
   ACCOUNT_STATE_KIND,
+  SESSION_OPTIONS_KIND,
   accountSwitchCause,
+  menuPickOf,
+  withoutMenuPick,
 } from "./account-status-contract.js";
 import {
   type AccountTrack,
@@ -116,12 +119,15 @@ import {
   beginSwitch,
   checkPreferredAccount,
   landSwitch,
+  modelListAccountOptions,
   newAccountTrack,
+  nextSessionOptions,
   recordAccountState,
   replacedReason,
   resetChoice,
   switchResetAtMs,
   syncChoice,
+  takeMenuPick,
   watchPreserveWait,
   withSwitchPrefix,
 } from "./account-status-host.js";
@@ -592,6 +598,21 @@ function publishAccountState(session: Session): void {
       payload: state,
     });
   }
+  if (!session.identityAnnounced) {
+    return;
+  }
+  // §13.11: the `account` option of the model menu.
+  for (const options of nextSessionOptions({
+    dataDir: cliproxyRelayDataDir ?? "",
+    track: session.account,
+    inner: null,
+  })) {
+    emitDeltas(session, {
+      kind: "extension.state",
+      extensionKind: SESSION_OPTIONS_KIND,
+      payload: { options },
+    });
+  }
 }
 
 /** The session is about to leave `from`; see `beginSwitch` for chains. */
@@ -688,6 +709,45 @@ function syncPreferredAccount(
       ? (providerOptions as Record<string, unknown>)
       : {},
   );
+}
+
+/**
+ * §13.10: the pick a request carries from the model menu, on top of the known
+ * ones. Once per request, when it arrives. True when there was one.
+ */
+function takeRequestPick(
+  session: Session,
+  providerOptions: unknown,
+  pick: string | null,
+): boolean {
+  syncPreferredAccount(session, providerOptions);
+  return takeMenuPick(
+    session.account,
+    cliproxyRelayDataDir ?? "",
+    session.threadId,
+    pick,
+  );
+}
+
+/**
+ * Our key of `options.sessionOptions`, taken off the raw request: the schema
+ * would refuse the whole of it over a value that is merely no pick.
+ */
+function splitMenuPick(params: unknown): {
+  pick: string | null;
+  params: unknown;
+} {
+  const raw = params as { options?: unknown } | null | undefined;
+  const options = raw?.options;
+  return typeof options === "object" && options !== null
+    ? {
+        pick: menuPickOf(options),
+        params: {
+          ...raw,
+          options: withoutMenuPick(options as Record<string, unknown>),
+        },
+      }
+    : { pick: null, params };
 }
 
 /**
@@ -2692,7 +2752,11 @@ function failSession(
     !session.identityAnnounced
   ) {
     // The picked account never came up, and the conversation still belongs
-    // to the account before it: the next turn must not resume it elsewhere.
+    // to the account before it: the next turn must not resume it elsewhere,
+    // nor try the same pick again.
+    if (session.account.preferred.label === move.requested) {
+      resetChoice(session.account);
+    }
     session.accountLabel = move.from;
     session.account.pending = null;
   }
@@ -3729,10 +3793,25 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     void listAgyModels().then((models) => {
+      // For every answer anew: the pool changes faster than the catalog.
+      let accountOptions: ReturnType<typeof modelListAccountOptions> = null;
+      try {
+        accountOptions = modelListAccountOptions(
+          cliproxyRelayDataDir ?? "",
+          models.map((model) => modelFamilyOf(model.id)),
+        );
+      } catch (error) {
+        log(`model/list: no account option (${String(error)})`);
+      }
+      const sessionOptionsOf = (modelId: string) => {
+        const option = accountOptions?.get(modelFamilyOf(modelId));
+        return option === undefined ? {} : { sessionOptions: [option] };
+      };
       respondResult(id, {
         models: models.map((model, index) => ({
           id: model.id,
           model: model.id,
+          ...sessionOptionsOf(model.id),
           displayName: model.displayName,
           description: "",
           // agy encodes effort in the model id itself (…-high/-medium/-low),
@@ -3750,7 +3829,8 @@ const handlers: Record<string, RequestHandler> = {
   },
 
   [BRIDGE_REQUEST_METHODS.threadStart]: (id, params) => {
-    const parsed = threadStartParamsSchema.safeParse(params);
+    const menu = splitMenuPick(params);
+    const parsed = threadStartParamsSchema.safeParse(menu.params);
     if (!parsed.success) {
       invalidParams(
         id,
@@ -3767,7 +3847,7 @@ const handlers: Record<string, RequestHandler> = {
     }
     const session = newSession(data.threadId, data.cwd, { starting: true });
     sessions.set(data.threadId, session);
-    syncPreferredAccount(session, data.options.providerOptions);
+    takeRequestPick(session, data.options.providerOptions, menu.pick);
     if (accountsEnabled(process.env) && cliproxyRelayDataDir !== null) {
       const ledger = loadLedger(cliproxyRelayDataDir);
       const accounts = listAccounts(cliproxyRelayDataDir);
@@ -3862,7 +3942,8 @@ const handlers: Record<string, RequestHandler> = {
   },
 
   [BRIDGE_REQUEST_METHODS.threadResume]: (id, params) => {
-    const parsed = threadResumeParamsSchema.safeParse(params);
+    const menu = splitMenuPick(params);
+    const parsed = threadResumeParamsSchema.safeParse(menu.params);
     if (!parsed.success) {
       invalidParams(
         id,
@@ -3889,7 +3970,7 @@ const handlers: Record<string, RequestHandler> = {
       );
     }
     // Kept for the first turn: a resume carries no handoff here (§13.10).
-    syncPreferredAccount(session, data.options.providerOptions);
+    takeRequestPick(session, data.options.providerOptions, menu.pick);
     // A resume that lands on a still-cooling account must not restart on a
     // dead HOME: rotate to a free sibling and start fresh there instead.
     // A PARKED owner with no free sibling fails honestly — agy is never
@@ -3956,7 +4037,8 @@ const handlers: Record<string, RequestHandler> = {
   },
 
   [BRIDGE_REQUEST_METHODS.turnStart]: (id, params) => {
-    const parsed = turnStartParamsSchema.safeParse(params);
+    const menu = splitMenuPick(params);
+    const parsed = turnStartParamsSchema.safeParse(menu.params);
     if (!parsed.success) {
       invalidParams(id, BRIDGE_REQUEST_METHODS.turnStart, parsed.error.issues);
       return;
@@ -3976,15 +4058,25 @@ const handlers: Record<string, RequestHandler> = {
       prompt: promptText(data.input),
       clientRequestId: data.clientRequestId,
     });
-    syncPreferredAccount(session, data.options.providerOptions);
+    const picksAccount = takeRequestPick(
+      session,
+      data.options.providerOptions,
+      menu.pick,
+    );
     if (startTurnOnPick(session, turn)) {
       return;
+    }
+    if (picksAccount) {
+      // Nobody moves now — a ping, "/compact", a queued turn, a refused pick
+      // or a repeated one: bb learns at once what became of it (§13.11).
+      publishAccountState(session);
     }
     enqueueTurn(session, turn);
   },
 
   [BRIDGE_REQUEST_METHODS.turnSteer]: (id, params) => {
-    const parsed = turnSteerParamsSchema.safeParse(params);
+    // The turn is running already: the pick comes again with the next one.
+    const parsed = turnSteerParamsSchema.safeParse(splitMenuPick(params).params);
     if (!parsed.success) {
       invalidParams(id, BRIDGE_REQUEST_METHODS.turnSteer, parsed.error.issues);
       return;
