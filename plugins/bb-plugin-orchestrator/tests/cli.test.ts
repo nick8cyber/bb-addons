@@ -3403,3 +3403,74 @@ test("EXT-TASKS-RPC (R1, R9) run-queue and watchdog share SDK admission and igno
   assert.equal(statSync(marker).mtimeMs, mtime);
   assert.deepEqual(readdirSync(tasksDir), ["data.db"]);
 });
+
+test("PLUG-591 (§52.5 п.4–5): `holds` lists and clears quota holds only", async () => {
+  // The suite itself may run inside a bb thread — here the owner calls.
+  const savedThread = process.env.BB_THREAD_ID;
+  delete process.env.BB_THREAD_ID;
+  try {
+    const host = await hostWith({}, fakeCli().cli, {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          parentThreadId: null,
+          title: null,
+          titleFallback: null,
+          originPluginId: null,
+          projectId: "proj_main",
+        }),
+      } as never,
+    });
+    const store = new DelegationStore(host.bb.storage.database());
+    const until = Date.now() + 3_600_000;
+    const run = (args: string[], threadId?: string) =>
+      host.harness.runCli(["holds", ...args], threadId ? { threadId } : undefined);
+
+    assert.match((await run([])).stdout, /удержаний квоты нет/);
+    const place = () =>
+      store.hold("ultra", until, "monthly limit", "quota", {
+        kind: "long", token: "t", probeAt: until - 60_000, probeRoute: "r1",
+      });
+    place();
+    store.hold("boxed", until, "sandbox-unavailable: no bwrap", "sandbox");
+    store.hold("ultra", until, "sandbox-unavailable: no bwrap", "sandbox");
+    store.hold("past", Date.now() - 1, "expired");
+
+    const text = await run([]);
+    assert.equal(text.exitCode, 0);
+    assert.match(text.stdout, /^ultra: long .*monthly limit\n$/);
+    assert.ok(text.stdout.includes(new Date(until).toISOString()));
+    assert.deepEqual(JSON.parse((await run(["--json"])).stdout), {
+      ok: true,
+      holds: [{ group: "ultra", kind: "long", until, probeAt: until - 60_000, reason: "monthly limit" }],
+    });
+
+    const code = async (args: string[], threadId?: string) => {
+      const res = await run([...args, "--json"], threadId);
+      return res.exitCode === 0 ? "ok" : JSON.parse(res.stdout).error.code;
+    };
+    assert.equal(await code(["clear", "boxed"]), "not-found");
+    assert.equal(await code(["clear", "nope"]), "not-found");
+    assert.equal(await code(["clear"]), "invalid-arguments");
+    assert.equal(await code(["drop", "ultra"]), "invalid-arguments");
+
+    store.setThreadRole("thr_exec", "executor", "delegate");
+    store.setThreadRole("thr_help", "helper", "delegate");
+    store.setThreadRole("thr_deleg_arch", "architect", "delegate");
+    store.setThreadRole("thr_coord", "orchestrator", "owner");
+    store.setThreadRole("thr_arch", "architect", "owner");
+    for (const thread of ["thr_exec", "thr_help", "thr_deleg_arch"]) {
+      assert.equal(await code(["clear", "ultra"], thread), "caller-not-allowed", thread);
+      assert.ok(store.isHeld("ultra", Date.now(), "quota"));
+    }
+    for (const thread of [undefined, "thr_coord", "thr_arch"]) {
+      assert.equal(await code(["clear", "ultra"], thread), "ok", String(thread));
+      assert.equal(store.isHeld("ultra", Date.now(), "quota"), false);
+      place();
+    }
+    assert.ok(store.isHeld("ultra", Date.now(), "sandbox"), "the sandbox block stays");
+    assert.ok(store.isHeld("boxed", Date.now(), "sandbox"));
+  } finally {
+    if (savedThread !== undefined) process.env.BB_THREAD_ID = savedThread;
+  }
+});

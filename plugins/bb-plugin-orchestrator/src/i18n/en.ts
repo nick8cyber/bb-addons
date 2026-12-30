@@ -969,6 +969,11 @@ export const EN: Record<string, string> = {
   "cli.helpPolicyS": "Show or validate the configured policy",
   "cli.helpProjectConfigS": "Show, validate or edit per-project configuration overrides",
   "cli.helpInstructionsS": "Print the generated routing rule (§3)",
+  "cli.helpHoldsS": "Live quota holds: list them or lift one early",
+  "cli.holdLine": "{group}: {kind} until {until}, probe {probe} — {reason}",
+  "cli.holdsNone": "no quota holds",
+  "cli.holdNotFound": "no live quota hold on \"{group}\"",
+  "cli.holdCleared": "quota hold on \"{group}\" lifted",
   "cli.helpReconcileS":
     "Force a reconciliation pass (watchdog stage)",
   "cli.helpReleaseS":

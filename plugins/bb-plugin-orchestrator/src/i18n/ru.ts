@@ -978,6 +978,11 @@ export const RU: Record<string, string> = {
   "cli.helpProjectConfigS": "Показать, проверить или изменить попроектные переопределения",
   "cli.helpInstructionsS":
     "Напечатать сгенерированное правило раздачи (§3)",
+  "cli.helpHoldsS": "Живые удержания квоты: список и снятие раньше срока",
+  "cli.holdLine": "{group}: {kind} до {until}, проба {probe} — {reason}",
+  "cli.holdsNone": "удержаний квоты нет",
+  "cli.holdNotFound": "живого удержания квоты у «{group}» нет",
+  "cli.holdCleared": "удержание квоты «{group}» снято",
   "cli.helpReconcileS":
     "Принудительный проход сверки (стадия сторожа)",
   "cli.helpReleaseS":

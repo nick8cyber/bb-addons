@@ -27,3 +27,13 @@ export const ROUTE_HOLDS_SCOPE_MIGRATION = `CREATE TABLE route_holds_scoped (
     FROM route_holds;
   DROP TABLE route_holds;
   ALTER TABLE route_holds_scoped RENAME TO route_holds`;
+
+/** orchestrator §52.3 п.1 (PLUG-591): what a hold is, who may rewrite it
+ * and its probe. Existing rows stay `short` holds without a probe. */
+export const ROUTE_HOLDS_PROBE_MIGRATION = `ALTER TABLE route_holds ADD COLUMN kind TEXT NOT NULL DEFAULT 'short';
+  ALTER TABLE route_holds ADD COLUMN set_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE route_holds ADD COLUMN token TEXT;
+  ALTER TABLE route_holds ADD COLUMN probe_at INTEGER;
+  ALTER TABLE route_holds ADD COLUMN probe_route TEXT;
+  ALTER TABLE route_holds ADD COLUMN probe_started_at INTEGER;
+  ALTER TABLE route_holds ADD COLUMN probe_thread_id TEXT`;

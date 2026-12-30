@@ -27,7 +27,13 @@ export interface BbCliResult {
 }
 
 export interface BbCli {
-  run(args: string[], opts?: { timeoutMs?: number }): Promise<BbCliResult>;
+  run(args: string[], opts?: BbCliRunOptions): Promise<BbCliResult>;
+}
+
+export interface BbCliRunOptions {
+  timeoutMs?: number;
+  /** §52.4 п.5 (PLUG-591): variables the child must not inherit. */
+  unsetEnv?: readonly string[];
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -47,15 +53,18 @@ export function createBbCli(
         // the getter is resolved per call (it is bind-gated until the
         // server listens) with `process.env.BB_SERVER_URL` as fallback.
         const bbServerUrl = serverUrl?.() ?? process.env.BB_SERVER_URL;
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          ...(bbServerUrl ? { BB_SERVER_URL: bbServerUrl } : {}),
+        };
+        for (const name of opts?.unsetEnv ?? []) delete env[name];
         execFile(
           bin,
           args,
           {
             timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
             maxBuffer: MAX_BUFFER,
-            env: bbServerUrl
-              ? { ...process.env, BB_SERVER_URL: bbServerUrl }
-              : process.env,
+            env,
           },
           (error, stdout, stderr) => {
             if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -88,7 +97,7 @@ const label = (args: readonly string[]) => `bb ${args.join(" ")}`;
 export async function runChecked(
   cli: BbCli,
   args: string[],
-  opts?: { timeoutMs?: number },
+  opts?: BbCliRunOptions,
 ): Promise<BbCliResult> {
   const res = await cli.run(args, opts);
   if (res.exitCode !== 0) {
@@ -106,7 +115,7 @@ export async function runChecked(
 export async function runJson<T>(
   cli: BbCli,
   args: string[],
-  opts?: { timeoutMs?: number },
+  opts?: BbCliRunOptions,
 ): Promise<T> {
   const res = await runChecked(cli, args, opts);
   const text = res.stdout.trim();

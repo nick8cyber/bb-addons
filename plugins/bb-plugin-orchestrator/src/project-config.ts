@@ -999,6 +999,11 @@ export function resolveEffectivePolicy(
           ...(isRecord(globalObj[dictKey]) ? globalObj[dictKey] : {}),
         };
         for (const [k, v] of Object.entries(dVal)) {
+          // §52.5 п.3 (PLUG-591): a quota hold is shared by every project.
+          if (dictKey === "timing" && k === "longQuotaHoldMinutes") {
+            err(`${basePath}.policy.${dictKey}.${k}`, t("pol.projectQuotaShared"));
+            continue;
+          }
           if (v === null) {
             err(
               `${basePath}.policy.${dictKey}.${k}`,

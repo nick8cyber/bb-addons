@@ -40,7 +40,19 @@ test("migrations create the §7 schema", () => {
   const holdColumns = (db
     .prepare(`PRAGMA table_info(route_holds)`)
     .all() as { name: string }[]).map((c) => c.name);
-  assert.deepEqual(holdColumns.sort(), ["quota_group", "reason", "scope", "until"]);
+  assert.deepEqual(holdColumns.sort(), [
+    "kind",
+    "probe_at",
+    "probe_route",
+    "probe_started_at",
+    "probe_thread_id",
+    "quota_group",
+    "reason",
+    "scope",
+    "set_at",
+    "token",
+    "until",
+  ]);
 
   const itemColumns = (db
     .prepare(`PRAGMA table_info(janitor_items)`)
@@ -669,6 +681,8 @@ test("Zero-Leak §3.2 п.1 (PLUG-460): route_holds is rebuilt with scope; legacy
     { quota_group: "pub", scope: "sandbox", until, reason: "sandbox-unavailable: unprivileged userns restricted" },
     { quota_group: "zen", scope: "quota", until, reason: "quota: daily" },
   ]);
+  // The store speaks the current schema (PLUG-591 adds columns later on).
+  for (const m of MIGRATIONS.slice(idx + 1)) db.exec(m);
   const store = new DelegationStore(db);
   // One key, two independent scopes (composite primary key).
   store.hold("pub", until + 1, "quota: weekly");

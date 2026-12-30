@@ -56,8 +56,9 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   `delegate` re-checks the caller at call time (`not-a-coordinator`).
 - **Watchdog** (background service, §5): first-response window
   (`firstResponseSeconds`) → `stalled` + stop; quota detection
-  (`errorInfo.category`, then text patterns) → `quota`, 15-minute
-  `route_holds` on the quota group; a removed model (`thread.start
+  (`errorInfo.category`, then text patterns) → `quota` and a
+  `route_holds` entry on the quota group (see «Quota holds»); a removed
+  model (`thread.start
   failed` before the first turn, `model not found` patterns) →
   `unavailable`: `stalled`, 15-minute hold on the route itself, no stop —
   the executor never ran; `done`/`cancelled`/`failed`/`approval`/
@@ -451,6 +452,19 @@ loads with a deprecation warning, never an error (§20.2).
   (default 1200) the dispatch advances to the next chain route, or
   fails `route-busy-timeout` when no alternative remains. The queue
   counts inside `limits.maxActive`.
+- **Quota holds** (§52): a refused quota group stays closed until the
+  reset time named in the refusal text or by a fully used `usageLimits`
+  window; a monthly or weekly limit without a time —
+  `timing.longQuotaHoldMinutes` (default 1440); anything else —
+  `timing.quotaHoldMinutes`. `routes.<name>.longQuotaPatterns` (up to 20
+  strings) adds this route's monthly/weekly limit texts to the built-in
+  ones. While a long hold lasts, one hidden request per
+  `longQuotaHoldMinutes` checks whether the limit has opened: it runs in
+  the personal project, uses no task round and is never sent through a
+  `public` route. A shorter hold never replaces a longer one.
+  `bb orchestrator holds [--json]` lists live quota holds,
+  `bb orchestrator holds clear <group>` lifts one early (owner,
+  coordinator or architect).
 - **Policy aliases** (§20.3): `routeAliases`, `presetAliases` and
   `quotaGroupAliases` translate route, preset and quota-group names —
   no provider names are hardcoded. A direct config match wins over an
@@ -918,6 +932,8 @@ Check commands (`checks`) run in their own process group, which is
 killed on refusal or timeout — so they must not daemonize (`setsid`,
 double fork): a process that leaves its group escapes cleanup.
 Watchdog timeouts — `policy.timing`: `quotaHoldMinutes` (15),
+`longQuotaHoldMinutes` (1440, 60–10080, global policy only — a project
+layer cannot set it),
 `approvalRepeatMinutes` (10), `postDispatchGraceMinutes` (5),
 `bbNotifyWaitSeconds` (120), `coordinatorWatchdogEnabled` (true),
 `coordinatorIdleMinutes` (5), `coordinatorMaxNudges` (3). Out-of-range values warn and fall back to
