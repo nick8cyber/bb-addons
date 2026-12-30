@@ -28,6 +28,12 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  planHeaderMerge,
+  stageHeaderMerge,
+  treeHoldsFiles,
+  type HeaderMergeFile,
+} from "./header-merge.js";
+import {
   policyLoadRefusalError,
   type ProjectPolicyLoad,
 } from "./project-config.js";
@@ -1636,6 +1642,63 @@ async function gitRefExists(
   return res.exitCode === 0;
 }
 
+type ReleaseHeaderMerge =
+  | { ok: true; files: HeaderMergeFile[]; oids: ReadonlyMap<string, string> }
+  | { ok: false; detail?: string };
+
+const HEADER_MERGE_LISTED_FILES = 5;
+
+/**
+ * §57.4 пп. 1–2 (r34.89, PLUG-607): finishes a merge stopped on document
+ * headers only — writes, stages and commits it with the hooks on. Any refusal
+ * leaves the abort to the caller.
+ */
+async function finishHeaderMerge(
+  deps: ReleaseDeps,
+  repo: string,
+  opts: { message: string; lockHeld: () => boolean },
+): Promise<ReleaseHeaderMerge> {
+  const t = deps.t ?? T_RU;
+  const plan = await planHeaderMerge(deps.cmd, repo, t);
+  if (!plan.ok) {
+    if (plan.bodyPaths.length > 0) {
+      const more = plan.bodyPaths.length - HEADER_MERGE_LISTED_FILES;
+      return {
+        ok: false,
+        detail: t("rel.mergeConflictFiles", {
+          files:
+            plan.bodyPaths.slice(0, HEADER_MERGE_LISTED_FILES).join(", ") +
+            (more > 0 ? ` (+${more})` : ""),
+        }),
+      };
+    }
+    return {
+      ok: false,
+      detail: plan.reason ? t("rel.headerMergeFailed", { reason: plan.reason }) : undefined,
+    };
+  }
+  if (!opts.lockHeld()) return { ok: false };
+  const oids = await stageHeaderMerge(deps.cmd, repo, plan.files);
+  if (!oids || !opts.lockHeld()) {
+    return {
+      ok: false,
+      detail: t("rel.headerMergeFailed", { reason: t("hdr.writeFailed") }),
+    };
+  }
+  // The server process may carry an agent's BB_THREAD_ID; the pre-commit role
+  // rules judge that agent's copies, not the pipeline's own commit. The leak,
+  // target and project hooks do not read it and still run.
+  const commit = await deps.cmd.run("git", ["-C", repo, "commit", "-m", opts.message], {
+    timeoutMs: 300_000,
+    env: { BB_THREAD_ID: undefined },
+  });
+  if (commit.exitCode !== 0) {
+    const out = (commit.stderr.trim() || commit.stdout.trim() || t("rel.noOutput")).slice(-400);
+    return { ok: false, detail: t("rel.headerMergeCommitFailed", { out }) };
+  }
+  return { ok: true, files: plan.files, oids };
+}
+
 async function syncBranch(
   deps: ReleaseDeps,
   repo: string,
@@ -1829,15 +1892,34 @@ async function syncBranch(
         ],
         { timeoutMs: 300_000 },
       );
+      let headerMerge: Extract<ReleaseHeaderMerge, { ok: true }> | null = null;
       if (res.exitCode !== 0) {
-        if (!ctx.lock || lockOwnedBy(ctx.lock.lockPath, ctx.lock.owner)) {
-          await git(deps, repo, ["merge", "--abort"], { allowFail: true });
-          if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+        const lockHeld = () =>
+          !ctx.lock || lockOwnedBy(ctx.lock.lockPath, ctx.lock.owner);
+        // §57.4 (PLUG-607): a conflict in document headers only is finished here.
+        // A timed-out merge may still be half-written — nothing to build on.
+        const attempt: ReleaseHeaderMerge =
+          !res.timedOut && lockHeld()
+            ? await finishHeaderMerge(deps, repo, {
+                message: `merge ${remoteBaseSha.slice(0, 7)}`,
+                lockHeld,
+              })
+            : { ok: false };
+        if (!attempt.ok) {
+          // A commit that did land is undone by the release's own copy restore,
+          // which needs the lock's `sync:` line.
+          const head = await git(deps, repo, ["rev-parse", "HEAD"], { allowFail: true });
+          const landed = head !== "" && head !== ctx.expectedSha;
+          if (lockHeld() && !landed) {
+            await git(deps, repo, ["merge", "--abort"], { allowFail: true });
+            if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+          }
+          throw new OrchestratorError(
+            "release-refused",
+            t("rel.mergeConflict", { target }) + (attempt.detail ? `; ${attempt.detail}` : ""),
+          );
         }
-        throw new OrchestratorError(
-          "release-refused",
-          t("rel.mergeConflict", { target }),
-        );
+        headerMerge = attempt;
       }
       // §17.3 (ревью PLUG-216 Б1): the only tips the sync may leave are
       // the pipeline's own merge commit (first parent the vetted tip,
@@ -1861,8 +1943,23 @@ async function syncBranch(
         const isFastForward =
           head === remoteBaseSha &&
           (await isAncestor(deps, repo, ctx.expectedSha, remoteBaseSha));
+        if (
+          isPipelineMerge &&
+          headerMerge &&
+          !(await treeHoldsFiles(deps.cmd, repo, head, headerMerge.oids))
+        ) {
+          throw new OrchestratorError(
+            "release-refused",
+            `${t("rel.mergeConflict", { target })}; ${t("rel.headerMergeCommitDiffers")}`,
+          );
+        }
         if (isPipelineMerge) {
           pipelineShas.push(head);
+          for (const file of headerMerge?.files ?? []) {
+            deps.log?.info?.(
+              `orchestrator: release ${ctx.taskKey}: header merged ${file.path} r${file.oldRev ?? "—"} -> r${file.newRev ?? "—"}`,
+            );
+          }
         }
         if (!isPipelineMerge && !isFastForward) {
           const extra = (

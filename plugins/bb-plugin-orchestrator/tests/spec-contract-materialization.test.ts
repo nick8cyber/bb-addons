@@ -9,7 +9,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { makeTempDir } from "./helpers/temp.js";
-import type { CmdRunner } from "../src/cmd.js";
+import { createCmd, type CmdRunner } from "../src/cmd.js";
+import { runDelegate } from "../src/delegate.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { parsePolicy, type PolicyLoad } from "../src/policy.js";
 import type { BbCli } from "../src/bb-cli.js";
@@ -1486,4 +1487,143 @@ test("§31.9 Тест 11: договор, заменённый во время m
   assert.equal(finalContract.approval_id, c1ApprovalId);
   assert.equal(finalContract.updated_at, 2000);
   assert.equal(store.get(d.id)!.spec_contract_at, null, "отметка однократной записи должна откатиться");
+});
+
+// ── §57.6 (r34.89, PLUG-607): a new revision replaces the accepted one ─────
+
+const P607_DOC = "docs/specs/sample-feature.md";
+const P607_OTHER = "docs/specs/other-feature.md";
+
+/**
+ * The accepted revision sits in the task branch only; main then changed another
+ * contract document, and the new revision was written on top of main.
+ */
+async function plug607NewRevision(verdict: { verdict: "OK" | "CHANGES"; blockers: number }) {
+  const { dir, run } = createGitRepo();
+  const cmd = createCmd();
+  const put = (files: Record<string, string>, message: string): string => {
+    mkdirSync(join(dir, "docs/specs"), { recursive: true });
+    for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, path), text);
+    run(["add", "."]);
+    run(["commit", "-qm", message]);
+    return run(["rev-parse", "HEAD"]).trim();
+  };
+  const root = put({ [P607_DOC]: "# Sample\n", [P607_OTHER]: "# Other\n" }, "docs: base");
+  run(["checkout", "-qb", "demo-task"]);
+  const accepted = put({ [P607_DOC]: "# Sample\n\nRule 1.\n" }, "docs: accepted");
+  run(["checkout", "-q", "main"]);
+  const target = put({ [P607_OTHER]: "# Other\n\nChanged by DEMO-2.\n" }, "docs: demo 2");
+  run(["update-ref", "refs/remotes/origin/main", target]);
+  run(["checkout", "-q", "demo-task"]);
+  run(["merge", "-q", "--no-edit", "main"]);
+  const head = put({ [P607_DOC]: "# Sample\n\nRule 1, new.\n\nRule 2.\n" }, "docs: next revision");
+
+  const store = setupStore();
+  store.insertTask({
+    taskKey: "DEMO-1",
+    projectId: "proj-demo",
+    coordinatorThreadId: "coord-demo",
+    route: "feature",
+    level: "complex",
+    confirmationMode: "auto",
+  });
+  store.saveSpecContract({
+    taskKey: "DEMO-1",
+    projectId: "proj-demo",
+    kind: "behavior_change",
+    specPath: `${P607_DOC},${P607_OTHER}`,
+    specSha: accepted,
+    approvalId: `appr:proj-demo:DEMO-1:${accepted}:1`,
+    preparedBaseSha: root,
+  });
+
+  const text = JSON.stringify({
+    version: 1,
+    publicProjects: ["proj-demo"],
+    specBeforeCode: true,
+    levels: {
+      complex: { chain: ["exec"], role: "executor" },
+      review: { chain: ["rev"], role: "auditor" },
+    },
+    routes: {
+      exec: { preset: "exec-preset", provider: "demo", trust: "trusted-cloud" },
+      rev: { preset: "rev-preset", provider: "demo", trust: "trusted-cloud" },
+    },
+  });
+  const load = parsePolicy(text);
+  const answers: Array<[string, unknown]> = [
+    ["tasks preset list", { presets: [{ name: "exec-preset", id: "p1" }, { name: "rev-preset", id: "p2" }] }],
+    ["tasks preset show", {
+      preset: {
+        providerId: "demo", modelId: "m1", reasoningLevel: "medium",
+        permissionMode: "auto", environmentKind: "project-default",
+      },
+    }],
+    ["tasks show", {
+      task: { id: "t1", key: "DEMO-1", title: "Demo task", status: "in_progress" },
+      project: { name: "p", linkedBbProjectId: "proj-demo" },
+      subtasks: [], attachments: [], comments: [],
+    }],
+  ];
+  const deps = {
+    store,
+    policy: () => load.policy,
+    loadPolicy: async () => load,
+    bbCli: {
+      run: async (args: string[]) => {
+        const hit = answers.find(([prefix]) => args.join(" ").startsWith(prefix));
+        return { exitCode: 0, stdout: hit ? JSON.stringify(hit[1]) : "", stderr: "" };
+      },
+    },
+    threads: {
+      spawn: async () => ({ id: "thread-demo" }),
+      update: async () => ({}),
+      stop: async () => ({}),
+      updatePluginMetadata: async () => ({}),
+    },
+    probes: { roleByThreadId: () => "orchestrator" },
+    primaryHostId: async () => "host_demo",
+    cmd,
+    repoRoot: dir,
+    workGraphMode: "shadow",
+    approvalMode: "auto",
+  } as unknown as Parameters<typeof runDelegate>[1];
+  const caller = {
+    threadId: "coord-demo", parentThreadId: null, title: "coordinator",
+    originPluginId: null, projectId: "proj-demo",
+  };
+
+  const review = await runDelegate(
+    { taskKey: "DEMO-1", level: "review", kind: "spec_review", from: head, baseSha: target, caller } as any,
+    deps,
+  );
+  assert.ok(store.setStatusIf(review.delegationId, "running", "done", { reviewVerdict: verdict }));
+  const materialized = await materializeSpecReviewContractOnVerdict({
+    store,
+    delegation: store.get(review.delegationId)!,
+    reviewVerdict: verdict,
+    cmd,
+    approvalMode: "auto",
+    policy: load.policy,
+    workGraphMode: "shadow",
+  });
+  const code = () =>
+    runDelegate({ taskKey: "DEMO-1", level: "complex", from: head, caller } as any, deps);
+  return { store, accepted, head, materialized, code };
+}
+
+test("PLUG-607 R24: an OK on the new revision replaces the contract, and code starts from it", async () => {
+  const s = await plug607NewRevision({ verdict: "OK", blockers: 0 });
+  assert.equal(s.materialized, true);
+  const contract = s.store.getSpecContract("DEMO-1")!;
+  assert.equal(contract.spec_sha, s.head);
+  assert.deepEqual(contract.spec_path!.split(",").sort(), [P607_OTHER, P607_DOC]);
+  assert.equal((await s.code()).status, "running");
+});
+
+test("PLUG-607 R25: without an OK the contract stays, and code from the new revision is refused", async () => {
+  const s = await plug607NewRevision({ verdict: "CHANGES", blockers: 1 });
+  assert.equal(s.materialized, false);
+  assert.equal(s.store.getSpecContract("DEMO-1")!.spec_sha, s.accepted);
+  await assert.rejects(s.code(), (e: any) => e.code === "spec-gate-violation");
 });

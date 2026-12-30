@@ -58,6 +58,9 @@ export const EN: Record<string, string> = {
   "instr.reviewRoundN": "round {round}",
   "instr.tagResearcher": " (research — internet search)",
   "instr.attachList": "Attached files (read them in the repo): {list}",
+  // §57.5 п.3 (r34.89, PLUG-607)
+  "instr.targetAhead":
+    "The main branch has moved ahead. If you merge it and a document header conflicts, run `bb orchestrator resolve-header`; do not edit `updated:` and `revision:` by hand. If the command refuses, stop and ask the coordinator.",
   "instr.noCode":
     "no-code task: do not change repository files, do not commit; the report is the result",
   "instr.noCodeFinal":
@@ -309,6 +312,39 @@ export const EN: Record<string, string> = {
     "release {taskKey}: after rebase, branch {branch} has commits outside " +
     "the reviewed range: {list}",
   "rel.mergeConflict": "merge {target}: conflict — resolve manually",
+  // §57.4 п.3 (r34.89, PLUG-607)
+  "rel.mergeConflictFiles": "outside the document header: {files}",
+  "rel.headerMergeFailed": "the header could not be merged: {reason}",
+  "rel.headerMergeCommitFailed": "the merged header commit was refused: {out}",
+  "rel.headerMergeCommitDiffers": "the commit does not hold the merged content",
+  // §57.3, §57.5 (r34.89, PLUG-607)
+  "hdr.body-conflict": "conflict in the document body",
+  "hdr.no-header-conflict": "no conflict in the header",
+  "hdr.date-format": "the date is not YYYY-MM-DD",
+  "hdr.revision-format": "the revision number could not be read",
+  "hdr.revision-parts": "the revision numbers have a different number of parts",
+  "hdr.quotes": "the quotes around the `revision:` value differ",
+  "hdr.line-endings": "the line endings differ",
+  "hdr.not-single-insert": "one side rewrote or removed a part of the earlier record",
+  "hdr.different-places": "the records were added in different places of the line",
+  "hdr.revision-mismatch": "the revision numbers of the header lines disagree",
+  "hdr.self-check": "the result did not pass the document check",
+  "hdr.too-large": "the file is too large",
+  "hdr.not-text": "the file is not text",
+  "hdr.too-many-conflicts": "too many conflicts",
+  "hdr.git-error": "git failed",
+  "hdr.writeFailed": "could not write the files or stage them",
+  "hdr.refusedHint": "no file was changed; stop and ask the coordinator",
+  "hdr.noCopy": "the thread has no working copy",
+  "hdr.otherHost": "the working copy is on another host",
+  "hdr.copyLocked": "the working copy is held by a plugin lock",
+  "hdr.noMerge": "there is no unfinished merge",
+  "hdr.octopus": "more than one commit is being merged",
+  "hdr.notTarget": "the commit being merged is not from the main branch (origin/{target})",
+  "hdr.edited": "the file was already edited: {path}",
+  "hdr.notDocument": "not an .md document",
+  "hdr.missingVersion": "one of the three versions is missing or it is not a regular file",
+  "hdr.bodyLeft": "body conflicts left: {n}",
   "rel.checksCommitsDuring":
     "release {taskKey}: during the checks, commits landed on {branch} " +
     "above the reviewed tip: {list}",
@@ -973,6 +1009,14 @@ export const EN: Record<string, string> = {
   "cli.helpMergeS":
     "Merge a finished round's result into the coordinator's " +
     "worktree (§14)",
+  "cli.helpResolveHeaderS":
+    "merge document headers (updated:, revision:) during an unfinished merge of the main branch",
+  "cli.resolveHeaderNoThread":
+    "resolve-header works only from a bb thread (BB_THREAD_ID is absent)",
+  "cli.resolveHeaderResolved": "resolved: {path} r{from} -> r{to}",
+  "cli.resolveHeaderPartial": "header resolved, the rest is manual: {path} ({reason})",
+  "cli.resolveHeaderRemaining": "remaining: {path} ({reason})",
+  "cli.resolveHeaderNone": "no conflicts",
   "cli.helpPolicyS": "Show or validate the configured policy",
   "cli.helpProjectConfigS": "Show, validate or edit per-project configuration overrides",
   "cli.helpInstructionsS": "Print the generated routing rule (§3)",

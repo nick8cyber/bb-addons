@@ -13639,3 +13639,180 @@ test("PLUG-631 §53.4: a refused acceptance keeps the mark, an accepted release 
   );
   assert.equal(accepted.store.clearCoordinatorWait("PLUG-1"), true, "a second release refused");
 });
+
+// ── §57.4 (r34.89, PLUG-607): the release finishes a header-only conflict ──
+
+const P607_DOC = "docs/specs/sample-feature.md";
+const p607Doc = (rev: string, updated: string, own: string, body = "") =>
+  `---\ntitle: Sample Feature\nupdated: ${updated}\nrevision: ${rev} (${own}r1.3 / DEMO-0)\n---\n\n## 1. Rules\n\nRule a.\n${body}`;
+
+/** `feat-x` and `origin/main` both took r1.4; extra files collide on demand. */
+function makePlug607Repo(opts: {
+  task?: Record<string, string>;
+  target?: Record<string, string>;
+  taskBody?: string;
+  targetBody?: string;
+} = {}) {
+  const { repo, seed } = makeRepo();
+  const put = (dir: string, files: Record<string, string>, message: string) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(dir, path, ".."), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    }
+    gitR(dir, ["add", "."]);
+    gitR(dir, ["commit", "-m", message]);
+  };
+  put(seed, { [P607_DOC]: p607Doc("1.3", "2026-12-01", "") }, "docs: base");
+  gitR(seed, ["push", "origin", "main"]);
+  gitR(repo, ["fetch", "origin"]);
+  gitR(repo, ["rebase", "origin/main"]);
+  put(repo, {
+    [P607_DOC]: p607Doc("1.4", "2026-12-02", "r1.4 / DEMO-1; предыдущая — ", opts.taskBody),
+    "docs/specs/acceptance/demo-1.md": "# DEMO-1, r1.4\n",
+    ...opts.task,
+  }, "docs: demo 1");
+  put(seed, {
+    [P607_DOC]: p607Doc("1.4", "2026-12-03", "r1.4 / DEMO-2; предыдущая — ", opts.targetBody),
+    ...opts.target,
+  }, "docs: demo 2");
+  gitR(seed, ["push", "origin", "main"]);
+  return { repo, seed, tip: gitR(repo, ["rev-parse", "HEAD"]) };
+}
+
+const p607Hook = (repo: string, body: string) =>
+  writeFileSync(join(repo, ".git/hooks/pre-commit"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+
+/** The release refuses, and the copy is back on the task's commit. */
+async function plug607Refusal(repo: string, tip: string, deps: ReleaseDeps): Promise<string> {
+  const err = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps).then(
+    () => null,
+    (e: unknown) => e as OrchestratorError,
+  );
+  assert.equal(err?.code, "release-refused", err?.message);
+  assert.equal(gitR(repo, ["status", "--porcelain"]), "");
+  assert.equal(gitR(repo, ["rev-parse", "HEAD"]), tip);
+  assert.equal(existsSync(join(repo, ".git/MERGE_HEAD")), false);
+  return err!.message;
+}
+
+test("PLUG-607 R14/R17: a header-only conflict does not stop the release", async () => {
+  const { repo, seed, tip } = makePlug607Repo();
+  // The role rules of the shared pre-commit hook must not see the agent thread
+  // whose shell started the server; the hook itself still runs.
+  const seen = join(makeTempDir("p607-hook-"), "seen");
+  p607Hook(repo, `echo "thread=\${BB_THREAD_ID-none}" >> '${seen}'`);
+  const { deps, db } = makeDeps(repo);
+  const lines: string[] = [];
+  deps.log = { info: (m: string) => lines.push(m) } as never;
+  const before = process.env.BB_THREAD_ID;
+  process.env.BB_THREAD_ID = "thr_demo_agent";
+  try {
+    const res = await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
+    assert.equal(res.status, "auditing");
+  } finally {
+    if (before === undefined) delete process.env.BB_THREAD_ID;
+    else process.env.BB_THREAD_ID = before;
+  }
+  const head = gitR(repo, ["rev-parse", "HEAD"]);
+  const target = gitR(seed, ["rev-parse", "HEAD"]);
+  assert.equal(gitR(repo, ["log", "-1", "--format=%P"]), `${tip} ${target}`);
+  assert.equal(gitR(repo, ["log", "-1", "--format=%B"]), `merge ${target.slice(0, 7)}`);
+  assert.ok(JSON.stringify(db.prepare("SELECT pipeline_shas FROM releases").all()).includes(head));
+  assert.equal(readFileSync(seen, "utf8"), "thread=none\n");
+  assert.match(
+    readFileSync(join(repo, P607_DOC), "utf8"),
+    /^updated: 2026-12-03\nrevision: 1\.5 \(r1\.5 \/ DEMO-1; предыдущая — r1\.4 \/ DEMO-2; предыдущая — r1\.3 \/ DEMO-0\)$/m,
+  );
+  assert.equal(
+    readFileSync(join(repo, "docs/specs/acceptance/demo-1.md"), "utf8"),
+    "# DEMO-1, r1.4\n",
+  );
+  assert.ok(lines.includes(`orchestrator: release PLUG-1: header merged ${P607_DOC} r1.4 -> r1.5`));
+});
+
+test("PLUG-607 R15: a conflict outside the header is refused with the files named", async () => {
+  const code = makePlug607Repo({ task: { "a.ts": "1\n" }, target: { "a.ts": "2\n" } });
+  assert.match(
+    await plug607Refusal(code.repo, code.tip, makeDeps(code.repo).deps),
+    /merge origin\/main: конфликт — сведи вручную; вне шапки документа: a\.ts$/,
+  );
+  const body = makePlug607Repo({ taskBody: "Rule of task.\n", targetBody: "Rule of target.\n" });
+  assert.match(
+    await plug607Refusal(body.repo, body.tip, makeDeps(body.repo).deps),
+    /вне шапки документа: docs\/specs\/sample-feature\.md$/,
+  );
+  const many = (value: string) =>
+    Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`c${i}.ts`, value]));
+  const list = makePlug607Repo({ task: many("1\n"), target: many("2\n") });
+  assert.match(
+    await plug607Refusal(list.repo, list.tip, makeDeps(list.repo).deps),
+    /: c0\.ts, c1\.ts, c2\.ts, c3\.ts, c4\.ts \(\+2\)$/,
+  );
+});
+
+test("PLUG-607 R16: a hook that refuses the commit leaves the copy clean", async () => {
+  const { repo, tip } = makePlug607Repo();
+  p607Hook(repo, "echo 'demo hook says no' >&2\nexit 1");
+  const { deps } = makeDeps(repo);
+  const commands: string[][] = [];
+  const run = deps.cmd.run;
+  deps.cmd = {
+    run: (file, args, o) => {
+      commands.push(args);
+      return run(file, args, o);
+    },
+  };
+  assert.match(
+    await plug607Refusal(repo, tip, deps),
+    /коммит сведённой шапки отклонён: [\s\S]*demo hook says no/,
+  );
+  assert.equal(commands.flat().includes("--no-verify"), false);
+});
+
+test("PLUG-607 §57.4: an odd header and a merge without conflict records are refused", async () => {
+  const bad = makePlug607Repo();
+  const doc = join(bad.repo, P607_DOC);
+  writeFileSync(doc, readFileSync(doc, "utf8").replace("2026-12-02", "soon"));
+  gitR(bad.repo, ["commit", "-am", "docs: odd date"]);
+  assert.match(
+    await plug607Refusal(bad.repo, gitR(bad.repo, ["rev-parse", "HEAD"]), makeDeps(bad.repo).deps),
+    /шапку свести не удалось: docs\/specs\/sample-feature\.md: дата не в виде/,
+  );
+
+  const failed = makePlug607Repo();
+  const { deps } = makeDeps(failed.repo);
+  const run = deps.cmd.run;
+  const commits: string[][] = [];
+  deps.cmd = {
+    run: async (file, args, o) => {
+      if (args[2] === "commit") commits.push(args);
+      return args[2] === "merge" && args[3] === "-m"
+        ? { exitCode: 1, stdout: "", stderr: "boom" }
+        : run(file, args, o);
+    },
+  };
+  assert.match(await plug607Refusal(failed.repo, failed.tip, deps), /сведи вручную$/);
+  assert.deepEqual(commits, []);
+});
+
+test("PLUG-607 §57.4 п.3: a commit with other content is refused and undone", async () => {
+  const { repo, tip } = makePlug607Repo();
+  // the hook rewrites the staged document behind the release's back
+  p607Hook(repo, `echo extra >> ${P607_DOC}\ngit add ${P607_DOC}`);
+  assert.match(
+    await plug607Refusal(repo, tip, makeDeps(repo).deps),
+    /в коммите не то содержимое, что сведено/,
+  );
+});
+
+test("PLUG-607 §57.4 п.6: sync=rebase keeps its refusal", async () => {
+  const { repo, tip } = makePlug607Repo();
+  const { deps } = makeDeps(repo, {
+    releaseText: JSON.stringify({
+      commitIdentity: "Agent <agent@x.io>",
+      defaults: { target: { action: "push", branch: "main" }, checks: [], sync: "rebase" },
+      projects: { proj_main: {} },
+    }),
+  });
+  assert.match(await plug607Refusal(repo, tip, deps), /rebase/);
+});
