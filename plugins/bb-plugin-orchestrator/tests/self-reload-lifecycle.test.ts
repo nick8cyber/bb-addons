@@ -1042,7 +1042,7 @@ test("§48.6 п.1 & п.14: исходный инцидент дословно (c
 // ────────────────────────────────────────────────────────────────────────
 
 test("§48.6 п.1а: чужое завершение выкладки — (а) долгая уборка merged-upstream, (б) 26.12 PR merging + потолок, (в) 2 команды postPublish, (г) падающее завершение, (д) закрытые ворота, (е) две выкладки плагина", async () => {
-  // (а) Б — merged-upstream с долгой уборкой; А заказала перезагрузку → отложена с «завершение выкладки PLUG-B»
+  // (а) Б — merged-upstream с долгой уборкой после итога (release r11.39); А заказала перезагрузку → отложена с «уборка копий PLUG-B»
   {
     const { root, repo, seed } = makeRepoWithSeed("orch-1a-a-");
     const { db, store } = openMigratedDb();
@@ -1105,38 +1105,37 @@ test("§48.6 п.1а: чужое завершение выкладки — (а) �
 
       seedOrchestratorCommitAndPublishedRelease(repo, store, "PLUG-A", "thr_coord_A", "feat-a");
 
-      // Такт начинает завершение Б и застревает на уборке; А в этом же такте доходит до selfreload_pending?
-      // Нет, Б идёт раньше по id, поэтому Б висит на cleanup, а на втором параллельном такте А завершается и ставит selfreload_pending!
-      const pumpB = pumpReleases(deps);
+      // Такт на уборке Б не стоит: итог Б доставлен, А в том же такте ставит selfreload_pending.
+      await pumpReleases(deps);
       await enteredPromise;
+      const outcomeB = sent.filter((m) => m.threadId === "thr_coord_B");
+      assert.equal(outcomeB.length, 1, "итог Б приходит до конца уборки");
+      assert.doesNotMatch(outcomeB[0]!.text, /очистка задачи/);
 
-      // Пока уборка Б идёт: selfReloadBlockers видит «завершение выкладки PLUG-B»
+      // Пока уборка Б идёт: selfReloadBlockers видит «уборка копий PLUG-B»
       const blockers = selfReloadBlockers(deps);
       assert.equal(blockers.blocked, true);
-      assert.ok(blockers.labels.includes("завершение выкладки PLUG-B"), `got: ${blockers.formatted}`);
+      assert.ok(blockers.labels.includes("уборка копий PLUG-B"), `got: ${blockers.formatted}`);
 
-      // Параллельный такт насоса: НЕ начинает завершение Б второй раз, А ставит selfreload_pending;
-      // следующий такт видит Б в finishingReleases и доставляет объявление ожидания А.
+      // Следующие такты: уборка Б второй раз не начата, А получает объявление ожидания.
       await pumpReleases(deps);
       await pumpReleases(deps);
-      assert.equal(cleanupCalls, 1, "завершение Б не начато второй раз");
+      assert.equal(cleanupCalls, 1, "уборка Б не начата второй раз");
       assert.equal(automationCreates.length, 0);
       assert.ok(
         sent.some(
           (m) =>
             m.threadId === "thr_coord_A" &&
-            /завершение выкладки PLUG-B/.test(m.text),
+            /уборка копий PLUG-B/.test(m.text),
         ),
-        `ожидалось объявление с «завершение выкладки PLUG-B»: ${JSON.stringify(sent)}`,
+        `ожидалось объявление с «уборка копий PLUG-B»: ${JSON.stringify(sent)}`,
       );
 
-      // Уборка Б завершается → Б получает итог с очисткой, затем А создаёт автоматизацию
+      // Уборка Б завершается чисто → второй строки нет, А создаёт автоматизацию
       releaseCleanup();
-      await pumpB;
-      assert.ok(
-        sent.some((m) => m.threadId === "thr_coord_B" && /очистка задачи: убрано копий 1/.test(m.text)),
-      );
+      for (let i = 0; i < 200 && inst.cleaningReleases.size > 0; i += 1) await sleep(5);
       await pumpReleases(deps);
+      assert.equal(sent.filter((m) => m.threadId === "thr_coord_B").length, 1);
       assert.equal(automationCreates.length, 1);
     } finally {
       unregisterLiveInstance(inst.instanceId);
@@ -1174,6 +1173,8 @@ test("§48.6 п.1а: чужое завершение выкладки — (а) �
     try {
       seedOrchestratorCommitAndPublishedRelease(repo, store, "PLUG-A", "thr_coord_A", "feat-a");
       await pumpReleases(deps); // ставит метку
+      // Собственная уборка А перезагрузку тоже держит — дождаться её конца.
+      for (let i = 0; i < 200 && inst.cleaningReleases.size > 0; i += 1) await sleep(5);
       await pumpReleases(deps); // создаёт заход + автоматизацию
       assert.equal(automationCreates.length, 1);
       const run = JSON.parse(store.metaGet(SELF_RELOAD_RUN_KEY)!);
@@ -1199,8 +1200,13 @@ test("§48.6 п.1а: чужое завершение выкладки — (а) �
       store.transitionPrState(relPr.id, ["open"], "merging");
       store.setPrMergeSha(relPr.id, "1234567890abcdef");
 
-      const pumpPr = pumpReleases(deps);
+      await pumpReleases(deps);
       await enteredPromise;
+      const outcomePr = sent.filter(
+        (m) => m.threadId === "thr_coord_PR" && /PR влит PLUG-PR/.test(m.text),
+      );
+      assert.equal(outcomePr.length, 1, "итог влития приходит до конца уборки");
+      assert.doesNotMatch(outcomePr[0]!.text, /очистка задачи/);
 
       // claim отвечает busy, defer возвращает заход в ожидание без потери попытки
       assert.equal(handleSelfReloadClaim(deps, run.runId).status, "busy");
@@ -1209,7 +1215,7 @@ test("§48.6 п.1а: чужое завершение выкладки — (а) �
       assert.equal(deferredRun.attempts, 0);
       assert.equal(deferredRun.runId, null);
 
-      // Пока такт стоит на уборке, выходит потолок (45 мин) → checkSelfReloadCeiling шлёт предупреждение!
+      // Пока идёт уборка, выходит потолок (45 мин) → checkSelfReloadCeiling шлёт предупреждение!
       at += 46 * 60_000;
       await checkSelfReloadCeiling(deps);
       assert.ok(
@@ -1217,15 +1223,14 @@ test("§48.6 п.1а: чужое завершение выкладки — (а) �
           (m) =>
             m.threadId === "thr_coord_A" &&
             /orchestrator не перезагружен уже/.test(m.text) &&
-            /завершение выкладки PLUG-PR/.test(m.text),
+            /уборка копий PLUG-PR/.test(m.text),
         ),
         `ожидалось предупреждение о потолке: ${JSON.stringify(sent)}`,
       );
 
-      // Уборка закончилась → Б получила «PR влит», затем перезагрузка создала новый заход
+      // Уборка закончилась → перезагрузка создала новый заход
       releaseCleanup();
-      await pumpPr;
-      assert.ok(sent.some((m) => m.threadId === "thr_coord_PR" && /PR влит PLUG-PR/.test(m.text)));
+      for (let i = 0; i < 200 && inst.cleaningReleases.size > 0; i += 1) await sleep(5);
       await pumpReleases(deps);
       assert.equal(automationCreates.length, 2);
     } finally {
@@ -2881,6 +2886,88 @@ exit 0
     }
   } finally {
     unregisterLiveInstance(inst1.instanceId);
+    db.close();
+  }
+});
+
+test("PLUG-602 R5, R6: выкладка самого orchestrator — строка сразу, перезагрузка после уборки, одна", async () => {
+  const { repo, seed } = makeRepoWithSeed("orch-602-r6-");
+  const { db, store } = openMigratedDb();
+  let at = Date.now();
+  const inst = createInstanceState(`orch-${process.pid}-602r6`, at - 10_000);
+  registerLiveInstance(inst.instanceId);
+  const order: string[] = [];
+  let finishCleanup!: () => void;
+  const { deps, sent, automationCreates } = makeSelfReloadDeps(repo, seed, store, {
+    instanceState: inst,
+    now: () => at,
+    cmd: {
+      run: (file, args, o) => {
+        if (args.includes("fetch") && args.includes(repo)) order.push("post-check");
+        if (args.includes("fetch") && args.includes(seed)) order.push("postPublish");
+        return REAL_CMD.run(file, args, o);
+      },
+    },
+    taskCleanup: () => {
+      order.push("cleanup");
+      return new Promise((resolve) => {
+        finishCleanup = () =>
+          resolve({ envsRemoved: 1, branchesRemoved: 1, threadsArchived: 0, rescued: 0, kept: [] });
+      });
+    },
+  });
+  const setNotice = store.setReleaseNotice.bind(store);
+  store.setReleaseNotice = (id, kind, text) => {
+    order.push(`notice:${kind}`);
+    setNotice(id, kind, text);
+  };
+  const mine = () => sent.filter((m) => m.threadId === "thr_demo_coord").map((m) => m.text);
+  try {
+    seedOrchestratorCommitAndPublishedRelease(repo, store, "PLUG-602", "thr_demo_coord", "feat-602");
+    await pumpReleases(deps);
+    for (let i = 0; i < 200 && !order.includes("cleanup"); i += 1) await sleep(5);
+    const steps = order.filter((x, i) => order.indexOf(x) === i);
+    assert.deepEqual(steps, ["postPublish", "post-check", "notice:self-reload-pending", "cleanup"]);
+
+    await pumpReleases(deps);
+    assert.equal(mine().length, 1);
+    assert.match(
+      mine()[0]!,
+      /выложено PLUG-602[\s\S]*orchestrator перезагрузится сам, когда закончатся: уборка копий PLUG-602/,
+    );
+    store.metaSet(
+      SELF_RELOAD_RUN_KEY,
+      JSON.stringify({
+        runId: "run-602", instanceId: inst.instanceId, startedAt: at, claimedAt: null,
+        attempts: 0, nextAt: 0, failKind: null, lastError: null,
+      }),
+    );
+    assert.equal(handleSelfReloadClaim(deps, "run-602").status, "busy");
+    store.metaDelete(SELF_RELOAD_RUN_KEY);
+    assert.equal(automationCreates.length, 0);
+
+    finishCleanup();
+    for (let i = 0; i < 200 && inst.cleaningReleases.size > 0; i += 1) await sleep(5);
+    await pumpReleases(deps);
+    await pumpReleases(deps);
+    assert.equal(automationCreates.length, 1, "перезагрузка одна");
+    assert.equal(mine().length, 1);
+
+    // Новый экземпляр: выкладка доложена отложенной строкой, уборки больше нет.
+    unregisterLiveInstance(inst.instanceId);
+    at += 60_000;
+    const next = createInstanceState(`orch-${process.pid}-602r6b`, at);
+    registerLiveInstance(next.instanceId);
+    try {
+      await pumpReleases({ ...deps, instanceState: next, instanceId: next.instanceId });
+      assert.equal(mine().length, 2);
+      assert.match(mine()[1]!, /PLUG-602: отложенная перезагрузка orchestrator/);
+      assert.equal(order.filter((x) => x === "cleanup").length, 1);
+    } finally {
+      unregisterLiveInstance(next.instanceId);
+    }
+  } finally {
+    unregisterLiveInstance(inst.instanceId);
     db.close();
   }
 });

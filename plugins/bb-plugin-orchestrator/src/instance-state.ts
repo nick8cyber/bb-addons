@@ -4,7 +4,8 @@
  *
  * Реестр — единственный процессный разделяемый объект (`globalThis[Symbol.for(...)]`):
  * уход экземпляра из реестра мгновенно делает протухшими все его замки.
- * Всё остальное (`heldCopyLocks`, `finishingReleases`, ворота самоперезагрузки,
+ * Всё остальное (`heldCopyLocks`, `finishingReleases`, `cleaningReleases`,
+ * ворота самоперезагрузки,
  * `postPublishLocks`, `activeReleaseCopies`, `restoringReleaseCopies`,
  * `activeRemoteCheckAborts`) принадлежит экземпляру и передаётся через `deps` —
  * модульных карт в `src/release.ts` и `src/merge.ts` нет.
@@ -47,6 +48,17 @@ export interface FinishingReleaseEntry {
   working: boolean;
 }
 
+/** release r11.39 «Уборка копий после итога» п.3 (PLUG-602). */
+export interface CleaningReleaseEntry {
+  taskKey: string;
+  coordinatorThreadId: string;
+  /** false — в очереди. */
+  running: boolean;
+  /** Разобрано копий и сколько их нашёл заход; `null` — ещё не посчитано. */
+  done: number | null;
+  total: number | null;
+}
+
 /** §48.3 п.8: срок ворот самоперезагрузки в памяти экземпляра (3 мин). */
 export const SELF_RELOAD_GATE_TTL_MS = 3 * 60 * 1000;
 
@@ -57,6 +69,13 @@ export interface OrchestratorInstanceState {
   readonly heldCopyLocks: Map<string, HeldCopyLockEntry>;
   /** §48.3 п.1а: опубликованные выкладки, завершение которых ведёт этот экземпляр. */
   readonly finishingReleases: Map<number, FinishingReleaseEntry>;
+  /** release r11.39 п.3: уборки копий после итога, идущие и в очереди.
+   * Запись держит самоперезагрузку; ждущая повтора метка записи не имеет. */
+  readonly cleaningReleases: Map<number, CleaningReleaseEntry>;
+  /** release r11.39 п.2: исполнитель уборки один на экземпляр. */
+  cleanupPumpRunning: boolean;
+  /** release r11.39 п.4: вторые строки, которые отправляются сейчас. */
+  readonly cleanupNoticesInFlight: Set<number>;
   /** §48.3 п.8: ворота самоперезагрузки — unix ms, до которого новая работа получает plugin-reloading. */
   selfReloadGateUntil: number | null;
   /** §48.1 п.5: бывшие модульные карты из src/release.ts. */
@@ -83,6 +102,9 @@ export function createInstanceState(
     bornAt,
     heldCopyLocks: new Map(),
     finishingReleases: new Map(),
+    cleaningReleases: new Map(),
+    cleanupPumpRunning: false,
+    cleanupNoticesInFlight: new Set(),
     selfReloadGateUntil: null,
     postPublishLocks: new Map(),
     activeReleaseCopies: new Set(),

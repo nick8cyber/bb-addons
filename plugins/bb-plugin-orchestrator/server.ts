@@ -283,6 +283,8 @@ import {
   releaseThreadsGet,
   resolveRepoProjectId,
   runRelease,
+  releaseCleanupLine,
+  releaseCleanupStatus,
   selfReloadStatusLine,
   settingsProjectId,
   syncInstalledGateHooks,
@@ -6916,19 +6918,13 @@ export async function createPlugin(
     liveCheckoutsFor: (repo: string) => liveCheckoutsForRepo(repo),
     notifyOwner: (line: string) => notifyOwnerLine(line),
     // §15 (r33.7) + release §2 п.2: автоочистка копий задачи. Уборщик
-    // создаётся ниже — замыкание ленивое: если насос тикнул до
-    // присвоения, очистка пропускается до следующего такта.
-    taskCleanup: (a: TaskCleanupArgs): Promise<TaskCleanupSummary> =>
-      janitor
-        ? janitor.taskCleanup(a)
-        : Promise.resolve<TaskCleanupSummary>({
-            blocked: "fetch-failed",
-            envsRemoved: 0,
-            branchesRemoved: 0,
-            threadsArchived: 0,
-            rescued: 0,
-            kept: [],
-          }),
+    // создаётся ниже — замыкание ленивое: пока его нет, метка уборки
+    // ждёт следующего такта (release r11.39 п.2).
+    taskCleanupReady: () => janitor !== undefined,
+    taskCleanup: async (a: TaskCleanupArgs): Promise<TaskCleanupSummary> => {
+      if (!janitor) throw new Error("janitor is not ready");
+      return janitor.taskCleanup(a);
+    },
     kbConfig: () => currentKb.config,
     markCoordinatorAction: (threadId: string | undefined | null) =>
       watchdog.markCoordinatorAction(threadId),
@@ -9687,6 +9683,10 @@ export async function createPlugin(
       orphanWork: orphanStatusEntries(store, now(), t),
       // §48.3 п.10: видимость ожидания самоперезагрузки.
       selfReloadWaiting: selfReloadStatusLine(releaseDeps),
+      // release r11.39 п.5: уборки копий после итога.
+      cleanups: releaseCleanupStatus(releaseDeps, {
+        coordinatorThreadId: filter.coordinatorThreadId,
+      }),
     };
   };
 
@@ -9709,6 +9709,7 @@ export async function createPlugin(
       delegations: delegations.map(delegationStatus),
       wait: taskWait(key),
       releases: store.releasesByTask(key),
+      cleanups: releaseCleanupStatus(releaseDeps, { taskKey: key }),
     };
   };
 
@@ -11806,6 +11807,9 @@ export async function createPlugin(
               out += `release#${release.id} ${release.task_key} status=${release.status}` +
                 (release.stage ? ` stage=${release.stage}` : "") + "\n";
             }
+            for (const c of res.cleanups) {
+              out += releaseCleanupLine(c, t, now()) + "\n";
+            }
             return { exitCode: 0, stdout: out };
           }
           const all = argv.includes("--all");
@@ -11841,7 +11845,10 @@ export async function createPlugin(
             (res.commitIdentityMissing
               ? t("status.noIdentity") + "\n"
               : "") +
-            (res.selfReloadWaiting ? res.selfReloadWaiting + "\n" : "");
+            (res.selfReloadWaiting ? res.selfReloadWaiting + "\n" : "") +
+            res.cleanups
+              .map((c) => releaseCleanupLine(c, t, now()) + "\n")
+              .join("");
           for (const warning of res.releaseWarnings) {
             out += `${warning.path}: ${warning.message}\n`;
           }

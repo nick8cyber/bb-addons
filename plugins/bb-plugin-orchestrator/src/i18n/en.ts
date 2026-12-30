@@ -541,12 +541,11 @@ export const EN: Record<string, string> = {
   "rel.kbNote": "KB note: {note}",
   "rel.kbNone": "KB not required: {reason}",
   "rel.postCheck": "post-check: {msg}",
-  "rel.taskCleanupDone":
-    "task cleanup: removed {envs} copies, {branches} branches",
-  "rel.taskCleanupRescued": "rescued {n} dirty copies",
-  "rel.taskCleanupKept": "leftover {n}: {list}",
-  "rel.taskCleanupBlocked": "task cleanup skipped: {reason}",
-  "rel.taskCleanupFailed": "task cleanup failed: {error}",
+  "rel.cleanupBlocked": "{taskKey}: copy cleanup skipped: {reason}",
+  "rel.cleanupFailed": "{taskKey}: copy cleanup failed: {error}",
+  "rel.cleanupInterrupted": "interrupted {n} times",
+  "rel.cleanupKept": "{taskKey}: left after the cleanup {n}: {list}",
+  "rel.cleanupKeptMore": " and {n} more",
   "rel.postCheckFail": "the post-check failed: {error}",
   "rel.selfReloadOk": "; reloaded: orchestrator",
   "rel.selfReloadFail":
@@ -702,6 +701,12 @@ export const EN: Record<string, string> = {
   "status.noDelegations": "no delegations",
   "status.notifyMuted": " (notifications muted, pending auto restore)",
   "status.coordCancel": " (cancelled by the coordinator)",
+  "status.releaseCleanup":
+    "{taskKey} is released, cleaning up copies: {done} of {total}",
+  "status.releaseCleanupQueued":
+    "{taskKey} is released, the copy cleanup is queued",
+  "status.releaseCleanupRetry":
+    "{taskKey} is released, the copy cleanup retries in {min} min",
   "status.selfReloadWaiting":
     "orchestrator waiting to reload ({min} min): {blockers}",
   "cli.reminder":

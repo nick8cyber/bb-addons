@@ -540,12 +540,11 @@ export const RU: Record<string, string> = {
   "rel.kbNote": "KB-заметка: {note}",
   "rel.kbNone": "KB не требуется: {reason}",
   "rel.postCheck": "пост-проверка: {msg}",
-  "rel.taskCleanupDone":
-    "очистка задачи: убрано копий {envs}, веток {branches}",
-  "rel.taskCleanupRescued": "спасено грязных копий {n}",
-  "rel.taskCleanupKept": "осталось {n}: {list}",
-  "rel.taskCleanupBlocked": "очистка задачи пропущена: {reason}",
-  "rel.taskCleanupFailed": "очистка задачи не удалась: {error}",
+  "rel.cleanupBlocked": "{taskKey}: уборка копий пропущена: {reason}",
+  "rel.cleanupFailed": "{taskKey}: уборка копий не удалась: {error}",
+  "rel.cleanupInterrupted": "прервана {n} раза",
+  "rel.cleanupKept": "{taskKey}: после уборки осталось {n}: {list}",
+  "rel.cleanupKeptMore": " и ещё {n}",
   "rel.postCheckFail": "пост-проверка не удалась: {error}",
   "rel.selfReloadOk": "; перезагружено: orchestrator",
   "rel.selfReloadFail":
@@ -702,6 +701,11 @@ export const RU: Record<string, string> = {
   "status.notifyMuted":
     " (уведомления заглушены, ждут восстановления auto)",
   "status.coordCancel": " (отменено координатором)",
+  "status.releaseCleanup":
+    "{taskKey} выложена, идёт уборка копий {done} из {total}",
+  "status.releaseCleanupQueued": "{taskKey} выложена, уборка копий в очереди",
+  "status.releaseCleanupRetry":
+    "{taskKey} выложена, повтор уборки копий через {min} мин",
   "status.selfReloadWaiting":
     "orchestrator ждёт перезагрузки {min} мин: {blockers}",
   "cli.reminder": "Ответ исполнителя придёт сообщением — закончи ход.",

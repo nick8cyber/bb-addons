@@ -1914,11 +1914,22 @@ export interface RebindCoordinatorDetailedResult {
   taskKeys: string[];
 }
 
-const REBIND_RELEASE_PREDICATE = `(
-  status IN ('auditing','publishing')
-  OR notice_text IS NOT NULL
-  OR (status = 'published' AND (notified_at IS NULL OR notified_at < 0))
-  OR (pr_url IS NOT NULL AND pr_state IN ('open','closed','merging'))
+/** release r11.39 «Уборка копий после итога» (PLUG-602): метка уборки в
+ * `plugin_meta`, ключ — `release-cleanup:<releaseId>`. */
+export const RELEASE_CLEANUP_PREFIX = "release-cleanup:";
+
+const HAS_CLEANUP_MARK = (rel: string) =>
+  `EXISTS (SELECT 1 FROM plugin_meta pm WHERE pm.key = '${RELEASE_CLEANUP_PREFIX}' || ${rel}.id)`;
+
+/** Незавершённая выкладка координатора; `rel` — имя или алиас `releases` в
+ * запросе. Все столбцы с ним: во вложенном EXISTS и в JOIN голое имя
+ * досталось бы чужой таблице. */
+const REBIND_RELEASE_PREDICATE = (rel: string) => `(
+  ${rel}.status IN ('auditing','publishing')
+  OR ${rel}.notice_text IS NOT NULL
+  OR (${rel}.status = 'published' AND (${rel}.notified_at IS NULL OR ${rel}.notified_at < 0))
+  OR (${rel}.pr_url IS NOT NULL AND ${rel}.pr_state IN ('open','closed','merging'))
+  OR ${HAS_CLEANUP_MARK(rel)}
 )`;
 
 const NOT_DETACHED_ROLE = (col: string) =>
@@ -4049,7 +4060,7 @@ export class DelegationStore {
                     r.coordinator_thread_id AS coordinatorThreadId
              FROM releases r
              JOIN thread_roles tr ON tr.thread_id = r.coordinator_thread_id AND tr.role = 'none'
-             WHERE ${REBIND_RELEASE_PREDICATE}
+             WHERE ${REBIND_RELEASE_PREDICATE("r")}
              UNION
              SELECT COALESCE(NULLIF(h.project_id, ''), NULLIF(tf.project_id, '')) AS projectId,
                     h.coordinator_thread_id AS coordinatorThreadId
@@ -4118,7 +4129,7 @@ export class DelegationStore {
         `SELECT DISTINCT r.coordinator_thread_id AS tid
          FROM releases r
          JOIN thread_roles tr ON tr.thread_id = r.coordinator_thread_id AND tr.role = 'none'
-         WHERE r.project_id = ? AND ${REBIND_RELEASE_PREDICATE}`,
+         WHERE r.project_id = ? AND ${REBIND_RELEASE_PREDICATE("r")}`,
       )
       .all(projectId) as { tid: string }[];
     for (const row of rels) if (row.tid) found.add(row.tid);
@@ -4238,13 +4249,13 @@ export class DelegationStore {
           ? this.db
               .prepare(
                 `SELECT id, task_key FROM releases
-                 WHERE coordinator_thread_id = ? AND project_id = ? AND ${REBIND_RELEASE_PREDICATE}`,
+                 WHERE coordinator_thread_id = ? AND project_id = ? AND ${REBIND_RELEASE_PREDICATE("releases")}`,
               )
               .all(fromThreadId, projectScope.projectId)
           : this.db
               .prepare(
                 `SELECT id, task_key FROM releases
-                 WHERE coordinator_thread_id = ? AND ${REBIND_RELEASE_PREDICATE}`,
+                 WHERE coordinator_thread_id = ? AND ${REBIND_RELEASE_PREDICATE("releases")}`,
               )
               .all(fromThreadId)
       ) as Array<{ id: number; task_key: string }>;
@@ -4388,7 +4399,7 @@ export class DelegationStore {
              ) AND ${roleCond("d.coordinator_thread_id")}
            UNION
            SELECT r.coordinator_thread_id AS tid FROM releases r
-           WHERE ${REBIND_RELEASE_PREDICATE.replace(/\b(status|notice_text|notified_at|pr_url|pr_state)\b/g, "r.$1")}
+           WHERE ${REBIND_RELEASE_PREDICATE("r")}
              AND ${roleCond("r.coordinator_thread_id")}
            UNION
            SELECT h.coordinator_thread_id AS tid FROM helpers h
@@ -4461,8 +4472,9 @@ export class DelegationStore {
     }
     const rels = this.db
       .prepare(
-        `SELECT id, task_key, project_id, status, notice_text, notified_at, pr_state, updated_at
-         FROM releases WHERE coordinator_thread_id = ? AND ${REBIND_RELEASE_PREDICATE}`,
+        `SELECT id, task_key, project_id, status, notice_text, notified_at, pr_state, updated_at,
+                ${HAS_CLEANUP_MARK("releases")} AS cleanup
+         FROM releases WHERE coordinator_thread_id = ? AND ${REBIND_RELEASE_PREDICATE("releases")}`,
       )
       .all(threadId) as Array<{
         id: number;
@@ -4473,6 +4485,7 @@ export class DelegationStore {
         notified_at: number | null;
         pr_state: string | null;
         updated_at: number;
+        cleanup: number;
       }>;
     for (const r of rels) {
       const undelivered = r.notified_at == null || r.notified_at < 0;
@@ -4487,7 +4500,8 @@ export class DelegationStore {
           (r.notice_text != null && undelivered) ||
           (r.status === "published" && undelivered) ||
           r.pr_state === "open" ||
-          r.pr_state === "merging",
+          r.pr_state === "merging" ||
+          r.cleanup === 1,
         freshAt: r.updated_at,
       });
     }

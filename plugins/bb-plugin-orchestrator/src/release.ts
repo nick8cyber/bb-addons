@@ -47,7 +47,9 @@ import {
 } from "./errors.js";
 import {
   SELF_RELOAD_GATE_TTL_MS,
+  isLiveInstance,
   resolveInstanceState,
+  type CleaningReleaseEntry,
   type OrchestratorInstanceState,
 } from "./instance-state.js";
 import type { WorkerPoolHealth } from "./worker-pool.js";
@@ -160,7 +162,11 @@ import {
   withReleaseRepoBinding,
 } from "./zero-leak-gate.js";
 import { sandboxAdmission } from "./zero-leak-sandbox.js";
-import { ACTIVE_STATUSES, normalizeTaskKey } from "./store.js";
+import {
+  ACTIVE_STATUSES,
+  RELEASE_CLEANUP_PREFIX,
+  normalizeTaskKey,
+} from "./store.js";
 import type {
   CommandRunRow,
   CommandRunStatus,
@@ -184,7 +190,11 @@ import {
 import { runChecked, runJson, type BbCli, type BbCliResult } from "./bb-cli.js";
 import { createT, LANGS, T_RU, type T } from "./i18n/index.js";
 import { recordReleaseNote, type KbConfig } from "./kb.js";
-import type { TaskCleanupArgs, TaskCleanupSummary } from "./janitor.js";
+import type {
+  TaskCleanupArgs,
+  TaskCleanupStage,
+  TaskCleanupSummary,
+} from "./janitor.js";
 import type { CmdRunner } from "./cmd.js";
 import { isCoordinator, type ExecutorProbes, type ThreadFacts } from "./agent-config.js";
 import { dispatchToRoute, readPresetSnapshotForAdmission, type DispatchStepsDeps } from "./delegate.js";
@@ -463,6 +473,9 @@ export interface ReleaseDeps {
    * tip_sha, архив, environment cleanup). Внутри свой гейт
    * «100% подтверждение origin». */
   taskCleanup?: (args: TaskCleanupArgs) => Promise<TaskCleanupSummary>;
+  /** release r11.39 п.2: уборщик уже создан. `false` — метка уборки ждёт
+   * следующего такта; нет функции — готов. */
+  taskCleanupReady?: () => boolean;
   /** §26 (r33.8, ADR-0028): KB configuration for release gate and postPublish. */
   kbConfig?: () => KbConfig;
   hostname?: string;
@@ -5078,12 +5091,8 @@ async function finishMergedUpstream(
     }
     for (const m of checks) parts.push(t("rel.postCheck", { msg: m }));
     if (ppSummary) parts.push(ppSummary);
-    // §2 п.2 (r11.6): автоочистка копий задачи — при любом целевом
-    // действии (у push она и так шла; для upstream-выкладки независимо от
-    // записанного действия).
-    const cleanupLine = await runTaskCleanup(deps, fresh);
-    if (cleanupLine) parts.push(cleanupLine);
-    await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload);
+    // r11.39: уборка копий — при любом целевом действии, после итога.
+    await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload, true);
     return "done";
   } finally {
     if (!keepMark) inst.finishingReleases.delete(row.id);
@@ -6610,6 +6619,9 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   for (const { releaseId, run } of checks) {
     scheduleCheckRunCleanup(deps, releaseId, run);
   }
+  // r11.39 п.2: уборку копий такт только запускает. До разбора
+  // самоперезагрузок: продолженная в этом экземпляре уборка их держит.
+  void pumpTaskCleanups(deps);
   // §2 r10 п.5 + §48.3 п.3: разбор самоперезагрузок — строго до досмотра pendingReleaseNotices.
   await resolvePendingSelfReloads(deps);
   for (const row of deps.store.pendingReleaseNotices()) {
@@ -6646,6 +6658,10 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         t("pp.reviewSweepError", { task: row.task_key, error: message(e) }),
       );
     }
+  }
+  // r11.39 п.4: вторая строка — строго после досмотра итогов.
+  for (const { id, mark } of listCleanupMarks(deps)) {
+    if (mark.state === "notice") await deliverCleanupNotice(deps, id);
   }
   for (const row of deps.store.releasesByStatuses(["auditing", "publishing"])) {
     if (row.restore_owner !== null &&
@@ -7157,29 +7173,27 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
         }),
       ];
       if (pp.summary) parts.push(pp.summary);
-      // §2 п.2 (r11.6): у `pr` автоочистка идёт при влитии — только
-      // тогда published_sha достижим из origin/<target>.
-      {
-        const cleanupLine = await runTaskCleanup(deps, fresh);
-        if (cleanupLine) parts.push(cleanupLine);
-      }
       const line = parts.join("\n");
-      // §48.3 п.1а: снимаем отметку завершения синхронно перед транзакцией сохранения итога.
-      inst.finishingReleases.delete(fresh.id);
-      if (pp.selfReload) {
-        scheduleSelfReload(deps, fresh, line, pp.selfReload, "pr", {
-          transitionPrMerged: true,
-        });
-      } else {
+      // r11.39: у `pr` уборка копий идёт при влитии — только тогда
+      // published_sha достижим из origin/<target>.
+      saveOutcomeWithCleanup(deps, fresh, true, (saveCleanupMark) => {
+        if (pp.selfReload) {
+          scheduleSelfReload(deps, fresh, line, pp.selfReload, "pr", {
+            transitionPrMerged: true,
+            saveCleanupMark,
+          });
+          return;
+        }
         const finishMeta = JSON.stringify({ ...ppMeta, finish: line });
         deps.store.inTransaction(() => {
           deps.store.setReleaseNotice(fresh.id, "pr", line);
           deps.store.metaSet(ppMarker, finishMeta);
           deps.store.transitionPrState(fresh.id, ["merging"], "merged");
           deps.store.metaDelete(ppMarker);
+          saveCleanupMark();
         });
-        await deliverReleaseNotice(deps, fresh);
-      }
+      });
+      if (!pp.selfReload) await deliverReleaseNotice(deps, fresh);
     } catch (e) {
       if (isPluginDisposedError(e)) throw e;
       deps.log?.warn?.(
@@ -8103,77 +8117,562 @@ async function publishReleaseLocked(
   );
 }
 
+// ── Уборка копий после итога (r11.39, PLUG-602) ───────────────────────
+
+/** п.4: пауза перед единственным повтором. */
+export const CLEANUP_RETRY_DELAY_MS = 600_000;
+/** п.2: столько прерванных стартов подряд — и уборка больше не начинается. */
+const CLEANUP_MAX_STARTS = 3;
+/** п.4: временные причины — копию держит только что закончивший агент. */
+const CLEANUP_TRANSIENT_REASONS: ReadonlySet<string> = new Set([
+  "process-inside",
+  "threads-active",
+  "threads-unknown",
+]);
+/** §2 п.5: захват отправки старше двух минут перехватывается. */
+const CLEANUP_CLAIM_TTL_MS = 120_000;
+
+/** Метка уборки `release-cleanup:<releaseId>`: переживает перезагрузку. */
+interface ReleaseCleanupMark {
+  /** `pending` — убирать, `notice` — уборка закончена, ждёт строка `text`. */
+  state: "pending" | "notice";
+  /** Основной worktree: копия выкладки может уйти в этом же заходе. */
+  repoPath: string | null;
+  starts: number;
+  retried: boolean;
+  retryAt: number | null;
+  text: string | null;
+  claimedAt: number | null;
+  /** Комментарий второй строки уже записан. */
+  commented?: boolean;
+  createdAt: number;
+}
+
+const cleanupKey = (id: number) => `${RELEASE_CLEANUP_PREFIX}${id}`;
+
+function parseCleanupMark(raw: string): ReleaseCleanupMark | null {
+  try {
+    const m = JSON.parse(raw) as Partial<ReleaseCleanupMark> | null;
+    if (!m || (m.state !== "pending" && m.state !== "notice")) return null;
+    const num = (v: unknown) => (typeof v === "number" ? v : null);
+    const str = (v: unknown) => (typeof v === "string" ? v : null);
+    if (m.state === "notice" && str(m.text) === null) return null;
+    return {
+      state: m.state,
+      repoPath: str(m.repoPath),
+      starts: num(m.starts) ?? 0,
+      retried: m.retried === true,
+      retryAt: num(m.retryAt),
+      text: str(m.text),
+      claimedAt: num(m.claimedAt),
+      ...(m.commented === true ? { commented: true } : {}),
+      createdAt: num(m.createdAt) ?? 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readCleanupMark(
+  store: DelegationStore,
+  id: number,
+): ReleaseCleanupMark | null {
+  const raw = store.metaGet(cleanupKey(id));
+  return raw === undefined ? null : parseCleanupMark(raw);
+}
+
+/** Дописать поля метки; удалённую (заменённую новой выкладкой) не воскрешает. */
+function patchCleanupMark(
+  store: DelegationStore,
+  id: number,
+  patch: Partial<ReleaseCleanupMark>,
+): void {
+  const mark = readCleanupMark(store, id);
+  if (!mark) return;
+  store.metaSet(cleanupKey(id), JSON.stringify({ ...mark, ...patch }));
+}
+
+/** Метки по возрастанию `releaseId`; нечитаемые и без выкладки — в `onBroken`. */
+function listCleanupMarks(
+  deps: Pick<ReleaseDeps, "store">,
+  onBroken?: (key: string) => void,
+): Array<{ id: number; row: ReleaseRow; mark: ReleaseCleanupMark }> {
+  const out: Array<{ id: number; row: ReleaseRow; mark: ReleaseCleanupMark }> =
+    [];
+  for (const { key, value } of deps.store.metaListByPrefix(
+    RELEASE_CLEANUP_PREFIX,
+  )) {
+    const id = Number(key.slice(RELEASE_CLEANUP_PREFIX.length));
+    const row = Number.isInteger(id) ? deps.store.getRelease(id) : undefined;
+    const mark = parseCleanupMark(value);
+    if (!row || !mark) {
+      onBroken?.(key);
+      continue;
+    }
+    out.push({ id, row, mark });
+  }
+  return out.sort((a, b) => a.id - b.id);
+}
+
+/** У `pr` опубликованный коммит — pr_merge_sha (коммит влития на
+ * origin/<target>); head_sha — лишь вершина ветки PR и при squash-merge
+ * предком цели не является. */
+const cleanupPublishedSha = (row: ReleaseRow): string | null =>
+  row.pr_merge_sha ?? row.published_sha ?? row.head_sha ?? null;
+
 /**
- * §2 п.2 (r11.6, orchestrator §15 r33.7, ADR-0024 п.2): автоочистка
- * копий и веток задачи после подтверждённой публикации — работу делает
- * уборщик (rescue грязных копий, tip_sha в базе/журнале, архив тредов,
- * environment cleanup, update-ref -d веток). Остатки — этап «мусор»
- * пост-проверки — возвращаются текстом в итоговую строку.
+ * пп. 1, 3: снять отметку завершения и сохранить итог вместе с меткой
+ * уборки. Запись в `cleaningReleases` ставится тем же синхронным шагом, что
+ * снимает `finishingReleases`, до транзакции, — разрешению на
+ * самоперезагрузку между ними не пройти. `save` обязан вызвать
+ * `saveCleanupMark` внутри транзакции итога.
  */
-async function runTaskCleanup(
+function saveOutcomeWithCleanup(
   deps: ReleaseDeps,
   row: ReleaseRow,
-): Promise<string | null> {
-  const t = deps.t ?? T_RU;
-  if (!deps.taskCleanup) return null;
-  // У `pr` опубликованный коммит — pr_merge_sha (коммит влития на
-  // origin/<target>); head_sha — лишь вершина ветки PR и при
-  // squash-merge предком цели не является.
-  const publishedSha =
-    row.pr_merge_sha ?? row.published_sha ?? row.head_sha;
-  if (!publishedSha) return null;
-  // §2 п.2: у переходной записи подтверждаем рабочий корень по доступной
-  // копии `repo_path`; не подтвердили — прежний `repo_root` (мог указывать
-  // на каталог метаданных) в уборщик НЕ передаём, очистка fail-closed.
-  let cleanupRepoPath: string;
-  if (isLegacyReleaseRow(row)) {
-    const verified = await legacyReleaseWorkRoot(deps, row);
-    if (!verified) {
-      return t("rel.taskCleanupBlocked", {
-        reason: t("rel.repoRootUnconfirmed", { path: row.repo_path }),
-      });
-    }
-    cleanupRepoPath = verified;
-  } else {
-    cleanupRepoPath = row.repo_root ?? row.repo_path;
+  cleanup: boolean,
+  save: (saveCleanupMark: () => void) => void,
+): void {
+  const inst = instOf(deps);
+  const queued =
+    cleanup && deps.taskCleanup !== undefined && !!cleanupPublishedSha(row);
+  inst.finishingReleases.delete(row.id);
+  if (!queued) {
+    save(() => {});
+    return;
   }
-  let s: TaskCleanupSummary;
+  inst.cleaningReleases.set(row.id, {
+    taskKey: row.task_key,
+    coordinatorThreadId: row.coordinator_thread_id,
+    running: false,
+    done: null,
+    total: null,
+  });
   try {
-    s = await deps.taskCleanup({
-      taskKey: row.task_key,
-      repoPath: cleanupRepoPath,
-      publishedSha,
-      targetBranch: row.target_branch,
+    save(() => {
+      // Новая выкладка задачи убирает всё сама: прежняя метка уходит молча.
+      for (const old of listCleanupMarks(deps)) {
+        if (old.id !== row.id && old.row.task_key === row.task_key) {
+          deps.store.metaDelete(cleanupKey(old.id));
+        }
+      }
+      const mark: ReleaseCleanupMark = {
+        state: "pending",
+        repoPath: null,
+        starts: 0,
+        retried: false,
+        retryAt: null,
+        text: null,
+        claimedAt: null,
+        createdAt: (deps.now ?? Date.now)(),
+      };
+      deps.store.metaSet(cleanupKey(row.id), JSON.stringify(mark));
     });
   } catch (e) {
-    deps.log?.warn?.(
-      `orchestrator release: task cleanup ${row.task_key}: ${message(e)}`,
-    );
-    return t("rel.taskCleanupFailed", { error: message(e) });
+    inst.cleaningReleases.delete(row.id);
+    throw e;
   }
-  if (s.blocked) {
-    return t("rel.taskCleanupBlocked", { reason: s.blocked });
+  void pumpTaskCleanups(deps);
+}
+
+/**
+ * п.2: исполнитель уборки — один на экземпляр, одна задача за раз. Его
+ * запускают сохранение итога и каждый такт насоса, но никто не ждёт, поэтому
+ * исключений наружу нет.
+ */
+export async function pumpTaskCleanups(deps: ReleaseDeps): Promise<void> {
+  const inst = instOf(deps);
+  if (!deps.taskCleanup || inst.cleanupPumpRunning) return;
+  inst.cleanupPumpRunning = true;
+  // Команды git и `bb` выгрузку плагина переживают: старый экземпляр обязан
+  // сам заметить, что уборку уже ведёт новый.
+  const wasLive = isLiveInstance(inst.instanceId);
+  const unloaded = () => wasLive && !isLiveInstance(inst.instanceId);
+  try {
+    while (!unloaded()) {
+      const next = nextTaskCleanup(deps);
+      if (!next) return;
+      await runTaskCleanupPass(deps, next, unloaded);
+      if (unloaded()) return;
+      if (readCleanupMark(deps.store, next.id)?.state === "notice") {
+        await deliverCleanupNotice(deps, next.id);
+      }
+    }
+  } catch (e) {
+    if (isPluginDisposedError(e) || unloaded()) return;
+    deps.log?.warn?.(`orchestrator release: copy cleanup: ${message(e)}`);
+  } finally {
+    inst.cleanupPumpRunning = false;
   }
-  const bits: string[] = [];
-  if (s.envsRemoved || s.branchesRemoved) {
-    bits.push(
-      t("rel.taskCleanupDone", {
-        envs: s.envsRemoved,
-        branches: s.branchesRemoved,
-      }),
-    );
+}
+
+/** п.2–3: выбрать следующую уборку и привести записи `cleaningReleases` в
+ * порядок. Синхронно — между выбором и стартом ворота закрыться не могут. */
+function nextTaskCleanup(
+  deps: ReleaseDeps,
+): { id: number; row: ReleaseRow; mark: ReleaseCleanupMark } | null {
+  const t = deps.t ?? T_RU;
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  const gateClosed = inst.isReloadGateClosed(nowMs);
+  const releasing = new Set(
+    deps.store
+      .releasesByStatuses(["auditing", "publishing"])
+      .map((r) => r.task_key),
+  );
+  const queued = new Set<number>();
+  let next: ReturnType<typeof nextTaskCleanup> = null;
+  const marks = listCleanupMarks(deps, (key) => {
+    // Иначе выкладка навсегда осталась бы незавершённой работой.
+    deps.log?.warn?.(`orchestrator release: dropped broken mark ${key}`);
+    deps.store.metaDelete(key);
+  });
+  for (const item of marks) {
+    const { id, row, mark } = item;
+    if (mark.state !== "pending") continue;
+    // У задачи снова идёт выкладка — метка ждёт её конца.
+    if (releasing.has(row.task_key)) continue;
+    if (mark.retryAt !== null && nowMs < mark.retryAt) continue;
+    if (mark.starts >= CLEANUP_MAX_STARTS) {
+      patchCleanupMark(deps.store, id, {
+        state: "notice",
+        text: t("rel.cleanupFailed", {
+          taskKey: row.task_key,
+          error: t("rel.cleanupInterrupted", { n: CLEANUP_MAX_STARTS }),
+        }),
+      });
+      continue;
+    }
+    if (!inst.cleaningReleases.has(id)) {
+      // Продолжение в новом экземпляре или повтор: вход проверяет ворота,
+      // как завершение выкладки. Повтор в очереди перезагрузку не держит.
+      if (gateClosed) continue;
+      if (!mark.retried) {
+        inst.cleaningReleases.set(id, {
+          taskKey: row.task_key,
+          coordinatorThreadId: row.coordinator_thread_id,
+          running: false,
+          done: null,
+          total: null,
+        });
+      }
+    }
+    queued.add(id);
+    next ??= item;
   }
-  if (s.rescued) {
-    bits.push(t("rel.taskCleanupRescued", { n: s.rescued }));
+  for (const id of [...inst.cleaningReleases.keys()]) {
+    if (!queued.has(id)) inst.cleaningReleases.delete(id);
   }
-  if (s.kept.length) {
-    const list = s.kept
-      .slice(0, 5)
-      .map((k) => `${k.kind} ${k.id}:${k.reason}`)
-      .join(", ");
-    bits.push(t("rel.taskCleanupKept", { n: s.kept.length, list }));
+  return deps.taskCleanupReady?.() === false ? null : next;
+}
+
+/** п.2: каталог захода. `null` — рабочий корень переходной записи не
+ * подтверждён: прежний `repo_root` (мог указывать на каталог метаданных) в
+ * уборщик НЕ передаём, очистка fail-closed. */
+async function taskCleanupWorkDir(
+  deps: ReleaseDeps,
+  row: ReleaseRow,
+  mark: ReleaseCleanupMark,
+): Promise<string | null> {
+  if (mark.repoPath) return mark.repoPath;
+  if (isLegacyReleaseRow(row)) return legacyReleaseWorkRoot(deps, row);
+  const root = row.repo_root ?? row.repo_path;
+  return repoMainDir(deps, root).catch(() => root);
+}
+
+/** Один заход уборки: старт, работа уборщика, исход в метку и событие. */
+async function runTaskCleanupPass(
+  deps: ReleaseDeps,
+  { id, row, mark }: { id: number; row: ReleaseRow; mark: ReleaseCleanupMark },
+  unloaded: () => boolean,
+): Promise<void> {
+  const t = deps.t ?? T_RU;
+  const inst = instOf(deps);
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const entry: CleaningReleaseEntry = {
+    taskKey: row.task_key,
+    coordinatorThreadId: row.coordinator_thread_id,
+    running: true,
+    done: null,
+    total: null,
+  };
+  inst.cleaningReleases.set(id, entry);
+  try {
+    // Счёт — до работы: оборванный выгрузкой старт остаётся посчитанным.
+    const starts = mark.starts + 1;
+    patchCleanupMark(deps.store, id, { starts });
+    let summary: TaskCleanupSummary | null = null;
+    let blocked: string | null = null;
+    let error: string | null = null;
+    try {
+      const repoPath = await taskCleanupWorkDir(deps, row, mark);
+      if (unloaded()) return;
+      if (repoPath === null) {
+        blocked = t("rel.repoRootUnconfirmed", { path: row.repo_path });
+      } else {
+        patchCleanupMark(deps.store, id, { repoPath });
+        summary = await deps.taskCleanup!({
+          taskKey: row.task_key,
+          repoPath,
+          publishedSha: cleanupPublishedSha(row)!,
+          targetBranch: row.target_branch,
+          onProgress: (done, total) => {
+            entry.done = done;
+            entry.total = total;
+          },
+          shouldStop: () =>
+            unloaded() ||
+            deps.store.metaGet(cleanupKey(id)) === undefined ||
+            deps.store
+              .releasesByStatuses(["auditing", "publishing"])
+              .some((r) => r.task_key === row.task_key),
+        });
+        blocked = summary.blocked ?? null;
+      }
+    } catch (e) {
+      if (isPluginDisposedError(e) || unloaded()) return;
+      error = message(e);
+      deps.log?.warn?.(
+        `orchestrator release: task cleanup ${row.task_key}: ${error}`,
+      );
+    }
+    // Выгрузка — исход запишет новый экземпляр; метки нет — её заменила
+    // метка новой выкладки задачи.
+    if (unloaded() || !readCleanupMark(deps.store, id)) return;
+    if (summary?.stopped) {
+      patchCleanupMark(deps.store, id, { starts: mark.starts });
+      return;
+    }
+
+    const kept = summary?.kept ?? [];
+    const leftovers = kept.filter((k) => k.reason !== "coordinator-live");
+    const outcome =
+      error !== null
+        ? "failed"
+        : blocked !== null
+          ? "blocked"
+          : leftovers.length
+            ? "kept"
+            : "clean";
+    const retry =
+      outcome === "kept" &&
+      !mark.retried &&
+      leftovers.some((k) => CLEANUP_TRANSIENT_REASONS.has(k.reason));
+    const taskKey = row.task_key;
+    const text =
+      outcome === "failed"
+        ? t("rel.cleanupFailed", { taskKey, error })
+        : outcome === "blocked"
+          ? t("rel.cleanupBlocked", { taskKey, reason: blocked })
+          : outcome === "kept"
+            ? t("rel.cleanupKept", {
+                taskKey,
+                n: leftovers.length,
+                list:
+                  leftovers
+                    .slice(0, 5)
+                    .map((k) => `${k.kind} ${k.id}:${k.reason}`)
+                    .join(", ") +
+                  (leftovers.length > 5
+                    ? t("rel.cleanupKeptMore", { n: leftovers.length - 5 })
+                    : ""),
+              })
+            : null;
+    const keptByReason: Record<string, number> = {};
+    for (const k of kept) {
+      keptByReason[k.reason] = (keptByReason[k.reason] ?? 0) + 1;
+    }
+    const noStages: Record<TaskCleanupStage, number> = {
+      checks: 0,
+      threadList: 0,
+      rescue: 0,
+      archive: 0,
+      envCleanup: 0,
+      branches: 0,
+    };
+    const endedAt = now();
+    deps.store.inTransaction(() => {
+      if (retry) {
+        patchCleanupMark(deps.store, id, {
+          retried: true,
+          retryAt: endedAt + CLEANUP_RETRY_DELAY_MS,
+          starts: 0,
+        });
+      } else if (text !== null) {
+        patchCleanupMark(deps.store, id, { state: "notice", text });
+      } else {
+        deps.store.metaDelete(cleanupKey(id));
+      }
+      deps.store.recordTaskEvent(
+        "release.cleanup",
+        {
+          task: taskKey,
+          project: row.settings_project_id ?? row.project_id,
+          releaseId: id,
+          pass: mark.retried ? 2 : 1,
+          outcome,
+          copies: summary?.stats?.copies ?? entry.total ?? 0,
+          removed: summary?.envsRemoved ?? 0,
+          kept: keptByReason,
+          timeouts: keptByReason["cleanup-timeout"] ?? 0,
+          starts,
+          durationMs: Math.max(0, endedAt - startedAt),
+          maxCopyMs: summary?.stats?.maxCopyMs ?? 0,
+          stagesMs: summary?.stats?.stagesMs ?? noStages,
+        },
+        endedAt,
+      );
+    });
+  } finally {
+    inst.cleaningReleases.delete(id);
   }
-  return bits.length ? bits.join("; ") : null;
+}
+
+/**
+ * п.4: вторая строка — только после доставки итога (`notified_at > 0`).
+ * Правила — как у `deliverReleaseNotice`, но текст, захват и отметка
+ * комментария лежат в самой метке: `notice_text` в это время занят итогом,
+ * строкой перезагрузки или строкой PR. Подтверждение удаляет метку.
+ */
+export async function deliverCleanupNotice(
+  deps: ReleaseNoticeDeps & Pick<ReleaseDeps, "now" | "instanceState">,
+  id: number,
+): Promise<boolean> {
+  const inst = resolveInstanceState(deps.instanceState, deps.store);
+  if (inst.cleanupNoticesInFlight.has(id)) return false;
+  inst.cleanupNoticesInFlight.add(id);
+  try {
+    const nowMs = (deps.now ?? Date.now)();
+    const row = deps.store.getRelease(id);
+    const mark = readCleanupMark(deps.store, id);
+    if (!row || mark?.state !== "notice" || mark.text === null) return false;
+    if (row.notified_at == null || row.notified_at <= 0) return false;
+    const text = mark.text;
+    const comment = async (): Promise<void> => {
+      if (readCleanupMark(deps.store, id)?.commented) return;
+      try {
+        await runChecked(deps.bbCli, [
+          "tasks",
+          "comment",
+          row.task_key,
+          "--body",
+          text,
+        ]);
+        patchCleanupMark(deps.store, id, { commented: true });
+      } catch (e) {
+        if (isPluginDisposedError(e)) throw e;
+        deps.log?.warn?.(`orchestrator: release comment: ${message(e)}`);
+      }
+    };
+    /** orchestrator §47.7: строка ждёт преемника, комментарий — сразу. */
+    const waitForSuccessor = async (): Promise<false> => {
+      patchCleanupMark(deps.store, id, { claimedAt: null });
+      await comment();
+      return false;
+    };
+    const coordinator = row.coordinator_thread_id;
+    if (deps.store.isRoleDetached(coordinator)) return await waitForSuccessor();
+    if (
+      mark.claimedAt !== null &&
+      nowMs - mark.claimedAt < CLEANUP_CLAIM_TTL_MS
+    ) {
+      return false;
+    }
+    patchCleanupMark(deps.store, id, { claimedAt: nowMs });
+    const line = `[orchestrator] ${text}`;
+    const decorated = deps.handoffReminder?.(coordinator, line) ?? {
+      text: line,
+      accepted: () => {},
+    };
+    try {
+      await deps.threads.send({
+        threadId: coordinator,
+        mode: "queue-if-active",
+        input: [{ type: "text", text: decorated.text, mentions: [] }],
+      });
+      decorated.accepted();
+    } catch (e) {
+      if (isPluginDisposedError(e)) throw e;
+      if (!isThreadGoneError(e)) {
+        patchCleanupMark(deps.store, id, { claimedAt: null });
+        deps.log?.warn?.(`orchestrator: release notify: ${message(e)}`);
+        return false;
+      }
+      deps.markCoordinatorGone?.(coordinator);
+      if (deps.store.isRoleDetached(coordinator)) return await waitForSuccessor();
+    }
+    await comment();
+    deps.store.metaDelete(cleanupKey(id));
+    return true;
+  } finally {
+    inst.cleanupNoticesInFlight.delete(id);
+  }
+}
+
+/** п.5: уборка в `bb orchestrator status` и поле `cleanups` в `--json`. */
+export interface ReleaseCleanupStatus {
+  taskKey: string;
+  releaseId: number;
+  state: "queued" | "running" | "retry";
+  done: number | null;
+  total: number | null;
+  retryAt: number | null;
+}
+
+export function releaseCleanupStatus(
+  deps: Pick<
+    ReleaseDeps,
+    "store" | "instanceState" | "instanceId" | "now"
+  >,
+  filter: { coordinatorThreadId?: string; taskKey?: string } = {},
+): ReleaseCleanupStatus[] {
+  const inst = instOf(deps);
+  const nowMs = (deps.now ?? Date.now)();
+  const out: ReleaseCleanupStatus[] = [];
+  for (const { id, row, mark } of listCleanupMarks(deps)) {
+    if (mark.state !== "pending") continue;
+    if (
+      filter.coordinatorThreadId !== undefined &&
+      row.coordinator_thread_id !== filter.coordinatorThreadId
+    ) {
+      continue;
+    }
+    if (filter.taskKey !== undefined && row.task_key !== filter.taskKey) {
+      continue;
+    }
+    const entry = inst.cleaningReleases.get(id);
+    const base = { taskKey: row.task_key, releaseId: id };
+    if (entry?.running) {
+      const { done, total } = entry;
+      out.push({ ...base, state: "running", done, total, retryAt: null });
+      continue;
+    }
+    const waits = mark.retryAt !== null && nowMs < mark.retryAt;
+    out.push({
+      ...base,
+      state: waits ? "retry" : "queued",
+      done: null,
+      total: null,
+      retryAt: waits ? mark.retryAt : null,
+    });
+  }
+  return out;
+}
+
+export function releaseCleanupLine(
+  c: ReleaseCleanupStatus,
+  t: T,
+  nowMs: number,
+): string {
+  const { taskKey, done, total } = c;
+  if (c.retryAt !== null) {
+    const min = Math.max(1, Math.ceil((c.retryAt - nowMs) / 60_000));
+    return t("status.releaseCleanupRetry", { taskKey, min });
+  }
+  return done !== null && total !== null
+    ? t("status.releaseCleanup", { taskKey, done, total })
+    : t("status.releaseCleanupQueued", { taskKey });
 }
 
 /** §2 r10 п.1: the ONE outcome line — success fact, post-check
@@ -8277,13 +8776,14 @@ async function finishPublished(
     }
     for (const m of checks) parts.push(t("rel.postCheck", { msg: m }));
     if (ppSummary) parts.push(ppSummary);
-    // §2 п.2 (r11.6): автоочистка копий задачи + контроль мусора — после
-    // подтверждения публикации шагами 6–7 (у `pr` — при влитии, см. насос).
-    if (fresh.target_action === "push") {
-      const cleanupLine = await runTaskCleanup(deps, fresh);
-      if (cleanupLine) parts.push(cleanupLine);
-    }
-    await deliverReleaseOutcome(deps, fresh, parts.join("\n"), selfReload);
+    // r11.39: уборка копий — после итога; у `pr` — при влитии, см. насос.
+    await deliverReleaseOutcome(
+      deps,
+      fresh,
+      parts.join("\n"),
+      selfReload,
+      fresh.target_action === "push",
+    );
   } finally {
     if (!keepMark) inst.finishingReleases.delete(row.id);
   }
@@ -8325,18 +8825,23 @@ async function deliverReleaseOutcome(
   fresh: ReleaseRow,
   line: string,
   selfReload: { rootDir: string; expectedSha: string } | null,
+  /** r11.39: за этим итогом следует уборка копий задачи. */
+  cleanup: boolean,
 ): Promise<void> {
-  const inst = instOf(deps);
-  inst.finishingReleases.delete(fresh.id);
-  if (selfReload) {
-    scheduleSelfReload(deps, fresh, line, selfReload, "published");
-    return;
-  }
-  deps.store.inTransaction(() => {
-    deps.store.setReleaseNotice(fresh.id, "published", line);
-    deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
+  saveOutcomeWithCleanup(deps, fresh, cleanup, (saveCleanupMark) => {
+    if (selfReload) {
+      scheduleSelfReload(deps, fresh, line, selfReload, "published", {
+        saveCleanupMark,
+      });
+      return;
+    }
+    deps.store.inTransaction(() => {
+      deps.store.setReleaseNotice(fresh.id, "published", line);
+      deps.store.metaDelete(POSTPUBLISH_META(fresh.id));
+      saveCleanupMark();
+    });
   });
-  await deliverReleaseNotice(deps, fresh);
+  if (!selfReload) await deliverReleaseNotice(deps, fresh);
 }
 
 // ── postPublish (§6 r10, push only) ───────────────────────────────────
@@ -9555,6 +10060,15 @@ export function selfReloadBlockers(
     );
   }
 
+  // 2а. Уборка копий после итога, идущая и в очереди (release r11.39 п.3)
+  for (const entry of inst.cleaningReleases.values()) {
+    add(
+      isEn
+        ? `copy cleanup ${entry.taskKey}`
+        : `уборка копий ${entry.taskKey}`,
+    );
+  }
+
   // 3. Running command_runs с любым source (check, postPublish, hook)
   for (const cr of deps.store.runningCommandRuns()) {
     if (cr.source === "hook") {
@@ -9673,7 +10187,7 @@ function scheduleSelfReload(
   line: string,
   reload: { rootDir: string; expectedSha: string },
   targetKind: "published" | "pr",
-  opts?: { transitionPrMerged?: boolean },
+  opts?: { transitionPrMerged?: boolean; saveCleanupMark?: () => void },
 ): void {
   const inst = instOf(deps);
   const nowMs = (deps.now ?? Date.now)();
@@ -9696,6 +10210,7 @@ function scheduleSelfReload(
     if (opts?.transitionPrMerged) {
       deps.store.transitionPrState(row.id, ["merging"], "merged");
     }
+    opts?.saveCleanupMark?.();
     const existingRun = readSelfReloadRun(deps.store);
     if (existingRun && existingRun.instanceId === inst.instanceId) {
       writeSelfReloadRun(deps.store, {

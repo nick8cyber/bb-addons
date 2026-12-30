@@ -67,6 +67,7 @@ export const EVENT_KINDS = [
   "coordinator.rebind",
   "copy_lock.broken",
   "plugin.self_reload",
+  "release.cleanup",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];

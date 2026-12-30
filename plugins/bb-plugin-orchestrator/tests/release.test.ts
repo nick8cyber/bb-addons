@@ -1672,6 +1672,51 @@ test("pump: APPROVE → push to target, token consumed, task done", async () => 
   assert.ok(calls.some((c) => c.join(" ").includes("--status done")));
 });
 
+test("PLUG-602 R3: уборка А стоит — вердикт Б в том же такте публикует её, уборка Б — после А", async () => {
+  const { repo } = makeRepo();
+  const { deps, store, sent } = makeDeps(repo, {
+    auditVerdict: '{"verdict":"APPROVE","findings":[]}',
+  });
+  const started: string[] = [];
+  const finish: (() => void)[] = [];
+  const deps2: ReleaseDeps = {
+    ...deps,
+    taskCleanup: ({ taskKey }) =>
+      new Promise((resolve) => {
+        started.push(taskKey);
+        finish.push(() =>
+          resolve({ envsRemoved: 0, branchesRemoved: 0, threadsArchived: 0, rescued: 0, kept: [] }),
+        );
+      }),
+  };
+  const until = async (cond: () => boolean, what: string) => {
+    for (let i = 0; i < 400 && !cond(); i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(cond(), what);
+  };
+  const a = store.insertRelease({
+    taskKey: "PLUG-2", projectId: "proj_main", coordinatorThreadId: "thr_coord",
+    repoPath: repo, branch: "main", targetAction: "push", targetBranch: "main",
+    settingsProjectId: "proj_main", repoRoot: repo,
+  });
+  const sha = execFileSync("git", ["-C", repo, "rev-parse", "origin/main"], { encoding: "utf8" }).trim();
+  store.updateRelease(a.id, { status: "published", headSha: sha, publishedSha: sha });
+  await pumpReleases(deps2);
+  await until(() => started.length === 1, "уборка А началась");
+
+  await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps2);
+  store.setStatus(store.latestDelegationByTaskAndLevel("PLUG-1", "release-audit")!.id, "done");
+  const s = await pumpReleases(deps2);
+  assert.equal(s.published, 1);
+  assert.ok(sent.some((m) => /выложено PLUG-1/.test(m)), JSON.stringify(sent));
+  assert.deepEqual(started, ["PLUG-2"]);
+  finish[0]!();
+  await until(() => started.length === 2, "уборка Б началась после А");
+  assert.deepEqual(started, ["PLUG-2", "PLUG-1"]);
+  finish[1]!();
+});
+
 test("§24.1 п.1 (аудит р.3 п.5): шаг 6 с настоящим hooks doctor — без хуков hooks-missing, с установленными — публикация", async () => {
   const { installHooks } = await import("../src/hooks.js");
   const prevG = process.env.GIT_CONFIG_GLOBAL;
@@ -10784,8 +10829,8 @@ test("PLUG-457/#679: уборка и postPublish переходной запис
       projects: { proj_main: postPublish ? { postPublish } : {} },
     });
 
-  // 1) runTaskCleanup: подтвердить корень нельзя — уборщик не вызывается,
-  //    итог содержит taskCleanupBlocked; прежний repo_root (metaDir) не уходит.
+  // 1) Уборка копий: подтвердить корень нельзя — уборщик не вызывается,
+  //    причина приходит второй строкой (r11.39); прежний repo_root (metaDir) не уходит.
   {
     const { deps, store, sent, db } = makeDeps(repo, {
       releaseText: cfg(),
@@ -10839,10 +10884,15 @@ test("PLUG-457/#679: уборка и postPublish переходной запис
     );
     const line = sent.find((m) => /влит/.test(m));
     assert.ok(line, `итог влития отправлен: ${JSON.stringify(sent)}`);
-    assert.match(line!, /очистка задачи пропущена/);
+    assert.doesNotMatch(line!, /очистка задачи|уборка копий/);
+    for (let i = 0; i < 200 && sent.length < 2; i += 1) {
+      await new Promise((r2) => setTimeout(r2, 5));
+    }
+    const second = sent.find((m) => /уборка копий пропущена/.test(m));
+    assert.ok(second, `причина — второй строкой: ${JSON.stringify(sent)}`);
     assert.ok(
-      !line!.includes(metaDir),
-      "каталог метаданных переходной записи не попал в итог",
+      !sent.some((m) => m.includes(metaDir)),
+      "каталог метаданных переходной записи не попал в строки",
     );
   }
 

@@ -109,7 +109,7 @@ import {
 import { execFile as nodeExecFile, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { runJson, type BbCli } from "./bb-cli.js";
+import { runJson, type BbCli, type BbCliResult } from "./bb-cli.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { CmdRunner } from "./cmd.js";
 import type { JanitorConfig, JanitorConfigLoad } from "./janitor-config.js";
@@ -130,6 +130,26 @@ import type {
 
 const DAY_MS = 24 * 60 * 60_000;
 const GIT_TIMEOUT_MS = 30_000;
+
+/** release r11.39 «Уборка копий после итога» п.6 (PLUG-602): срок разбора
+ * одной копии в `taskCleanup`, от начала её разбора. */
+export const COPY_CLEANUP_MAX_MS = 120_000;
+/** Там же: копия без живых тредов убирается и после срока — столько
+ * получают подтверждающее чтение списка и `bb environment cleanup`. */
+const COPY_REMOVE_MIN_MS = 60_000;
+/** Срок команды `bb` по умолчанию (`createBbCli`). */
+const BB_CLI_TIMEOUT_MS = 60_000;
+/** Причины «не удалось узнать»: после срока копии они значат не факт о
+ * копии, а оборванную сроком команду, — итогом становится `cleanup-timeout`. */
+const COPY_UNPROVEN_REASONS = new Set([
+  "threads-unknown",
+  "interactions-pending",
+  "process-unknown",
+  "status-failed",
+  "hidden-unknown",
+  "unpushed-unknown",
+  "archive-failed",
+]);
 /**
  * §15 cond 4 (ревизия 25): only `idle`/`error` threads are quiescent.
  * `active`, `pending`, `starting`, `stopping` and every unknown status
@@ -564,6 +584,28 @@ export interface TaskCleanupArgs {
   publishedSha: string;
   /** Целевая ветка (`main`, `dev`, …) — `origin/<targetBranch>`. */
   targetBranch: string;
+  /** release r11.39 п.5: разобрано копий из найденных на диске. Первый
+   * вызов — сразу после подсчёта (`done = 0`). */
+  onProgress?: (done: number, total: number) => void;
+  /** release r11.39 п.2: `true` — остановиться. Спрашивается перед каждой
+   * копией и перед удалением каждой ветки. */
+  shouldStop?: () => boolean;
+}
+
+/** release r11.39 п.7: этапы замера — непересекающиеся отрезки прохода. */
+export type TaskCleanupStage =
+  | "checks"
+  | "threadList"
+  | "rescue"
+  | "archive"
+  | "envCleanup"
+  | "branches";
+
+export interface TaskCleanupStats {
+  /** Копий найдено на диске. */
+  copies: number;
+  maxCopyMs: number;
+  stagesMs: Record<TaskCleanupStage, number>;
 }
 
 export interface TaskCleanupKept {
@@ -582,6 +624,10 @@ export interface TaskCleanupSummary {
   rescued: number;
   /** Что осталось и почему — этап «мусор» пост-проверки (release §2). */
   kept: TaskCleanupKept[];
+  /** release r11.39 п.2: заход остановлен по `shouldStop` — это не исход. */
+  stopped?: boolean;
+  /** release r11.39 п.7: числа для события `release.cleanup`. */
+  stats?: TaskCleanupStats;
 }
 
 export interface JanitorReport {
@@ -599,6 +645,24 @@ export interface JanitorReport {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Ждать не дольше `ms`; сама работа не отменяется. */
+async function waitAtMost<R>(
+  work: Promise<R>,
+  ms: number,
+): Promise<R | "timeout"> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), Math.max(0, ms));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function gitOut(
   cmd: CmdRunner,
@@ -1490,10 +1554,13 @@ export function createJanitor(deps: JanitorDeps) {
    * then only `pending`/`resolving` count. Items without a `status`
    * field are awaiting by contract.
    */
-  const hasPendingInteraction = async (threadId: string): Promise<boolean> => {
+  const hasPendingInteraction = async (
+    threadId: string,
+    bbCli: BbCli = deps.bbCli,
+  ): Promise<boolean> => {
     try {
       const list = await runJson<unknown[]>(
-        deps.bbCli,
+        bbCli,
         ["thread", "interactions", "list", threadId, "--json"],
       );
       if (!Array.isArray(list)) return false;
@@ -1611,9 +1678,10 @@ export function createJanitor(deps: JanitorDeps) {
   const commitContentless = async (
     repoRoot: string,
     sha: string,
+    cmd: CmdRunner = deps.cmd,
   ): Promise<boolean> => {
     const line = (
-      await gitOut(deps.cmd, repoRoot, [
+      await gitOut(cmd, repoRoot, [
         "rev-list",
         "--parents",
         "-n",
@@ -1622,13 +1690,13 @@ export function createJanitor(deps: JanitorDeps) {
       ])
     )?.trim();
     const tree = (
-      await gitOut(deps.cmd, repoRoot, ["rev-parse", `${sha}^{tree}`])
+      await gitOut(cmd, repoRoot, ["rev-parse", `${sha}^{tree}`])
     )?.trim();
     if (!line || !tree) return false;
     const parents = line.split(/\s+/).slice(1);
     for (const p of parents.length ? parents : [EMPTY_TREE]) {
       const pt = (
-        await gitOut(deps.cmd, repoRoot, ["rev-parse", `${p}^{tree}`])
+        await gitOut(cmd, repoRoot, ["rev-parse", `${p}^{tree}`])
       )?.trim();
       if (pt && pt === tree) return true;
     }
@@ -1794,8 +1862,9 @@ export function createJanitor(deps: JanitorDeps) {
   const patchIdOf = async (
     repoRoot: string,
     spec: string,
+    cmd: CmdRunner = deps.cmd,
   ): Promise<string | null> => {
-    const diff = await gitOut(deps.cmd, repoRoot, [
+    const diff = await gitOut(cmd, repoRoot, [
       "log",
       "-p",
       "--no-merges",
@@ -1804,7 +1873,7 @@ export function createJanitor(deps: JanitorDeps) {
       spec,
     ]);
     if (diff === null) return null;
-    const res = await deps.cmd.run(
+    const res = await cmd.run(
       "git",
       ["-C", repoRoot, "patch-id", "--verbatim"],
       { timeoutMs: GIT_TIMEOUT_MS, stdin: diff },
@@ -1822,8 +1891,9 @@ export function createJanitor(deps: JanitorDeps) {
   const patchIdsIn = async (
     repoRoot: string,
     range: string,
+    cmd: CmdRunner = deps.cmd,
   ): Promise<Set<string> | null> => {
-    const diff = await gitOut(deps.cmd, repoRoot, [
+    const diff = await gitOut(cmd, repoRoot, [
       "log",
       "-p",
       "--no-merges",
@@ -1831,7 +1901,7 @@ export function createJanitor(deps: JanitorDeps) {
       range,
     ]);
     if (diff === null) return null;
-    const res = await deps.cmd.run(
+    const res = await cmd.run(
       "git",
       ["-C", repoRoot, "patch-id", "--verbatim"],
       { timeoutMs: GIT_TIMEOUT_MS, stdin: diff },
@@ -1849,12 +1919,13 @@ export function createJanitor(deps: JanitorDeps) {
     repoRoot: string,
     sha: string,
     targets: string[],
+    cmd: CmdRunner = deps.cmd,
   ): Promise<boolean> => {
     // §16.3 (PLUG-199): only <sha> itself is checked for being a merge
     // — a bare walk would find ANY merge on its history and disable
     // the patch-id sign in every repo that has one.
     const merge = (
-      await gitOut(deps.cmd, repoRoot, [
+      await gitOut(cmd, repoRoot, [
         "rev-list",
         "--no-walk",
         "--min-parents=2",
@@ -1866,12 +1937,12 @@ export function createJanitor(deps: JanitorDeps) {
     // common «truly unpushed» case without a single diff scan.
     let id: string | null | undefined;
     const ownId = async () =>
-      id !== undefined ? id : (id = await patchIdOf(repoRoot, sha));
+      id !== undefined ? id : (id = await patchIdOf(repoRoot, sha, cmd));
     for (const t of targets) {
       // Hint only (PLUG-202): a «+» line proves no stable-id match —
       // and verbatim ⊆ stable, so no verbatim match either. «-» or a
       // failed cherry decide nothing; verbatim does.
-      const cherry = await gitOut(deps.cmd, repoRoot, ["cherry", t, sha]);
+      const cherry = await gitOut(cmd, repoRoot, ["cherry", t, sha]);
       if (
         cherry !== null &&
         cherry.split("\n").some((l) => l.startsWith("+"))
@@ -1879,7 +1950,7 @@ export function createJanitor(deps: JanitorDeps) {
         continue;
       }
       if (!(await ownId())) continue;
-      const ids = await patchIdsIn(repoRoot, `${sha}..${t}`);
+      const ids = await patchIdsIn(repoRoot, `${sha}..${t}`, cmd);
       if (ids?.has(id!)) return true;
     }
     return false;
@@ -2048,10 +2119,12 @@ export function createJanitor(deps: JanitorDeps) {
      * только коммиты вне их достижимости — сироты reflog.
      */
     coveredTips: string[] = [],
+    /** release r11.39 п.6: команды со сроком копии. */
+    cmd: CmdRunner = deps.cmd,
   ): Promise<"ok" | "lost" | "unknown"> => {
     const shas = new Set<string>(extraTips);
     for (const ref of refs) {
-      const out = await gitOut(deps.cmd, cwd, [
+      const out = await gitOut(cmd, cwd, [
         "log",
         "-g",
         "--format=%H",
@@ -2068,7 +2141,7 @@ export function createJanitor(deps: JanitorDeps) {
       // the ref may have no reflog at all — while every ancestor it
       // reaches must still be proven safe.
       const tip = (
-        await gitOut(deps.cmd, cwd, [
+        await gitOut(cmd, cwd, [
           "rev-parse",
           "--verify",
           "--quiet",
@@ -2086,7 +2159,7 @@ export function createJanitor(deps: JanitorDeps) {
     const pending = new Set<string>();
     const list = [...shas];
     for (let i = 0; i < list.length; i += 200) {
-      const out = await gitOut(deps.cmd, repoRoot, [
+      const out = await gitOut(cmd, repoRoot, [
         "rev-list",
         ...list.slice(i, i + 200),
         "--not",
@@ -2113,8 +2186,8 @@ export function createJanitor(deps: JanitorDeps) {
       // §16.3: an empty commit (`--allow-empty`) has no content to find
       // on a target — safe only by ancestry (already excluded) or by
       // patch-id (PLUG-198).
-      if (await commitContentless(repoRoot, sha)) return "lost";
-      if (await patchEquivalent(repoRoot, sha, targets)) continue;
+      if (await commitContentless(repoRoot, sha, cmd)) return "lost";
+      if (await patchEquivalent(repoRoot, sha, targets, cmd)) continue;
       return "lost";
     }
     return "ok";
@@ -2315,8 +2388,10 @@ export function createJanitor(deps: JanitorDeps) {
    */
   const hiddenChangedFiles = async (
     path: string,
+    /** release r11.39 п.6: команды со сроком копии. */
+    cmd: CmdRunner = deps.cmd,
   ): Promise<{ changed: string[]; deleted: string[] } | null> => {
-    const verbose = await gitOut(deps.cmd, path, ["ls-files", "-v", "-z"]);
+    const verbose = await gitOut(cmd, path, ["ls-files", "-v", "-z"]);
     if (verbose === null) return null;
     const flagged: { path: string; skip: boolean }[] = [];
     for (const rec of verbose.split("\0")) {
@@ -2336,7 +2411,7 @@ export function createJanitor(deps: JanitorDeps) {
     }
     const paths = flagged.map((f) => f.path);
 
-    const indexPathRaw = await gitOut(deps.cmd, path, [
+    const indexPathRaw = await gitOut(cmd, path, [
       "rev-parse",
       "--git-path",
       "index",
@@ -2354,7 +2429,7 @@ export function createJanitor(deps: JanitorDeps) {
         return null;
       }
       const ireal = (
-        await gitOut(deps.cmd, path, ["write-tree"], {
+        await gitOut(cmd, path, ["write-tree"], {
           GIT_INDEX_FILE: realCopy,
         })
       )?.trim();
@@ -2362,7 +2437,7 @@ export function createJanitor(deps: JanitorDeps) {
 
       const cIndex = join(tmpDir, "probe-index");
       if (
-        (await gitOut(deps.cmd, path, ["read-tree", ireal], {
+        (await gitOut(cmd, path, ["read-tree", ireal], {
           GIT_INDEX_FILE: cIndex,
         })) === null
       ) {
@@ -2372,7 +2447,7 @@ export function createJanitor(deps: JanitorDeps) {
       const stdin = stdinPaths(paths);
       if (
         (await gitOut(
-          deps.cmd,
+          cmd,
           path,
           [...UPDATE_INDEX_CLEAR_FLAGS_ARGS],
           env,
@@ -2383,7 +2458,7 @@ export function createJanitor(deps: JanitorDeps) {
       }
       if (
         (await gitOut(
-          deps.cmd,
+          cmd,
           path,
           [...UPDATE_INDEX_ADD_REMOVE_ARGS],
           env,
@@ -2393,10 +2468,10 @@ export function createJanitor(deps: JanitorDeps) {
         return null;
       }
       const ctree = (
-        await gitOut(deps.cmd, path, ["write-tree"], env)
+        await gitOut(cmd, path, ["write-tree"], env)
       )?.trim();
       if (!ctree) return null;
-      const diff = await gitOut(deps.cmd, path, [
+      const diff = await gitOut(cmd, path, [
         "diff-tree",
         "-r",
         "-z",
@@ -2424,7 +2499,7 @@ export function createJanitor(deps: JanitorDeps) {
         const boolConfig = async (
           key: string,
         ): Promise<boolean | null | undefined> => {
-          const r = await gitRes(deps.cmd, path, [
+          const r = await gitRes(cmd, path, [
             "config",
             "--type=bool",
             "--get",
@@ -2444,7 +2519,7 @@ export function createJanitor(deps: JanitorDeps) {
         let coneDirs: string[] | null = null;
         if (sparse === true) {
           if (cone !== true) return null;
-          const list = await gitRes(deps.cmd, path, ["sparse-checkout", "list"]);
+          const list = await gitRes(cmd, path, ["sparse-checkout", "list"]);
           if (list.code !== 0) return null;
           coneDirs = list.stdout
             .split("\n")
@@ -7614,6 +7689,57 @@ export function createJanitor(deps: JanitorDeps) {
       kept: [],
     };
     const at = now();
+    // release r11.39 п.7: этапы — отрезки между отметками одних часов,
+    // поэтому их сумма не больше длительности прохода.
+    const stats: TaskCleanupStats = {
+      copies: 0,
+      maxCopyMs: 0,
+      stagesMs: {
+        checks: 0,
+        threadList: 0,
+        rescue: 0,
+        archive: 0,
+        envCleanup: 0,
+        branches: 0,
+      },
+    };
+    summary.stats = stats;
+    let stage: TaskCleanupStage = "checks";
+    let stageAt = at;
+    const enterStage = (next: TaskCleanupStage): void => {
+      const n = now();
+      stats.stagesMs[stage] += Math.max(0, n - stageAt);
+      stageAt = n;
+      stage = next;
+    };
+    const inStage = async <R>(
+      next: TaskCleanupStage,
+      run: () => Promise<R>,
+    ): Promise<R> => {
+      const prev = stage;
+      enterStage(next);
+      try {
+        return await run();
+      } finally {
+        enterStage(prev);
+      }
+    };
+    try {
+      return await taskCleanupPass(args, summary, at, stats, enterStage, inStage);
+    } finally {
+      enterStage(stage);
+    }
+  };
+
+  const taskCleanupPass = async (
+    args: TaskCleanupArgs,
+    summary: TaskCleanupSummary,
+    at: number,
+    stats: TaskCleanupStats,
+    enterStage: (next: TaskCleanupStage) => void,
+    inStage: <R>(next: TaskCleanupStage, run: () => Promise<R>) => Promise<R>,
+  ): Promise<TaskCleanupSummary> => {
+    const shouldStop = () => args.shouldStop?.() === true;
     // Гейт 1: fetch + 100%-е подтверждение на origin/<цель>.
     const fetchRes = await deps.cmd.run(
       "git",
@@ -7673,7 +7799,7 @@ export function createJanitor(deps: JanitorDeps) {
     // Делегирования задачи → их среды и ветки.
     // §6.3 п.4 (PLUG-486): удалённые делегирования не добавляются в локальный
     // обход `envIds`/`existsSync(path)` (их каноническая ветка остаётся в `branchSet`).
-    const delegations = deps.store.delegationsByTask(args.taskKey);
+    let delegations = deps.store.delegationsByTask(args.taskKey);
     const envIds = new Set<string>();
     const branchSet = new Set<string>();
     for (const d of delegations) {
@@ -7709,7 +7835,7 @@ export function createJanitor(deps: JanitorDeps) {
     }
     // Один список тредов на очистку: fallback «тред → среда» для старых
     // делегирований без result_env_id и проверка живых тредов среды.
-    const threadsAll = await listThreads();
+    const threadsAll = await inStage("threadList", listThreads);
     if (threadsAll !== null) {
       const byId = new Map(threadsAll.map((x) => [x.id, x]));
       for (const d of delegations) {
@@ -7760,22 +7886,62 @@ export function createJanitor(deps: JanitorDeps) {
       return null;
     };
 
-    for (const envId of envIds) {
-      const env = await showEnvironment(envId);
-      const path = env?.path ?? null;
-      if (!path || !existsSync(path)) continue; // копии уже нет
+    /** Разбор одной копии: убрать либо оставить с причиной. */
+    const cleanCopy = async (
+      envId: string,
+      env: EnvDto,
+      path: string,
+    ): Promise<void> => {
+      if (!existsSync(path)) return; // ушла, пока разбирали предыдущие
+      // release r11.39 п.6: срок копии. Проверяется между шагами, а
+      // каждая команда получает меньшее из своего срока и остатка.
+      const startedAt = now();
+      const left = () => COPY_CLEANUP_MAX_MS - (now() - startedAt);
+      const expired = () => left() <= 0;
+      const outOfTime: BbCliResult = {
+        exitCode: 1,
+        stdout: "",
+        stderr: "copy cleanup time limit",
+        timedOut: true,
+      };
+      const cmd: CmdRunner = {
+        run: async (file, argv, o) =>
+          expired()
+            ? outOfTime
+            : deps.cmd.run(file, argv, {
+                ...o,
+                timeoutMs: Math.min(o?.timeoutMs ?? GIT_TIMEOUT_MS, left()),
+              }),
+      };
+      const bbCli: BbCli = {
+        run: async (argv, o) =>
+          expired()
+            ? outOfTime
+            : deps.bbCli.run(argv, {
+                ...o,
+                timeoutMs: Math.min(o?.timeoutMs ?? BB_CLI_TIMEOUT_MS, left()),
+              }),
+      };
+      const keepCopy = (reason: string): void => {
+        keepEnv(
+          envId,
+          expired() && COPY_UNPROVEN_REASONS.has(reason)
+            ? "cleanup-timeout"
+            : reason,
+        );
+      };
       // §16.9 (r34.8): the coordinator integration copy is never a
       // task-cleanup candidate — post-release cleanup keeps it.
       const coordEnv = deps.worktrees?.byEnv(envId);
       if (coordEnv && coordEnv.state !== "removed") {
-        keepEnv(envId, "coordinator-live");
-        continue;
+        keepCopy("coordinator-live");
+        return;
       }
       const envBranch = env?.branchName?.trim() || null;
       if (envBranch) branchSet.add(envBranch);
       if (threadsAll === null) {
-        keepEnv(envId, "threads-unknown");
-        continue;
+        keepCopy("threads-unknown");
+        return;
       }
       const envThreads = threadsAll.filter(
         (x) => x.environmentId === envId && liveThread(x),
@@ -7784,8 +7950,8 @@ export function createJanitor(deps: JanitorDeps) {
         cascadeThreadsForEnv(envThreads, threadsAll),
       );
       if (visBlocked) {
-        keepEnv(envId, visBlocked);
-        continue;
+        keepCopy(visBlocked);
+        return;
       }
       // §16.9 п.1: a live coordinator-role thread protects its env and
       // branch even before a binding is registered (an executor
@@ -7796,9 +7962,9 @@ export function createJanitor(deps: JanitorDeps) {
           (x) => deps.store.threadRole(x.id)?.role === "orchestrator",
         )
       ) {
-        keepEnv(envId, "coordinator-live");
+        keepCopy("coordinator-live");
         if (envBranch) keepBranch(envBranch, "coordinator-live");
-        continue;
+        return;
       }
       const activeDelegation = delegations.some(
         (d) =>
@@ -7807,8 +7973,8 @@ export function createJanitor(deps: JanitorDeps) {
             envThreads.some((x) => x.id === d.thread_id)),
       );
       if (activeDelegation) {
-        keepEnv(envId, "delegation-active");
-        continue;
+        keepCopy("delegation-active");
+        return;
       }
       const busy = envThreads.find(
         (x) =>
@@ -7816,52 +7982,55 @@ export function createJanitor(deps: JanitorDeps) {
           x.queuedWork !== "none",
       );
       if (busy) {
-        keepEnv(envId, "threads-active");
-        continue;
+        keepCopy("threads-active");
+        return;
       }
       let pending = false;
       for (const x of envThreads) {
         const p =
           typeof x.hasPendingInteraction === "boolean"
             ? x.hasPendingInteraction
-            : await hasPendingInteraction(x.id);
+            : await hasPendingInteraction(x.id, bbCli);
         if (p) {
           pending = true;
           break;
         }
       }
       if (pending) {
-        keepEnv(envId, "interactions-pending");
-        continue;
+        keepCopy("interactions-pending");
+        return;
       }
+      if (expired()) return keepCopy("cleanup-timeout");
       const proc = await hasProcessIn(path, { fresh: true });
       if (proc !== false) {
-        keepEnv(envId, proc === null ? "process-unknown" : "process-inside");
-        continue;
+        keepCopy(proc === null ? "process-unknown" : "process-inside");
+        return;
       }
+      if (expired()) return keepCopy("cleanup-timeout");
 
       // Грязная копия — спасение до архива; сбой → копия нетронута.
-      const statusText = await gitOut(deps.cmd, path, [
+      const statusText = await gitOut(cmd, path, [
         "status",
         "--porcelain",
         "--untracked-files=all",
         "--ignore-submodules=none",
       ]);
       if (statusText === null) {
-        keepEnv(envId, "status-failed");
-        continue;
+        keepCopy("status-failed");
+        return;
       }
       let dirty = statusText.trim().length > 0;
       if (!dirty) {
         // An unproven hidden-files check cannot call the copy clean —
         // it is kept, not archived (§15.2 «hidden-unknown»).
-        const hidden = await hiddenChangedFiles(path);
+        const hidden = await hiddenChangedFiles(path, cmd);
         if (!hidden) {
-          keepEnv(envId, "hidden-unknown");
-          continue;
+          keepCopy("hidden-unknown");
+          return;
         }
         dirty = hidden.changed.length > 0 || hidden.deleted.length > 0;
       }
+      if (expired()) return keepCopy("cleanup-timeout");
       if (dirty) {
         const threadRef =
           delegations.find(
@@ -7871,7 +8040,8 @@ export function createJanitor(deps: JanitorDeps) {
           )?.thread_id ??
           envThreads[0]?.id ??
           `env-${envId}`;
-        const outcome = await rescueOnGone(
+        // Спасение сроком копии не обрывается: полный снимок важнее.
+        const outcome = await inStage("rescue", () => rescueOnGone(
           {
             id: threadRef,
             environmentId: envId,
@@ -7879,28 +8049,29 @@ export function createJanitor(deps: JanitorDeps) {
           },
           "archived",
           { assumeEnvEnds: true },
-        );
+        ));
         if (outcome === "saved" || outcome === "unchanged") {
           summary.rescued += 1;
         } else if (outcome === "failed") {
-          keepEnv(envId, "rescue-failed");
-          continue;
+          keepCopy("rescue-failed");
+          return;
         }
         // «clean» — гонка с нашей проверкой: чистая копия идёт дальше.
+        if (expired()) return keepCopy("cleanup-timeout");
       }
 
       // Сироты reflog вне вершин копии — по правилу «ничего не
       // теряется»: коммиты, достижимые из HEAD/ветки, покрыты
       // публикацией (вершина уходит в tip_sha), прочие проверяются.
       const headSha = (
-        await gitOut(deps.cmd, path, ["rev-parse", "--verify", "HEAD"])
+        await gitOut(cmd, path, ["rev-parse", "--verify", "HEAD"])
       )?.trim();
       const ownBranch = (
-        await gitOut(deps.cmd, path, ["branch", "--show-current"])
+        await gitOut(cmd, path, ["branch", "--show-current"])
       )?.trim();
       const tipSha = envBranch
         ? (
-            await gitOut(deps.cmd, path, [
+            await gitOut(cmd, path, [
               "rev-parse",
               "--verify",
               "--quiet",
@@ -7918,7 +8089,7 @@ export function createJanitor(deps: JanitorDeps) {
         const ref = `refs/heads/${b}`;
         if (refs.includes(ref)) continue;
         if (
-          await gitOk(deps.cmd, path, [
+          await gitOk(cmd, path, [
             "rev-parse",
             "--verify",
             "--quiet",
@@ -7936,15 +8107,18 @@ export function createJanitor(deps: JanitorDeps) {
             targets,
             [],
             coveredTips,
+            cmd,
           )
         : "unknown";
       if (safe !== "ok") {
-        keepEnv(
-          envId,
-          safe === "lost" ? "unpushed-commits" : "unpushed-unknown",
+        keepCopy(
+          safe === "lost" && !expired()
+            ? "unpushed-commits"
+            : "unpushed-unknown",
         );
-        continue;
+        return;
       }
+      if (expired()) return keepCopy("cleanup-timeout");
 
       // Вершины — в журнал и базу ДО архива (сбой ниже оставляет SHA).
       const tip = tipSha ?? headSha ?? null;
@@ -7996,9 +8170,25 @@ export function createJanitor(deps: JanitorDeps) {
         }
       };
       let archiveBlock: string | null = null;
+      // Архив, оборванный сроком: тред мог успеть уйти в архив.
+      let archiveCut: string | null = null;
+      // По последнему списку живых тредов в среде больше нет.
+      let lastArchived = false;
       for (;;) {
-        const freshThreads = await listThreads();
-        rollbackThreads = freshThreads;
+        // Чтение списка через SDK своего срока не имеет — ждём не дольше
+        // остатка. Копия уже без живых тредов убирается всегда, поэтому
+        // подтверждающее чтение срок копии не отменяет.
+        const freshThreads = await inStage("threadList", () =>
+          waitAtMost(
+            listThreads(),
+            lastArchived ? Math.max(left(), COPY_REMOVE_MIN_MS) : left(),
+          ),
+        );
+        rollbackThreads = freshThreads === "timeout" ? null : freshThreads;
+        if (freshThreads === "timeout") {
+          archiveBlock = "cleanup-timeout";
+          break;
+        }
         if (freshThreads === null) {
           archiveBlock = "threads-unknown";
           break;
@@ -8007,6 +8197,10 @@ export function createJanitor(deps: JanitorDeps) {
           (x) => x.environmentId === envId && liveThread(x),
         );
         if (remaining.length === 0) break;
+        if (expired()) {
+          archiveBlock = "cleanup-timeout";
+          break;
+        }
         const cascade = cascadeThreadsForEnv(remaining, freshThreads);
         const liveCascade = cascade.filter(liveThread);
         const visBlocked = taskVisibilityBlocked(cascade);
@@ -8050,7 +8244,7 @@ export function createJanitor(deps: JanitorDeps) {
           const p =
             typeof x.hasPendingInteraction === "boolean"
               ? x.hasPendingInteraction
-              : await hasPendingInteraction(x.id);
+              : await hasPendingInteraction(x.id, bbCli);
           if (p) {
             pending = true;
             break;
@@ -8091,32 +8285,54 @@ export function createJanitor(deps: JanitorDeps) {
           (x) => x.environmentId === envId && liveThread(x),
         );
         if (!next) break;
-        const res = await deps.bbCli.run(["thread", "archive", next.id]);
-        if (res.exitCode !== 0) {
-          archiveBlock = "archive-failed";
+        if (expired()) {
+          archiveBlock = "cleanup-timeout";
           break;
         }
+        const res = await inStage("archive", () =>
+          bbCli.run(["thread", "archive", next.id]),
+        );
+        if (res.exitCode !== 0) {
+          archiveBlock = "archive-failed";
+          if (res.timedOut) archiveCut = next.id;
+          break;
+        }
+        lastArchived = !remaining.some(
+          (x) => x.id !== next.id && !doneSet.has(x.id),
+        );
         done.push(next.id);
         doneSet.add(next.id);
         summary.threadsArchived += 1;
       }
       if (archiveBlock) {
-        await rollbackArchived();
-        keepEnv(envId, archiveBlock);
-        continue;
+        // Причина — до отката: он сроком копии не ограничен и сам его тратит.
+        keepCopy(archiveBlock);
+        await inStage("archive", async () => {
+          if (archiveCut) {
+            await deps.bbCli.run(["thread", "unarchive", archiveCut]);
+          }
+          await rollbackArchived();
+        });
+        return;
       }
-      const clean = await deps.bbCli.run([
-        "environment",
-        "cleanup",
-        envId,
-      ]);
-      if (clean.exitCode !== 0) {
-        keepEnv(envId, "cleanup-failed");
+      const clean = await inStage("envCleanup", () =>
+        deps.bbCli.run(["environment", "cleanup", envId], {
+          timeoutMs: COPY_REMOVE_MIN_MS,
+        }),
+      );
+      // Не уложилась — верим диску: удаление могло закончиться в BB. Без
+      // отката: оно могло и продолжиться.
+      if (clean.timedOut && existsSync(path)) {
+        keepCopy("cleanup-timeout");
+        return;
+      }
+      if (clean.exitCode !== 0 && !clean.timedOut) {
+        keepCopy("cleanup-failed");
         log.warn?.(
           `orchestrator janitor: environment cleanup ${envId} ` +
             `failed: ${clean.stderr.trim() || `exit ${clean.exitCode}`}`,
         );
-        continue;
+        return;
       }
       summary.envsRemoved += 1;
       log.info?.(
@@ -8138,7 +8354,41 @@ export function createJanitor(deps: JanitorDeps) {
         },
         at,
       );
+    };
+
+    // release r11.39 п.5: сначала подсчёт — «N из M» считает только среды
+    // с каталогом на диске.
+    const copies: { envId: string; env: EnvDto; path: string }[] = [];
+    for (const envId of envIds) {
+      const env = await showEnvironment(envId);
+      const path = env?.path ?? null;
+      if (!env || !path || !existsSync(path)) continue; // копии уже нет
+      copies.push({ envId, env, path });
     }
+    stats.copies = copies.length;
+    args.onProgress?.(0, copies.length);
+    let processed = 0;
+    for (const { envId, env, path } of copies) {
+      if (shouldStop()) {
+        summary.stopped = true;
+        return summary;
+      }
+      // Координатор уже знает о выкладке и мог раздать доработку.
+      delegations = deps.store.delegationsByTask(args.taskKey);
+      const copyAt = now();
+      try {
+        await cleanCopy(envId, env, path);
+      } finally {
+        stats.maxCopyMs = Math.max(stats.maxCopyMs, now() - copyAt);
+      }
+      processed += 1;
+      args.onProgress?.(processed, copies.length);
+    }
+    if (shouldStop()) {
+      summary.stopped = true;
+      return summary;
+    }
+    enterStage("branches");
 
     // Ветки задачи: записанные за делегированиями/средами плюс
     // `bb/<task>-*` — только локальные, tip фиксируется до удаления.
@@ -8174,6 +8424,10 @@ export function createJanitor(deps: JanitorDeps) {
     const coordBranches =
       deps.worktrees?.protectedBranches() ?? new Set<string>();
     for (const branch of branchSet) {
+      if (shouldStop()) {
+        summary.stopped = true;
+        return summary;
+      }
       if (coordBranches.has(branch)) {
         keepBranch(branch, "coordinator-live");
         continue;

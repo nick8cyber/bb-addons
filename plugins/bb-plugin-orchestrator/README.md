@@ -213,7 +213,13 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   (`notified_at`): a pump retry only resends the stored text — it never
   reruns the post-check, postPublish, or `automation create`. A gone
   coordinator thread is not an eternal retry: the text lands as a task
-  comment and the notice is confirmed. The audit has
+  comment and the notice is confirmed. The outcome does not wait for the
+  cleanup of the task's copies (§2 r11.39): it runs afterwards, survives a
+  plugin reload, spends at most 120 s per copy, and
+  `bb orchestrator status` shows "cleaning up copies: N of M". A second
+  line comes only when something is left or the cleanup did not run;
+  copies held by a just-finished agent get one retry in 10 minutes
+  first. The audit has
   30 minutes from its first dispatch; a reviewer or the auditor ending
   a turn without a verdict gets ONE reminder, a second verdict-less
   turn ends the round without OK (the auditor's release is rejected
@@ -230,7 +236,8 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   turns are postponed, and the orchestrator plugin reloads itself via
   a one-shot script automation (it cannot reload itself). Self-reload
   waits for active releases of any project, in-flight finishing steps
-  (`postPublish`, post-check, task cleanup), running journaled commands,
+  (`postPublish`, post-check), a running or queued copy cleanup (but not
+  the pause before its retry), running journaled commands,
   and held copy locks; while waiting, `bb orchestrator status` reports
   the blockers, and exceeding `max(45, checksMinutes + 15)` min sends
   one warning without interrupting other work (§48.3). During the
