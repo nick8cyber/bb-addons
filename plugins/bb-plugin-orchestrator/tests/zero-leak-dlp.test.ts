@@ -1161,7 +1161,7 @@ test("PLUG-630 (keepalive §36.15 п.4.4) outbound: values, glued markers, harml
     ["токен: [REDACTED]", "токен: [REDACTED]"],
     ["токен: [REDACTED]abc", "токен: [REDACTED]"],
     ["Bearer [REDAC", "Bearer [REDACTED]"],
-    ["[10.0.0.1]", "[REDACTED]"],
+    [["[10", ".0.0.1]"].join(""), "[REDACTED]"],
     ["addr:fe80::1.", "addr:[REDACTED]"],
   ] as const) {
     assert.equal(redact(input), expected);

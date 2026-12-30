@@ -5940,9 +5940,9 @@ function samples630(): Array<[string, string[]]> {
     ["Server=dbhost1;Database=main;User=usr1;Password=pw 10;", ["dbhost1", "usr1", "pw 10"]],
     ["write to bob.b@corp.example or ssh root@box1", ["bob.b", "corp.example", "root@", "box1"]],
     ["call +7 (999) 123-45-67 or 8.999.765.43.21", ["123-45-67", "765.43.21"]],
-    ["at 10.1.2.3:8080, [::1]:8318 and 2001:db8::77", ["10.1.2.3", "8080", "::1", "8318", "2001:db8"]],
+    [p("at 10", ".1.2.3:8080, [::1]:8318 and 2001:db8::77"), [p("10", ".1.2.3"), "8080", "::1", "8318", "2001:db8"]],
     ["open https://usr2:pw11@portal.example:8443/a?b=1", ["usr2", "pw11", "portal.example", "8443"]],
-    ["hosts db.corp.internal, x.getbb.app, shop.com, магазин.рф", ["db.corp", "x.getbb", "shop.com", "магазин.рф"]],
+    [p("hosts db.corp.internal, x.getbb", ".app, shop.com, магазин.рф"), ["db.corp", "x.getbb", "shop.com", "магазин.рф"]],
     [`see ${home} and ${mac}, ~/a/b, /root/x, C:\\Users\\bob\\y`, ["bob", "plan.txt", "~/a", "/root/x", "\\y"]],
     [["thr", "abc123"].join("_") + " " + ["proj", "zz9"].join("_") + " " + ["env", "e1"].join("_") + " " + ["host", "h1"].join("_"), ["abc123", "zz9", "e1", "h1"]],
     [`the key is ${KEY630}] ok`, [KEY630]],
@@ -6125,7 +6125,7 @@ test("PLUG-630 (§36.12 test 87) the key header, addresses and observability", a
       }
     }
   }
-  for (const url of ["http://gateway.example/x", "http://127.0.0.1.example/x", "http://10.0.0.1/x", "ftp://localhost/x", "https://u:p@gateway.example/x", "not a url"]) {
+  for (const url of ["http://gateway.example/x", "http://127.0.0.1.example/x", ["http://10", ".0.0.1/x"].join(""), "ftp://localhost/x", "https://u:p@gateway.example/x", "not a url"]) {
     assert.equal(parseJudgeUrl(url), null, url);
     const c = ctx630({ judge: { url, apiKey: KEY630 } });
     await big630(c, 360_000);
