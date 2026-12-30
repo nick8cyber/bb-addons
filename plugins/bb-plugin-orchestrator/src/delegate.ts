@@ -2122,12 +2122,16 @@ export async function runDelegate(
     const contractDriftForSpecReview = async (): Promise<SpecContractDrift | null> => {
       const baseline = resolveSpecContractBaseline(store, taskKey);
       if (!baseline || !deps.cmd || !deps.repoRoot || !specBaseSha || !specHeadSha) return null;
+      const proj = taskProjectId && deps.resolveProject
+        ? await Promise.resolve(deps.resolveProject(taskProjectId)).catch(() => null)
+        : (deps.project ?? null);
       return computeSpecContractDrift(deps.cmd, deps.repoRoot, {
         contractSha: baseline.specSha,
         baseSha: specBaseSha,
         headSha: specHeadSha,
         specPath: baseline.specPath,
         adrPath: baseline.adrPath,
+        targetBranch: gateTargetBranch(proj),
       });
     };
     const applyContractDrift = (drift: SpecContractDrift | null): void => {

@@ -759,6 +759,8 @@ export async function computeSpecContractDrift(
     headSha: string;
     specPath?: string | null;
     adrPath?: string | null;
+    /** §44.1 п.1 target branch name without `refs/remotes/origin/` / `origin/`. */
+    targetBranch?: string | null;
   },
 ): Promise<SpecContractDrift> {
   const { contractSha, baseSha, headSha } = params;
@@ -768,40 +770,93 @@ export async function computeSpecContractDrift(
   }
   const run = (args: string[]) =>
     cmd.run("git", args, { cwd: repoRoot }).catch(() => null);
-  const inBase = await run(["merge-base", "--is-ancestor", contractSha, baseSha]);
-  if (!inBase || gitGaveNoAnswer(inBase)) return gitError;
-  if (inBase.exitCode === 0) {
-    const drift = await computeSpecDriftPaths(cmd, repoRoot, contractSha, baseSha);
-    return drift.ok
-      ? { ok: true, contractBaseSha: contractSha, paths: drift.paths }
-      : gitError;
-  }
-  const inHead = await run(["merge-base", "--is-ancestor", contractSha, headSha]);
-  if (!inHead || gitGaveNoAnswer(inHead)) return gitError;
-  if (inHead.exitCode === 1) return { ok: true, paths: [] };
-
-  const contractPaths = [
-    ...new Set([...splitDocPaths(params.specPath), ...splitDocPaths(params.adrPath)]),
-  ];
-  // Without a pathspec `git diff -- ` would list the whole tree.
-  if (contractPaths.length === 0) {
-    return { ok: true, contractBaseSha: contractSha, paths: [] };
-  }
-  const changedBetween = async (from: string, to: string): Promise<Set<string> | null> => {
+  const changedBetween = async (
+    from: string,
+    to: string,
+    paths: string[],
+  ): Promise<Set<string> | null> => {
     const res = await run([
       "diff", "--name-only", "--no-renames", "-z", from, to, "--",
-      ...contractPaths.map((path) => `:(literal)${path}`),
+      ...paths.map((path) => `:(literal)${path}`),
     ]);
     if (!res || gitGaveNoAnswer(res) || res.exitCode !== 0) return null;
     return new Set(res.stdout.split("\0").filter(Boolean));
   };
-  const sinceAccepted = await changedBetween(contractSha, headSha);
-  const inRange = await changedBetween(baseSha, headSha);
-  if (!sinceAccepted || !inRange) return gitError;
+
+  const inBase = await run(["merge-base", "--is-ancestor", contractSha, baseSha]);
+  if (!inBase || gitGaveNoAnswer(inBase)) return gitError;
+  let candidates: string[];
+  if (inBase.exitCode === 0) {
+    const drift = await computeSpecDriftPaths(cmd, repoRoot, contractSha, baseSha);
+    if (!drift.ok) return gitError;
+    candidates = drift.paths;
+  } else {
+    const inHead = await run(["merge-base", "--is-ancestor", contractSha, headSha]);
+    if (!inHead || gitGaveNoAnswer(inHead)) return gitError;
+    if (inHead.exitCode === 1) return { ok: true, paths: [] };
+
+    const contractPaths = [
+      ...new Set([...splitDocPaths(params.specPath), ...splitDocPaths(params.adrPath)]),
+    ];
+    // Without a pathspec `git diff -- ` would list the whole tree.
+    if (contractPaths.length === 0) {
+      return { ok: true, contractBaseSha: contractSha, paths: [] };
+    }
+    const sinceAccepted = await changedBetween(contractSha, headSha, contractPaths);
+    const inRange = await changedBetween(baseSha, headSha, contractPaths);
+    if (!sinceAccepted || !inRange) return gitError;
+    candidates = contractPaths.filter((path) => sinceAccepted.has(path) && !inRange.has(path));
+  }
+
+  // §57.6 п.1: keep only files changed by the part of the target branch merged into H.
+  if (candidates.length === 0) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  const targetRef = `refs/remotes/origin/${gateTargetBranch(undefined, params.targetBranch)}`;
+  // Check ref absence before resolveGateTargetBase, whose `unavailable` merges
+  // missing ref and git failure.
+  const refCheck = await run(["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`]);
+  if (!refCheck || refCheck.timedOut || refCheck.signal || refCheck.spawnError) {
+    return gitError;
+  }
+  if (refCheck.exitCode === 1) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  if (refCheck.exitCode !== 0) return gitError;
+
+  const target = await resolveGateTargetBase({
+    cmd,
+    cwd: repoRoot,
+    targetRef,
+    checkedSha: headSha,
+  });
+  if (target.kind === "ambiguous") {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  if (target.kind === "unavailable") return gitError;
+  const targetBaseSha = target.sha;
+
+  const mbRes = await run(["merge-base", "--all", contractSha, targetBaseSha]);
+  if (!mbRes || gitGaveNoAnswer(mbRes)) return gitError;
+  const shaRe = /^[0-9a-f]{40,64}$/;
+  const bases = [
+    ...new Set(
+      mbRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+  if (!bases.every((sha) => shaRe.test(sha))) return gitError;
+  if (bases.length !== 1 || bases[0] === targetBaseSha.toLowerCase()) {
+    return { ok: true, contractBaseSha: contractSha, paths: [] };
+  }
+  const targetChanged = await changedBetween(bases[0]!, targetBaseSha, candidates);
+  if (!targetChanged) return gitError;
   return {
     ok: true,
     contractBaseSha: contractSha,
-    paths: contractPaths.filter((path) => sinceAccepted.has(path) && !inRange.has(path)),
+    paths: candidates.filter((path) => targetChanged.has(path)),
   };
 }
 

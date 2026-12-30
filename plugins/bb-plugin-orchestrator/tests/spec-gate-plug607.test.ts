@@ -286,6 +286,7 @@ test("§57.6: contract drift for every place of the accepted revision", async ()
   const accepted = commit(repo, { [DOC]: SPEC }, "spec (DEMO-1)");
   git(repo, ["checkout", "-q", "main"]);
   const range0 = commit(repo, { [other]: "# Other, changed by DEMO-2\n" }, "DEMO-2");
+  publishMain(repo);
   git(repo, ["checkout", "-q", "task"]);
   git(repo, ["merge", "-q", "--no-edit", "main"]);
   const head = commit(repo, { [DOC]: SPEC.replace("Accepted rule", "New rule") }, "spec 2");
@@ -298,7 +299,13 @@ test("§57.6: contract drift for every place of the accepted revision", async ()
     },
   };
   const drift = (contractSha: string, baseSha: string, specPath: string | null, runner = spy) =>
-    computeSpecContractDrift(runner, repo, { contractSha, baseSha, headSha: head, specPath });
+    computeSpecContractDrift(runner, repo, {
+      contractSha,
+      baseSha,
+      headSha: head,
+      specPath,
+      targetBranch: "main",
+    });
 
   assert.deepEqual(await drift(accepted, accepted, DOC), {
     ok: true, contractBaseSha: accepted, paths: [],
