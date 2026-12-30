@@ -1,13 +1,18 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import {
   definePluginApp,
   experimental_ProviderIcon,
+  experimental_ThreadActionsContextMenu,
+  experimental_copyToClipboard,
+  experimental_promptMentionClipboardAttributes,
   experimental_useProviders,
   experimental_useSidebarThreads,
   experimental_useSidebarThreadSplit,
+  experimental_useThreadActions,
   useBbNavigate,
   useRealtime,
   useRpc,
+  useSdk,
   useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
@@ -15,17 +20,27 @@ import type {
   PluginAppBuilder,
   PluginSidebarProject,
   PluginSidebarThread,
+  PluginThreadActionsInlineItem,
   PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
 import type { PluginProvidersState } from "@get-bb/plugin-sdk/app";
 type ProviderInfo = PluginProvidersState["providers"][number];
 import { toast } from "sonner";
+import { Button } from "./components/ui/button";
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuTrigger,
 } from "./components/ui/context-menu";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "./components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -37,6 +52,7 @@ import type { IconName } from "./components/ui/icon";
 import { Input } from "./components/ui/input";
 import { cn } from "./lib/utils";
 const ProviderIcon = experimental_ProviderIcon;
+const ThreadActionsContextMenu = experimental_ThreadActionsContextMenu;
 import { createPageState, pageSteps, reconcilePages, setPageBudget } from "./lib/pagination";
 import { clearNavigationRailBridge, mountNavigationRail, setNavigationRailBridgeValue } from "./lib/navigation-rail";
 import { mountSidebarControls } from "./lib/sidebar-controls";
@@ -52,6 +68,17 @@ import {
   type GroupingGroup,
   type GroupingRow,
 } from "./lib/thread-groups";
+import {
+  SELECTION_KEEP_SELECTOR,
+  ThreadSelection,
+  ThreadSelectionProvider,
+  toThreadActionTarget,
+  useBulkDragThreadIds,
+  useHasThreadSelection,
+  useIsThreadSelected,
+  useThreadSelectedThreads,
+  useThreadSelection,
+} from "./lib/thread-selection";
 
 const KNOWN_INDICATORS = new Set([
   "background-agent",
@@ -179,6 +206,223 @@ async function copyThreadLink(thread: PluginSidebarThread, projects: readonly Pl
   } catch {
     toast.error("Failed to copy thread link");
   }
+}
+
+async function copyThreadLinks(
+  threads: readonly PluginSidebarThread[],
+  projects: readonly PluginSidebarProject[],
+) {
+  try {
+    const text = threads.map((t) => threadLinkHref(t, projects)).join("\n");
+    await navigator.clipboard.writeText(text);
+    toast.success(`Copied ${threads.length} thread links`);
+  } catch {
+    toast.error("Failed to copy thread links");
+  }
+}
+
+function buildThreadMentionClipboard(threads: readonly PluginSidebarThread[]): {
+  text: string;
+  html: string;
+} {
+  const textParts: string[] = [];
+  const htmlParts: string[] = [];
+  for (const thread of threads) {
+    const label = threadDisplayTitle(thread, "New thread");
+    const mentionText = `@thread:${thread.id}`;
+    textParts.push(mentionText);
+    const attrs = experimental_promptMentionClipboardAttributes(
+      {
+        kind: "thread",
+        threadId: thread.id,
+        projectId: thread.projectId,
+        label,
+      },
+      mentionText,
+    );
+    const span = document.createElement("span");
+    for (const [key, value] of Object.entries(attrs)) {
+      span.setAttribute(key, value);
+    }
+    span.textContent = `@${label}`;
+    htmlParts.push(span.outerHTML);
+  }
+  return {
+    text: textParts.join(" "),
+    html: htmlParts.join(" "),
+  };
+}
+
+async function copyThreadMentions(threads: readonly PluginSidebarThread[]) {
+  if (threads.length === 0) return;
+  const payload = buildThreadMentionClipboard(threads);
+  let copied = false;
+  try {
+    copied = (await experimental_copyToClipboard(payload)) === true;
+  } catch {
+    copied = false;
+  }
+  if (!copied) {
+    try {
+      await navigator.clipboard.writeText(payload.text);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+  if (copied) {
+    toast.success(
+      threads.length === 1
+        ? "Copied 1 thread mention"
+        : `Copied ${threads.length} thread mentions`,
+    );
+  } else {
+    toast.error("Failed to copy thread mentions");
+  }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return (
+    target.closest(
+      'input, textarea, [contenteditable=""], [contenteditable="true"]',
+    ) !== null
+  );
+}
+
+const CASCADE_CHUNK_SIZE = 200;
+
+interface BulkCascadePlan {
+  readonly action: "archive" | "delete";
+  readonly selectedCount: number;
+  readonly rootIds: readonly string[];
+  readonly externalChildCount: number;
+  readonly cascades: ReadonlyMap<string, readonly string[]>;
+}
+
+function BulkThreadMenuItems({
+  threads,
+  projects,
+  actions,
+  onBulkCascadeAction,
+  onClearSelection,
+}: {
+  threads: readonly PluginSidebarThread[];
+  projects: readonly PluginSidebarProject[];
+  actions: SidebarRowActions;
+  onBulkCascadeAction: (
+    action: "archive" | "delete",
+    threads: readonly PluginSidebarThread[],
+  ) => void;
+  onClearSelection: () => void;
+}) {
+  const count = threads.length;
+  const unpinned = threads.filter((t) => !t.isPinned);
+  const unread = threads.filter((t) => t.isUnread);
+  const shouldPin = unpinned.length > 0;
+  const shouldMarkRead = unread.length > 0;
+
+  const items: Array<{
+    key: string;
+    label: string;
+    icon: IconName;
+    destructive?: boolean;
+    onSelect: () => void;
+  }> = [
+    {
+      key: "copy-links",
+      label: `Copy ${count} thread links`,
+      icon: "Copy",
+      onSelect: () => {
+        void copyThreadLinks(threads, projects);
+      },
+    },
+    {
+      key: "copy-mentions",
+      label: `Copy ${count} @thread mentions`,
+      icon: "Copy",
+      onSelect: () => {
+        void copyThreadMentions(threads);
+      },
+    },
+    {
+      key: "pin",
+      label: shouldPin ? `Pin ${count} threads` : `Unpin ${count} threads`,
+      icon: shouldPin ? "Pin" : "PinOff",
+      onSelect: () => {
+        const snapshot = shouldPin ? [...unpinned].reverse() : [...threads];
+        void (async () => {
+          for (const target of snapshot) {
+            try {
+              await actions.setPinned(target.id, shouldPin);
+            } catch {
+              // continue with remaining threads
+            }
+          }
+        })();
+      },
+    },
+    {
+      key: "read",
+      label: shouldMarkRead
+        ? `Mark ${count} as read`
+        : `Mark ${count} as unread`,
+      icon: shouldMarkRead ? "MailOpen" : "Mail",
+      onSelect: () => {
+        const snapshot = shouldMarkRead ? [...unread] : [...threads];
+        void (async () => {
+          for (const target of snapshot) {
+            try {
+              await actions.setRead(target.id, shouldMarkRead);
+            } catch {
+              // continue with remaining threads
+            }
+          }
+        })();
+      },
+    },
+    {
+      key: "archive",
+      label: `Archive ${count} threads`,
+      icon: "Archive",
+      onSelect: () => {
+        onBulkCascadeAction("archive", [...threads]);
+      },
+    },
+    {
+      key: "delete",
+      label: `Delete ${count} threads`,
+      icon: "Trash2",
+      destructive: true,
+      onSelect: () => {
+        onBulkCascadeAction("delete", [...threads]);
+      },
+    },
+    {
+      key: "clear-selection",
+      label: "Clear selection",
+      icon: "X",
+      onSelect: onClearSelection,
+    },
+  ];
+
+  return (
+    <>
+      {items.map((item) => (
+        <DropdownMenuItem
+          key={item.key}
+          onSelect={item.onSelect}
+          variant={item.destructive ? "destructive" : "default"}
+        >
+          <Icon name={item.icon} className="size-4" />
+          <span>{item.label}</span>
+        </DropdownMenuItem>
+      ))}
+    </>
+  );
 }
 
 function ThreadMenuItems({
@@ -314,6 +558,7 @@ function ThreadRow({
   actions,
   renamingThreadId,
   setRenamingThreadId,
+  onBulkCascadeAction,
   provider,
 }: {
   row: GroupingRow<PluginSidebarThread>;
@@ -326,17 +571,105 @@ function ThreadRow({
   actions: SidebarRowActions;
   renamingThreadId: string | null;
   setRenamingThreadId: (id: string | null) => void;
+  onBulkCascadeAction: (
+    action: "archive" | "delete",
+    threads: readonly PluginSidebarThread[],
+  ) => void;
 }) {
   const { thread, depth } = row;
+  const selection = useThreadSelection();
+  const isSelected = useIsThreadSelected(thread.id);
+  const hasSelection = useHasThreadSelection();
+  const selectedThreads = useThreadSelectedThreads();
+  const bulkDragThreadIds = useBulkDragThreadIds(thread.id);
+  const splitOptions = useMemo(
+    () => (bulkDragThreadIds ? { dragThreadIds: bulkDragThreadIds } : undefined),
+    [bulkDragThreadIds],
+  );
   const { splitProps, isAvailable } = experimental_useSidebarThreadSplit(
     thread.id,
+    splitOptions,
   );
   const isRenaming = renamingThreadId === thread.id;
   const isActive = thread.id === activeThreadId;
+  const isBulkRow = isSelected && selectedThreads.length >= 2;
+
+  const actionTarget = useMemo(() => toThreadActionTarget(thread), [thread]);
+  const bulkActionTargets = useMemo(
+    () => (isBulkRow ? selectedThreads.map(toThreadActionTarget) : undefined),
+    [isBulkRow, selectedThreads],
+  );
+
+  const pendingRenameRef = useRef(false);
+  const pendingEscapeClearRef = useRef(false);
+  const requestNativeRename = useCallback(() => {
+    if (isCompactViewport) {
+      setRenamingThreadId(thread.id);
+    } else {
+      pendingRenameRef.current = true;
+    }
+  }, [isCompactViewport, setRenamingThreadId, thread.id]);
+
+  const hostActions = experimental_useThreadActions(actionTarget, {
+    requestRename: requestNativeRename,
+  });
+  const useNativeContextMenu =
+    bulkActionTargets !== undefined || hostActions.length > 0;
+
+  const handleNativeEscapeKeyDown = useCallback(() => {
+    if (isBulkRow) {
+      pendingEscapeClearRef.current = true;
+    }
+  }, [isBulkRow]);
+
+  const handleNativeCloseAutoFocus = useCallback(
+    (event: Event) => {
+      if (pendingRenameRef.current) {
+        pendingRenameRef.current = false;
+        event.preventDefault();
+        setRenamingThreadId(thread.id);
+        return;
+      }
+      if (pendingEscapeClearRef.current) {
+        pendingEscapeClearRef.current = false;
+        event.preventDefault();
+        selection.clear();
+        selection.restoreActiveThreadFocus();
+      }
+    },
+    [selection, setRenamingThreadId, thread.id],
+  );
+
+  const bulkInline = useMemo<
+    readonly PluginThreadActionsInlineItem[] | undefined
+  >(
+    () =>
+      bulkActionTargets !== undefined
+        ? [
+            {
+              key: "clear-selection",
+              group: "5_selection",
+              action: {
+                label: "Clear selection",
+                icon: "X",
+                run: () => {
+                  selection.clear();
+                },
+              },
+            },
+          ]
+        : undefined,
+    [bulkActionTargets, selection],
+  );
 
   const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
     // React portals bubble menu clicks through the row despite living outside its DOM.
     if (isRenaming || !e.currentTarget.contains(e.target as Node)) return;
+    if (selection.handleClick(thread.id, e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const isSplit = (e.metaKey || e.ctrlKey) && isAvailable;
     if (isSplit) {
       e.preventDefault();
@@ -352,6 +685,11 @@ function ThreadRow({
     // Enter on a nested action belongs to that button, not to opening the row.
     if (e.target !== e.currentTarget || isRenaming) return;
     if (e.key === "Enter") {
+      if (selection.handleClick(thread.id, e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const isSplit = (e.metaKey || e.ctrlKey) && isAvailable;
       if (isSplit) {
         e.preventDefault();
@@ -366,125 +704,180 @@ function ThreadRow({
 
   const displayTitle = threadDisplayTitle(thread, "New thread");
 
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <a
-          data-sidebar-thread-shortcut-target=""
-          data-sidebar-thread-id={thread.id}
-          tabIndex={0}
-          aria-current={isActive ? "page" : undefined}
-          style={{ paddingLeft: `${depth * 12 + 8}px` }}
-          className={cn(
-            "group/row relative flex h-7 items-center gap-1.5 rounded-md pr-1.5 text-sm select-none cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sidebar-ring",
-            isActive
-              ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+  const rowAnchor = (
+    <a
+      data-sidebar-thread-shortcut-target=""
+      data-sidebar-thread-id={thread.id}
+      data-selected={isSelected ? "true" : undefined}
+      aria-selected={isSelected ? true : undefined}
+      tabIndex={0}
+      aria-current={isActive ? "page" : undefined}
+      style={{ paddingLeft: `${depth * 12 + 8}px` }}
+      className={cn(
+        "group/row relative flex h-7 items-center gap-1.5 rounded-md pr-1.5 text-sm select-none cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sidebar-ring",
+        isSelected
+          ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium ring-1 ring-inset ring-sidebar-ring/40"
+          : !hasSelection && isActive
+            ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+            : isActive
+              ? "text-sidebar-foreground font-medium hover:bg-sidebar-accent/60"
               : "text-sidebar-foreground hover:bg-sidebar-accent/60",
+      )}
+      onClick={handleClick}
+      onKeyDown={handleKeyDown}
+      {...splitProps}
+    >
+      <IndicatorDot
+        indicator={thread.indicator}
+        label={thread.indicatorLabel}
+      />
+
+      {!isRenaming ? (
+        <ProviderIcon
+          providerKind="agent"
+          provider={provider ?? { id: thread.providerId }}
+          className="size-3.5 shrink-0 text-muted-foreground"
+          aria-hidden
+        />
+      ) : null}
+
+      {isRenaming ? (
+        <InlineRenameInput
+          initialValue={displayTitle}
+          onSave={(newTitle) => {
+            void actions.rename(thread.id, newTitle);
+            setRenamingThreadId(null);
+          }}
+          onCancel={() => {
+            setRenamingThreadId(null);
+          }}
+        />
+      ) : (
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-left",
+            thread.isUnread
+              ? "font-semibold text-sidebar-foreground"
+              : undefined,
           )}
-          onClick={handleClick}
-          onKeyDown={handleKeyDown}
-          {...splitProps}
+          onDoubleClick={(e) => {
+            if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setRenamingThreadId(thread.id);
+          }}
         >
-          <IndicatorDot
-            indicator={thread.indicator}
-            label={thread.indicatorLabel}
-          />
+          {displayTitle}
+        </span>
+      )}
 
-          {!isRenaming ? (
-            <ProviderIcon
-              providerKind="agent"
-              provider={provider ?? { id: thread.providerId }}
-              className="size-3.5 shrink-0 text-muted-foreground"
-              aria-hidden
-            />
-          ) : null}
+      {showBranchName && !isRenaming && thread.environment?.branchName ? (
+        <span className="flex max-w-[100px] shrink-0 items-center gap-0.5 truncate text-[11px] text-muted-foreground">
+          <Icon name="GitBranch" className="size-3 shrink-0" />
+          <span className="truncate">{thread.environment.branchName}</span>
+        </span>
+      ) : null}
 
-          {isRenaming ? (
-            <InlineRenameInput
-              initialValue={displayTitle}
-              onSave={(newTitle) => {
-                void actions.rename(thread.id, newTitle);
-                setRenamingThreadId(null);
-              }}
-              onCancel={() => {
-                setRenamingThreadId(null);
-              }}
-            />
-          ) : (
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-left",
-                thread.isUnread
-                  ? "font-semibold text-sidebar-foreground"
-                  : undefined,
-              )}
-              onDoubleClick={(e) => {
-                e.preventDefault();
+      {!isRenaming && thread.isPinned ? (
+        <Icon
+          name="Pin"
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      ) : null}
+
+      {!isRenaming ? (
+        <button
+          type="button"
+          data-bb-sidebar-row-action="copy"
+          aria-label={
+            isBulkRow
+              ? `Copy ${selectedThreads.length} thread links`
+              : `Скопировать ссылку — ${displayTitle}`
+          }
+          title={
+            isBulkRow
+              ? `Copy ${selectedThreads.length} thread links`
+              : "Скопировать ссылку"
+          }
+          className={rowActionClassName(isCompactViewport)}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (isBulkRow) {
+              void copyThreadLinks(selectedThreads, projects);
+            } else {
+              void copyThreadLink(thread, projects);
+            }
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <Icon name="Copy" className="size-3.5" />
+        </button>
+      ) : null}
+
+      {!isRenaming ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              data-bb-sidebar-row-action="menu"
+              aria-label="Thread actions"
+              className={rowActionClassName(isCompactViewport)}
+              onClick={(e) => {
+                // MobileTrigger opens on click only while default is not prevented.
                 e.stopPropagation();
-                setRenamingThreadId(thread.id);
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
               }}
             >
-              {displayTitle}
-            </span>
-          )}
-
-          {showBranchName && !isRenaming && thread.environment?.branchName ? (
-            <span className="flex max-w-[100px] shrink-0 items-center gap-0.5 truncate text-[11px] text-muted-foreground">
-              <Icon name="GitBranch" className="size-3 shrink-0" />
-              <span className="truncate">{thread.environment.branchName}</span>
-            </span>
-          ) : null}
-
-          {!isRenaming && thread.isPinned ? (
-            <Icon
-              name="Pin"
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-          ) : null}
-
-          {!isRenaming ? (
-            <button type="button" data-bb-sidebar-row-action="copy"
-              aria-label={`Скопировать ссылку — ${displayTitle}`} title="Скопировать ссылку"
-              className={rowActionClassName(isCompactViewport)}
-              onClick={e => { e.preventDefault(); e.stopPropagation(); void copyThreadLink(thread, projects); }}
-              onPointerDown={e => e.stopPropagation()}>
-              <Icon name="Copy" className="size-3.5" />
+              <Icon name="MoreHorizontal" className="size-3.5" />
             </button>
-          ) : null}
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {isBulkRow ? (
+              <BulkThreadMenuItems
+                threads={selectedThreads}
+                projects={projects}
+                actions={actions}
+                onBulkCascadeAction={onBulkCascadeAction}
+                onClearSelection={() => selection.clear()}
+              />
+            ) : (
+              <ThreadMenuItems
+                menuType="dropdown"
+                thread={thread}
+                projects={projects}
+                isAvailable={isAvailable}
+                actions={actions}
+                onRename={() => setRenamingThreadId(thread.id)}
+              />
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : null}
+    </a>
+  );
 
-          {!isRenaming ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  data-bb-sidebar-row-action="menu"
-                  aria-label="Thread actions"
-                  className={rowActionClassName(isCompactViewport)}
-                  onClick={(e) => {
-                    // MobileTrigger opens on click only while default is not prevented.
-                    e.stopPropagation();
-                  }}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                  }}
-                >
-                  <Icon name="MoreHorizontal" className="size-3.5" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <ThreadMenuItems
-                  menuType="dropdown"
-                  thread={thread}
-                  projects={projects}
-                  isAvailable={isAvailable}
-                  actions={actions}
-                  onRename={() => setRenamingThreadId(thread.id)}
-                />
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : null}
-        </a>
-      </ContextMenuTrigger>
+  if (useNativeContextMenu) {
+    return (
+      <ThreadActionsContextMenu
+        thread={actionTarget}
+        experimental_bulkThreads={bulkActionTargets}
+        inline={bulkInline}
+        requestRename={requestNativeRename}
+        disabled={isRenaming}
+        onEscapeKeyDown={isBulkRow ? handleNativeEscapeKeyDown : undefined}
+        onCloseAutoFocus={handleNativeCloseAutoFocus}
+      >
+        {rowAnchor}
+      </ThreadActionsContextMenu>
+    );
+  }
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{rowAnchor}</ContextMenuTrigger>
       <ContextMenuContent>
         <ThreadMenuItems
           menuType="context"
@@ -599,7 +992,14 @@ function CollapsedThreadList({
   const liveCallProjects = useLiveCallProjects();
   const actions = useSidebarRowActions();
   const navigate = useBbNavigate();
+  const sdk = useSdk();
   const { values } = useSettings();
+  const [selection] = useState(
+    () => new ThreadSelection<PluginSidebarThread>(),
+  );
+  const [bulkConfirm, setBulkConfirm] = useState<BulkCascadePlan | null>(null);
+  const activeThreadIdRef = useRef(activeThreadId);
+  activeThreadIdRef.current = activeThreadId;
 
   const raw = values?.visibleThreads;
   const limit =
@@ -700,6 +1100,213 @@ function CollapsedThreadList({
     ],
   );
 
+  const { visibleById, visibleOrder } = useMemo(() => {
+    const byId = new Map<string, PluginSidebarThread>();
+    const order: string[] = [];
+    for (const group of groups) {
+      if (group.isFolded) continue;
+      for (const row of group.rows) {
+        if (!byId.has(row.thread.id)) {
+          byId.set(row.thread.id, row.thread);
+          order.push(row.thread.id);
+        }
+      }
+    }
+    return { visibleById: byId, visibleOrder: order };
+  }, [groups]);
+
+  useLayoutEffect(() => {
+    selection.setActiveThreadId(activeThreadId);
+  }, [selection, activeThreadId]);
+
+  useLayoutEffect(() => {
+    if (status !== "ready") return;
+    selection.setListedThreads(visibleById, visibleOrder);
+  }, [selection, status, visibleById, visibleOrder]);
+
+  const hasSelection = useSyncExternalStore(
+    selection.subscribe,
+    selection.hasSelection,
+    selection.hasSelection,
+  );
+  useLayoutEffect(() => {
+    if (!hasSelection) {
+      selection.flushPendingFocusRestore();
+    }
+  }, [hasSelection, selection]);
+  const renamingRef = useRef(renamingThreadId);
+  renamingRef.current = renamingThreadId;
+  const bulkConfirmOpenRef = useRef(false);
+  bulkConfirmOpenRef.current = bulkConfirm !== null;
+  const dialogEscapeHandledRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasSelection) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (event.defaultPrevented) return;
+      if (renamingRef.current !== null) return;
+      if (bulkConfirmOpenRef.current || dialogEscapeHandledRef.current) return;
+      if (
+        document.querySelector(
+          '[role="menu"], [role="dialog"], [role="alertdialog"]',
+        ) !== null
+      ) {
+        return;
+      }
+      selection.clear();
+      selection.restoreActiveThreadFocus();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest(SELECTION_KEEP_SELECTOR) !== null
+      ) {
+        return;
+      }
+      selection.clear();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [hasSelection, selection]);
+
+  const executeBulkCascade = useCallback(
+    async (plan: BulkCascadePlan) => {
+      let failed = 0;
+      let activeRemoved = false;
+      const currentActive = activeThreadIdRef.current;
+
+      for (const rootId of plan.rootIds) {
+        try {
+          if (plan.action === "archive") {
+            await sdk.threads.archiveAll({ threadId: rootId });
+          } else {
+            await sdk.threads.delete({
+              threadId: rootId,
+              childThreadsConfirmed: true,
+            });
+          }
+          if (
+            currentActive !== null &&
+            (rootId === currentActive ||
+              (plan.cascades.get(rootId)?.includes(currentActive) ?? false))
+          ) {
+            activeRemoved = true;
+          }
+        } catch {
+          failed++;
+        }
+      }
+
+      if (activeRemoved) {
+        navigate.toCompose();
+      }
+      if (failed > 0) {
+        toast.error(
+          plan.action === "archive"
+            ? "Failed to archive some threads"
+            : "Failed to delete some threads",
+        );
+      } else {
+        toast.success(
+          plan.action === "archive"
+            ? `Archived ${plan.selectedCount} threads`
+            : `Deleted ${plan.selectedCount} threads`,
+        );
+      }
+    },
+    [navigate, sdk],
+  );
+
+  const handleBulkCascadeAction = useCallback(
+    (
+      action: "archive" | "delete",
+      snapshotThreads: readonly PluginSidebarThread[],
+    ) => {
+      const threadIds = snapshotThreads.map((t) => t.id);
+      if (threadIds.length === 0) return;
+
+      void (async () => {
+        const cascades = new Map<string, readonly string[]>();
+        try {
+          for (let i = 0; i < threadIds.length; i += CASCADE_CHUNK_SIZE) {
+            const chunk = threadIds.slice(i, i + CASCADE_CHUNK_SIZE);
+            const result = await sdk.threads.experimental_listCascade({
+              threadIds: chunk,
+              action,
+            });
+            for (const entry of result.threads) {
+              cascades.set(entry.threadId, entry.cascadeThreadIds);
+            }
+          }
+        } catch {
+          toast.error(
+            action === "archive"
+              ? "Failed to archive threads"
+              : "Failed to delete threads",
+          );
+          return;
+        }
+
+        const selectedIdSet = new Set(threadIds);
+        const coveredByCascade = new Set<string>();
+        const externalChildren = new Set<string>();
+        for (const [, cascadeIds] of cascades) {
+          for (const id of cascadeIds) {
+            coveredByCascade.add(id);
+            if (!selectedIdSet.has(id)) {
+              externalChildren.add(id);
+            }
+          }
+        }
+        const rootIds = threadIds.filter((id) => !coveredByCascade.has(id));
+        const plan: BulkCascadePlan = {
+          action,
+          selectedCount: threadIds.length,
+          rootIds,
+          externalChildCount: externalChildren.size,
+          cascades,
+        };
+
+        if (action === "delete" || plan.externalChildCount > 0) {
+          setBulkConfirm(plan);
+        } else {
+          await executeBulkCascade(plan);
+        }
+      })();
+    },
+    [executeBulkCascade, sdk],
+  );
+
+  const handleListKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) {
+        return;
+      }
+      if (event.code !== "KeyC" && event.key.toLowerCase() !== "c") {
+        return;
+      }
+      if (isEditableTarget(event.target)) {
+        return;
+      }
+      const domSelection = window.getSelection();
+      if (domSelection !== null && domSelection.toString().length > 0) {
+        return;
+      }
+      const selected = selection.getSelectedThreads();
+      if (selected.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      void copyThreadMentions(selected);
+    },
+    [selection],
+  );
+
   const toggleFold = (projectId: string) => {
     setFoldedProjectIds((prev) => {
       const next = new Set(prev);
@@ -744,7 +1351,11 @@ function CollapsedThreadList({
   }
 
   return (
-    <div className="flex flex-col gap-3 p-1">
+    <ThreadSelectionProvider selection={selection}>
+      <div
+        className="flex flex-col gap-3 p-1"
+        onKeyDown={handleListKeyDown}
+      >
       {groups.map((group: GroupingGroup<PluginSidebarThread>) => (
         <div key={group.key} data-sidebar-project={group.projectId} className="flex flex-col gap-0.5">
           <div
@@ -886,6 +1497,7 @@ function CollapsedThreadList({
                   actions={actions}
                   renamingThreadId={renamingThreadId}
                   setRenamingThreadId={setRenamingThreadId}
+                  onBulkCascadeAction={handleBulkCascadeAction}
                 />
               ))}
 
@@ -896,7 +1508,67 @@ function CollapsedThreadList({
           )}
         </div>
       ))}
-    </div>
+      </div>
+
+      <Dialog
+        open={bulkConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setBulkConfirm(null);
+        }}
+      >
+        <DialogContent
+          onEscapeKeyDown={() => {
+            dialogEscapeHandledRef.current = true;
+            queueMicrotask(() => {
+              dialogEscapeHandledRef.current = false;
+            });
+          }}
+        >
+          {bulkConfirm ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>
+                  {bulkConfirm.action === "delete"
+                    ? `Delete ${bulkConfirm.selectedCount} threads?`
+                    : `Archive ${bulkConfirm.selectedCount} threads?`}
+                </DialogTitle>
+                <DialogDescription>
+                  {bulkConfirm.action === "delete"
+                    ? bulkConfirm.externalChildCount > 0
+                      ? `This will permanently delete ${bulkConfirm.selectedCount} selected threads and ${bulkConfirm.externalChildCount} child ${bulkConfirm.externalChildCount === 1 ? "thread" : "threads"}.`
+                      : `This will permanently delete ${bulkConfirm.selectedCount} selected threads.`
+                    : `This will archive ${bulkConfirm.selectedCount} selected threads and ${bulkConfirm.externalChildCount} child ${bulkConfirm.externalChildCount === 1 ? "thread" : "threads"}.`}
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setBulkConfirm(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant={
+                    bulkConfirm.action === "delete" ? "destructive" : "default"
+                  }
+                  onClick={() => {
+                    const current = bulkConfirm;
+                    setBulkConfirm(null);
+                    void executeBulkCascade(current);
+                  }}
+                >
+                  {bulkConfirm.action === "delete"
+                    ? `Delete ${bulkConfirm.selectedCount} threads`
+                    : `Archive ${bulkConfirm.selectedCount} threads`}
+                </Button>
+              </DialogFooter>
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+    </ThreadSelectionProvider>
   );
 }
 

@@ -54,12 +54,12 @@ BB 0.47 вернул штатный выбор **Appearance → Navigation → R
   - Быстрое действие `Archive` иконкой в строке (появляется по наведению или
     фокусу, на тач-экранах видно всегда).
   - Контекстное меню (правый клик) и меню кнопки действий (`MoreHorizontal`):
-    - `Open in split`
-    - `Pin` / `Unpin`
-    - `Mark as read` / `Mark as unread`
-    - `Rename`
-    - `Archive`
-    - `Delete` (destructive)
+    - Одиночный тред: `Open in split`, `Copy thread link`, `Pin` / `Unpin`, `Mark as read` / `Mark as unread`, `Rename`, `Archive`, `Delete` (в живом BB правый клик использует нативное меню хоста `experimental_ThreadActionsContextMenu`).
+  - **Мультивыбор и групповые операции**:
+    - `Shift+клик` выделяет диапазон тредов в визуальном порядке списка (включая переход через границу раскрытых проектов); `Shift+Cmd/Ctrl+клик` точечно добавляет или снимает строки. `Escape` или внешний клик сбрасывает выделение.
+    - `Cmd/Ctrl+C` (в том числе в русской раскладке) копирует выделенные треды как `@thread:...` упоминания.
+    - На выделенных строках кнопка «Копировать ссылку» копирует все ссылки через перенос строки, `⋯` открывает групповое меню (`Copy N thread links`, `Copy N @thread mentions`, `Pin/Unpin N threads`, `Mark N as read/unread`, `Archive N threads`, `Delete N threads`, `Clear selection`), а правый клик открывает нативное групповое меню хоста (`experimental_bulkThreads`).
+    - Перетаскивание выделенной строки передаёт в хост `dragThreadIds`, чтобы перенести в композер сразу всю выделенную пачку.
 - **Клавиатурные шорткаты**: соблюдение DOM-контракта bb (`a[data-sidebar-thread-shortcut-target][data-sidebar-thread-id]`, `tabIndex={0}`, `button[aria-expanded]`).
 - **Корректная деградация**: при ошибке загрузки данных плагин плавно отображает родной список хоста (`<Original />`).
 
@@ -136,10 +136,14 @@ bb plugin reload compact-ui
 - `app.tsx` — фронтенд плагина, регистрирует слот `slots.experimental_threadList` (`id: "collapsed"`).
 - `server.ts` — бэкенд плагина, объявляет настройки `visibleThreads` и `keepAttention`.
 - `lib/thread-groups.ts` — модуль группировки тредов по проектам и вычисления видимых строк.
+- `lib/thread-selection.ts` — хранилище мультивыбора (`ThreadSelection`), React-контекст и `toThreadActionTarget`.
+- `lib/host-compat.ts` — слой совместимости с рантаймом BB и реестр `AUDITED_SIDEBAR_SDK_EXPORTS`.
 - `lib/nav-top-row.ts` — клонирование навигационных иконок в верхний chrome-ряд и проброс событий.
 - `lib/composer-cap.ts` — кеп высоты композера до 1/3 рабочей области.
 - `lib/system-theme-sync.ts` — сверка системной темы с DOM и запасное восстановление палитры в режиме `System`.
 - `lib/sidebar-controls.ts` — host-стили сайдбара/навигации и CSS-фолбэки.
+- `scripts/check-upstream-thread-list.mjs` — сверка символов SDK в собранном штатном `thread-list` с реестром `AUDITED_SIDEBAR_SDK_EXPORTS`.
+- `sdk-parity.test.ts` — тест паритета экспортов `@get-bb/plugin-sdk/app` и скрипта `check:upstream`.
 - `app.test.tsx` — набор тестов поведения списка на `@get-bb/plugin-sdk/testing/app`.
 
 ## Разработка и тесты
@@ -147,8 +151,17 @@ bb plugin reload compact-ui
 ```bash
 npm install
 npx tsc --noEmit
-npx vitest run app.test.tsx
+npm test
+npm run check:upstream
 ```
+
+### Сверка с апстримным `thread-list` при обновлении SDK или BB
+
+Реестр `AUDITED_SIDEBAR_SDK_EXPORTS` в `lib/host-compat.ts` фиксирует все сайдбарные экспорты SDK и защищает список от тихого дрейфа (см. `docs/specs/compact-ui.md` §3.8):
+
+1. Запустить `npm test` (проверяет `sdk-parity.test.ts` против `@get-bb/plugin-sdk/app`) и `npm run check:upstream` (проверяет собранный штатный `thread-list` установленного BB; путь можно задать через `BB_BUILTIN_THREAD_LIST_APP_JS`).
+2. По каждому новому неревизованному символу решить, нужен ли он `compact-ui` (если нужен — сначала обновить спеку, затем код).
+3. Внести символ в `AUDITED_SIDEBAR_SDK_EXPORTS` со статусом (`used` или `optional-not-used`) и причиной, обновить таблицу в `docs/specs/compact-ui.md` §3.8.
 
 ## Компактный чат
 

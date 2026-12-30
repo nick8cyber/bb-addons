@@ -98,9 +98,28 @@ import {
   saveAccountModelRecord,
   saveLedger,
   type AccountHome,
+  type AccountLedgerEntry,
   type AccountModelCatalog,
   type AccountsLedger,
 } from "./accounts.js";
+import {
+  ACCOUNT_STATE_KIND,
+  accountSwitchCause,
+} from "./account-status-contract.js";
+import {
+  type AccountTrack,
+  beginSwitch,
+  checkPreferredAccount,
+  forgetThreadAccountRecord,
+  landSwitch,
+  newAccountTrack,
+  recordAccountState,
+  replacedReason,
+  resetChoice,
+  syncChoice,
+  watchPreserveWait,
+  withSwitchPrefix,
+} from "./account-status-host.js";
 import {
   ARTIFACT_PATH_REFUSAL,
   COMPACT_SEED_MAX_ATTEMPTS,
@@ -247,6 +266,8 @@ function installNameFor(label: string | null): string | null {
 
 let dataDir = "";
 let logFile = "";
+/** Prefix of the `extension.state` kind; the daemon passes it to start(). */
+let bridgePluginId = "provider-agy";
 
 function log(message: string): void {
   if (logFile === "") {
@@ -877,7 +898,9 @@ interface ArmedError {
  * Why the automaton replaced the session's account. "model" is the §2.3
  * in-flight refusal or model switch: not quota, so nothing is cooled —
  * the family is marked unsupported for the account instead. "tos-disabled"
- * is permanent parking until a manual unpark.
+ * is permanent parking until a manual unpark. "manual" is the account the
+ * user picked in the composer, "manual-fallback" the move off a pick that
+ * did not start (§13.10).
  */
 type RotationCause =
   | "quota"
@@ -885,7 +908,9 @@ type RotationCause =
   | "auth-dead"
   | "tos-disabled"
   | "validation-required"
-  | "model";
+  | "model"
+  | "manual"
+  | "manual-fallback";
 
 interface QueuedDaemonTurn {
   kind: "daemon";
@@ -928,6 +953,8 @@ interface CompactFallback {
   seedAttempts: number;
   oldProviderThreadId: string | null;
   seedPromptText: string;
+  /** A fresh conversation is being opened: announce it once it exists. */
+  replacedNoticeDue: boolean;
 }
 
 /** Prefix for temporary providerThreadId returned by a deferred thread/start (§2.3 п.20). */
@@ -1029,12 +1056,20 @@ interface WSession {
   offlineResumeError: string | null;
   /** §2.3 п.20 (ревизия 38, PLUG-622): session deferred on a cooled pool without spawning `agy acp`; launched lazily on the first runnable turn. */
   deferredLaunch: { kind: "start" | "resume"; accountLabel: string } | null;
+  /** §13: the shown account, its last switch and the manual pick. */
+  account: AccountTrack;
+  /** §13.10: watches for "don't wait" while `waitTimer` is armed. */
+  waitWatch: NodeJS.Timeout | null;
 }
 
 const sessions = new Map<string, WSession>();
 const stoppingSessions = new Map<string, WSession>();
 
-function newSession(threadId: string, cwd: string): WSession {
+function newSession(
+  threadId: string,
+  cwd: string,
+  options: { starting?: boolean } = {},
+): WSession {
   return {
     threadId,
     cwd,
@@ -1097,7 +1132,207 @@ function newSession(threadId: string, cwd: string): WSession {
     lastChildPid: null,
     offlineResumeError: null,
     deferredLaunch: null,
+    account: newAccountTrack({ starting: options.starting === true }),
+    waitWatch: null,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Account visibility and the manual pick (§13)
+// ---------------------------------------------------------------------------
+
+/**
+ * Show the thread which account it is on. One separate `thread/delta` after
+ * whatever caused the change — never inside the §2.3 п.19 quota packet, and
+ * never before the session's `thread/identity` line is out.
+ */
+function publishAccountState(session: WSession): void {
+  if (session.stopped || sessions.get(session.threadId) !== session) {
+    return;
+  }
+  const state = recordAccountState(
+    {
+      dataDir,
+      threadId: session.threadId,
+      track: session.account,
+      accountLabel: session.accountLabel,
+      relay: session.launchEnv.GEMINI_API_KEY !== undefined,
+      model: session.model ?? null,
+      waiting: session.waitTimer !== null,
+      deferred: session.deferredLaunch !== null,
+      blockedUntilMs: session.rateLimitsBlocked
+        ? session.blockedResetsAtMs
+        : null,
+    },
+    { emit: true },
+  );
+  if (state !== null) {
+    emitDeltas(session.threadId, {
+      kind: "extension.state",
+      extensionKind: `${bridgePluginId}/${ACCOUNT_STATE_KIND}`,
+      payload: state,
+    });
+  }
+}
+
+/** The session is about to leave `from`; see `beginSwitch` for chains. */
+function beginAccountSwitch(
+  session: WSession,
+  from: string | null,
+  reason: RotationCause | "install",
+  target: string | null,
+): void {
+  beginSwitch(session.account, dataDir, from, reason, target);
+}
+
+/** The session is up on `session.accountLabel`: the switch, if any, is over. */
+function landAccountSwitch(session: WSession): void {
+  landSwitch(
+    session.account,
+    dataDir,
+    session.accountLabel,
+    session.model ?? null,
+  );
+}
+
+/** §13.10: take the newest pick among the server, the file and memory. */
+function syncPreferredAccount(
+  session: WSession,
+  options: Record<string, unknown>,
+): void {
+  syncChoice(
+    session.account,
+    dataDir,
+    session.threadId,
+    optionsRecord(options.providerOptions),
+  );
+}
+
+/**
+ * The hand-picked account when it is another one and could take `model` now.
+ * `refusal` tells a dead pick from no pick at all.
+ */
+function preferredTarget(
+  session: WSession,
+  options: { model?: string; freshModelOnly?: boolean } = {},
+): { account: AccountHome | null; refusal: string | null } {
+  const none = { account: null, refusal: null };
+  const { label } = session.account.preferred;
+  if (
+    label === null ||
+    label === session.accountLabel ||
+    dataDir === "" ||
+    !accountsEnabled(process.env)
+  ) {
+    return none;
+  }
+  const model = options.model ?? session.model;
+  const ledger = loadLedger(dataDir);
+  const accounts = listAccounts(dataDir);
+  const models = loadAccountModels(dataDir);
+  const nowMs = Date.now();
+  const refusal = checkPreferredAccount({
+    ledger,
+    accounts,
+    models,
+    label,
+    family: model ?? null,
+    nowMs,
+    locallyAvailable: (candidate) => locallyAvailable(ledger, candidate),
+  });
+  if (refusal !== null) {
+    return { account: null, refusal };
+  }
+  if (options.freshModelOnly === true && model !== undefined) {
+    // §2.3 п.10 holds for a pick too: after a model refusal only a fresh
+    // catalog that names the family is good enough.
+    const record = Object.hasOwn(models, label) ? models[label] : undefined;
+    if (
+      record === undefined ||
+      nowMs - record.atMs > ACCOUNT_MODELS_TTL_MS ||
+      accountModelState(record, model, nowMs) !== "supports"
+    ) {
+      return { account: null, refusal: "unsupported" };
+    }
+  }
+  return { account: accountByLabel(accounts, label), refusal: null };
+}
+
+/** Where a rotation goes: the pick first, then the pool's own choice. */
+function rotationTarget(
+  session: WSession,
+  exclude: string | null,
+  options: { freshModelOnly?: boolean } = {},
+): AccountHome | null {
+  return (
+    preferredTarget(session, options).account ??
+    freeSibling(session, exclude, options).account
+  );
+}
+
+/**
+ * §13.10: before an ordinary turn, is there a pick to move to? A keepalive
+ * ping guards the current conversation's cache and a "/compact" has nothing
+ * to compact elsewhere: both leave the pick for the next turn. A pick that
+ * can no longer take the thread goes back to "Auto".
+ */
+function manualTargetForTurn(
+  session: WSession,
+  params: Record<string, unknown>,
+  model: string | undefined,
+): AccountHome | null {
+  const prompt = promptText(params.input as PromptItem[] | undefined);
+  if (isKeepalivePrompt(prompt) || prompt.trim() === "/compact") {
+    return null;
+  }
+  syncPreferredAccount(session, optionsRecord(params.options));
+  const { account, refusal } = preferredTarget(session, { model });
+  if (refusal !== null) {
+    log(
+      `thread ${session.threadId}: picked account ${session.account.preferred.label} cannot take the turn (${refusal}); back to auto`,
+    );
+    resetChoice(session.account);
+  }
+  if (
+    account === null &&
+    session.account.lastState !== null &&
+    session.account.lastState.preferredAccountUpdatedAtMs !==
+      session.account.preferred.stampMs
+  ) {
+    publishAccountState(session);
+  }
+  return account;
+}
+
+/** What a rotation onto the pick says if the pick vanished meanwhile. */
+function pickGoneText(label: string): string {
+  return `the account ${label} selected in composer is no longer in the pool`;
+}
+
+/**
+ * A manual move carries the user's message whole: they typed it for the
+ * account they picked, and nobody has seen it yet. Every other handoff keeps
+ * the 2 000-character cut.
+ */
+function handoffGoalLimit(session: WSession): { goalLimit?: number } {
+  const reason = session.rotationCause ?? session.account.landed?.reason;
+  return reason === "manual" || reason === "manual-fallback"
+    ? { goalLimit: Number.POSITIVE_INFINITY }
+    : {};
+}
+
+/** Drop the same-account wait together with its watch. */
+function clearPreserveWait(session: WSession): void {
+  if (session.waitTimer !== null) {
+    clearTimeout(session.waitTimer);
+    session.waitTimer = null;
+  }
+  if (session.waitWatch !== null) {
+    clearInterval(session.waitWatch);
+    session.waitWatch = null;
+  }
+  session.account.waitUntilAtMs = null;
+  session.account.waitStartedAtMs = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2448,10 +2683,13 @@ function rewriteOptions(
   );
   session.model = selection.modelId ?? session.model;
   session.reasoningLevel = selection.reasoningLevel ?? session.reasoningLevel;
-  const providerOptions = {
+  const providerOptions: Record<string, unknown> = {
     ...optionsRecord(options.providerOptions),
     ...providerOptionsFor(session),
   };
+  // Ours alone: a pick must not look like a changed launch to the bridge.
+  delete providerOptions.preferredAccountLabel;
+  delete providerOptions.preferredAccountUpdatedAtMs;
   const instructions =
     typeof options.instructions === "string" ? options.instructions : "";
   const filteredEnv = filterEnvVars(
@@ -4264,6 +4502,24 @@ function drainQueue(session: WSession): void {
           : undefined,
       );
       const nextModel = queuedSel.modelId ?? session.model;
+      const picked = manualTargetForTurn(session, params, nextModel);
+      if (picked !== null) {
+        session.queue.shift();
+        session.artifactRetries = 0;
+        session.artifactNudgeQueued = false;
+        session.baseOptions = { ...session.baseOptions, ...rawTurnOpts };
+        if (queuedSel.modelId !== undefined) {
+          session.model = queuedSel.modelId;
+        }
+        if (queuedSel.reasoningLevel !== undefined) {
+          session.reasoningLevel = queuedSel.reasoningLevel;
+        }
+        session.pendingConsume = head;
+        startRotation(session, "manual", pickGoneText(picked.label), {
+          targetAccountLabel: picked.label,
+        });
+        return;
+      }
       if (
         dataDir !== "" &&
         accountsEnabled(process.env) &&
@@ -4285,11 +4541,6 @@ function drainQueue(session: WSession): void {
             session.reasoningLevel = queuedSel.reasoningLevel;
           }
           session.pendingConsume = head;
-          const isActiveEligibilityCool =
-            ownerEntry?.ineligibleAtMs !== undefined &&
-            (ownerEntry.cooldownUntilMs ?? 0) > Date.now() &&
-            (isAccountIneligible(ownerEntry.lastError ?? "") ||
-              Date.now() - ownerEntry.ineligibleAtMs < ineligibleCooldownMs(true));
           const rotCause: RotationCause =
             ownerEntry?.parkedReason === "auth-dead"
               ? "auth-dead"
@@ -4297,7 +4548,7 @@ function drainQueue(session: WSession): void {
                 ? "tos-disabled"
                 : ownerEntry?.parkedReason === "validation-required"
                   ? "validation-required"
-                  : isActiveEligibilityCool
+                  : isEligibilityCooled(ownerEntry)
                     ? "ineligible"
                     : "quota";
           if (rotCause === "quota") {
@@ -4656,6 +4907,16 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
   return run;
 }
 
+/** The account sits out an eligibility refusal, not a quota window. */
+function isEligibilityCooled(entry: AccountLedgerEntry | undefined): boolean {
+  return (
+    entry?.ineligibleAtMs !== undefined &&
+    (entry.cooldownUntilMs ?? 0) > Date.now() &&
+    (isAccountIneligible(entry.lastError ?? "") ||
+      Date.now() - entry.ineligibleAtMs < ineligibleCooldownMs(true))
+  );
+}
+
 function sessionAccountCooled(
   session: WSession,
 ): { cooled: boolean; untilMs: number } {
@@ -4890,6 +5151,12 @@ function planRotation(
   ) {
     return "fail";
   }
+  // §13.10: a pick waiting for its turn goes first, even before a short wait.
+  syncPreferredAccount(session, session.baseOptions);
+  const freshModelOnly = cause === "model";
+  if (preferredTarget(session, { freshModelOnly }).account !== null) {
+    return "rotate";
+  }
   if (cause === "quota") {
     const resetAt = quotaResetAtMs(message);
     const shortWaitMs =
@@ -4903,7 +5170,7 @@ function planRotation(
     }
   }
   const { account } = freeSibling(session, session.accountLabel, {
-    freshModelOnly: cause === "model",
+    freshModelOnly,
   });
   if (account !== null) {
     return "rotate";
@@ -5079,7 +5346,10 @@ function failOut(
       session.baseOptions.envVars,
       session.accountLabel !== null,
     );
+    // The owner keeps the thread: the move never happened.
+    session.account.pending = null;
   }
+  publishAccountState(session);
   queueMicrotask(() => {
     if (sessions.get(session.threadId) === session && !session.stopped) {
       drainQueue(session);
@@ -5149,24 +5419,29 @@ function synthThreadStart(session: WSession): Promise<{
 
 /**
  * Drive the rotation: a fresh session on the sibling, sessionReplaced, then
- * the handoff turn carrying the interrupted prompt.
+ * the handoff turn carrying the interrupted prompt. `targetAccountLabel`
+ * names the account instead of asking the pool (§13.10).
  */
 function startRotation(
   session: WSession,
   cause: RotationCause,
   message: string,
-  allowSameAccount = false,
+  options: { allowSameAccount?: boolean; targetAccountLabel?: string } = {},
 ): void {
   // The dying session's pending permission dialogs would hang in the UI
   // forever — resolve them before the session is released or replaced.
   resolveInteractions(session.threadId);
   // A quota-wait retry may land back on the session's own account: that is
   // the window it waited on — every other caller rotates OFF it (§2.3).
-  const { account } = freeSibling(
-    session,
-    allowSameAccount ? null : session.accountLabel,
-    { freshModelOnly: cause === "model" },
-  );
+  const account =
+    options.targetAccountLabel !== undefined
+      ? (accountByLabel(listAccounts(dataDir), options.targetAccountLabel) ??
+        rotationTarget(session, session.accountLabel))
+      : rotationTarget(
+          session,
+          options.allowSameAccount === true ? null : session.accountLabel,
+          { freshModelOnly: cause === "model" },
+        );
   if (account === null) {
     log(
       `thread ${session.threadId}: rotation found no free sibling; failing out`,
@@ -5190,7 +5465,10 @@ function startRotation(
       session.modelRefusalMoved.add(session.model);
     }
     const movedFrom = session.accountLabel;
+    beginAccountSwitch(session, movedFrom, cause, account.label);
     session.accountLabel = account.label;
+    // The temporary id is already announced: nothing else to wait for.
+    landAccountSwitch(session);
     session.deferredLaunch = { kind: "start", accountLabel: account.label };
     session.envVars = filterEnvVars(
       session.baseOptions.envVars,
@@ -5216,6 +5494,7 @@ function startRotation(
     if (session.rateLimitsBlocked) {
       clearRateLimit(session);
     }
+    publishAccountState(session);
     drainQueue(session);
     return;
   }
@@ -5227,6 +5506,7 @@ function startRotation(
     session.modelRefusalMoved.add(session.model);
   }
   const movedFrom = session.accountLabel;
+  beginAccountSwitch(session, movedFrom, cause, account.label);
   session.accountLabel = account.label;
   session.envVars = filterEnvVars(
     session.baseOptions.envVars,
@@ -5237,6 +5517,16 @@ function startRotation(
     markAccountUse(ledger, account.label);
     saveLedger(dataDir, ledger);
   }
+  // §13.10: a pick that does not start gives way to the pool's own choice,
+  // which may well be the account the thread came from.
+  const next = (refusal: string): void => {
+    if (cause !== "manual") {
+      startRotation(session, cause, message);
+      return;
+    }
+    resetChoice(session.account);
+    startRotation(session, "manual-fallback", refusal);
+  };
   const launchError = buildLaunch(session);
   // §2.3 п.12: every move is journaled — thread, from → to, reason.
   const moveInstall = installNameFor(account.label);
@@ -5251,7 +5541,7 @@ function startRotation(
     log(
       `thread ${session.threadId}: sibling ${account.label} cannot launch: ${launchError}`,
     );
-    startRotation(session, cause, message);
+    next(`agy cannot launch: ${launchError}`);
     return;
   }
   void synthThreadStart(session).then(({ ok, error }) => {
@@ -5281,7 +5571,7 @@ function startRotation(
         failOutModel(session, message);
         return;
       }
-      startRotation(session, cause, message);
+      next(errorText);
       return;
     }
     // §2.3 п.11 (ревизия 13.1): a sibling answering the internal start
@@ -5291,11 +5581,11 @@ function startRotation(
     const parkedCause = internalRefusalCauseOf(errorText, session);
     if (dataDir !== "" && parkedCause !== null) {
       const cooled = coolSessionAccount(session, parkedCause, errorText);
-      if (cooled === "breaker") {
+      if (cooled === "breaker" && cause !== "manual") {
         failOut(session, errorText.slice(0, 300));
         return;
       }
-      startRotation(session, cause, message);
+      next(errorText);
       return;
     }
     if (isAuthDead(errorText)) {
@@ -5316,7 +5606,7 @@ function startRotation(
       );
       saveLedger(dataDir, ledger);
     }
-    startRotation(session, cause, message);
+    next(errorText);
   });
 }
 
@@ -5378,6 +5668,7 @@ function skipKeepaliveWithWarning(
   session.rotating = false;
   session.waitingSameSession = false;
   session.rotationCause = null;
+  publishAccountState(session);
   queueMicrotask(() => {
     if (sessions.get(session.threadId) === session && !session.stopped) {
       drainQueue(session);
@@ -5460,11 +5751,11 @@ function schedulePreserveContextWait(
   session.waitingSameSession = true;
   session.rotating = false;
   session.rotationCause = null;
-  if (session.waitTimer !== null) {
-    clearTimeout(session.waitTimer);
-  }
+  clearPreserveWait(session);
+  session.account.waitStartedAtMs = Date.now();
+  session.account.waitUntilAtMs = Date.now() + clampedWaitMs;
   session.waitTimer = setTimeout(() => {
-    session.waitTimer = null;
+    clearPreserveWait(session);
     if (session.stopped || sessions.get(session.threadId) !== session) {
       return;
     }
@@ -5549,6 +5840,37 @@ function schedulePreserveContextWait(
   log(
     `thread ${session.threadId}: preserving session context on ${ownerLabel}; waiting ${Math.round(clampedWaitMs / 1000)}s for quota reset (attempt ${session.autoRetryCount}/${quotaRetryMaxAttempts()})`,
   );
+  publishAccountState(session);
+  session.waitWatch = watchPreserveWait({
+    dataDir,
+    threadId: session.threadId,
+    track: session.account,
+    alive: () =>
+      session.waitTimer !== null &&
+      !session.stopped &&
+      sessions.get(session.threadId) === session,
+    providerOptions: () => optionsRecord(session.baseOptions.providerOptions),
+    onReason: (requested) => {
+      // The target first, the cancellation second: with nowhere to go the
+      // window is still the best plan, and the next tick looks again.
+      const picked = preferredTarget(session).account;
+      const target =
+        picked ??
+        (requested ? freeSibling(session, session.accountLabel).account : null);
+      if (target === null) {
+        return false;
+      }
+      log(
+        `thread ${session.threadId}: quota wait on ${ownerLabel} interrupted (${picked !== null ? "picked" : "skip requested"}); moving to ${target.label}`,
+      );
+      clearPreserveWait(session);
+      session.waitingSameSession = false;
+      startRotation(session, picked !== null ? "manual" : "quota", message, {
+        targetAccountLabel: target.label,
+      });
+      return true;
+    },
+  });
 }
 
 /** The classified error now decides the open turn's fate. */
@@ -5613,9 +5935,10 @@ function handleCompactClassifiedError(
         finishCompactFail();
         return;
       }
-      let { account } = freeSibling(session, session.accountLabel);
+      let account = rotationTarget(session, session.accountLabel);
       while (account !== null) {
         const movedFrom = session.accountLabel;
+        beginAccountSwitch(session, movedFrom, cause, account.label);
         session.accountLabel = account.label;
         session.envVars = filterEnvVars(
           session.baseOptions.envVars,
@@ -5631,7 +5954,7 @@ function handleCompactClassifiedError(
           log(
             `thread ${session.threadId}: compaction sibling ${account.label} cannot launch: ${launchErr}`,
           );
-          ({ account } = freeSibling(session, account.label));
+          account = rotationTarget(session, account.label);
           continue;
         }
         log(
@@ -5713,6 +6036,7 @@ function queueHandoffTurn(session: WSession, consume?: QueuedDaemonTurn): void {
     cwd: session.cwd,
     queuedFollowers: session.queue.length,
     threadId: session.threadId,
+    ...handoffGoalLimit(session),
   });
   const consumeClientRequestId =
     typeof consume?.params.clientRequestId === "string"
@@ -5761,6 +6085,7 @@ function startCompactFallback(session: WSession): void {
     seedAttempts: 0,
     oldProviderThreadId: session.providerThreadId,
     seedPromptText: "",
+    replacedNoticeDue: false,
   };
   session.queue.unshift({
     kind: "internal",
@@ -5798,13 +6123,9 @@ function runCompactSeed(session: WSession): void {
   compact.stage = "seed";
   compact.seedAttempts += 1;
   session.hasConversationHistory = false;
-  sendNotification("session/replaced", {
-    threadId: session.threadId,
-    providerThreadId: null,
-    reason:
-      "agy could not compact this conversation; the thread continues on a fresh conversation that starts from the agent's own summary of the old one",
-    contextLost: true,
-  });
+  // Announced from onThreadIdentity, when there is a conversation to name: a
+  // sibling that never starts must not show up in the thread.
+  compact.replacedNoticeDue = true;
   void synthThreadStart(session).then(({ ok, error }) => {
     if (!ok) {
       const errorText = errorMessageOf(error);
@@ -5965,9 +6286,10 @@ function compactParked(
     failOut(session, errorText.slice(0, 300));
     return;
   }
-  let { account } = freeSibling(session, session.accountLabel);
+  let account = rotationTarget(session, session.accountLabel);
   while (account !== null) {
     const movedFrom = session.accountLabel;
+    beginAccountSwitch(session, movedFrom, cause, account.label);
     session.accountLabel = account.label;
     session.envVars = filterEnvVars(
       session.baseOptions.envVars,
@@ -5981,7 +6303,7 @@ function compactParked(
       log(
         `thread ${session.threadId}: compaction sibling ${account.label} cannot launch: ${launchErr}`,
       );
-      ({ account } = freeSibling(session, account.label));
+      account = rotationTarget(session, account.label);
       continue;
     }
     log(
@@ -6065,21 +6387,14 @@ function errorMessageOf(error: unknown): string {
   return typeof error === "string" ? error : (JSON.stringify(error) ?? "");
 }
 
-function rotationReason(cause: RotationCause): string {
-  switch (cause) {
-    case "ineligible":
-      return "this account failed Google's Antigravity eligibility check; the turn is being re-run on another account, so the conversation context does not carry over";
-    case "auth-dead":
-      return "the session's account lost its Google sign-in (auth_required); the turn is being re-run on another account, so the conversation context does not carry over";
-    case "tos-disabled":
-      return "the session's account was disabled by Google (Terms of Service); the turn is being re-run on another account, so the conversation context does not carry over";
-    case "validation-required":
-      return "the session's account needs Google account verification; the turn is being re-run on another account, so the conversation context does not carry over";
-    case "model":
-      return "the session's account does not offer the selected model; the turn is being re-run on another account, so the conversation context does not carry over";
-    case "quota":
-      return "the quota window closed on this account; the turn is being re-run on another account, so the conversation context does not carry over";
+/** §13.8: both accounts, the cause and what happens to the turn. */
+function rotationReason(session: WSession, cause: RotationCause): string {
+  const { landed } = session.account;
+  if (landed !== null) {
+    return replacedReason(landed, { kind: "turn" });
   }
+  // The session had no pool account to leave.
+  return `${accountSwitchCause("the host's own sign-in", cause)}; the turn is being re-run on ${session.accountLabel ?? "a fresh session"}, so the conversation context does not carry over`;
 }
 
 function onThreadIdentity(params: Record<string, unknown>): void {
@@ -6109,11 +6424,25 @@ function onThreadIdentity(params: Record<string, unknown>): void {
     );
     saveLedger(dataDir, ledger);
   }
+  landAccountSwitch(session);
+  const { compact } = session;
+  if (compact?.stage === "seed" && compact.replacedNoticeDue) {
+    compact.replacedNoticeDue = false;
+    sendNotification("session/replaced", {
+      threadId: session.threadId,
+      providerThreadId: session.providerThreadId,
+      reason: withSwitchPrefix(
+        session.account.landed,
+        "agy could not compact this conversation; the thread continues on a fresh conversation that starts from the agent's own summary of the old one",
+      ),
+      contextLost: true,
+    });
+  }
   if (session.rotating && session.rotationCause !== null) {
     sendNotification("session/replaced", {
       threadId: session.threadId,
       providerThreadId: session.providerThreadId,
-      reason: rotationReason(session.rotationCause),
+      reason: rotationReason(session, session.rotationCause),
       contextLost: true,
     });
     // The failed turn (or the daemon turn that triggered the rotation) is
@@ -6349,6 +6678,10 @@ function onTurnBoundary(
   queueMicrotask(() => {
     if (sessions.get(session.threadId) !== session) {
       return;
+    }
+    if (status === "completed") {
+      // The boundary itself left on the tick that queued this.
+      publishAccountState(session);
     }
     if (settled !== null) {
       settled(session, status, delta);
@@ -7108,8 +7441,17 @@ function interceptOutbound(line: string): void {
       return;
     }
     case "thread/identity": {
-      onThreadIdentity(optionsRecord(msg.params));
+      const identityParams = optionsRecord(msg.params);
+      onThreadIdentity(identityParams);
       rawWrite(`${line}\n`);
+      // Only now: the daemon must know the session before its state.
+      const announced =
+        typeof identityParams.threadId === "string"
+          ? sessions.get(identityParams.threadId)
+          : undefined;
+      if (announced !== undefined) {
+        publishAccountState(announced);
+      }
       return;
     }
     case "error": {
@@ -7259,14 +7601,24 @@ function poolPickAccount(
     session.accountLabel = null;
     return "direct";
   }
+  // §13.10: the account picked for this thread, if it can take the model.
+  const manual = preferredTarget(session);
+  if (manual.refusal !== null) {
+    log(
+      `thread ${session.threadId}: picked account ${session.account.preferred.label} cannot take the thread (${manual.refusal}); back to auto`,
+    );
+    resetChoice(session.account);
+  }
   const ledger = loadLedger(dataDir);
   const accounts = listAccounts(dataDir);
   const catalog = accountModelCatalog();
-  const picked = pickAccount(ledger, accounts, null, {
-    family: session.model ?? null,
-    models: catalog,
-    locallyAvailable: (label) => locallyAvailable(ledger, label),
-  });
+  const picked =
+    manual.account ??
+    pickAccount(ledger, accounts, null, {
+      family: session.model ?? null,
+      models: catalog,
+      locallyAvailable: (label) => locallyAvailable(ledger, label),
+    });
   session.accountLabel = picked?.label ?? null;
   if (picked === null) {
     // §2.3 п.7: with every pool account parked (any parkedReason), even a
@@ -7306,14 +7658,17 @@ function poolPickAccount(
 /**
  * The session's owner cannot serve the requested model: resume becomes a
  * fresh thread on a free sibling — the same transform the cooled-owner
- * path runs — with session/replaced carrying the model reason.
+ * path runs — with session/replaced naming both accounts and the reason.
+ * `onManualFailure` hands the resume back to the untouched owner when the
+ * hand-picked account does not start (§13.10).
  */
 function resumeOnSibling(
   session: WSession,
   id: JsonRpcId,
   providerThreadId: string,
   account: AccountHome,
-  reason: string,
+  reason: RotationCause | "install",
+  onManualFailure?: () => void,
 ): void {
   session.needsHandoff = true;
   session.hasConversationHistory = false;
@@ -7323,6 +7678,7 @@ function resumeOnSibling(
   log(
     `thread ${session.threadId}: move ${session.accountLabel ?? "none"} → ${account.label} (resume on sibling${siblingInstall !== null ? `, install=${siblingInstall}` : ""})`,
   );
+  beginAccountSwitch(session, session.accountLabel, reason, account.label);
   session.accountLabel = account.label;
   session.envVars = filterEnvVars(
     session.baseOptions.envVars,
@@ -7339,6 +7695,10 @@ function resumeOnSibling(
     log(
       `thread ${session.threadId}: resume sibling ${account.label} cannot launch: ${launchError}`,
     );
+    if (onManualFailure !== undefined) {
+      onManualFailure();
+      return;
+    }
     const { account: next } = freeSibling(session, account.label);
     if (next === null) {
       session.rotating = false;
@@ -7350,14 +7710,7 @@ function resumeOnSibling(
       );
       return;
     }
-    resumeOnSibling(
-      session,
-      id,
-      providerThreadId,
-      next,
-      `resumed conversation ${providerThreadId} belongs to an account whose install is unavailable (${launchError}); ` +
-        `resumed on free sibling ${next.label} instead, so the conversation context does not carry over`,
-    );
+    resumeOnSibling(session, id, providerThreadId, next, "install");
     return;
   }
   const startParams = {
@@ -7372,6 +7725,26 @@ function resumeOnSibling(
     if (!ok) {
       session.needsHandoff = false;
       const errorText = errorMessageOf(error);
+      if (onManualFailure !== undefined) {
+        // Same marks as below, but the owner's conversation is still there.
+        log(
+          `thread ${session.threadId}: picked account ${account.label} did not start: ${errorText.slice(0, 300)}`,
+        );
+        const cause = internalRefusalCauseOf(errorText, session);
+        if (
+          session.model !== undefined &&
+          !isLicenseRefusal(errorText) &&
+          isModelRefusal(errorText)
+        ) {
+          markAccountModelUnsupported(dataDir, account.label, session.model);
+        } else if (cause !== null) {
+          coolSessionAccount(session, cause, errorText);
+        } else if (classifyError(errorText) === "rate-limit") {
+          coolSessionAccount(session, "quota", errorText);
+        }
+        onManualFailure();
+        return;
+      }
       // §2.3 п.10: the sibling's own model refusal means the fresh record
       // lied — mark it, probe it, and answer honestly; no third hop.
       if (
@@ -7428,13 +7801,7 @@ function resumeOnSibling(
           sendError(id, -32000, honest);
           return;
         }
-        resumeOnSibling(
-          session,
-          id,
-          providerThreadId,
-          next,
-          `account ${account.label} is parked (${parkedCause}); resumed on free sibling ${next.label} instead, so the conversation context does not carry over`,
-        );
+        resumeOnSibling(session, id, providerThreadId, next, parkedCause);
         return;
       }
       if (isAuthDead(errorText)) {
@@ -7460,10 +7827,14 @@ function resumeOnSibling(
       );
       return;
     }
+    const { landed } = session.account;
     sendNotification("session/replaced", {
       threadId: session.threadId,
       providerThreadId: session.providerThreadId,
-      reason,
+      reason:
+        landed !== null
+          ? replacedReason(landed, { kind: "resume", id: providerThreadId })
+          : `resumed conversation ${providerThreadId} continues on ${account.label}, so the conversation context does not carry over`,
       contextLost: true,
     });
     // The thread/start response doubles as the resume answer.
@@ -7648,13 +8019,7 @@ function retryDaemonSession(
       if (family !== undefined) {
         session.modelRefusalMoved.add(family);
       }
-      resumeOnSibling(
-        session,
-        id,
-        providerThreadId,
-        account,
-        `resumed conversation ${providerThreadId} belongs to an account that does not offer the selected model; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
-      );
+      resumeOnSibling(session, id, providerThreadId, account, "model");
     });
     return;
   }
@@ -7799,21 +8164,7 @@ function retryDaemonSessionParked(
       typeof pending.params.providerThreadId === "string"
         ? pending.params.providerThreadId
         : session.providerThreadId ?? "";
-    const parkedLabel =
-      cause === "validation-required"
-        ? "needs Google account verification"
-        : cause === "tos-disabled"
-          ? "was disabled by Google (Terms of Service)"
-          : cause === "auth-dead"
-            ? "lost its Google sign-in (auth_required)"
-            : "failed Google's Antigravity eligibility check";
-    resumeOnSibling(
-      session,
-      id,
-      providerThreadId,
-      account,
-      `resumed conversation ${providerThreadId} belongs to an account that ${parkedLabel}; resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
-    );
+    resumeOnSibling(session, id, providerThreadId, account, cause);
     return;
   }
   const movedFrom = session.accountLabel;
@@ -7885,10 +8236,7 @@ function retryDaemonSessionParked(
 
 function discardSession(session: WSession): void {
   session.stopped = true;
-  if (session.waitTimer !== null) {
-    clearTimeout(session.waitTimer);
-    session.waitTimer = null;
-  }
+  clearPreserveWait(session);
   if (session.unblockTimer !== null) {
     clearTimeout(session.unblockTimer);
     session.unblockTimer = null;
@@ -7973,13 +8321,14 @@ function handleThreadStart(id: JsonRpcId, params: Record<string, unknown>): void
   if (existing !== undefined) {
     discardSession(existing);
   }
-  const session = newSession(threadId, cwd);
+  const session = newSession(threadId, cwd, { starting: true });
   sessions.set(threadId, session);
   rememberThreadRecord(threadId, cwd, null);
   session.baseParams = { ...params };
   delete session.baseParams.options;
   session.baseOptions = optionsRecord(params.options);
   session.envVars = filterEnvVars(session.baseOptions.envVars);
+  syncPreferredAccount(session, session.baseOptions);
   // §2.3: the model is parsed BEFORE the account pick — the family decides
   // which accounts are candidates for this thread at all.
   const earlySelection = resolveModelSelection(
@@ -8161,7 +8510,9 @@ function finishThreadStartAfterReconcile(
         threadId: session.threadId,
         providerThreadId: tempId,
       });
+      landAccountSwitch(session);
       sendResult(id, { providerThreadId: tempId, sessionRestorable: true });
+      publishAccountState(session);
       return;
     }
   }
@@ -8213,6 +8564,7 @@ function handleThreadResume(id: JsonRpcId, params: Record<string, unknown>): voi
   delete session.baseParams.options;
   session.baseOptions = optionsRecord(params.options);
   session.envVars = filterEnvVars(session.baseOptions.envVars);
+  syncPreferredAccount(session, session.baseOptions);
   const resumeSelection = resolveModelSelection(
     typeof session.baseOptions.model === "string"
       ? session.baseOptions.model
@@ -8277,6 +8629,27 @@ function finishThreadResume(
   providerThreadId: string,
 ): void {
   const threadId = session.threadId;
+  // §13.10: the pick goes first. An internal rebuild leaves it to the queued
+  // turn, which carries the handoff itself.
+  const manual = internalAnswers.has(id)
+    ? null
+    : preferredTarget(session).account;
+  if (manual !== null) {
+    const owner = session.accountLabel;
+    log(
+      `thread ${threadId}: resume moves from ${owner ?? "none"} to picked account ${manual.label}`,
+    );
+    resumeOnSibling(session, id, providerThreadId, manual, "manual", () => {
+      session.accountLabel = owner;
+      session.providerThreadId = providerThreadId;
+      session.needsHandoff = false;
+      session.rotating = false;
+      session.account.pending = null;
+      resetChoice(session.account);
+      finishThreadResume(session, id, params, providerThreadId);
+    });
+    return;
+  }
   const { cooled, untilMs } = sessionAccountCooled(session);
   // §2.3: an owner whose catalog lacks the requested model is unfit for
   // this resume, exactly like a cooled one — the sibling transform below.
@@ -8361,7 +8734,7 @@ function finishThreadResume(
   // The owner is cooling, parked, or cannot serve the model: the resume
   // becomes a fresh thread on a free sibling, and the first turn rides a
   // handoff prompt (spec §7 / §2.3).
-  const { account } = freeSibling(session, session.accountLabel);
+  const account = rotationTarget(session, session.accountLabel);
   log(
     `thread ${threadId}: resume owner ${session.accountLabel} ${ownerParkedReason !== undefined ? `parked (${ownerParkedReason})` : ownerInstallReason !== null ? `install unavailable (${ownerInstallReason})` : ownerUnfit ? `does not offer ${session.model ?? "?"}` : `cools until ${new Date(untilMs).toISOString()}`}; sibling ${account?.label ?? "none"}`,
   );
@@ -8417,6 +8790,7 @@ function finishThreadResume(
         `thread ${threadId}: thread/resume deferred; ${session.accountLabel} cools until ${new Date(untilMs).toISOString()}`,
       );
       sendResult(id, { providerThreadId, sessionRestorable: true });
+      publishAccountState(session);
       return;
     }
     session.hasConversationHistory = true;
@@ -8435,25 +8809,27 @@ function finishThreadResume(
     feedLine({ jsonrpc: "2.0", id, method: "thread/resume", params });
     return;
   }
+  const ownerEntry =
+    session.accountLabel !== null
+      ? ledger.accounts[session.accountLabel]
+      : undefined;
   resumeOnSibling(
     session,
     id,
     providerThreadId,
     account,
     ownerUnfit
-      ? `resumed conversation ${providerThreadId} belongs to an account that does not offer the selected model; ` +
-          `resumed on free sibling ${account.label} instead, so the conversation context does not carry over`
-      : ownerParkedReason === "auth-dead"
-        ? `resumed conversation ${providerThreadId} belongs to an account that lost its Google sign-in (auth_required); ` +
-          `resumed on free sibling ${account.label} instead, so the conversation context does not carry over`
-        : ownerParkedReason === "tos-disabled"
-          ? `resumed conversation ${providerThreadId} belongs to an account disabled by Google (Terms of Service); ` +
-            `resumed on free sibling ${account.label} instead, so the conversation context does not carry over`
-          : ownerParkedReason === "validation-required"
-            ? `resumed conversation ${providerThreadId} belongs to an account that needs Google account verification; ` +
-              `resumed on free sibling ${account.label} instead, so the conversation context does not carry over`
-            : `resumed conversation ${providerThreadId} belongs to an account in quota cooldown; ` +
-              `resumed on free sibling ${account.label} instead, so the conversation context does not carry over`,
+      ? "model"
+      : ownerParkedReason === "auth-dead" ||
+          ownerParkedReason === "tos-disabled" ||
+          ownerParkedReason === "validation-required"
+        ? ownerParkedReason
+        : ownerInstallReason !== null
+          ? "install"
+          : ownerParkedReason !== undefined ||
+              isEligibilityCooled(ownerEntry)
+            ? "ineligible"
+            : "quota",
   );
 }
 
@@ -8674,6 +9050,16 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
   ) {
     clearRateLimit(session);
   }
+  if (sessionIdle) {
+    const picked = manualTargetForTurn(session, params, session.model);
+    if (picked !== null) {
+      session.pendingConsume = { kind: "daemon", requestId: id, params };
+      startRotation(session, "manual", pickGoneText(picked.label), {
+        targetAccountLabel: picked.label,
+      });
+      return;
+    }
+  }
   // §7: a turn on a cooled account rotates first, then replays as handoff;
   // §2.3: a turn whose options name a model the session's account does not
   // offer rotates the same way, with the "model" cause. A busy or restoring
@@ -8687,11 +9073,6 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
         ? loadLedger(dataDir).accounts[session.accountLabel]
         : undefined;
     if (cooled || ownerEntry?.parkedReason !== undefined) {
-      const isActiveEligibilityCool =
-        ownerEntry?.ineligibleAtMs !== undefined &&
-        (ownerEntry.cooldownUntilMs ?? 0) > Date.now() &&
-        (isAccountIneligible(ownerEntry.lastError ?? "") ||
-          Date.now() - ownerEntry.ineligibleAtMs < ineligibleCooldownMs(true));
       const cause: RotationCause =
         ownerEntry?.parkedReason === "auth-dead"
           ? "auth-dead"
@@ -8699,7 +9080,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
             ? "tos-disabled"
             : ownerEntry?.parkedReason === "validation-required"
               ? "validation-required"
-              : isActiveEligibilityCool
+              : isEligibilityCooled(ownerEntry)
                 ? "ineligible"
                 : "quota";
       if (
@@ -8744,6 +9125,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
                 cwd: session.cwd,
                 queuedFollowers: session.queue.length,
                 threadId: session.threadId,
+                ...handoffGoalLimit(session),
               });
               held.params.input = [{ type: "text", text }];
             }
@@ -8864,6 +9246,7 @@ function handleTurnStart(id: JsonRpcId, params: Record<string, unknown>): void {
       cwd: session.cwd,
       queuedFollowers: session.queue.length,
       threadId: session.threadId,
+      ...handoffGoalLimit(session),
     });
     params.input = [{ type: "text", text }];
   }
@@ -9069,6 +9452,7 @@ function handleLine(line: string): void {
         if (typeof params.threadId === "string") {
           stoppingSessions.delete(params.threadId);
           forgetThreadRecord(params.threadId);
+          forgetThreadAccountRecord(dataDir, params.threadId);
         }
         acpBridge.handleLine(line);
         return;
@@ -9118,6 +9502,7 @@ export const experimental_providerBridge = {
   experimental_apiVersion: 1 as const,
   start(context: ProviderBridgeContext): void {
     dataDir = context.dataDir;
+    bridgePluginId = context.pluginId || "provider-agy";
     logFile = join(context.dataDir, "acp-wrapper.log");
     ensureShimDir();
     // Events older than this wrapper instance belong to dead sessions and
@@ -9175,9 +9560,7 @@ export const experimental_providerBridge = {
       eventsDrainTimer = null;
     }
     for (const session of [...sessions.values(), ...stoppingSessions.values()]) {
-      if (session.waitTimer !== null) {
-        clearTimeout(session.waitTimer);
-      }
+      clearPreserveWait(session);
       if (session.unblockTimer !== null) {
         clearTimeout(session.unblockTimer);
       }

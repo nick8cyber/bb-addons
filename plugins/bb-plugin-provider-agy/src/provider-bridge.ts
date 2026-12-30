@@ -80,6 +80,7 @@ import {
   isLicenseRefusal,
   isValidationRequired,
   listAccounts,
+  loadAccountModels,
   loadLedger,
   markAccountCooldown,
   markAccountIneligible,
@@ -103,7 +104,27 @@ import {
   contextRecoveryHint,
   HANDOFF_FILES_HINT,
   httpStatusCodeFor,
+  isKeepalivePrompt,
 } from "./recovery.js";
+import {
+  ACCOUNT_STATE_KIND,
+  accountSwitchCause,
+} from "./account-status-contract.js";
+import {
+  type AccountTrack,
+  type LandedSwitch,
+  beginSwitch,
+  checkPreferredAccount,
+  landSwitch,
+  newAccountTrack,
+  recordAccountState,
+  replacedReason,
+  resetChoice,
+  switchResetAtMs,
+  syncChoice,
+  watchPreserveWait,
+  withSwitchPrefix,
+} from "./account-status-host.js";
 
 // ---------------------------------------------------------------------------
 // Wire plumbing. One stdout writer, protocol traffic only — a stray log line
@@ -419,6 +440,8 @@ interface Session {
    * conversation and announces contextLost honestly (ревизия 14, PLUG-306).
    */
   compactRestoreFresh: boolean;
+  /** Whose conversation could not be restored, and why (§13.8, row c). */
+  compactRestoreOwner: { label: string; cause: BridgeRotationCause } | null;
   /**
    * How many quota auto-retries this session has already run. Reset when a
    * turn plainly completes, so one burnt window does not spend the budget of
@@ -440,6 +463,12 @@ interface Session {
    * that created it, so only an explicit quota rotation moves it.
    */
   accountLabel: string | null;
+  /** §13: the shown account, its last switch and the manual pick. */
+  account: AccountTrack;
+  /** §13.10: watches for "don't wait" during a same-account wait. */
+  waitWatch: NodeJS.Timeout | null;
+  /** When the blocked quota snapshot expires; the only clock off the pool. */
+  blockedResetsAtMs: number | null;
   /**
    * Set when the queued quota retry re-runs on a DIFFERENT account: the
    * conversation cannot follow, so the wake rebuilds without
@@ -472,6 +501,306 @@ interface Session {
 }
 
 const sessions = new Map<string, Session>();
+
+/** Prefix of the `extension.state` kind; the daemon passes it to start(). */
+let bridgePluginId = "provider-agy";
+
+/** A session as `thread/start` and `thread/resume` both open it. */
+function newSession(
+  threadId: string,
+  cwd: string,
+  options: { starting: boolean },
+): Session {
+  return {
+    threadId,
+    providerThreadId: null,
+    cwd,
+    child: null,
+    generation: 0,
+    identityAnnounced: false,
+    turns: [],
+    usageTotal: ZERO_USAGE,
+    pending: [],
+    identityWaiters: [],
+    stopping: false,
+    spawnConfig: {
+      model: undefined,
+      reasoningLevel: undefined,
+      envVars: undefined,
+    },
+    lastFailure: null,
+    lastStderr: null,
+    childStderr: { tail: "", history: "" },
+    lastReportedError: null,
+    lastTurnFailed: false,
+    rateLimitsBlocked: false,
+    writeGuardrail: false,
+    compactFallbackOld: null,
+    compactSeedAttempts: 0,
+    compactRestoreFresh: false,
+    compactRestoreOwner: null,
+    autoRetryCount: 0,
+    autoRetryTimer: null,
+    accountLabel: null,
+    account: newAccountTrack({ starting: options.starting }),
+    waitWatch: null,
+    blockedResetsAtMs: null,
+    recentAssistantText: "",
+    lastActivityAt: Date.now(),
+    lastChildOutputAt: Date.now(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Account visibility and the manual pick (provider-agy-acp §13)
+// ---------------------------------------------------------------------------
+
+function sessionFamily(session: Session): string | null {
+  return session.spawnConfig.model !== undefined
+    ? modelFamilyOf(session.spawnConfig.model)
+    : null;
+}
+
+/**
+ * Show the thread which account it is on. Between a spawn and that child's
+ * `session.reset` only the file is written; `adoptIdentity` sends the delta.
+ */
+function publishAccountState(session: Session): void {
+  if (session.stopping || sessions.get(session.threadId) !== session) {
+    return;
+  }
+  const state = recordAccountState(
+    {
+      dataDir: cliproxyRelayDataDir ?? "",
+      threadId: session.threadId,
+      track: session.account,
+      accountLabel: session.accountLabel,
+      relay: cliproxyRelay !== null,
+      model: session.spawnConfig.model ?? null,
+      waiting: session.autoRetryTimer !== null,
+      deferred: false,
+      blockedUntilMs: session.rateLimitsBlocked
+        ? session.blockedResetsAtMs
+        : null,
+    },
+    { emit: session.identityAnnounced },
+  );
+  if (state !== null) {
+    emitDeltas(session, {
+      kind: "extension.state",
+      extensionKind: `${bridgePluginId}/${ACCOUNT_STATE_KIND}`,
+      payload: state,
+    });
+  }
+}
+
+/** The session is about to leave `from`; see `beginSwitch` for chains. */
+function beginAccountSwitch(
+  session: Session,
+  from: string | null,
+  reason: BridgeRotationCause | null,
+  target: string | null,
+): void {
+  beginSwitch(
+    session.account,
+    cliproxyRelayDataDir ?? "",
+    from,
+    reason,
+    target,
+  );
+}
+
+/** The child announced itself: the switch, if any, is over. */
+function landAccountSwitch(session: Session): void {
+  landSwitch(
+    session.account,
+    cliproxyRelayDataDir ?? "",
+    session.accountLabel,
+    sessionFamily(session),
+  );
+}
+
+/**
+ * This transport announces a replacement before it spawns, so the notice
+ * reads the switch that has begun rather than the one that landed. Null when
+ * there is none, or when this very account was already announced.
+ */
+function switchToAnnounce(session: Session): LandedSwitch | null {
+  const { pending } = session.account;
+  const to = session.accountLabel;
+  if (pending === null || to === null || pending.announcedTo === to) {
+    return null;
+  }
+  return {
+    ...pending,
+    to,
+    resetAtMs: switchResetAtMs(
+      cliproxyRelayDataDir ?? "",
+      pending,
+      sessionFamily(session),
+    ),
+    moved: pending.from !== to,
+  };
+}
+
+function markAnnounced(session: Session): void {
+  if (session.account.pending !== null) {
+    session.account.pending.announcedTo = session.accountLabel;
+  }
+}
+
+/** §13.8: why the turn is re-run, with both accounts when it moved. */
+function turnReplacedReason(
+  session: Session,
+  fallback: BridgeRotationCause,
+): string {
+  const move = switchToAnnounce(session);
+  if (move !== null) {
+    markAnnounced(session);
+    return replacedReason(move, { kind: "turn" });
+  }
+  const from = session.account.pending?.from ?? session.accountLabel ?? "the pool account";
+  return `${accountSwitchCause(from, session.account.pending?.reason ?? fallback, {
+    requested: session.account.pending?.requested,
+    eligibilityRefusal: session.account.pending?.eligibilityRefusal,
+  })}; the turn is being re-run on a fresh conversation, so the conversation context does not carry over`;
+}
+
+/** A compaction notice: today's text, prefixed when the account changed. */
+function compactReplacedReason(session: Session, text: string): string {
+  const move = switchToAnnounce(session);
+  if (move?.moved === true) {
+    markAnnounced(session);
+  }
+  return withSwitchPrefix(move, text);
+}
+
+/** §13.10: take the newest pick among the server, the file and memory. */
+function syncPreferredAccount(
+  session: Session,
+  providerOptions: unknown,
+): void {
+  syncChoice(
+    session.account,
+    cliproxyRelayDataDir ?? "",
+    session.threadId,
+    typeof providerOptions === "object" && providerOptions !== null
+      ? (providerOptions as Record<string, unknown>)
+      : {},
+  );
+}
+
+/**
+ * The hand-picked account when it is another one and could take the model
+ * now. `refusal` tells a dead pick from no pick at all.
+ */
+function preferredTarget(
+  session: Session,
+  family: string | null = sessionFamily(session),
+): { account: AccountHome | null; refusal: string | null } {
+  const { label } = session.account.preferred;
+  if (
+    label === null ||
+    label === session.accountLabel ||
+    cliproxyRelayDataDir === null ||
+    !accountsEnabled(process.env)
+  ) {
+    return { account: null, refusal: null };
+  }
+  const ledger = loadLedger(cliproxyRelayDataDir);
+  const accounts = listAccounts(cliproxyRelayDataDir);
+  const refusal = checkPreferredAccount({
+    ledger,
+    accounts,
+    models: loadAccountModels(cliproxyRelayDataDir),
+    label,
+    family,
+    nowMs: Date.now(),
+    locallyAvailable: (candidate) => locallyAvailable(ledger, candidate),
+  });
+  return {
+    account: refusal === null ? accountByLabel(accounts, label) : null,
+    refusal,
+  };
+}
+
+/** Pin the session to `label` and claim it before anyone else picks it. */
+function moveToAccount(session: Session, label: string): void {
+  session.accountLabel = label;
+  if (cliproxyRelayDataDir !== null) {
+    const ledger = loadLedger(cliproxyRelayDataDir);
+    markAccountUse(ledger, label);
+    saveLedger(cliproxyRelayDataDir, ledger);
+  }
+}
+
+/**
+ * §13.10: move an idle session to the picked account with this turn — a new
+ * conversation that starts from a handoff. A keepalive ping and "/compact"
+ * leave the pick for the next turn; a pick that can no longer take the
+ * thread goes back to "Auto". False: the turn runs where the thread is.
+ */
+function startTurnOnPick(session: Session, turn: Turn): boolean {
+  if (
+    session.turns.length > 0 ||
+    session.pending.length > 0 ||
+    session.autoRetryTimer !== null ||
+    !session.identityAnnounced ||
+    turn.compact ||
+    isKeepalivePrompt(turn.prompt)
+  ) {
+    return false;
+  }
+  const { account, refusal } = preferredTarget(session);
+  if (refusal !== null) {
+    log(
+      `thread ${session.threadId}: picked account ${session.account.preferred.label} cannot take the turn (${refusal}); back to auto`,
+    );
+    resetChoice(session.account);
+  }
+  if (account === null) {
+    if (
+      session.account.lastState?.preferredAccountUpdatedAtMs !==
+      session.account.preferred.stampMs
+    ) {
+      publishAccountState(session);
+    }
+    return false;
+  }
+  const from = session.accountLabel;
+  session.lastActivityAt = Date.now();
+  beginAccountSwitch(session, from, "manual", account.label);
+  moveToAccount(session, account.label);
+  log(
+    `sessionReplaced for thread ${session.threadId}: moving from ${from ?? "none"} to picked account ${account.label} (contextLost=true)`,
+  );
+  notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+    threadId: session.threadId,
+    providerThreadId: session.providerThreadId,
+    reason: turnReplacedReason(session, "manual"),
+    contextLost: true,
+  });
+  turn.prompt = buildQuotaHandoffPrompt(session, turn);
+  session.pending.push(turn);
+  startChild({
+    session,
+    model: session.spawnConfig.model,
+    reasoningLevel: session.spawnConfig.reasoningLevel,
+    conversationId: undefined,
+    envVars: session.spawnConfig.envVars,
+  });
+  return true;
+}
+
+/** Drop the watch and the deadline of a same-account wait. */
+function clearWaitWatch(session: Session): void {
+  if (session.waitWatch !== null) {
+    clearInterval(session.waitWatch);
+    session.waitWatch = null;
+  }
+  session.account.waitUntilAtMs = null;
+  session.account.waitStartedAtMs = null;
+}
 
 function emitDeltas(session: Session, ...deltas: ThreadDelta[]): void {
   notify(THREAD_DELTA_NOTIFICATION_METHOD, {
@@ -614,6 +943,7 @@ function emitRateLimitBlocked(session: Session, message: string): void {
   session.rateLimitsBlocked = true;
   const resetsAtMs =
     quotaResetAtMs(message) ?? Date.now() + DEFAULT_QUOTA_COOLDOWN_MS;
+  session.blockedResetsAtMs = resetsAtMs;
   const oneLine = message.replace(/[\r\n]+/gu, " ").slice(0, 160);
   log(
     `rateLimits blocked for thread ${session.threadId}: resetsAtMs=${new Date(resetsAtMs).toISOString()} text="${oneLine}"`,
@@ -645,6 +975,7 @@ function clearRateLimit(session: Session): void {
     return;
   }
   session.rateLimitsBlocked = false;
+  session.blockedResetsAtMs = null;
   log(
     `rateLimits cleared for thread ${session.threadId}: quota window reopened`,
   );
@@ -889,6 +1220,7 @@ function wakeCompactFallback(
   stage: "summary" | "seed" | "restore",
 ): void {
   session.autoRetryTimer = null;
+  clearWaitWatch(session);
   if (sessions.get(session.threadId) !== session || session.stopping) {
     log(`compaction fallback (${stage}): stale wake for thread ${session.threadId}; dropping`);
     return;
@@ -910,9 +1242,15 @@ function wakeCompactFallback(
       stage === "seed"
         ? "agy could not compact this conversation; the thread continues on a fresh conversation that starts from the agent's own summary of the old one"
         : stage === "restore" && session.compactRestoreFresh
-          ? "the compaction fallback could not open a fresh conversation and the old conversation's account is parked; the thread continues on a fresh conversation on a free sibling"
+          ? compactReplacedReason(
+              session,
+              `the compaction fallback could not open a fresh conversation and the old conversation's account ${restoreOwnerPhrase(session)}; the thread continues on a fresh conversation on ${session.accountLabel ?? "the host's own sign-in"}`,
+            )
           : stage === "restore"
-            ? "the compaction fallback could not open a fresh conversation; the thread goes back to its previous, uncompacted conversation"
+            ? compactReplacedReason(
+                session,
+                "the compaction fallback could not open a fresh conversation; the thread goes back to its previous, uncompacted conversation",
+              )
             : "agy could not compact this conversation; restarting it on the same conversation to ask the agent for its own summary",
     contextLost: stage === "seed" || (stage === "restore" && session.compactRestoreFresh),
   });
@@ -920,6 +1258,7 @@ function wakeCompactFallback(
     session.compactFallbackOld = null;
     session.compactSeedAttempts = 0;
     session.compactRestoreFresh = false;
+    session.compactRestoreOwner = null;
   }
   startChild({
     session,
@@ -928,6 +1267,21 @@ function wakeCompactFallback(
     conversationId,
     envVars: session.spawnConfig.envVars,
   });
+}
+
+/** `a1 is parked`: what keeps the old conversation's owner out. */
+function restoreOwnerPhrase(session: Session): string {
+  const owner = session.compactRestoreOwner;
+  if (owner === null) {
+    return "is parked";
+  }
+  return `${owner.label} ${
+    owner.cause === "quota"
+      ? "is in quota cooldown"
+      : owner.cause === "install"
+        ? "cannot run on this host"
+        : "is parked"
+  }`;
 }
 
 /** How many times a seed may be tried on a fresh conversation. */
@@ -997,6 +1351,7 @@ function restoreCompactConversation(session: Session, failedTurn: Turn): boolean
     return false;
   }
   if (cliproxyRelayDataDir !== null && accountsEnabled(process.env)) {
+    const from = session.accountLabel;
     const owner = conversationAccount(loadLedger(cliproxyRelayDataDir), old);
     if (owner !== null) session.accountLabel = owner;
     // Ревизия 14 (PLUG-306): a parked owner is never launched — the
@@ -1006,6 +1361,16 @@ function restoreCompactConversation(session: Session, failedTurn: Turn): boolean
       session,
       `compaction restore for thread ${session.threadId}`,
     );
+    // One switch for the whole restore, and only a refusal of the account the
+    // thread was on explains it; going home to `owner` has no reason.
+    if (session.accountLabel !== from) {
+      beginAccountSwitch(
+        session,
+        from,
+        rotation !== null && from === owner ? rotation.cause : null,
+        session.accountLabel,
+      );
+    }
     if (rotation !== null && rotation.to === null) {
       const message = `account ${rotation.from} is parked (${rotation.cause}) and no free pool account can take over the compaction fallback`;
       log(`turn ${failedTurn.turnId}: ${message}`);
@@ -1015,6 +1380,7 @@ function restoreCompactConversation(session: Session, failedTurn: Turn): boolean
       for (const queued of session.pending.splice(0)) {
         settleTurnFailed(session, queued, message);
       }
+      publishAccountState(session);
       return true;
     }
     if (rotation !== null) {
@@ -1022,6 +1388,10 @@ function restoreCompactConversation(session: Session, failedTurn: Turn): boolean
       // HOME. The restore continues as a fresh conversation there.
       session.compactFallbackOld = null;
       session.compactRestoreFresh = true;
+      session.compactRestoreOwner = {
+        label: rotation.from,
+        cause: rotation.cause,
+      };
       log(
         `turn ${failedTurn.turnId}: compaction restore moves to free sibling ${rotation.to} ` +
           `(account ${rotation.from} is parked); the old conversation does not carry over`,
@@ -1059,7 +1429,13 @@ function buildQuotaHandoffPrompt(session: Session, failedTurn: Turn): string {
   while (goalSource.startsWith(HANDOFF_TAG)) {
     goalSource = goalSource.slice(HANDOFF_TAG.length).trimStart();
   }
-  const goal = goalSource.slice(0, 2000);
+  // A manual move carries the user's message whole: they typed it for the
+  // account they picked (§13.10).
+  const reason = session.account.pending?.reason;
+  const goal =
+    reason === "manual" || reason === "manual-fallback"
+      ? goalSource
+      : goalSource.slice(0, 2000);
   const streamed =
     session.recentAssistantText.length > 0
       ? session.recentAssistantText.slice(-HANDOFF_STREAMED_TEXT_CAP)
@@ -1094,7 +1470,9 @@ type BridgeRotationCause =
   | "auth-dead"
   | "tos-disabled"
   | "validation-required"
-  | "install";
+  | "install"
+  | "manual"
+  | "manual-fallback";
 
 /**
  * Point-2 guard: before (re)spawning onto the session's pinned account,
@@ -1146,10 +1524,14 @@ function rotateCooldownAccount(
           ? "install"
           : "quota";
   const accounts = listAccounts(cliproxyRelayDataDir);
-  const candidate = pickAccount(ledger, accounts, session.accountLabel, {
-    family,
-    locallyAvailable: (label) => locallyAvailable(ledger, label),
-  });
+  // §13.10: the user's pick, as it is by now, goes before the pool's choice.
+  syncPreferredAccount(session, undefined);
+  const candidate =
+    preferredTarget(session, family).account ??
+    pickAccount(ledger, accounts, session.accountLabel, {
+      family,
+      locallyAvailable: (label) => locallyAvailable(ledger, label),
+    });
   const candidateUntilMs =
     candidate === null
       ? 0
@@ -1180,6 +1562,7 @@ function rotateCooldownAccount(
   session.accountLabel = candidate.label;
   markAccountUse(ledger, candidate.label);
   saveLedger(cliproxyRelayDataDir, ledger);
+  // The callers record the switch: only they know where the thread was.
   log(
     parkedReason !== undefined
       ? `${where}: account ${from} is parked (${parkedReason}); rotated to free sibling ${candidate.label}`
@@ -1190,28 +1573,11 @@ function rotateCooldownAccount(
   return { from, to: candidate.label, cause };
 }
 
-/** How a cooldown rotation explains the parked account to the thread. */
-function parkedAccountPhrase(rotation: { from: string; cause: BridgeRotationCause }): string {
-  switch (rotation.cause) {
-    case "ineligible":
-      return `${rotation.from} is parked after failing Google's Antigravity eligibility check`;
-    case "auth-dead":
-      return `${rotation.from} lost its Google sign-in (auth_required)`;
-    case "tos-disabled":
-      return `${rotation.from} was disabled by Google (Terms of Service)`;
-    case "validation-required":
-      return `${rotation.from} needs Google account verification`;
-    case "install":
-      return `${rotation.from} cannot run on this host (its install is unavailable)`;
-    default:
-      return `${rotation.from} is in quota cooldown`;
-  }
-}
-
 function clearQuotaRetryTimer(session: Session): void {
   if (session.autoRetryTimer !== null) {
     clearTimeout(session.autoRetryTimer);
     session.autoRetryTimer = null;
+    clearWaitWatch(session);
     log(`quota retry timer cancelled for thread ${session.threadId}`);
   }
 }
@@ -1349,12 +1715,16 @@ function scheduleAccountRetry(
       }
     }
     const accounts = listAccounts(cliproxyRelayDataDir);
-    const candidate = failedTurn === null
-      ? null
-      : pickAccount(ledger, accounts, session.accountLabel, {
-          family,
-          locallyAvailable: (label) => locallyAvailable(ledger, label),
-        });
+    // §13.10: the user's pick, as it is by now, goes before the pool's choice.
+    syncPreferredAccount(session, undefined);
+    const candidate =
+      failedTurn === null
+        ? null
+        : (preferredTarget(session, family).account ??
+          pickAccount(ledger, accounts, session.accountLabel, {
+            family,
+            locallyAvailable: (label) => locallyAvailable(ledger, label),
+          }));
     const candidateCooldown =
       candidate !== null
         ? effectiveCooldownUntilMs(ledger.accounts[candidate.label], family)
@@ -1427,6 +1797,23 @@ function scheduleAccountRetry(
   }
   // A compaction-fallback summary moved to another account would ask an empty
   // conversation for a summary: it becomes the bridge's memo seed instead.
+  if (
+    switchTo !== null &&
+    (reason === "quota" || session.providerThreadId !== null)
+  ) {
+    // Under the same condition that announces it: a refusal before the first
+    // `init` moves a thread nobody has seen yet.
+    beginAccountSwitch(
+      session,
+      session.accountLabel,
+      reason === "quota"
+        ? "quota"
+        : isValidationRequired(message)
+          ? "validation-required"
+          : "ineligible",
+      switchTo.label,
+    );
+  }
   const summaryToSeed = failedTurn.compactFallback === "summary" && switchTo !== null;
   if (summaryToSeed) {
     session.compactFallbackOld ??= session.providerThreadId;
@@ -1480,7 +1867,83 @@ function scheduleAccountRetry(
       : `turn ${turnId}: quota until ${new Date(resetAtMs).toISOString()}; ` +
         `retry ${attempt}/${maxAttempts} queued as turn ${retryTurn.turnId} in ${Math.round(waitMs / 1000)}s`,
   );
+  if (switchTo === null) {
+    session.account.waitStartedAtMs = Date.now();
+    session.account.waitUntilAtMs = Date.now() + waitMs;
+    publishAccountState(session);
+    if (!retryTurn.compact && retryTurn.compactFallback === undefined) {
+      watchQuotaWait(session, retryTurn, attempt);
+    }
+  }
   return true;
+}
+
+/**
+ * §13.10: "don't wait" and a new pick end a same-account quota wait early.
+ * The target comes first — with nowhere to go the window stays the best plan
+ * and the next tick looks again.
+ */
+function watchQuotaWait(
+  session: Session,
+  retryTurn: Turn,
+  attempt: number,
+): void {
+  if (cliproxyRelayDataDir === null || session.accountLabel === null) {
+    return;
+  }
+  const dataDir = cliproxyRelayDataDir;
+  session.waitWatch = watchPreserveWait({
+    dataDir,
+    threadId: session.threadId,
+    track: session.account,
+    alive: () =>
+      session.autoRetryTimer !== null &&
+      !session.stopping &&
+      sessions.get(session.threadId) === session,
+    providerOptions: () => ({}),
+    onReason: (requested) => {
+      const picked = preferredTarget(session).account;
+      const target = picked ?? (requested ? freeSibling(session) : null);
+      if (target === null) {
+        return false;
+      }
+      const from = session.accountLabel;
+      log(
+        `thread ${session.threadId}: quota wait on ${from} interrupted (${picked !== null ? "picked" : "skip requested"}); moving to ${target.label}`,
+      );
+      clearQuotaRetryTimer(session);
+      beginAccountSwitch(
+        session,
+        from,
+        picked !== null ? "manual" : "quota",
+        target.label,
+      );
+      moveToAccount(session, target.label);
+      retryTurn.prompt = buildQuotaHandoffPrompt(session, retryTurn);
+      wakeAccountRetry(session, attempt, 0, true, "quota");
+      return true;
+    },
+  });
+}
+
+/** An account other than the session's that is open right now, or null. */
+function freeSibling(session: Session): AccountHome | null {
+  if (cliproxyRelayDataDir === null || !accountsEnabled(process.env)) {
+    return null;
+  }
+  const ledger = loadLedger(cliproxyRelayDataDir);
+  const family = sessionFamily(session);
+  const candidate = pickAccount(
+    ledger,
+    listAccounts(cliproxyRelayDataDir),
+    session.accountLabel,
+    { family, locallyAvailable: (label) => locallyAvailable(ledger, label) },
+  );
+  return candidate !== null &&
+    effectiveCooldownUntilMs(ledger.accounts[candidate.label], family) <=
+      Date.now()
+    ? candidate
+    : null;
 }
 
 /** The window reopened (or a sibling account took over): rebuild the child
@@ -1493,6 +1956,7 @@ function wakeAccountRetry(
   reason: AccountRetryReason,
 ): void {
   session.autoRetryTimer = null;
+  clearWaitWatch(session);
   // The session may have been stopped, or replaced by a fresh thread/start,
   // while the timer slept; a stale wake owns nothing.
   if (sessions.get(session.threadId) !== session) {
@@ -1526,11 +1990,12 @@ function wakeAccountRetry(
       threadId: session.threadId,
       providerThreadId: session.providerThreadId,
       reason: freshConversation && session.pending[0]?.compactFallback === "seed"
-        ? "the compaction fallback's fresh conversation is being opened again after an account refusal; it starts from the agent's summary of the old one"
+        ? compactReplacedReason(
+            session,
+            "the compaction fallback's fresh conversation is being opened again after an account refusal; it starts from the agent's summary of the old one",
+          )
         : freshConversation
-        ? reason === "ineligible"
-          ? "this account failed Google's Antigravity eligibility check; the turn is being re-run on another account, so the conversation context does not carry over"
-          : "the quota window closed on this account; the turn is being re-run on another account, so the conversation context does not carry over"
+        ? turnReplacedReason(session, reason)
         : "the quota window reopened; the turn is being re-run on the resumed conversation",
       contextLost,
     });
@@ -2221,6 +2686,17 @@ function failSession(
       error: { message },
     });
   }
+  const move = session.account.pending;
+  if (
+    (move?.reason === "manual" || move?.reason === "manual-fallback") &&
+    !session.identityAnnounced
+  ) {
+    // The picked account never came up, and the conversation still belongs
+    // to the account before it: the next turn must not resume it elsewhere.
+    session.accountLabel = move.from;
+    session.account.pending = null;
+  }
+  publishAccountState(session);
   const waiters = session.identityWaiters;
   session.identityWaiters = [];
   for (const waiter of waiters) {
@@ -2299,6 +2775,11 @@ function adoptIdentity(session: Session, conversationId: string | null): void {
     rememberConversation(ledger, conversationId, session.accountLabel);
     markAccountUse(ledger, session.accountLabel);
     saveLedger(cliproxyRelayDataDir, ledger);
+  }
+  if (announce) {
+    // After `session.reset`, before any turn: the state belongs to this child.
+    landAccountSwitch(session);
+    publishAccountState(session);
   }
   const waiters = session.identityWaiters;
   session.identityWaiters = [];
@@ -2838,7 +3319,9 @@ function handleResult(
     // The failure is out; if agy named a near-enough reset, queue the same
     // prompt to re-run when the window reopens instead of leaving the thread
     // dead until a human retries it.
-    scheduleAccountRetry(session, turn, message);
+    if (!scheduleAccountRetry(session, turn, message)) {
+      publishAccountState(session);
+    }
   } else {
     emitDeltas(session, {
       kind: "turn.boundary",
@@ -2870,6 +3353,7 @@ function handleResult(
         saveLedger(cliproxyRelayDataDir, ledger);
       }
     }
+    publishAccountState(session);
     if (turn.compactFallback === "summary") {
       const summary = turn.fullText.trim();
       if (
@@ -2998,7 +3482,16 @@ function enqueueTurn(session: Session, turn: Turn): void {
       for (const queued of [...session.pending.splice(0), turn]) {
         settleTurnFailed(session, queued, message);
       }
+      publishAccountState(session);
       return;
+    }
+    if (cooldownRotation !== null) {
+      beginAccountSwitch(
+        session,
+        cooldownRotation.from,
+        cooldownRotation.cause,
+        cooldownRotation.to,
+      );
     }
     log(
       cooldownRotation !== null
@@ -3010,7 +3503,7 @@ function enqueueTurn(session: Session, turn: Turn): void {
       providerThreadId: session.providerThreadId,
       reason:
         cooldownRotation !== null
-          ? `the session's account ${parkedAccountPhrase(cooldownRotation)}; the turn is being re-run on account ${cooldownRotation.to}, so the conversation context does not carry over`
+          ? turnReplacedReason(session, cooldownRotation.cause)
           : "the agy process was gone and is being restarted",
       contextLost: cooldownRotation !== null,
     });
@@ -3272,41 +3765,9 @@ const handlers: Record<string, RequestHandler> = {
       killChild(prevSession);
       sessions.delete(data.threadId);
     }
-    const session: Session = {
-      threadId: data.threadId,
-      providerThreadId: null,
-      cwd: data.cwd,
-      child: null,
-      generation: 0,
-      identityAnnounced: false,
-      turns: [],
-      usageTotal: ZERO_USAGE,
-      pending: [],
-      identityWaiters: [],
-      stopping: false,
-      spawnConfig: {
-        model: undefined,
-        reasoningLevel: undefined,
-        envVars: undefined,
-      },
-      lastFailure: null,
-      lastStderr: null,
-      childStderr: { tail: "", history: "" },
-      lastReportedError: null,
-      lastTurnFailed: false,
-      rateLimitsBlocked: false,
-      writeGuardrail: false,
-      compactFallbackOld: null,
-      compactSeedAttempts: 0,
-      compactRestoreFresh: false,
-      autoRetryCount: 0,
-      autoRetryTimer: null,
-      accountLabel: null,
-      recentAssistantText: "",
-      lastActivityAt: Date.now(),
-      lastChildOutputAt: Date.now(),
-    };
+    const session = newSession(data.threadId, data.cwd, { starting: true });
     sessions.set(data.threadId, session);
+    syncPreferredAccount(session, data.options.providerOptions);
     if (accountsEnabled(process.env) && cliproxyRelayDataDir !== null) {
       const ledger = loadLedger(cliproxyRelayDataDir);
       const accounts = listAccounts(cliproxyRelayDataDir);
@@ -3314,10 +3775,20 @@ const handlers: Record<string, RequestHandler> = {
         data.options.model !== undefined
           ? modelFamilyOf(data.options.model)
           : null;
-      const picked = pickAccount(ledger, accounts, null, {
-        family: startFamily,
-        locallyAvailable: (label) => locallyAvailable(ledger, label),
-      });
+      // §13.10: the account picked for this thread, if it can take the model.
+      const manual = preferredTarget(session, startFamily);
+      if (manual.refusal !== null) {
+        log(
+          `session ${session.threadId}: picked account ${session.account.preferred.label} cannot take the thread (${manual.refusal}); back to auto`,
+        );
+        resetChoice(session.account);
+      }
+      const picked =
+        manual.account ??
+        pickAccount(ledger, accounts, null, {
+          family: startFamily,
+          locallyAvailable: (label) => locallyAvailable(ledger, label),
+        });
       session.accountLabel = picked?.label ?? null;
       if (picked !== null) {
         // Reserve at pick time, not at init: N simultaneous thread/start
@@ -3406,40 +3877,7 @@ const handlers: Record<string, RequestHandler> = {
       killChild(prevResumeSession);
       sessions.delete(data.threadId);
     }
-    const session: Session = {
-      threadId: data.threadId,
-      providerThreadId: null,
-      cwd: data.cwd,
-      child: null,
-      generation: 0,
-      identityAnnounced: false,
-      turns: [],
-      usageTotal: ZERO_USAGE,
-      pending: [],
-      identityWaiters: [],
-      stopping: false,
-      spawnConfig: {
-        model: undefined,
-        reasoningLevel: undefined,
-        envVars: undefined,
-      },
-      lastFailure: null,
-      lastStderr: null,
-      childStderr: { tail: "", history: "" },
-      lastReportedError: null,
-      lastTurnFailed: false,
-      rateLimitsBlocked: false,
-      writeGuardrail: false,
-      compactFallbackOld: null,
-      compactSeedAttempts: 0,
-      compactRestoreFresh: false,
-      autoRetryCount: 0,
-      autoRetryTimer: null,
-      accountLabel: null,
-      recentAssistantText: "",
-      lastActivityAt: Date.now(),
-      lastChildOutputAt: Date.now(),
-    };
+    const session = newSession(data.threadId, data.cwd, { starting: false });
     sessions.set(data.threadId, session);
     if (cliproxyRelayDataDir !== null) {
       session.accountLabel = conversationAccount(
@@ -3450,6 +3888,8 @@ const handlers: Record<string, RequestHandler> = {
         `session ${session.threadId}: resumed conversation ${data.providerThreadId} on account ${session.accountLabel ?? "none (relay/direct)"}`,
       );
     }
+    // Kept for the first turn: a resume carries no handoff here (§13.10).
+    syncPreferredAccount(session, data.options.providerOptions);
     // A resume that lands on a still-cooling account must not restart on a
     // dead HOME: rotate to a free sibling and start fresh there instead.
     // A PARKED owner with no free sibling fails honestly — agy is never
@@ -3466,6 +3906,14 @@ const handlers: Record<string, RequestHandler> = {
         `account ${resumeRotation.from} is parked (${resumeRotation.cause}) and no free pool account can take over; unpark it in accounts-state.json and retry`,
       );
       return;
+    }
+    if (resumeRotation !== null) {
+      beginAccountSwitch(
+        session,
+        resumeRotation.from,
+        resumeRotation.cause,
+        resumeRotation.to,
+      );
     }
     startChild({
       session,
@@ -3488,13 +3936,18 @@ const handlers: Record<string, RequestHandler> = {
         );
         return;
       }
+      const { landed } = session.account;
       if (resumeRotation !== null) {
         notify(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
           threadId: session.threadId,
           providerThreadId,
           reason:
-            `resumed conversation ${data.providerThreadId} belongs to account ${parkedAccountPhrase(resumeRotation)}; ` +
-            `resumed on free sibling ${resumeRotation.to} instead, so the conversation context does not carry over`,
+            landed !== null
+              ? replacedReason(landed, {
+                  kind: "resume",
+                  id: data.providerThreadId,
+                })
+              : `resumed conversation ${data.providerThreadId} continues on ${session.accountLabel ?? "the host's own sign-in"}, so the conversation context does not carry over`,
           contextLost: true,
         });
       }
@@ -3519,13 +3972,15 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     respondResult(id, {});
-    enqueueTurn(
-      session,
-      createTurn({
-        prompt: promptText(data.input),
-        clientRequestId: data.clientRequestId,
-      }),
-    );
+    const turn = createTurn({
+      prompt: promptText(data.input),
+      clientRequestId: data.clientRequestId,
+    });
+    syncPreferredAccount(session, data.options.providerOptions);
+    if (startTurnOnPick(session, turn)) {
+      return;
+    }
+    enqueueTurn(session, turn);
   },
 
   [BRIDGE_REQUEST_METHODS.turnSteer]: (id, params) => {
@@ -3922,6 +4377,7 @@ function shutdown(): void {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   start(context) {
+    bridgePluginId = context.pluginId || "provider-agy";
     logFile = join(context.dataDir, "bridge.log");
     cliproxyRelayDataDir = context.dataDir;
     armIdleSweep();

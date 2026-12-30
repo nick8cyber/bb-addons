@@ -373,8 +373,14 @@ export function soonestCooldownEndMs(
  *   record applies while writtenMs >= shared.lastUsedMs (fresh shared
  *   activity lifts the whole shadow, which is how an owner-side unpark
  *   arrives).
+ *
+ * `readOnly` returns the same view without the eager pin migration: the
+ * host RPC must not leave a single write behind (§13.5).
  */
-export function loadLedger(dataDir: string): AccountsLedger {
+export function loadLedger(
+  dataDir: string,
+  options: { readOnly?: boolean } = {},
+): AccountsLedger {
   const shared =
     readJsonFile<Partial<AccountsLedger>>(
       join(dataDir, SHARED_STATE_FILE),
@@ -388,6 +394,7 @@ export function loadLedger(dataDir: string): AccountsLedger {
   );
   const localConversations = local?.conversations ?? {};
   if (
+    options.readOnly !== true &&
     Object.keys(legacyConversations).some(
       (key) => !Object.hasOwn(localConversations, key),
     )
