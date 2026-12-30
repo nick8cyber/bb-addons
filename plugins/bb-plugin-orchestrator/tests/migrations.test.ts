@@ -1039,16 +1039,18 @@ test("PLUG-552 migration 83 adds helpers.first_response_at and stamps running he
   db.close();
 });
 
-test("PLUG-631 (§53.4) the last migration adds coordinator_waits and leaves the epoch to the watchdog", () => {
-  assert.equal(MIGRATIONS.at(-1), COORDINATOR_WAITS_MIGRATION);
+test("PLUG-631 (§53.4) the tail migration adds coordinator_waits and leaves the epoch to the watchdog", () => {
+  const probeIdx = MIGRATIONS.findIndex((m) => m.includes("ADD COLUMN probe_thread_id"));
+  const idx = MIGRATIONS.findIndex((m) => m === COORDINATOR_WAITS_MIGRATION);
+  assert.ok(idx > probeIdx, `coordinator_waits migration must follow probe migration (got ${idx} vs ${probeIdx})`);
   const db = new Database(":memory:");
-  for (const m of MIGRATIONS.slice(0, -1)) db.exec(m);
+  for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
   const now = Date.now();
   db.prepare(
     `INSERT INTO delegations (task_key, coordinator_thread_id, level, route, preset, provider, status, created_at, updated_at)
      VALUES ('DEMO-1', 'thr_demo_c1', 'simple', 'r', 'p', 'acp', 'done', ?, ?)`,
   ).run(now, now);
-  db.exec(MIGRATIONS.at(-1)!);
+  for (const m of MIGRATIONS.slice(idx)) db.exec(m);
   const cols = (db.prepare(`PRAGMA table_info(coordinator_waits)`).all() as Array<{
     name: string; type: string; notnull: number; pk: number;
   }>).map((c) => [c.name, c.type, c.notnull, c.pk]);
@@ -1066,5 +1068,58 @@ test("PLUG-631 (§53.4) the last migration adds coordinator_waits and leaves the
   store.setCoordinatorWait("demo-1", wait);
   store.setCoordinatorWait("DEMO-1", { ...wait, reason: "ждём другого" });
   assert.deepEqual(store.coordinatorWait("DEMO-1", 0), { ...wait, reason: "ждём другого" });
+  db.close();
+});
+
+test("PLUG-629 (§54.5, R25): tail migration adds janitor_rescues.acked_at after coordinator_waits, preserving existing rows with NULL", () => {
+  const waitsIdx = MIGRATIONS.findIndex((m) => m === COORDINATOR_WAITS_MIGRATION);
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("ALTER TABLE janitor_rescues ADD COLUMN acked_at INTEGER"),
+  );
+  assert.ok(waitsIdx > 0, "coordinator_waits migration present");
+  assert.equal(idx, waitsIdx + 1, `acked_at migration must immediately follow coordinator_waits (got ${idx} vs ${waitsIdx})`);
+  assert.equal(idx, MIGRATIONS.length - 1, "acked_at migration must be at the tail of MIGRATIONS");
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
+  db.prepare(
+    `INSERT INTO janitor_rescues (
+      thread_id, ref, repo_root, reason, notified, error, created_at
+    ) VALUES
+      ('t-rescue-1', 'refs/orchestrator/rescue/t-rescue-1', '/repo/demo', 'заархивирован', 0, NULL, 1000),
+      ('t-rescue-2', NULL, '/repo/demo', 'удалён', 1, 'rev-parse failed', 2000)`,
+  ).run();
+  db.exec(MIGRATIONS[idx]!);
+  const cols = (
+    db.prepare(`PRAGMA table_info(janitor_rescues)`).all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  assert.ok(cols.includes("acked_at"), "janitor_rescues.acked_at column added");
+  const rows = db
+    .prepare(`SELECT thread_id, ref, notified, error, created_at, acked_at FROM janitor_rescues ORDER BY id`)
+    .all() as Array<{
+      thread_id: string;
+      ref: string | null;
+      notified: number;
+      error: string | null;
+      created_at: number;
+      acked_at: number | null;
+    }>;
+  assert.deepEqual(rows, [
+    {
+      thread_id: "t-rescue-1",
+      ref: "refs/orchestrator/rescue/t-rescue-1",
+      notified: 0,
+      error: null,
+      created_at: 1000,
+      acked_at: null,
+    },
+    {
+      thread_id: "t-rescue-2",
+      ref: null,
+      notified: 1,
+      error: "rev-parse failed",
+      created_at: 2000,
+      acked_at: null,
+    },
+  ]);
   db.close();
 });

@@ -852,6 +852,8 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
   ROUTE_HOLDS_PROBE_MIGRATION,
   // §53.4 (r34.81, PLUG-631): «waiting for a human» marks.
   COORDINATOR_WAITS_MIGRATION,
+  // §54.5 п.1 (r34.82, PLUG-629): manual acknowledgement timestamp for rescues.
+  `ALTER TABLE janitor_rescues ADD COLUMN acked_at INTEGER`,
 ];
 
 /**
@@ -11012,6 +11014,7 @@ export interface JanitorRescueRow {
   notified: number;
   error: string | null;
   created_at: number;
+  acked_at: number | null;
 }
 
 export type JanitorBranchPendingState = "pending" | "deleted" | "held" | "repo-gone";
@@ -11211,6 +11214,57 @@ export class JanitorStore {
     return this.db
       .prepare(`SELECT * FROM janitor_rescues ORDER BY id`)
       .all() as JanitorRescueRow[];
+  }
+
+  /** §54.3 п.4 / §54.4: only rows with `notified = 0`, optionally filtered by thread ids. */
+  pendingRescues(threadIds?: ReadonlySet<string> | null): JanitorRescueRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM janitor_rescues WHERE notified = 0 ORDER BY id`)
+      .all() as JanitorRescueRow[];
+    if (!threadIds || threadIds.size === 0) return rows;
+    return rows.filter((r) => threadIds.has(r.thread_id));
+  }
+
+  /** §54.4 п.3: all rescue rows for a single thread (distinguishes `not-found` from `acked: 0`). */
+  rescuesByThread(threadId: string): JanitorRescueRow[] {
+    return this.db
+      .prepare(`SELECT * FROM janitor_rescues WHERE thread_id = ? ORDER BY id`)
+      .all(threadId) as JanitorRescueRow[];
+  }
+
+  /**
+   * §54.4 п.6: atomically acknowledge ONLY the specified previously-read ids
+   * that are still `notified = 0`. Rows inserted concurrently are untouched.
+   */
+  ackRescuesByIds(ids: readonly number[], at: number): JanitorRescueRow[] {
+    const uniqueIds = Array.from(new Set(ids)).filter(
+      (id) => Number.isInteger(id) && id > 0,
+    );
+    if (uniqueIds.length === 0) return [];
+    const CHUNK = 500;
+    const runTx = this.db.transaction(() => {
+      const acked: JanitorRescueRow[] = [];
+      for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+        const chunk = uniqueIds.slice(i, i + CHUNK);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const matched = this.db
+          .prepare(
+            `SELECT * FROM janitor_rescues WHERE id IN (${placeholders}) AND notified = 0 ORDER BY id`,
+          )
+          .all(...chunk) as JanitorRescueRow[];
+        if (matched.length === 0) continue;
+        this.db
+          .prepare(
+            `UPDATE janitor_rescues SET notified = 1, acked_at = ? WHERE id IN (${placeholders}) AND notified = 0`,
+          )
+          .run(at, ...chunk);
+        for (const r of matched) {
+          acked.push({ ...r, notified: 1, acked_at: at });
+        }
+      }
+      return acked;
+    });
+    return runTx.immediate();
   }
 
   /** §15.2: enqueue a branch for deletion after its copy disappears.

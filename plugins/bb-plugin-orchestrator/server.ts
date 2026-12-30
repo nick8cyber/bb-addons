@@ -247,6 +247,14 @@ import {
 } from "./src/release-config.js";
 import { createCmd } from "./src/cmd.js";
 import {
+  evaluateRescueProtection,
+  probeRescueRefs,
+  rescueHold,
+  rescueProbeKey,
+  selectGitProbeCandidates,
+  type RescueRefState,
+} from "./src/rescue-protection.js";
+import {
   createCommandRunner,
   formatOutputPart,
   formatStageName,
@@ -683,6 +691,7 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: z.object({
       undeliveredRescueThreadIds: z.array(z.string()),
+      undeliveredRescueRecordedAtMs: z.record(z.string(), z.number()),
       janitorConfigured: z.boolean(),
       janitorEnabled: z.boolean(),
       janitorExcludedProjectIds: z.array(z.string()),
@@ -8689,17 +8698,16 @@ export async function createPlugin(
     },
     async housekeepingProtection(input) {
       const requested = input.threadIds?.length ? new Set(input.threadIds) : null;
-      const undeliveredRescueThreadIds = Array.from(
-        new Set(
-          janitorStore
-            .rescues()
-            .filter((r) => !r.notified && (!requested || requested.has(r.thread_id)))
-            .map((r) => r.thread_id),
-        ),
-      );
+      const { undeliveredRescueThreadIds, undeliveredRescueRecordedAtMs } =
+        await evaluateRescueProtection(
+          () => janitorStore.pendingRescues(requested),
+          cmdRunner,
+          { now },
+        );
       const cfg = janitorConfig().config;
       return {
         undeliveredRescueThreadIds,
+        undeliveredRescueRecordedAtMs,
         janitorConfigured: Boolean(cfg),
         janitorEnabled: Boolean(cfg?.enabled),
         janitorExcludedProjectIds: cfg?.excludeProjects ?? [],
@@ -10163,7 +10171,9 @@ export async function createPlugin(
       {
         name: "janitor",
         summary: t("cli.helpJanitorS"),
-        usage: "bb orchestrator janitor [run|report] [--dry-run] [--json]",
+        usage:
+          "bb orchestrator janitor [run|report] [--dry-run] [--json]\n" +
+          "  bb orchestrator janitor rescues [--pending | --ack <threadId> | --ack-stale] [--json]",
       },
       {
         name: "helper",
@@ -10309,7 +10319,7 @@ export async function createPlugin(
           argv[i - 1] !== "--layer" && argv[i - 1] !== "--layer-file" &&
           argv[i - 1] !== "--privacy" && argv[i - 1] !== "--code-tip" &&
           argv[i - 1] !== "--role" && argv[i - 1] !== "--dir" &&
-          argv[i - 1] !== "--rev",
+          argv[i - 1] !== "--rev" && argv[i - 1] !== "--ack",
       );
       /** §33.0 п.3: `--privacy` without a value is invalid, never «normal». */
       const privacyFlag = (): string | undefined => {
@@ -12918,7 +12928,11 @@ abandoned: ${res.reported
                   `  ${r.thread_id} ${r.ref ?? t("jn.snapFailed")} ` +
                   `${r.reason}` +
                   (r.repo_root ? ` (${r.repo_root})` : "") +
-                  (r.notified ? "" : t("cli.notDelivered")) +
+                  (!r.notified
+                    ? t("cli.notDelivered")
+                    : r.acked_at != null
+                      ? t("cli.ackedManually")
+                      : "") +
                   (r.error ? ` [${r.error}]` : "") +
                   "\n";
               }
@@ -12927,6 +12941,316 @@ abandoned: ${res.reported
               }
             }
             return { exitCode: 0, stdout: out };
+          }
+          if (sub === "rescues") {
+            // §54.4 п.8: strict argument validation for `janitor rescues`.
+            const usageMsg =
+              "usage: bb orchestrator janitor rescues [--pending | --ack <threadId> | --ack-stale] [--json]";
+            let seenJanitor = false;
+            let seenRescues = false;
+            let hasPending = false;
+            let hasAck = false;
+            let hasAckStale = false;
+            let ackThreadId: string | undefined;
+            for (let i = 0; i < argv.length; i++) {
+              const tok = argv[i]!;
+              if (!seenJanitor && tok === "janitor") {
+                seenJanitor = true;
+                continue;
+              }
+              if (seenJanitor && !seenRescues && tok === "rescues") {
+                seenRescues = true;
+                continue;
+              }
+              if (tok === "--json") continue;
+              if (tok === "--pending") {
+                hasPending = true;
+                continue;
+              }
+              if (tok === "--ack-stale") {
+                hasAckStale = true;
+                continue;
+              }
+              if (tok === "--ack") {
+                if (hasAck) {
+                  throw new OrchestratorError("invalid-arguments", usageMsg);
+                }
+                hasAck = true;
+                const next = argv[i + 1];
+                if (
+                  next === undefined ||
+                  next.trim().length === 0 ||
+                  next.startsWith("--")
+                ) {
+                  throw new OrchestratorError("invalid-arguments", usageMsg);
+                }
+                ackThreadId = next;
+                i++;
+                continue;
+              }
+              throw new OrchestratorError("invalid-arguments", usageMsg);
+            }
+            if (
+              (hasAck && hasAckStale) ||
+              (hasPending && (hasAck || hasAckStale))
+            ) {
+              throw new OrchestratorError("invalid-arguments", usageMsg);
+            }
+
+            if (hasAck || hasAckStale) {
+              // §54.4 п.7: owner, coordinator, or non-delegated architect (same check as `holds clear`).
+              const callerId = ctx.threadId ?? process.env.BB_THREAD_ID;
+              const callerRole = callerId ? store.threadRole(callerId) : undefined;
+              const isArchitect =
+                callerRole?.role === "architect" && callerRole.source !== "delegate";
+              if (
+                callerId &&
+                !isArchitect &&
+                !isCoordinator(await callerFacts(callerId), probes)
+              ) {
+                throw new OrchestratorError(
+                  "caller-not-allowed",
+                  `thread ${callerId} may not acknowledge janitor rescues`,
+                  "allowed: the owner, a coordinator, an architect",
+                );
+              }
+              const byLabel = callerId ?? "owner";
+
+              if (hasAck) {
+                const threadId = ackThreadId!;
+                const allThreadRows = janitorStore.rescuesByThread(threadId);
+                if (allThreadRows.length === 0) {
+                  throw new OrchestratorError(
+                    "not-found",
+                    t("cli.rescueNotFound", { threadId }),
+                  );
+                }
+                const pendingRows = allThreadRows.filter((r) => r.notified === 0);
+                if (pendingRows.length === 0) {
+                  return json
+                    ? jsonOk({
+                        ok: true,
+                        acked: 0,
+                        ids: [],
+                        threadIds: [],
+                        releasedThreadIds: [],
+                      })
+                    : { exitCode: 0, stdout: t("cli.rescueAckNone") + "\n" };
+                }
+                const t1 = now();
+                const candidates = selectGitProbeCandidates(pendingRows, t1);
+                const refStates =
+                  candidates.length > 0
+                    ? await probeRescueRefs(cmdRunner, candidates, { now })
+                    : new Map<string, Exclude<RescueRefState, "none">>();
+                const ackAt = now();
+                const protectedBeforeIds = new Set<number>();
+                for (const row of pendingRows) {
+                  const rs: RescueRefState =
+                    row.ref === null
+                      ? "none"
+                      : (refStates.get(rescueProbeKey(row.repo_root, row.ref)) ?? "unknown");
+                  if (rescueHold(row, ackAt, rs).protects) {
+                    protectedBeforeIds.add(row.id);
+                  }
+                }
+                const ackedRows = janitorStore.ackRescuesByIds(
+                  pendingRows.map((r) => r.id),
+                  ackAt,
+                );
+                const ackedIds = ackedRows.map((r) => r.id);
+                const ackedThreadIds = ackedIds.length ? [threadId] : [];
+                const removedProtection = ackedRows.some((r) =>
+                  protectedBeforeIds.has(r.id),
+                );
+                let stillProtected = false;
+                if (removedProtection) {
+                  const remaining = janitorStore.pendingRescues(new Set([threadId]));
+                  const readIdSet = new Set(pendingRows.map((r) => r.id));
+                  for (const row of remaining) {
+                    const rs: RescueRefState =
+                      row.ref === null
+                        ? "none"
+                        : readIdSet.has(row.id)
+                          ? (refStates.get(rescueProbeKey(row.repo_root, row.ref)) ?? "unknown")
+                          : "unknown";
+                    if (rescueHold(row, ackAt, rs).protects) {
+                      stillProtected = true;
+                      break;
+                    }
+                  }
+                }
+                const releasedThreadIds =
+                  removedProtection && !stillProtected ? [threadId] : [];
+                if (ackedIds.length > 0) {
+                  bb.log.info(
+                    `janitor-rescue: ack thread=${threadId} ids=${ackedIds.join(",")} by=${byLabel}`,
+                  );
+                }
+                if (json) {
+                  return jsonOk({
+                    ok: true,
+                    acked: ackedIds.length,
+                    ids: ackedIds,
+                    threadIds: ackedThreadIds,
+                    releasedThreadIds,
+                  });
+                }
+                return {
+                  exitCode: 0,
+                  stdout:
+                    ackedIds.length === 0
+                      ? t("cli.rescueAckNone") + "\n"
+                      : releasedThreadIds.length > 0
+                        ? t("cli.rescueAckedReleased", {
+                            acked: ackedIds.length,
+                            threads: ackedThreadIds.join(", "),
+                            released: releasedThreadIds.join(", "),
+                          }) + "\n"
+                        : t("cli.rescueAcked", {
+                            acked: ackedIds.length,
+                            threads: ackedThreadIds.join(", "),
+                          }) + "\n",
+                };
+              }
+
+              // `--ack-stale`: close only pending rows that already do NOT protect.
+              const pendingRows = janitorStore.pendingRescues();
+              const t1 = now();
+              const candidates = selectGitProbeCandidates(pendingRows, t1);
+              const refStates =
+                candidates.length > 0
+                  ? await probeRescueRefs(cmdRunner, candidates, { now })
+                  : new Map<string, Exclude<RescueRefState, "none">>();
+              const ackAt = now();
+              const staleIds: number[] = [];
+              for (const row of pendingRows) {
+                const rs: RescueRefState =
+                  row.ref === null
+                    ? "none"
+                    : (refStates.get(rescueProbeKey(row.repo_root, row.ref)) ?? "unknown");
+                if (!rescueHold(row, ackAt, rs).protects) {
+                  staleIds.push(row.id);
+                }
+              }
+              const ackedRows = janitorStore.ackRescuesByIds(staleIds, ackAt);
+              const ackedIds = ackedRows.map((r) => r.id);
+              const ackedThreadIds = Array.from(
+                new Set(ackedRows.map((r) => r.thread_id)),
+              );
+              const releasedThreadIds: string[] = [];
+              if (ackedIds.length > 0) {
+                bb.log.info(
+                  `janitor-rescue: ack thread=${ackedThreadIds.join(",")} ids=${ackedIds.join(",")} by=${byLabel}`,
+                );
+              }
+              if (json) {
+                return jsonOk({
+                  ok: true,
+                  acked: ackedIds.length,
+                  ids: ackedIds,
+                  threadIds: ackedThreadIds,
+                  releasedThreadIds,
+                });
+              }
+              return {
+                exitCode: 0,
+                stdout:
+                  ackedIds.length === 0
+                    ? t("cli.rescueAckNone") + "\n"
+                    : t("cli.rescueAcked", {
+                        acked: ackedIds.length,
+                        threads: ackedThreadIds.join(", "),
+                      }) + "\n",
+              };
+            }
+
+            // View mode: `janitor rescues [--pending] [--json]`
+            const rawRows = hasPending
+              ? janitorStore.pendingRescues()
+              : janitorStore.rescues();
+            const sortedRows = [...rawRows].sort((a, b) => {
+              const groupDiff = (a.notified === 0 ? 0 : 1) - (b.notified === 0 ? 0 : 1);
+              if (groupDiff !== 0) return groupDiff;
+              if (b.created_at !== a.created_at) return b.created_at - a.created_at;
+              return b.id - a.id;
+            });
+            const t1 = now();
+            // §54.4 п.2: probe all displayed rows with refs, pending first (and
+            // protection-critical pending rows before Rule-B-expired ones so budget
+            // exhaustion cannot diverge `protects` from `housekeepingProtection`).
+            const probeOrder: { repoRoot: string | null; ref: string }[] = [];
+            for (const row of sortedRows) {
+              if (row.notified === 0 && row.ref !== null && rescueHold(row, t1, "unknown").protects) {
+                probeOrder.push({ repoRoot: row.repo_root, ref: row.ref });
+              }
+            }
+            for (const row of sortedRows) {
+              if (row.notified === 0 && row.ref !== null) {
+                probeOrder.push({ repoRoot: row.repo_root, ref: row.ref });
+              }
+            }
+            for (const row of sortedRows) {
+              if (row.notified !== 0 && row.ref !== null) {
+                probeOrder.push({ repoRoot: row.repo_root, ref: row.ref });
+              }
+            }
+            const refStates =
+              probeOrder.length > 0
+                ? await probeRescueRefs(cmdRunner, probeOrder, { now })
+                : new Map<string, Exclude<RescueRefState, "none">>();
+            const evalNow = now();
+            const items = sortedRows.map((row) => {
+              const refState: RescueRefState =
+                row.ref === null
+                  ? "none"
+                  : (refStates.get(rescueProbeKey(row.repo_root, row.ref)) ?? "unknown");
+              const decision = rescueHold(row, evalNow, refState);
+              return {
+                id: row.id,
+                threadId: row.thread_id,
+                ref: row.ref,
+                repoRoot: row.repo_root,
+                reason: row.reason,
+                error: row.error,
+                createdAt: row.created_at,
+                ageMs: decision.ageMs,
+                notified: row.notified !== 0,
+                ackedAt: row.acked_at ?? null,
+                refState,
+                protects: decision.protects,
+                releasedBy: decision.releasedBy,
+              };
+            });
+            if (json) {
+              return jsonOk({ ok: true, rescues: items });
+            }
+            if (items.length === 0) {
+              return { exitCode: 0, stdout: t("cli.rescuesNone") + "\n" };
+            }
+            const formatRescueAge = (ageMs: number | null): string => {
+              if (ageMs === null) return "?";
+              const totalSec = Math.floor(ageMs / 1000);
+              if (totalSec < 60) return `${totalSec}s`;
+              const totalMin = Math.floor(totalSec / 60);
+              if (totalMin < 60) return `${totalMin}m`;
+              const totalHours = Math.floor(totalMin / 60);
+              if (totalHours < 24) return `${totalHours}h`;
+              const days = Math.floor(totalHours / 24);
+              const hours = totalHours % 24;
+              return hours > 0 ? `${days}d${hours}h` : `${days}d`;
+            };
+            const lines = items.map((item) => {
+              const statusStr = item.protects
+                ? t("cli.rescueProtects")
+                : t("cli.rescueReleased", { reason: item.releasedBy ?? "unknown" });
+              return (
+                `#${item.id} ${item.threadId} age=${formatRescueAge(item.ageMs)} ` +
+                `refState=${item.refState} ${statusStr} ref=${item.ref ?? "-"}` +
+                (item.error ? ` error=${item.error}` : "")
+              );
+            });
+            return { exitCode: 0, stdout: lines.join("\n") + "\n" };
           }
           throw new OrchestratorError(
             "invalid-arguments",
