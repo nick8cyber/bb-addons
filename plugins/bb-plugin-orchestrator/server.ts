@@ -160,8 +160,12 @@ import {
 } from "./src/delegate.js";
 import {
   confirmTaskProjectOrThrow,
+  recordedTaskProjectId,
+  settleTaskProject,
+  settleTaskProjectOrThrow,
   workingTaskProject,
   type ConfirmedTaskProject,
+  type TaskProjectOutcome,
 } from "./src/task-project.js";
 import {
   META_INSTALLED_AT,
@@ -284,6 +288,7 @@ import {
   releaseThreadsGet,
   resolveRepoProjectId,
   runRelease,
+  settleReleaseProject,
   releaseCleanupLine,
   releaseCleanupStatus,
   selfReloadStatusLine,
@@ -362,7 +367,6 @@ import {
   normalizeWorkGraphMode,
   parseWorkGraphProjects,
   resolveWorkGraphMode,
-  resolveTaskProjectId,
   runApprove,
   runDequeue,
   runReroute,
@@ -5140,6 +5144,7 @@ export async function createPlugin(
   const makeDelegateDeps = (taskPid: string | null | undefined, wtCtx: { repoRoot?: string } | null) => ({
     store,
     bbCli,
+    notifyCoordinator: notifyTaskCoordinator,
     threads: bb.sdk.threads as unknown as DelegateThreads,
     loadPolicy: () => loadPolicy(true),
     loadPolicyForProject: (pid: string | null | undefined) => loadPolicyForProject(pid, true),
@@ -5187,6 +5192,8 @@ export async function createPlugin(
     projectId?: string | null;
     plan?: DelegatePlan;
     confirmedProject?: ConfirmedTaskProject;
+    /** §58.2 п.6: the handler already settled `confirmedProject`. */
+    projectSettled?: boolean;
   }) =>
     enqueue(async () => {
       // §33.0 п.3: an invalid `--privacy` fails before any read or write.
@@ -5223,11 +5230,16 @@ export async function createPlugin(
             t,
           }));
         watchdog.markCoordinatorAction(input.threadId);
+        await settleTaskProject(taskProjectDeps(), {
+          taskKey: confirmedProject.taskKey,
+          caller: "delegate",
+          outcome: confirmedProject,
+        });
         const baseDeps = makeDelegateDeps(caller.projectId, null);
         const plan =
           input.plan ??
           (await resolveDelegatePlan(
-            { ...input, privacy, caller, confirmedProject },
+            { ...input, privacy, caller, confirmedProject, projectSettled: true },
             baseDeps,
           ));
         const taskPid = plan.projectId;
@@ -5239,11 +5251,10 @@ export async function createPlugin(
           actor: "shadow:coordinator",
           policyForProject,
           log: bb.log,
-          bbCli,
           resolvedProjectId: plan.projectId,
         });
         const result = await runDelegate(
-          { ...input, privacy, caller, projectId: plan.projectId, plan, confirmedProject },
+          { ...input, privacy, caller, projectId: plan.projectId, plan, confirmedProject, projectSettled: true },
           makeDelegateDeps(taskPid, wtCtx),
         );
         return { result, confirmedProject };
@@ -5258,6 +5269,13 @@ export async function createPlugin(
           sleep,
           t,
         }));
+      if (!input.projectSettled) {
+        await settleTaskProject(taskProjectDeps(), {
+          taskKey: confirmedProject.taskKey,
+          caller: "delegate",
+          outcome: confirmedProject,
+        });
+      }
       const taskPid = workingTaskProject(store, confirmedProject.taskKey, confirmedProject, {
         explicitProjectId: input.projectId,
         includeDelegations: true,
@@ -5270,12 +5288,65 @@ export async function createPlugin(
           privacy,
           caller,
           confirmedProject,
+          projectSettled: true,
           ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
         },
         makeDelegateDeps(taskPid, wtCtx),
       );
       return { result, confirmedProject };
     });
+
+  /** §58.2: what every command's project settlement needs. */
+  const taskProjectDeps = () => ({
+    store,
+    bbCli,
+    log: bb.log,
+    now,
+    sleep,
+    t,
+    notifyCoordinator: notifyTaskCoordinator,
+  });
+  /** §58.3 п.8: a detached coordinator or a failed send leaves the journal
+   * record and the log line. */
+  const notifyTaskCoordinator = async (threadId: string, text: string): Promise<void> => {
+    if (store.isRoleDetached(threadId)) throw new Error("coordinator role is detached");
+    await bb.sdk.threads.send({
+      threadId,
+      mode: "queue-if-active",
+      input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
+    });
+  };
+  /** §58.4: `merge` settles once for the graph gate, the merge and the mirror.
+   * `--dry-run` writes nothing and never asks the tracker. */
+  const settleMergeProject = async (ref: string, dryRun: boolean) => {
+    if (dryRun || /^\d+$/.test(ref)) {
+      const projectId = recordedTaskProjectId(store, ref);
+      return { projectId, graphProjectId: projectId, outcome: null };
+    }
+    const settled = await settleTaskProjectOrThrow(taskProjectDeps(), {
+      taskKey: ref,
+      caller: "merge",
+    });
+    return {
+      projectId: settled.projectId,
+      // §58.5: a task deleted from the tracker still merges by its record;
+      // the graph mode is the global one and the mirror stays silent.
+      graphProjectId: settled.outcome?.status === "not-found" ? null : settled.projectId,
+      outcome: settled.outcome,
+    };
+  };
+  /** §58.4: `approve`, `reject`, `resume`, `recover-spec-amend`. Without a
+   * queue row the command's own refusal follows, no tracker request. */
+  const settleGraphProject = async (
+    taskKey: string,
+    caller: "approve" | "reject" | "resume" | "recover-spec-amend",
+  ): Promise<string | null> => {
+    const task = store.getTask(taskKey);
+    if (!task) return recordedTaskProjectId(store, taskKey);
+    return (
+      await settleTaskProjectOrThrow(taskProjectDeps(), { taskKey: task.task_key, caller })
+    ).projectId;
+  };
 
   const delegate = async (input: Parameters<typeof delegateCore>[0]) =>
     (await delegateCore(input)).result;
@@ -6880,6 +6951,7 @@ export async function createPlugin(
     handoffReminder: (threadId: string, text: string) =>
       keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
     markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
+    notifyCoordinator: notifyTaskCoordinator,
     workerPoolHealth,
     serverCapabilities,
     bbCli,
@@ -7139,8 +7211,7 @@ export async function createPlugin(
       const row = store.get(input.delegationId);
       const existing = store.getTask(input.taskKey);
       // §49.2 п.6–7: shadow observer derives working project via
-      // `workingTaskProject` (reopened closed row keeps its recorded project;
-      // `unlinked` never opens a new row).
+      // `workingTaskProject` (`unlinked` never opens a new row).
       const projectId = workingTaskProject(store, input.taskKey, input.confirmedProject, {
         taskRow: existing,
       }).projectId;
@@ -7228,6 +7299,11 @@ export async function createPlugin(
       shadowObserveDelegate(store, {
         taskKey: input.taskKey,
         projectId,
+        projectSource:
+          input.confirmedProject.status === "confirmed" &&
+          input.confirmedProject.projectId === projectId
+            ? "tracker"
+            : "unknown",
         coordinatorThreadId,
         level: input.level,
         reviewKind,
@@ -7250,14 +7326,18 @@ export async function createPlugin(
     }
   };
 
-  const observeShadowMerge = async (ref: string, delegationId?: number | null) => {
+  const observeShadowMerge = async (
+    ref: string,
+    delegationId: number | null | undefined,
+    projectId: string | null,
+  ) => {
+    if (!projectId) return;
     try {
-      const projectId = await resolveTaskProjectId(store, ref, { bbCli, log: bb.log });
       shadowObserveMerge(store, {
         taskKey: ref,
         projectId,
         delegationId: delegationId ?? null,
-        mode: projectId ? getWorkGraphMode(projectId) : getWorkGraphMode(),
+        mode: getWorkGraphMode(projectId),
         policy: policyForProject(projectId),
         now: now(),
       });
@@ -7551,6 +7631,21 @@ export async function createPlugin(
     };
   };
 
+  /** §58.5: `dequeue` runs Git only in a copy of the recorded project — its
+   * local path, else the coordinator's worktree of the same project. */
+  const recordedProjectCopy = async (
+    taskKey: string,
+    projectId: string | null,
+  ): Promise<string | null> => {
+    if (!projectId) return null;
+    const coordinator = store.getTask(taskKey)?.coordinator_thread_id || undefined;
+    for (const threadId of [undefined, coordinator]) {
+      const ctx = await resolveWorktreeContext(threadId, projectId, undefined).catch(() => null);
+      if (ctx) return ctx.repoRoot;
+    }
+    return null;
+  };
+
   /**
    * PLUG-480: recovery is a real CAS write, so an unverified cwd is not a
    * repository context.  Prefer the thread/project resolution without the cwd
@@ -7602,18 +7697,15 @@ export async function createPlugin(
     taskKey: string;
     codeTip?: string;
     callerThreadId?: string | null;
-    projectId?: string | null;
     callCwd?: string | null;
   }) => {
     const taskKey = normalizeTaskKey(input.taskKey);
-    const task = store.getTask(taskKey);
-    if (!task) {
+    if (!store.getTask(taskKey)) {
       throw new OrchestratorError("task-not-found", `задача ${taskKey} не найдена в очереди`);
     }
-    const taskPid =
-      (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ??
-      input.projectId ??
-      undefined;
+    const taskPid = await settleGraphProject(taskKey, "recover-spec-amend");
+    // Re-read: the settlement may have moved the row to another project.
+    const task = store.getTask(taskKey)!;
     const mode = getWorkGraphMode(taskPid);
     if (mode === "off") {
       throw new OrchestratorError(
@@ -7635,7 +7727,7 @@ export async function createPlugin(
     }
     const recoveryRepoCtx = await resolveSpecAmendRecoveryRepoContext(
       task,
-      taskPid ?? null,
+      taskPid,
       input.callCwd ?? null,
     );
     if (!recoveryRepoCtx?.repoRoot) {
@@ -7653,7 +7745,7 @@ export async function createPlugin(
       }
     } catch {}
     const result = await recoverSpecAmendState(
-      { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyForProject(taskPid ?? task.project_id), mode, now },
+      { store, cmd: cmdRunner, repoRoot: recoveryRepoCtx.repoRoot, policy: policyForProject(taskPid), mode, now },
       task,
       { actor: isOwner ? "owner" : `coordinator:${callerThreadId}`, codeTip: input.codeTip },
     );
@@ -7685,6 +7777,9 @@ export async function createPlugin(
     dryRun?: boolean;
     markMerged?: boolean | string;
     callerThreadId: string;
+    taskProjectId: string | null;
+    /** The tracker's answer of this very command, for the conflict-fix round. */
+    taskOutcome: TaskProjectOutcome | null;
   }) =>
     runMerge(input, {
       store,
@@ -7731,7 +7826,13 @@ export async function createPlugin(
         }
       },
       delegate: (d) =>
-        delegate({ ...d, threadId: input.callerThreadId }),
+        delegate({
+          ...d,
+          threadId: input.callerThreadId,
+          ...(input.taskOutcome?.status === "confirmed" || input.taskOutcome?.status === "unlinked"
+            ? { confirmedProject: input.taskOutcome, projectSettled: true }
+            : {}),
+        }),
       hasProjectConfigs: () => getParsedProjectConfigs().hasAnyLayer,
       resolveRepoProject: (repoPath, delegationProjectId) =>
         resolveRepoProjectId(
@@ -8906,7 +9007,7 @@ export async function createPlugin(
         };
       }
       const mode = store.getTaskConfirmationMode(key);
-      const taskPid = await resolveTaskProjectId(store, key, { bbCli, log: bb.log });
+      const taskPid = recordedTaskProjectId(store, key);
       const finalPid = taskPid ?? threadPid;
       return {
         taskKey: key,
@@ -8960,7 +9061,7 @@ export async function createPlugin(
       return { ok: true as const };
     },
     async ownerApprove(input) {
-      const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      const taskPid = await settleGraphProject(input.taskKey, "approve");
       const queuedTask = store.getTask(input.taskKey.toUpperCase());
       const wtCtx = await resolveWorktreeContext(
         queuedTask?.coordinator_thread_id,
@@ -8993,7 +9094,7 @@ export async function createPlugin(
       };
     },
     async ownerReject(input) {
-      const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      const taskPid = await settleGraphProject(input.taskKey, "reject");
       // PLUG-480: the code-tip proof for a return into spec runs only in the
       // task repository confirmed by the coordinator binding — never in the
       // server process cwd.
@@ -9022,7 +9123,7 @@ export async function createPlugin(
       };
     },
     async ownerDefer(input) {
-      const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      const taskPid = recordedTaskProjectId(store, input.taskKey);
       const res = await runDefer(input.taskKey, input.reason, {
         store,
         ctx: {},
@@ -9042,7 +9143,7 @@ export async function createPlugin(
       };
     },
     async ownerResume(input) {
-      const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      const taskPid = await settleGraphProject(input.taskKey, "resume");
       // PLUG-480: same confirmed-repository rule as ownerReject (rule 76).
       const res = await runResume(input.taskKey, input.target, {
         store,
@@ -9067,13 +9168,14 @@ export async function createPlugin(
       };
     },
     async ownerDequeue(input) {
-      const taskPid = await resolveTaskProjectId(store, input.taskKey, { bbCli, log: bb.log });
+      const taskPid = recordedTaskProjectId(store, input.taskKey);
       const res = await runDequeue(input.taskKey, input.reason, {
         store,
         cmd: cmdRunner,
         ctx: {},
         workGraphMode: getWorkGraphMode(taskPid),
-        repoRoot: process.cwd(),
+        repoRoot: await recordedProjectCopy(input.taskKey, taskPid),
+        log: bb.log,
         now,
       });
       return {
@@ -9084,7 +9186,7 @@ export async function createPlugin(
     },
     async reroute(input) {
       const taskKey = input.taskKey;
-      const taskPid = await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log });
+      const taskPid = recordedTaskProjectId(store, taskKey);
       const callerThreadId = input.callerThreadId ?? null;
       const res = await runReroute(
         taskKey,
@@ -9142,12 +9244,11 @@ export async function createPlugin(
           });
           // §5.6 (r33.11) + §49.2 п.8: mark coordinator activity after confirmation.
           watchdog.markCoordinatorAction(ctx.threadId);
-          const graphProjectId = workingTaskProject(
-            store,
-            confirmedProject.taskKey,
-            confirmedProject,
-            { includeDelegations: true },
-          ).projectId;
+          const settled = await settleTaskProject(taskProjectDeps(), {
+            taskKey: confirmedProject.taskKey,
+            caller: "delegate",
+            outcome: confirmedProject,
+          });
           await assertGraphAllowsDirectAction(store, confirmedProject.taskKey, getWorkGraphMode, {
             command: "delegate",
             level: params.level,
@@ -9155,13 +9256,13 @@ export async function createPlugin(
             actor: "shadow:coordinator",
             policyForProject,
             log: bb.log,
-            bbCli,
-            resolvedProjectId: graphProjectId,
+            resolvedProjectId: settled.projectId,
           });
         }
         const { result: res, confirmedProject: finalConfirmed } = await delegateCore({
           ...params,
           confirmedProject,
+          projectSettled: confirmedProject !== undefined,
           threadId: ctx.threadId,
         });
         // §32.5.1–§32.5.2 (PLUG-398) + §49.2 п.6: приём/следование зеркала после раздачи
@@ -9335,6 +9436,7 @@ export async function createPlugin(
             watchdog.markCoordinatorAction(row.coordinator_thread_id);
           }
         }
+        const settled = await settleMergeProject(taskKey, params.dryRun === true);
         await assertGraphAllowsDirectAction(store, taskKey, getWorkGraphMode, {
           command: "merge",
           dryRun: params.dryRun === true,
@@ -9342,16 +9444,18 @@ export async function createPlugin(
           actor: "shadow:coordinator",
           policyForProject,
           log: bb.log,
-          bbCli,
+          resolvedProjectId: settled.graphProjectId,
         });
         const mergeRes = await mergeDelegation({
           ...params,
           callerThreadId: ctx.threadId,
+          taskProjectId: settled.projectId,
+          taskOutcome: settled.outcome,
         });
         // §32.5.2: следование только за состоявшимся merge — conflict и
         // fix-delegated возвращаются, а не бросаются, и узел не двигают
         if (mergeLanded(mergeRes)) {
-          await observeShadowMerge(taskKey, mergeRes.delegationId);
+          await observeShadowMerge(taskKey, mergeRes.delegationId, settled.graphProjectId);
         }
         return JSON.stringify(mergeRes);
       } catch (e) {
@@ -11738,12 +11842,11 @@ export async function createPlugin(
               t,
             });
             watchdog.markCoordinatorAction(ctx.threadId);
-            const graphProjectId = workingTaskProject(
-              store,
-              confirmedProject.taskKey,
-              confirmedProject,
-              { includeDelegations: true },
-            ).projectId;
+            const settled = await settleTaskProject(taskProjectDeps(), {
+              taskKey: confirmedProject.taskKey,
+              caller: "delegate",
+              outcome: confirmedProject,
+            });
             await assertGraphAllowsDirectAction(store, confirmedProject.taskKey, getWorkGraphMode, {
               command: "delegate",
               level,
@@ -11751,8 +11854,7 @@ export async function createPlugin(
               actor: "shadow:coordinator",
               policyForProject,
               log: bb.log,
-              bbCli,
-              resolvedProjectId: graphProjectId,
+              resolvedProjectId: settled.projectId,
             });
           }
           const attach = flags("--attach");
@@ -11773,6 +11875,7 @@ export async function createPlugin(
             headSha: flag("--head-sha"),
             ...(privacy !== undefined ? { privacy } : {}),
             confirmedProject,
+            projectSettled: confirmedProject !== undefined,
             threadId: ctx.threadId,
           });
           // §32.5.1–§32.5.2 (PLUG-398) + §49.2 п.6: приём/следование зеркала после раздачи
@@ -12045,6 +12148,7 @@ export async function createPlugin(
               watchdog.markCoordinatorAction(row.coordinator_thread_id);
             }
           }
+          const settled = await settleMergeProject(ref, argv.includes("--dry-run"));
           await assertGraphAllowsDirectAction(store, ref, getWorkGraphMode, {
             command: "merge",
             dryRun: argv.includes("--dry-run"),
@@ -12052,7 +12156,7 @@ export async function createPlugin(
             actor: "shadow:coordinator",
             policyForProject,
             log: bb.log,
-            bbCli,
+            resolvedProjectId: settled.graphProjectId,
           });
           if (!ctx.threadId) {
             throw new OrchestratorError(
@@ -12068,9 +12172,11 @@ export async function createPlugin(
             dryRun: argv.includes("--dry-run"),
             markMerged: markMergedVal,
             callerThreadId: ctx.threadId,
+            taskProjectId: settled.projectId,
+            taskOutcome: settled.outcome,
           });
           if (mergeLanded(res)) {
-            await observeShadowMerge(ref, res.delegationId);
+            await observeShadowMerge(ref, res.delegationId, settled.graphProjectId);
           }
           if (json) return jsonOk(res);
           if ("dryRun" in res) {
@@ -12354,20 +12460,23 @@ export async function createPlugin(
         }
 
         if (cmd === "release") {
-          const key = positional[1];
-          if (!key || flag("--role") !== undefined || argv.includes("--role")) {
+          const ref = positional[1];
+          if (!ref || flag("--role") !== undefined || argv.includes("--role")) {
             throw new OrchestratorError(
               "invalid-arguments",
               t("cli.releaseUsageShort"),
             );
           }
+          // §58.4: the card is read once — for the graph gate and step 1.
+          const taskProject = await settleReleaseProject(taskProjectDeps(), ref);
+          const key = taskProject.taskKey;
           await assertGraphAllowsDirectAction(store, key, getWorkGraphMode, {
             command: "release",
             delegationId: store.latestDoneResultByTask(key)?.id ?? null,
             actor: "shadow:coordinator",
             policyForProject,
             log: bb.log,
-            bbCli,
+            resolvedProjectId: taskProject.projectId,
           });
           if (flag("--kb") && flag("--no-kb")) {
             throw new OrchestratorError(
@@ -12403,6 +12512,7 @@ export async function createPlugin(
                 kb: flag("--kb"),
                 noKb: flag("--no-kb"),
                 forceDropUnmerged: flag("--force-drop-unmerged"),
+                taskProject,
               },
               releaseDeps,
             );
@@ -13353,6 +13463,11 @@ abandoned: ${res.reported
           });
           watchdog.markCoordinatorAction(ctx.threadId);
           const canonicalKey = confirmedProject.taskKey;
+          await settleTaskProject(taskProjectDeps(), {
+            taskKey: canonicalKey,
+            caller: "enqueue",
+            outcome: confirmedProject,
+          });
           const targetProjId = workingTaskProject(
             store,
             canonicalKey,
@@ -13433,6 +13548,7 @@ abandoned: ${res.reported
               bbCli,
               ctx,
               confirmedProject,
+              projectSettled: true,
               workGraphMode: getWorkGraphMode(targetProjId ?? undefined),
               repoRoot: wtCtx.repoRoot,
               mergeBaseBranch: wtCtx.mergeBaseBranch,
@@ -13462,7 +13578,7 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator dequeue <KEY> ...",
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const taskProjId = recordedTaskProjectId(store, taskKey);
           if (getWorkGraphMode(taskProjId) === "off") {
             throw new OrchestratorError(
               "graph-disabled",
@@ -13473,17 +13589,13 @@ abandoned: ${res.reported
           if (!isOwner) {
             throw new OrchestratorError("permission-denied", "owner-only");
           }
-          const wtCtx = await resolveWorktreeContext(
-            ctx.threadId,
-            ctx.projectId,
-            ctx.cwd,
-          );
           const res = await runDequeue(taskKey, flag("--reason"), {
             store,
             cmd: cmdRunner,
             ctx,
             workGraphMode: getWorkGraphMode(taskProjId),
-            repoRoot: wtCtx.repoRoot,
+            repoRoot: await recordedProjectCopy(taskKey, taskProjId),
+            log: bb.log,
             now,
           });
           return json
@@ -13502,9 +13614,7 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator reroute <KEY> --route feature --reason <причина>",
             );
           }
-          const taskProjId =
-            (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ??
-            ctx.projectId;
+          const taskProjId = recordedTaskProjectId(store, taskKey);
           const callerThreadId = ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
           const routeVal = flag("--route") ?? "";
           const reasonVal = flag("--reason") ?? "";
@@ -13537,7 +13647,7 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator defer <KEY> --reason <причина>",
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const taskProjId = recordedTaskProjectId(store, taskKey);
           const res = await runDefer(taskKey, flag("--reason"), {
             store,
             ctx,
@@ -13565,7 +13675,6 @@ abandoned: ${res.reported
             taskKey,
             codeTip: flag("--code-tip"),
             callerThreadId: ctx.threadId ?? process.env.BB_THREAD_ID ?? null,
-            projectId: ctx.projectId,
             callCwd: ctx.cwd ?? null,
           });
           return json
@@ -13589,7 +13698,7 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator reject <KEY> [--target <t>] --reason <причина>",
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const taskProjId = await settleGraphProject(taskKey, "reject");
           // PLUG-480: caller cwd counts only when its git identity matches the
           // coordinator binding of the task; no process.cwd() fallback.
           const res = await runReject(taskKey, flag("--target"), flag("--reason"), {
@@ -13619,11 +13728,11 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator resume <KEY> [--target <t>]",
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const taskProjId = await settleGraphProject(taskKey, "resume");
           const wtCtx = await resolveWorktreeContext(
-            store.getTask(taskKey.toUpperCase())?.coordinator_thread_id,
+            store.getTask(taskKey)?.coordinator_thread_id,
             taskProjId ?? undefined,
-            ctx.cwd,
+            undefined,
           ).catch(() => null);
           const res = await runResume(taskKey, flag("--target"), {
             store,
@@ -13652,11 +13761,11 @@ abandoned: ${res.reported
               "укажи ключ задачи: bb orchestrator approve <KEY> [--comment <text>]",
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const taskProjId = await settleGraphProject(taskKey, "approve");
           const wtCtx = await resolveWorktreeContext(
-            store.getTask(taskKey.toUpperCase())?.coordinator_thread_id,
+            store.getTask(taskKey)?.coordinator_thread_id,
             taskProjId ?? undefined,
-            ctx.cwd,
+            undefined,
           ).catch(() => null);
           const res = await runApprove(taskKey, flag("--comment"), {
             store,
@@ -13665,7 +13774,7 @@ abandoned: ${res.reported
             now,
             policy: policyForProject(taskProjId),
             cmd: cmdRunner,
-            repoRoot: wtCtx?.repoRoot ?? ctx.cwd,
+            repoRoot: wtCtx?.repoRoot,
             resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
             log: bb.log,
             resolveTaskRepoContext: (task) => resolveSpecAmendRecoveryRepoContext(task, taskProjId, ctx.cwd ?? null),
@@ -13687,7 +13796,7 @@ abandoned: ${res.reported
               'укажи ключ и заметку: bb orchestrator release-note <KEY> "<заметка>"',
             );
           }
-          const taskProjId = (await resolveTaskProjectId(store, taskKey, { bbCli, log: bb.log })) ?? ctx.projectId;
+          const taskProjId = recordedTaskProjectId(store, taskKey);
           const res = await runReleaseNote(taskKey, note, {
             store,
             ctx,

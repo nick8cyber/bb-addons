@@ -408,7 +408,8 @@ import { createPlugin } from "../server.js";
 import { resolveDelegatePlan, type DelegateThreads } from "../src/delegate.js";
 import { toErrorBody } from "../src/errors.js";
 import { ROLE_PRESETS_DIR, validateRolePackDir } from "../src/role-packs.js";
-import { resolveTaskProjectId, runRunQueue, workgraphLevelForNode } from "../src/workgraph.js";
+import { settleTaskProject } from "../src/task-project.js";
+import { runRunQueue, workgraphLevelForNode } from "../src/workgraph.js";
 
 const projectA = "fixture-a";
 const projectB = "fixture-b";
@@ -663,6 +664,11 @@ test("PLUG-540 (CR6) ULID canonicalization gives both entry points the queue pro
       modes: { [projectA]: blocked ? "off" : "strict", [projectB]: blocked ? "strict" : "off" },
     });
     queueRoleTask(h.store, taskKey540, projectB);
+    // §58.3 п.1: a release in progress postpones the move, the mismatch stays.
+    h.store.insertRelease({
+      taskKey: taskKey540, projectId: projectB, coordinatorThreadId: coordinator,
+      repoPath: repo.repo, branch: "hold", targetAction: "push", targetBranch: "hold",
+    });
     installPack(h.store, "fixture-pack", { name: "Pack A" }, projectA);
     const packB = installPack(h.store, "fixture-pack", { name: "Pack B" }, projectB);
     for (const surface of surfaces) {
@@ -766,7 +772,13 @@ test("PLUG-540 (CR6) both handlers refuse unauthorized callers before planning, 
   const control = await roleDelegateHost(options);
   const controlId = makeHistory(control.store);
   assert.equal(control.store.activeByTaskKey(taskKey540), undefined);
-  assert.equal(await resolveTaskProjectId(control.store, taskKey540, { bbCli: control.bbCli, heal: true }), projectA);
+  assert.equal(
+    (await settleTaskProject(
+      { store: control.store, bbCli: control.bbCli },
+      { taskKey: taskKey540, caller: "delegate" },
+    )).projectId,
+    projectA,
+  );
   assert.deepEqual(control.taskReads, [taskKey540]);
   assert.equal(control.store.get(controlId)?.project_id, projectA);
 
@@ -795,7 +807,7 @@ test("PLUG-540 (CR6) both handlers refuse unauthorized callers before planning, 
   const lookup = t.mock.method(h.store, "activeRolePacks");
   const queueRead = t.mock.method(h.store, "getTask");
   const setRole = t.mock.method(h.store, "setThreadRole");
-  const heal = t.mock.method(h.store, "healTaskProject");
+  const move = t.mock.method(h.store, "moveTaskProject");
   const beforeCalls = h.calls.length;
   for (const [threadId, role, code] of [
     ["executor-caller", "executor", "not-a-coordinator"],
@@ -822,7 +834,7 @@ test("PLUG-540 (CR6) both handlers refuse unauthorized callers before planning, 
   assert.equal(h.calls.length, beforeCalls, "neither the policy preset catalog nor the tracker was queried");
   assert.deepEqual(h.taskReads, []);
   assert.deepEqual(h.projectReads, []);
-  for (const probe of [mark, lookup, queueRead, setRole, heal]) assert.equal(probe.mock.callCount(), 0);
+  for (const probe of [mark, lookup, queueRead, setRole, move]) assert.equal(probe.mock.callCount(), 0);
   assert.equal(snapshot(), before);
   assert.equal(h.store.get(id)?.project_id, projectB);
 

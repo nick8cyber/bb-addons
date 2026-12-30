@@ -613,17 +613,17 @@ test("§32: Strict mode guards block direct delegate, merge, release", async () 
 
   // 1. Task not enqueued -> graph-required
   await assert.rejects(
-    async () => await assertGraphAllowsDirectAction(store, "UNKNOWN-99", "strict", { command: "delegate" }),
+    async () => await assertGraphAllowsDirectAction(store, "UNKNOWN-99", "strict", { command: "delegate", resolvedProjectId: null }),
     (e: any) => e.code === "graph-required",
   );
 
   await assert.rejects(
-    async () => await assertGraphAllowsDirectAction(store, "UNKNOWN-99", "strict", { command: "merge" }),
+    async () => await assertGraphAllowsDirectAction(store, "UNKNOWN-99", "strict", { command: "merge", resolvedProjectId: null }),
     (e: any) => e.code === "graph-required",
   );
 
   await assert.rejects(
-    async () => await assertGraphAllowsDirectAction(store, "UNKNOWN-99", "strict", { command: "release" }),
+    async () => await assertGraphAllowsDirectAction(store, "UNKNOWN-99", "strict", { command: "release", resolvedProjectId: null }),
     (e: any) => e.code === "graph-required",
   );
 
@@ -638,7 +638,7 @@ test("§32: Strict mode guards block direct delegate, merge, release", async () 
   }, t0);
 
   await assert.rejects(
-    async () => await assertGraphAllowsDirectAction(store, "ACTIVE-99", "strict", { command: "delegate" }),
+    async () => await assertGraphAllowsDirectAction(store, "ACTIVE-99", "strict", { command: "delegate", resolvedProjectId: "proj_test" }),
     (e: any) => e.code === "graph-managed" && e.message.includes("управляется графом"),
   );
 
@@ -654,7 +654,7 @@ test("§32: Strict mode guards block direct delegate, merge, release", async () 
   }, t0);
 
   await assert.rejects(
-    async () => await assertGraphAllowsDirectAction(store, "ACTIVE-99", "strict", { command: "delegate" }),
+    async () => await assertGraphAllowsDirectAction(store, "ACTIVE-99", "strict", { command: "delegate", resolvedProjectId: "proj_test" }),
     (e: any) => e.code === "graph-managed" && e.message.includes("завершена (done)"),
   );
 });

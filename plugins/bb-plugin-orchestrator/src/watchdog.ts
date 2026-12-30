@@ -63,15 +63,15 @@ import {
   type PresetSnapshot,
 } from "./zero-leak-gate.js";
 import {
-  canHealTaskProjectHistory,
-  formatProjectMismatchWarning,
+  CONFIRM_ATTEMPT_TIMEOUT_MS,
+  CONFIRM_MIN_REMAINING_MS,
+  confirmTaskProject,
   formatWatchdogTaskProjectLine,
-  healTaskProjectSafe,
-  isTaskProjectMismatch,
   recordTaskProjectUnavailable,
+  settleTaskProject,
   taskNotFoundError,
-  taskProjectUnavailableError,
   type ConfirmedTaskProject,
+  type TaskProjectOutcome,
 } from "./task-project.js";
 import {
   atomicThreadSpawnMetadataSupported,
@@ -109,6 +109,7 @@ import {
 import type { CmdRunner } from "./cmd.js";
 import {
   STEP_GUARD_META,
+  TASK_PROJECT_WAIT_STEP,
   type CoordinatorWorktreeStore,
   type DelegationRow,
   type DelegationStore,
@@ -255,6 +256,10 @@ const META_HISTORY_RECONCILED = "coordinator_history_reconciled_at";
 const TRACKER_CACHE_TTL_MS = 10 * 60_000;
 /** §2 r11.16 / §7: удаление пакетов аудита через 24ч после terminal_at. */
 const AUDIT_PACKET_RETENTION_MS = 24 * 3600 * 1000;
+/** §58.6 п.5 (PLUG-601): tracker reads of all waiting rows in one tick. */
+export const TASK_PROJECT_WAIT_TICK_MS = 20_000;
+/** §58.6 п.6: how long the tracker may be silent before the coordinator hears. */
+export const TASK_PROJECT_WAIT_NOTICE_MS = 600_000;
 /** §53.3 п.1 (PLUG-631): the age limit of a supervised finished step —
  * defined next to the query that applies it. */
 export { OPEN_STEP_MAX_AGE_MS } from "./store.js";
@@ -571,7 +576,6 @@ export interface WatchdogDeps {
     row: DelegationRow,
     opts?: {
       onDispatchFailure?: "remove" | "fail";
-      coordinatorProjectId?: string | null;
       from?: string;
       auditRootDelegationId?: number;
       confirmedProject?: ConfirmedTaskProject;
@@ -1520,6 +1524,24 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
   };
 
+  /** §58.2: what the reissue path needs to settle a task's project. */
+  const projectDeps = {
+    store,
+    bbCli: deps.bbCli,
+    log,
+    now,
+    sleep: deps.sleep,
+    t,
+    notifyCoordinator: async (threadId: string, text: string): Promise<void> => {
+      if (store.isRoleDetached(threadId)) throw new Error("coordinator role is detached");
+      await deps.threads.send({
+        threadId,
+        mode: "queue-if-active",
+        input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
+      });
+    },
+  };
+
   /** §43.3 п.5 (PLUG-553): detached coordinator gets `off` so BB never delivers child completion to it. */
   const desiredParentNotify = (row: DelegationRow) =>
     store.isRoleDetached(row.coordinator_thread_id)
@@ -1867,12 +1889,15 @@ export function createWatchdog(deps: WatchdogDeps) {
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
-  ) => withDecision(row.id, () => outcomeAndMaybeReissueInner(row, outcome, detail));
+    /** §58.6 п.5: the tracker's answer already read for this waiting row. */
+    knownProject?: TaskProjectOutcome,
+  ) => withDecision(row.id, () => outcomeAndMaybeReissueInner(row, outcome, detail, knownProject));
 
   const outcomeAndMaybeReissueInner = async (
     row: DelegationRow,
     outcome: "stalled" | "quota" | "unavailable" | "failed",
     detail: string,
+    knownProject?: TaskProjectOutcome,
   ) => {
     if (hasZeroLeakRefusal(store.get(row.id) ?? row)) return;
     // ADR-0049 п.4: a release-audit row entering the reissue decision
@@ -1886,7 +1911,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     // coordinator — keep the pending marker so it resumes after rebind.
     const latestForReissue = store.get(row.id) ?? row;
     if (store.isRoleDetached(latestForReissue.coordinator_thread_id)) return;
-    const info = await routeInfo(row);
+    let info = await routeInfo(row);
     const outcomeText =
       outcome === "stalled"
         ? t("wd.stalled")
@@ -1931,7 +1956,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     // §41.4 п.3: reissue / fallback refuses with `project-policy-invalid` when
     // the row's project layer is invalid (monitoring stayed on global timing).
-    if (info.projectPolicyInvalid) {
+    const refuseInvalidPolicy = async () => {
       const refusal = policyLoadRefusalError(info.load, t);
       store.finalizeChain(
         row.id,
@@ -1948,6 +1973,9 @@ export function createWatchdog(deps: WatchdogDeps) {
           error: refusal.message,
         }),
       );
+    };
+    if (info.projectPolicyInvalid) {
+      await refuseInvalidPolicy();
       return;
     }
     // Zero-Leak §3.2 п.3 + §49.3 п.2: confirm task project only when reissue
@@ -1958,13 +1986,37 @@ export function createWatchdog(deps: WatchdogDeps) {
     let admissionError: OrchestratorError | undefined;
     let context: Awaited<ReturnType<typeof delegationAdmissionContext>> | undefined;
     let skippedPublicUnavailable = false;
-    if (
-      info.level?.autoFallback &&
-      info.policy &&
+    const reissueEligible = () =>
+      Boolean(info.level?.autoFallback && info.policy) &&
       !hasSetupError(row, "audit-input-lost") &&
       !hasSetupError(row, "review-verdict-unreadable") &&
-      !hasSetupError(row, "result-base-missing-opt-out")
-    ) {
+      !hasSetupError(row, "result-base-missing-opt-out");
+    let taskProject: TaskProjectOutcome | undefined;
+    if (row.level !== RELEASE_AUDIT_LEVEL && reissueEligible()) {
+      taskProject =
+        knownProject ??
+        (await confirmTaskProject(deps.bbCli, row.task_key, { store, log, now, sleep: deps.sleep }));
+      if (taskProject.status !== "unavailable") store.endTaskProjectWait(row.id, now());
+      if (taskProject.status === "confirmed" || taskProject.status === "unlinked") {
+        // §58.7 п.2: move first — the row, the policy and the chain below are
+        // the tracker project's.
+        const settled = await settleTaskProject(projectDeps, {
+          taskKey: row.task_key,
+          caller: "watchdog",
+          outcome: taskProject,
+        });
+        if (settled.moved) {
+          row = store.get(row.id) ?? row;
+          info = await routeInfo(row);
+          if (info.projectPolicyInvalid) {
+            await refuseInvalidPolicy();
+            return;
+          }
+        }
+      }
+    }
+    if (reissueEligible() && info.level && info.policy) {
+      const { level, policy } = info;
       context = await delegationAdmissionContext(
         row,
         {
@@ -1977,7 +2029,7 @@ export function createWatchdog(deps: WatchdogDeps) {
           sleep: deps.sleep,
         },
         undefined,
-        undefined,
+        taskProject,
         { forReissue: true },
       );
       // §49.3 п.2ж: `task_not_found` is a definitive answer — close the chain
@@ -2016,21 +2068,6 @@ export function createWatchdog(deps: WatchdogDeps) {
         }
         return;
       }
-      if (
-        row.level !== RELEASE_AUDIT_LEVEL &&
-        context.taskProject?.status === "confirmed" &&
-        isTaskProjectMismatch(context.reissueProjectId, context.taskProject.projectId)
-      ) {
-        // §49.2 п.7 + §49.3 п.1а: one warning per reissue route selection when
-        // future reissue row's working project differs from tracker.
-        log.warn?.(
-          formatProjectMismatchWarning(
-            row.task_key,
-            context.reissueProjectId!,
-            context.taskProject.projectId,
-          ),
-        );
-      }
       // §5.4 rev 13 + §16.8/§2.3 (PLUG-182): for a natural chain route the
       // candidates are the routes AFTER the current one (only routes an
       // auto-reissue already used are excluded — `reissue_of IS NOT
@@ -2042,18 +2079,18 @@ export function createWatchdog(deps: WatchdogDeps) {
       // so a recovered bwrap lifts the old hold on this very attempt.
       const held = store.heldGroups(now(), "quota");
       const canonHeld = new Set(
-        [...held].map((h) => canonicalQuotaGroup(h, info.policy)),
+        [...held].map((h) => canonicalQuotaGroup(h, policy)),
       );
       const unavailable = new Set(info.load.unavailableRoutes);
       const matchRoute = (a: string, b: string) =>
         a === b ||
-        canonicalRouteName(a, info.policy) ===
-          canonicalRouteName(b, info.policy);
-      const idx = info.level.chain.findIndex((c) => matchRoute(c, row.route));
+        canonicalRouteName(a, policy) ===
+          canonicalRouteName(b, policy);
+      const idx = level.chain.findIndex((c) => matchRoute(c, row.route));
       const restart = idx === -1 || row.explicit_route !== 0;
       const baseCandidates = restart
-        ? info.level.chain
-        : info.level.chain.slice(idx + 1);
+        ? level.chain
+        : level.chain.slice(idx + 1);
       // §7.3 п.3 (PLUG-487, Н4): when a remote worker node failed due to
       // infrastructure loss (`remote-lease-failover`), permit at most ONE
       // reissue on the same route (before `chain.slice(idx + 1)`) so
@@ -2075,15 +2112,15 @@ export function createWatchdog(deps: WatchdogDeps) {
         ? store.chainUsedRoutes(row)
         : store.chainUsedRoutes(row, { reissuesOnly: true });
       const namesOf = (name: string) =>
-        routeNameChain(name, info.policy?.routeAliases);
+        routeNameChain(name, policy.routeAliases);
       const isUsed = (name: string) =>
         namesOf(name).some((n) => used.has(n));
       const isUnavailable = (name: string) =>
         namesOf(name).some((n) => unavailable.has(n));
       for (const name of candidates) {
-        const r = findRoute(info.policy, name);
+        const r = findRoute(policy, name);
         if (!r || isUsed(name) || isUnavailable(name)) continue;
-        const qg = quotaGroupOf(r, name, info.policy);
+        const qg = quotaGroupOf(r, name, policy);
         // §5.2 holds sit on quota groups, §5.3 `unavailable` on route
         // names — a candidate is out when either is held.
         if (
@@ -2093,15 +2130,15 @@ export function createWatchdog(deps: WatchdogDeps) {
         ) {
           continue;
         }
-        const resolved = resolvePolicyRoute(info.policy, name);
+        const resolved = resolvePolicyRoute(policy, name);
         const target = resolved ?? { name, route: r };
         try {
           const snapshot = await readPresetSnapshotForAdmission(deps.bbCli, target.route.preset, t);
           assertVerifiedPresetForRoute(target.name, target.route, snapshot, t);
           const gate = zeroLeakGate({
-            ...context, route: target.route, routeName: target.name, policy: info.policy,
+            ...context, route: target.route, routeName: target.name, policy,
             ...(await launchZeroLeakInputs(
-              context, info.policy, { store, cmd: deps.cmd, now }, target.name, target.route,
+              context, policy, { store, cmd: deps.cmd, now }, target.name, target.route,
             )),
           }, t);
           if (!gate.allowed) {
@@ -2221,12 +2258,6 @@ export function createWatchdog(deps: WatchdogDeps) {
           return;
         }
       }
-      // §49.2 п.7: snapshot pre-write healing conditions BEFORE `store.reissue`.
-      const shouldHealHistory =
-        row.level !== RELEASE_AUDIT_LEVEL &&
-        context.taskProject?.status === "confirmed" &&
-        effectivePid === context.taskProject.projectId &&
-        canHealTaskProjectHistory(store, row.task_key, context.taskProject.projectId);
       // §5.4 rev 15: the task may already carry an active delegation (the
       // coordinator re-delegated manually while the stop retried) — the
       // unique index then refuses the insert; the row keeps its outcome
@@ -2264,20 +2295,16 @@ export function createWatchdog(deps: WatchdogDeps) {
         return;
       }
       if (fresh) {
-        // §49.2 п.7: heal historical rows immediately after `store.reissue`,
-        // before launching the new row.
-        if (shouldHealHistory && context.taskProject?.status === "confirmed") {
-          healTaskProjectSafe(store, row.task_key, context.taskProject.projectId, log);
-        }
         try {
-          const coord = await getThread(fresh.coordinator_thread_id).catch(() => null);
           const res = await deps.dispatch(fresh, {
             onDispatchFailure: "fail",
-            coordinatorProjectId: coord?.projectId ?? null,
             from: fresh.continue_from ?? undefined,
             auditRootDelegationId: row.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(fresh) : undefined,
             ...(confirmedForDispatch ? { confirmedProject: confirmedForDispatch } : {}),
           });
+          // §58.6 п.6: a short silence is not the coordinator's concern; the
+          // start is reported when the waiting row gets its thread.
+          if (res.status === "queued" && store.taskProjectWait(store.get(fresh.id) ?? fresh)) return;
           await report(
             row,
             t("wd.reissued", {
@@ -2291,12 +2318,8 @@ export function createWatchdog(deps: WatchdogDeps) {
         } catch (e) {
           const code = (e as { code?: string }).code;
           if (isZeroLeakRefusal(e) || code === "spawn-schema-rejected" || code === "audit-input-lost") return;
-          // §49.3 п.2г / п.2ж: explicit tracker refusals close the chain without
+          // §49.3 п.2ж: an explicit tracker refusal closes the chain without
           // route hold or unavailable-pattern classification.
-          if (code === "task-project-unavailable") {
-            await report(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
-            return;
-          }
           if (code === "task-not-found") {
             await notifyCoordinator(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
             return;
@@ -2356,52 +2379,22 @@ export function createWatchdog(deps: WatchdogDeps) {
         return;
       }
     }
-    // §49.3 п.2б / п.2г: `public` was skipped due to tracker silence and no
-    // non-public route was available — close the chain with `not-reissuable`,
-    // record `task-project.unavailable`, and report the watchdog refusal.
+    // §58.6 п.1: only `public` was left and the tracker is silent — the row
+    // keeps its outcome and its undecided mark, the next tick decides anew.
     if (skippedPublicUnavailable && context?.taskProject?.status === "unavailable") {
-      const unavail = context.taskProject;
-      const error = taskProjectUnavailableError(row.task_key, unavail, "watchdog", t);
-      const recorded = store.inTransaction(() => {
-        const current = store.get(row.id);
-        if (
-          !current ||
-          hasSetupError(current, error.code) ||
-          hasSetupError(current, "coordinator-cancel") ||
-          hasSetupError(current, "coordinator-cancel-pending")
-        ) {
-          return false;
-        }
-        store.setSetupError(
-          row.id,
-          error.code,
-          JSON.stringify({
-            message: error.message,
-            hint: error.hint,
-            details: error.details,
-          }),
-        );
-        store.finalizeChain(
-          current.id,
-          outcomeTerminalStatus(outcome),
-          "not-reissuable",
-          now(),
-        );
-        return true;
-      });
-      if (recorded) {
+      const silent = context.taskProject;
+      if (store.waitForTaskProject(row.id, now())?.started) {
         recordTaskProjectUnavailable(
           store,
           {
             taskKey: row.task_key,
-            reason: unavail.reason,
-            attempts: unavail.attempts,
-            elapsedMs: unavail.elapsedMs,
+            reason: silent.reason,
+            attempts: silent.attempts,
+            elapsedMs: silent.elapsedMs,
             caller: "watchdog",
           },
           now(),
         );
-        await report(row, formatWatchdogTaskProjectLine(error));
       }
       return;
     }
@@ -8583,10 +8576,112 @@ ${specNextStep}` : "");
     await report(row, text);
   };
 
+  /** §58.6 п.5: when each waiting row was last asked about; memory only. */
+  const projectAskedAt = new Map<number, number>();
+
+  /**
+   * §58.6 п.5–7: one read per waiting row, `TASK_PROJECT_WAIT_TICK_MS` for all
+   * of them; the longest unasked go first. Rows left out wait for the next
+   * tick. An answer ends the wait before the row is processed.
+   */
+  const askWaitingProjects = async (): Promise<Map<number, TaskProjectOutcome>> => {
+    const answers = new Map<number, TaskProjectOutcome>();
+    const waiting = store
+      .listBySetupError(TASK_PROJECT_WAIT_STEP)
+      .flatMap((row) => {
+        const wait = store.taskProjectWait(row);
+        const open =
+          (row.status === "dispatching" && !row.thread_id) ||
+          ((row.status === "stalled" || row.status === "quota" || row.status === "failed") &&
+            hasSetupError(row, "reissue-decision-pending"));
+        return wait && open &&
+          !hasSetupError(row, "coordinator-cancel") &&
+          !hasSetupError(row, "coordinator-cancel-pending") &&
+          !decisionInFlight.has(row.id) &&
+          !store.isRoleDetached(row.coordinator_thread_id)
+          ? [{ row, wait }]
+          : [];
+      })
+      .sort(
+        (a, b) =>
+          (projectAskedAt.get(a.row.id) ?? 0) - (projectAskedAt.get(b.row.id) ?? 0) ||
+          a.wait.since - b.wait.since ||
+          a.row.id - b.row.id,
+      );
+    for (const id of projectAskedAt.keys()) {
+      if (!waiting.some(({ row }) => row.id === id)) projectAskedAt.delete(id);
+    }
+    const start = now();
+    for (const { row, wait } of waiting) {
+      if (row.status !== "dispatching" && store.hasNewerForTask(row.task_key, row.id)) {
+        store.finalizeChain(
+          row.id,
+          row.status as "stalled" | "quota" | "failed",
+          "manual-active",
+          now(),
+        );
+        continue;
+      }
+      const left = TASK_PROJECT_WAIT_TICK_MS - (now() - start);
+      if (left < CONFIRM_MIN_REMAINING_MS) continue;
+      projectAskedAt.set(row.id, now());
+      const outcome = await confirmTaskProject(deps.bbCli, row.task_key, {
+        store,
+        log,
+        now,
+        sleep: deps.sleep,
+        maxAttempts: 1,
+        attemptTimeoutMs: Math.min(CONFIRM_ATTEMPT_TIMEOUT_MS, left),
+      });
+      answers.set(row.id, outcome);
+      if (outcome.status !== "unavailable") {
+        store.endTaskProjectWait(row.id, now());
+        continue;
+      }
+      const waitedMs = now() - wait.since;
+      if (waitedMs >= TASK_PROJECT_WAIT_NOTICE_MS && store.claimTaskProjectWaitNotice(row.id)) {
+        await notifyCoordinator(
+          row,
+          t("tp.waiting", {
+            minutes: Math.floor(waitedMs / 60_000),
+            task: row.task_key,
+            id: row.id,
+          }),
+        );
+      }
+    }
+    return answers;
+  };
+
   const reconcileDispatching = async (
     row: DelegationRow,
     s: ReconcileSummary,
+    answer?: TaskProjectOutcome,
   ) => {
+    // §58.6 п.2: still silent, or not asked this tick — the row keeps waiting.
+    if (
+      store.taskProjectWait(row) &&
+      !row.thread_id &&
+      !hasSetupError(row, "coordinator-cancel-pending")
+    ) {
+      return;
+    }
+    if (answer?.status === "not-found") {
+      deps.workerPoolHealth?.releaseDelegateSlot(row.id);
+      const closed = store.inTransaction(() => {
+        store.setQueuedAt(row.id, null);
+        return store.markFailedFinal(row.id, "not-reissuable", now());
+      });
+      if (closed) {
+        await notifyCoordinator(
+          row,
+          formatWatchdogTaskProjectLine(taskNotFoundError(row.task_key, "watchdog", t)),
+        );
+      }
+      return;
+    }
+    const confirmedProject =
+      answer?.status === "confirmed" || answer?.status === "unlinked" ? answer : undefined;
     const p6 = await monitoringPolicyForRow(row);
     const dispatchGrace =
       (p6?.timing?.postDispatchGraceMinutes ??
@@ -8619,16 +8714,13 @@ ${specNextStep}` : "");
         }
       } else {
         try {
-          const current = store.get(row.id) ?? row;
-          if (store.isRoleDetached(current.coordinator_thread_id)) return;
-          const coord = await getThread(current.coordinator_thread_id).catch(() => null);
-          const freshForDispatch = store.get(row.id) ?? current;
+          const freshForDispatch = store.get(row.id) ?? row;
           if (store.isRoleDetached(freshForDispatch.coordinator_thread_id)) return;
           const res = await deps.dispatch(freshForDispatch, {
             onDispatchFailure: "fail",
-            coordinatorProjectId: coord?.projectId ?? null,
             from: freshForDispatch.continue_from ?? undefined,
             auditRootDelegationId: freshForDispatch.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(freshForDispatch) : undefined,
+            ...(confirmedProject ? { confirmedProject } : {}),
           });
           if (res.status === "running") {
             s.relinked++;
@@ -8638,10 +8730,6 @@ ${specNextStep}` : "");
           }
         } catch (e) {
           const err = e as { code?: string };
-          if (err.code === "task-project-unavailable") {
-            await report(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
-            return;
-          }
           if (err.code === "task-not-found") {
             await notifyCoordinator(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
             return;
@@ -8825,32 +8913,24 @@ ${specNextStep}` : "");
           // silently removed. The thread search came up empty, so the
           // dispatch runs here; a refusal marks the row `failed`.
           try {
-            const current = store.get(row.id) ?? row;
-            if (store.isRoleDetached(current.coordinator_thread_id)) return;
-            const coord = await getThread(current.coordinator_thread_id).catch(() => null);
-            const freshForDispatch = store.get(row.id) ?? current;
+            const freshForDispatch = store.get(row.id) ?? row;
             if (store.isRoleDetached(freshForDispatch.coordinator_thread_id)) return;
             const res = await deps.dispatch(freshForDispatch, {
               onDispatchFailure: "fail",
-              coordinatorProjectId: coord?.projectId ?? null,
               from: freshForDispatch.continue_from ?? undefined,
               auditRootDelegationId: freshForDispatch.level === RELEASE_AUDIT_LEVEL ? store.reissueChainRootId(freshForDispatch) : undefined,
+              ...(confirmedProject ? { confirmedProject } : {}),
             });
             store.resetRetry(row.id); // resolved — the streak is over
             if (res.status === "running") {
               s.relinked++;
               await reportReissueDone(store.get(row.id) ?? freshForDispatch);
-            } else {
+            } else if (res.status === "cancelled") {
               s.cancelled++;
             }
           } catch (e) {
             const err = e as { code?: string };
             if (isZeroLeakRefusal(e) || err.code === "spawn-schema-rejected" || err.code === "audit-input-lost") return;
-            if (err.code === "task-project-unavailable") {
-              s.errors.push(`delegation #${row.id}: reissue dispatch failed`);
-              await report(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
-              return;
-            }
             if (err.code === "task-not-found") {
               s.errors.push(`delegation #${row.id}: reissue dispatch failed`);
               await notifyCoordinator(row, formatWatchdogTaskProjectLine(e as OrchestratorError));
@@ -9467,6 +9547,7 @@ ${specNextStep}` : "");
       retriedSteps: 0,
       errors: [],
     };
+    const projectAnswers = await askWaitingProjects();
     for (const row of store
       .listActive()
       // §20.2 (r33): queued rows retry in `queued_at` order — first
@@ -9499,7 +9580,7 @@ ${specNextStep}` : "");
             await outcomeAndMaybeReissue(store.get(row.id) ?? row, outcome, detail);
           }
         } else if (row.status === "dispatching") {
-          await reconcileDispatching(row, summary);
+          await reconcileDispatching(row, summary, projectAnswers.get(row.id));
         } else {
           await reconcileRunning(row, summary);
         }
@@ -9564,9 +9645,20 @@ ${specNextStep}` : "");
       if (hasSetupError(row, "retry-exhausted")) continue;
       if (hasSetupError(row, "coordinator-cancel") || hasSetupError(row, "coordinator-cancel-pending")) continue;
       if (store.isRoleDetached(row.coordinator_thread_id)) continue;
+      // §58.6 п.1: a row waiting for the tracker already proved its stop; the
+      // silence neither repeats it nor counts towards the retry limit.
+      const answer = projectAnswers.get(row.id);
+      if (!answer && store.taskProjectWait(row)) continue;
       summary.scanned++;
       try {
-        if (await confirmStop(row)) {
+        if (answer && !hasStop) {
+          await outcomeAndMaybeReissue(
+            row,
+            row.status as "stalled" | "quota" | "failed",
+            store.findSetupError(row, "outcome-detail")?.message ?? "",
+            answer,
+          );
+        } else if (await confirmStop(row)) {
           const detail =
             store.findSetupError(row, "outcome-detail")?.message ?? "";
           store.clearSetupError(row.id, "watchdog-stop");
@@ -9584,6 +9676,7 @@ ${specNextStep}` : "");
             cur,
             cur.status as "stalled" | "quota" | "failed",
             detail,
+            answer,
           );
         } else {
           const fresh = store.get(row.id) ?? row;

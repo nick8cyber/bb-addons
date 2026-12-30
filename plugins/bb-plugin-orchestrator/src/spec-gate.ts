@@ -20,6 +20,7 @@ import type {
 } from "./store.js";
 import { normalizeTaskKey } from "./store.js";
 import type { WorkGraphMode } from "./workgraph.js";
+import { taskQueueProjectId } from "./task-project.js";
 import { isSpecLevel, type Policy } from "./policy.js";
 import { levelRoleForShadow } from "./level-role-shadow.js";
 import {
@@ -1140,6 +1141,15 @@ export async function verifySpecReviewRange(
   return { ok: checked.ok, specPaths: checked.specPaths };
 }
 
+/** §58.5: whose project an acceptance belongs to — the queue row's (the gate
+ * compares against it), without one the delegation's. */
+function approvalProjectId(
+  task: Pick<TaskQueueRow, "project_id" | "payload"> | null | undefined,
+  delegation: { project_id?: string | null },
+): string {
+  return taskQueueProjectId(task) ?? (delegation.project_id?.trim() || "proj");
+}
+
 /**
  * §31.9: Find accepted spec review for a task.
  * Enforces project matching, exact commit SHA, and ensures only reviews of specs/docs
@@ -1320,7 +1330,7 @@ export async function findAcceptedSpecReview(opts: {
       if (diffRes.exitCode !== 0) continue;
     }
 
-    const projId = rev.project_id ?? opts.projectId ?? "proj";
+    const projId = approvalProjectId(opts.store.getTask?.(normKey), rev);
     const approvalId = `appr:${projId}:${normKey}:${headSha}:${rev.finished_at || rev.updated_at || Date.now()}`;
 
     return {
@@ -3673,8 +3683,6 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
   let existingRow = store.getSpecContract(normKey);
   let existing = resolveTaskSpecContract(normKey, store);
 
-  const projId = delegation.project_id ?? att.projectId ?? (taskRow as any)?.project_id ?? "proj";
-
   while (true) {
     const effectiveExistingRow = baselineContractRow(store, normKey, existingRow);
     const existingSha = effectiveExistingRow?.spec_sha ?? existing?.specSha;
@@ -3739,8 +3747,11 @@ export async function materializeSpecReviewContractOnVerdict(opts: {
         return false;
       }
 
-      const approvalId = `appr:${projId}:${normKey}:${att.headSha}:${now}`;
       const taskBeforeSave = store.getTask(normKey);
+      // Read inside the transaction: the task may have moved to another
+      // project while git ran (§58.3).
+      const projId = approvalProjectId(taskBeforeSave, store.get(delegation.id) ?? delegation);
+      const approvalId = `appr:${projId}:${normKey}:${att.headSha}:${now}`;
       let taskPayloadForKind: Record<string, unknown> = {};
       try {
         if (taskBeforeSave?.payload) taskPayloadForKind = JSON.parse(taskBeforeSave.payload);

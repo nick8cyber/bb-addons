@@ -131,6 +131,8 @@ export interface MergeParams {
   /** The calling thread — §25 (r33.4): must carry the orchestrator role
    * (`callerIsCoordinator`), not necessarily be the delegation's author. */
   callerThreadId: string;
+  /** §58.2 п.6: the task project the handler settled; null — none. */
+  taskProjectId?: string | null;
 }
 
 export interface MergeDeps {
@@ -345,6 +347,7 @@ function assertMergeableRow(
  */
 async function runMarkMerged(
   row: DelegationRow,
+  rowProjectId: string | null,
   markMerged: boolean | string,
   deps: MergeDeps,
   t: T,
@@ -362,7 +365,7 @@ async function runMarkMerged(
   const localHost = String((await u.localHostId()) ?? "");
   const repo = projectRepoPath(
     projects,
-    row.project_id ?? "",
+    rowProjectId ?? "",
     localHost,
     localHost,
   );
@@ -376,8 +379,8 @@ async function runMarkMerged(
   let pid: string;
   try {
     pid = u.settingsProjectId
-      ? await u.settingsProjectId(repo, row.project_id, config)
-      : row.project_id ?? "";
+      ? await u.settingsProjectId(repo, rowProjectId, config)
+      : rowProjectId ?? "";
   } catch {
     throw noRepo(t("mg.settingsProjectUnknown"));
   }
@@ -555,11 +558,13 @@ export async function runMerge(
   if (row.coordinator_thread_id) {
     deps.markCoordinatorAction?.(row.coordinator_thread_id);
   }
+  // §58.5 «проект строки»: the round's own project, without it the task's.
+  const rowProjectId = row.project_id ?? params.taskProjectId ?? null;
   // §14 `--mark-merged` (r34.1): only checks 0 (caller role) and 1
   // (row state, minus `result_dirty`) — helpers/environment/lock/
   // copy checks do not apply; no local merge happens.
   if (params.markMerged !== undefined && params.markMerged !== false) {
-    return await runMarkMerged(row, params.markMerged, deps, t);
+    return await runMarkMerged(row, rowProjectId, params.markMerged, deps, t);
   }
   // §19.1 (r33): a delegation's merge refuses while its helpers are
   // still active — their unmerged work would be left behind.
@@ -596,28 +601,28 @@ export async function runMerge(
   // A finished result still merges even if the project's policy layer is invalid;
   // `project-policy-invalid` stays on autofix `delegate`.
   const hasProjectConfigs = Boolean(deps.hasProjectConfigs?.());
-  let effectiveProjectId: string | null = row.project_id ?? null;
+  let effectiveProjectId: string | null = rowProjectId;
   if (hasProjectConfigs && deps.resolveRepoProject) {
-    const res = await deps.resolveRepoProject(repo, row.project_id ?? "");
+    const res = await deps.resolveRepoProject(repo, rowProjectId ?? "");
     if (!res.ok) {
       if (res.kind === "failure" || res.kind === "ambiguous") {
         throw new OrchestratorError(
           "repo-project-unresolved",
           t("del.repoProjectUnresolved", {
             why: res.reason,
-            delegation: row.project_id ?? "—",
+            delegation: rowProjectId ?? "—",
           }),
         );
       }
       deps.log?.warn?.(
-        `orchestrator merge: repository project not matched (${res.reason}); using delegation project ${row.project_id ?? "—"}`,
+        `orchestrator merge: repository project not matched (${res.reason}); using delegation project ${rowProjectId ?? "—"}`,
       );
-      effectiveProjectId = row.project_id ?? null;
+      effectiveProjectId = rowProjectId;
     } else {
       effectiveProjectId = res.projectId;
-      if (row.project_id && res.projectId !== row.project_id) {
+      if (rowProjectId && res.projectId !== rowProjectId) {
         deps.log?.warn?.(
-          `orchestrator merge: repository project ${res.projectId} differs from task project ${row.project_id}; using ${res.projectId}`,
+          `orchestrator merge: repository project ${res.projectId} differs from task project ${rowProjectId}; using ${res.projectId}`,
         );
       }
     }
@@ -888,7 +893,7 @@ export async function runMerge(
       // trips over the pipeline's own commit.
       const mergeMessage = ((await deps.releaseThreadIds?.(
         repo,
-        row.project_id,
+        rowProjectId,
       )) ?? true)
         ? `merge ${row.task_key} r${row.round} (${sha7(resultSha)})`
         : `merge r${row.round} (${sha7(resultSha)})`;

@@ -853,9 +853,17 @@ export const RU: Record<string, string> = {
   "tp.unavailableCommand":
     "трекер не ответил, проект задачи {task} не определён (попыток: {attempts}, {seconds} с); команда не выполнена",
   "tp.unavailableCommandHint": "повтори ту же команду через минуту",
-  "tp.unavailableWatchdog":
-    "трекер не ответил, проект задачи {task} не определён (попыток: {attempts}, {seconds} с); раздача закрыта, автоматического повтора не будет",
-  "tp.unavailableWatchdogHint": "повтори `delegate`",
+  "tp.moved":
+    "проект задачи {task} в записях исправлен: {from} → {to} (по трекеру); перенесено раздач: {n}, принятие спеки: {contract}",
+  "tp.movedContract":
+    "если принятой редакции нет в репозитории проекта, нужен новый `spec_review`",
+  "tp.yes": "да",
+  "tp.no": "нет",
+  "tp.waiting":
+    "трекер не отвечает {minutes} мин, проект задачи {task} не определён; раздача #{id} ждёт и продолжится сама; отменить — `bb orchestrator cancel {id}`",
+  "tp.changed":
+    "проект задачи {task} изменился, пока раздача готовилась: {from} → {to}; раздача не записана",
+  "tp.changedHint": "повтори ту же команду",
   "tp.notFoundWatchdog":
     "задачи {task} нет в трекере; раздача закрыта, автоматического повтора не будет",
   "tp.notFoundWatchdogHint":
