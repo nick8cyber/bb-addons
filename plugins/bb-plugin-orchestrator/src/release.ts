@@ -81,6 +81,7 @@ import {
   acquireCopyLock,
   assertLockOwned,
   clearLockSync,
+  copyHeldByGit,
   lockOwnedBy,
   readLockInfo,
   recordLockState,
@@ -91,6 +92,8 @@ import {
   RELEASE_EXEC_COPY_LOCK_PREFIX,
   COPY_BUSY_MARKERS,
   MERGE_LOCK_NAME,
+  UNKNOWN_GIT_GRACE_MS,
+  type CopyHeldByGitResult,
   type MergeGit,
 } from "./merge.js";
 import {
@@ -484,6 +487,9 @@ export interface ReleaseDeps {
   workGraphMode?: WorkGraphMode | ((projectId?: string) => WorkGraphMode);
   /** §24.1: проверка наличия хуков перед шагом 6. */
   hooksDoctor?: (opts: DoctorOptions) => Promise<DoctorResult>;
+  /** r11.40 (PLUG-609): держит ли копию живой пишущий `git`; по умолчанию
+   * `copyHeldByGit` из merge.ts, подмена — для тестов. */
+  copyHeldByGit?: (copyPath: string) => Promise<CopyHeldByGitResult>;
   /** §24.1 п.1: служебные живые копии проекта репозитория из принятой
    * настройки (`postPublish.checkout`) — doctor проверяет и их. */
   liveCheckoutsFor?: (repo: string) => string[];
@@ -6558,6 +6564,34 @@ function scheduleCheckRunCleanup(
 }
 
 /**
+ * r11.40 «Повтор публикации после обрыва» п.1 (PLUG-609): строка прочитана
+ * тактом уже в `publishing` — отправку мог начать прежний экземпляр, и она
+ * ещё идёт. `true` — в этом такте строку пропустить; в базу ничего не пишем.
+ */
+async function publishRetryMustWait(
+  deps: ReleaseDeps,
+  row: ReleaseRow,
+): Promise<boolean> {
+  const res = await (deps.copyHeldByGit ?? copyHeldByGit)(row.repo_path);
+  if (res.held === false) return false;
+  if (res.held === "unknown") {
+    const ageMs = (deps.now?.() ?? Date.now()) - row.updated_at;
+    if (ageMs >= UNKNOWN_GIT_GRACE_MS) return false;
+  }
+  const { publishWaits } = instOf(deps);
+  if (!publishWaits.has(row.id)) {
+    publishWaits.add(row.id);
+    deps.log?.info?.(
+      `orchestrator release: publish retry of ${row.task_key} waits: ` +
+        (res.held === true
+          ? `git ${res.subcommand} (pid ${res.pid}) is still running in the copy`
+          : "cannot check for running git processes"),
+    );
+  }
+  return true;
+}
+
+/**
  * Driven from the watchdog beats: for every `auditing` release, look at
  * the latest `release-audit` delegation — `done` means the verdict is in
  * the thread journal; a terminal non-done status with no newer active
@@ -6663,7 +6697,14 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
   for (const { id, mark } of listCleanupMarks(deps)) {
     if (mark.state === "notice") await deliverCleanupNotice(deps, id);
   }
-  for (const row of deps.store.releasesByStatuses(["auditing", "publishing"])) {
+  const activeRows = deps.store.releasesByStatuses(["auditing", "publishing"]);
+  // r11.40 п.1: строка вышла из `publishing` другим путём — отметка не нужна.
+  for (const id of [...inst.publishWaits]) {
+    if (!activeRows.some((r) => r.id === id && r.status === "publishing")) {
+      inst.publishWaits.delete(id);
+    }
+  }
+  for (const row of activeRows) {
     if (row.restore_owner !== null &&
         (row.status === "publishing" || row.audit_delegation_id !== null)) continue;
     s.scanning++;
@@ -7091,7 +7132,10 @@ export async function pumpReleases(deps: ReleaseDeps): Promise<PumpSummary> {
           continue;
         }
         deps.store.updateRelease(row.id, { status: "publishing" });
+      } else if (await publishRetryMustWait(deps, row)) {
+        continue;
       }
+      inst.publishWaits.delete(row.id);
       // publishing (fresh or a retry after a crash mid-publish).
       await publishRelease(deps, deps.store.getRelease(row.id) ?? row, s);
     } catch (e) {
@@ -7600,6 +7644,10 @@ function extractPrUrl(stdout: string, t: T): string | null {
  * shared pre-push hook validates branch+sha+expiry and consumes the
  * file), then clean up whatever the hook did not consume (push refused
  * by the remote, or no hook installed).
+ *
+ * r11.40 «Повтор публикации после обрыва» п.2 (PLUG-609): отказ сверяется с
+ * удалённой веткой. Она уже на публикуемом коммите — отправка состоялась
+ * (её сделал другой процесс, или ответ не дошёл); иначе — исходный отказ.
  */
 async function pushWithToken(
   deps: ReleaseDeps,
@@ -7613,8 +7661,36 @@ async function pushWithToken(
     await git(deps, repo, ["push", "origin", refspec], {
       timeoutMs: 300_000,
     });
+  } catch (e) {
+    if (!(await remoteBranchAt(deps, repo, sha, branch))) throw e;
+    deps.log?.info?.(
+      `orchestrator release: git push refused, but ${branch} is already ` +
+        `at ${sha.slice(0, 7)} — treated as published`,
+    );
   } finally {
     clearPushToken(file);
+  }
+}
+
+/** Удалённая ветка стоит ровно на `sha`. Имя сверяется целиком: `ls-remote`
+ * отбирает ссылки и по окончанию имени. Сбой запроса — «не подтверждено». */
+async function remoteBranchAt(
+  deps: ReleaseDeps,
+  repo: string,
+  sha: string,
+  branch: string,
+): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  try {
+    const out = await git(deps, repo, ["ls-remote", "origin", ref], {
+      timeoutMs: 60_000,
+    });
+    return out.split("\n").some((line) => {
+      const [lineSha, lineRef] = line.split("\t");
+      return lineSha === sha && lineRef === ref;
+    });
+  } catch {
+    return false;
   }
 }
 

@@ -36,7 +36,6 @@ import {
 import {
   MERGE_LOCK_NAME,
   acquireCopyLock,
-  copyHeldByGit,
   parseLock,
   type MergeGit,
 } from "../src/merge.js";
@@ -1747,19 +1746,21 @@ test("§48.6 п.2(б): принудительная SDK reload во время �
   const lockPath = join(gitSync(repo, ["rev-parse", "--absolute-git-dir"]), MERGE_LOCK_NAME);
   const hooksEnv = await withIsolatedHooksEnv("orch-2b-hooks-");
 
-  // Реальный pre-receive хук в bare remote задерживает первый git push до сигнала
+  // Реальный pre-receive хук в bare remote держит git push до сигнала; строка в
+  // push-started — один вызов хука, то есть одна дошедшая отправка
   const pushStarted = join(root, "push-started");
   const pushRelease = join(root, "push-release");
   const preReceive = join(remote, "hooks", "pre-receive");
   writeFileSync(
     preReceive,
     `#!/bin/sh
-touch "${pushStarted}"
+echo push >> "${pushStarted}"
 while [ ! -f "${pushRelease}" ]; do sleep 0.05; done
 exit 0
 `,
   );
   chmodSync(preReceive, 0o755);
+  const hookCalls = () => readFileSync(pushStarted, "utf8").trim().split("\n").length;
 
   const hostSends: string[] = [];
   const releaseCfg = {
@@ -1849,18 +1850,31 @@ exit 0
     assert.equal(isLiveInstance(inst1.instanceId), false);
     assert.equal(isLiveInstance(inst2.instanceId), true);
 
-    // Отпускаем git push и ждём его конца (накладывающиеся отправки — отдельная задача PLUG-609),
-    // только потом запускаем службу нового экземпляра
-    writeFileSync(pushRelease, "go\n");
-    const pushDoneDeadline = Date.now() + 30_000;
-    for (;;) {
-      const remoteMain = gitSync(remote, ["rev-parse", "refs/heads/main"]);
-      const held = await copyHeldByGit(repo);
-      if (remoteMain === sha1 && held.held === false) break;
-      assert.ok(Date.now() < pushDoneDeadline, "старая отправка не завершилась за 30 с");
-      await sleep(100);
-    }
+    // release r11.40: служба нового экземпляра работает, пока старая отправка ещё
+    // идёт, — насос её ждёт, а не дублирует. Выборка `merging` — шаг такта сразу
+    // после обхода `publishing`: по ней считаем пройденные такты.
+    let ticks = 0;
+    const byPrState = inst2.store.releasesByPrState.bind(inst2.store);
+    inst2.store.releasesByPrState = (state) => {
+      if (state === "merging") ticks += 1;
+      return byPrState(state);
+    };
+    const waiting = inst2.store.getRelease(rel.id)!;
+    assert.equal(waiting.status, "publishing");
     replacement.harness.runService("orchestrator-watchdog");
+    for (let i = 0; i < 400 && ticks < 2 && hookCalls() === 1; i += 1) {
+      await sleep(50);
+    }
+    assert.equal(hookCalls(), 1, "насос нового экземпляра запустил вторую отправку");
+    assert.ok(ticks >= 2, `тактов нового экземпляра: ${ticks}`);
+    assert.deepEqual(inst2.store.getRelease(rel.id), waiting, "ожидание ничего не пишет");
+    assert.equal(hostSends.filter((x) => /PLUG-2B/.test(x)).length, 0);
+    assert.throws(
+      () => inst1.store.updateRelease(rel.id, { status: "failed" }),
+      isPluginDisposedError,
+      "старый экземпляр в базу не пишет",
+    );
+    writeFileSync(pushRelease, "go\n");
 
     // Насос нового экземпляра доводит publishing → published и шлёт ровно одну строку
     let finalRel = inst2.store.getRelease(rel.id)!;
@@ -1872,6 +1886,7 @@ exit 0
       await sleep(250);
     }
     assert.equal(finalRel.status, "published");
+    assert.equal(hookCalls(), 1, "коммит отправлен один раз");
     assert.equal(gitSync(remote, ["rev-parse", "refs/heads/main"]), sha1);
     const lines = hostSends.filter((x) => /PLUG-2B/.test(x));
     assert.equal(lines.length, 1, `ровно одна строка координатору: ${JSON.stringify(lines)}`);
