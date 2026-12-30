@@ -506,14 +506,15 @@ test("§5.6: active releases (auditing, publishing, published) exclude task from
 
   for (const st of ["auditing", "publishing", "published"]) {
     h.db.prepare("DELETE FROM releases").run();
+    const finishedAt = h.store.get(row.id)!.finished_at!;
     h.db
       .prepare(
         `INSERT INTO releases (
           task_key, project_id, coordinator_thread_id, repo_path, branch,
-          target_action, target_branch, status, created_at, updated_at
-        ) VALUES (?, 'proj_1', 'thr_c', '/repo', 'main', 'push', 'main', ?, 1, 1)`,
+          target_action, target_branch, status, terminal_at, created_at, updated_at
+        ) VALUES (?, 'proj_1', 'thr_c', '/repo', 'main', 'push', 'main', ?, ?, 1, 1)`,
       )
-      .run(row.task_key, st);
+      .run(row.task_key, st, st === "published" ? finishedAt : null);
 
     const pendingAfter = h.store.coordinatorPendingTasks("thr_c");
     assert.equal(pendingAfter.length, 0, `${st} release excludes from pending`);
@@ -1949,4 +1950,181 @@ test("PLUG-631 §53.4 п.5: a mark is served on the next tick, without the 60 s 
   h.advance(5000);
   await h.watchdog.checkTimers();
   assert.equal(h.store.coordinatorWait("DEMO-1", 0), null);
+});
+
+// ── PLUG-636 (r34.86, §5.6 п.1 «г»): published release closes only earlier rounds ──
+
+function release636(
+  h: Harness53,
+  taskKey: string,
+  status: string,
+  times: { terminalAt: number | null; createdAt?: number; updatedAt?: number },
+) {
+  h.db
+    .prepare(
+      `INSERT INTO releases (
+        task_key, project_id, coordinator_thread_id, repo_path, branch,
+        target_action, target_branch, status, pr_error_count,
+        terminal_at, created_at, updated_at
+      ) VALUES (?, 'proj_bb', ?, '/r', 'b', 'push', 'main', ?, 0, ?, ?, ?)`,
+    )
+    .run(
+      taskKey,
+      C1,
+      status,
+      times.terminalAt,
+      times.createdAt ?? 1,
+      times.updatedAt ?? 1,
+    );
+}
+
+test("PLUG-636 R1: published release before code round keeps code pending", () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  release53(h, "DEMO-1", "published", T - 1);
+  const code = round53(h, C1, "DEMO-1", { finishedAt: T });
+  assert.deepEqual(pendingIds(h), [code.id]);
+});
+
+test("PLUG-636 R2: published release at or after code round closes it", () => {
+  const T = T0 + 10_000;
+  for (const terminalAt of [T, T + 1]) {
+    const h = makeHarness();
+    h.coordinator(C1);
+    release53(h, "DEMO-1", "published", terminalAt);
+    round53(h, C1, "DEMO-1", { finishedAt: T });
+    assert.deepEqual(pendingIds(h), [], `terminal_at=${terminalAt}`);
+  }
+});
+
+test("PLUG-636 R3: one newer published release suffices among multiple", () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  release53(h, "DEMO-1", "published", T - 1);
+  release53(h, "DEMO-1", "published", T + 1);
+  round53(h, C1, "DEMO-1", { finishedAt: T });
+  assert.deepEqual(pendingIds(h), []);
+});
+
+test("PLUG-636 R4: published without terminal_at falls back to updated_at", () => {
+  const T = T0 + 10_000;
+  const earlier = makeHarness();
+  earlier.coordinator(C1);
+  release636(earlier, "DEMO-1", "published", {
+    terminalAt: null,
+    createdAt: T - 10,
+    updatedAt: T - 1,
+  });
+  const codeA = round53(earlier, C1, "DEMO-1", { finishedAt: T });
+  assert.deepEqual(pendingIds(earlier), [codeA.id], "(a) updated_at < T");
+
+  const later = makeHarness();
+  later.coordinator(C1);
+  release636(later, "DEMO-1", "published", {
+    terminalAt: null,
+    createdAt: T - 10,
+    updatedAt: T + 1,
+  });
+  round53(later, C1, "DEMO-1", { finishedAt: T });
+  assert.deepEqual(pendingIds(later), [], "(b) updated_at = T + 1");
+});
+
+test("PLUG-636 R5: terminal_at takes precedence over newer updated_at", () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  release636(h, "DEMO-1", "published", {
+    terminalAt: T - 1,
+    createdAt: T - 10,
+    updatedAt: T + 1,
+  });
+  const code = round53(h, C1, "DEMO-1", { finishedAt: T });
+  assert.deepEqual(pendingIds(h), [code.id]);
+});
+
+test("PLUG-636 R6: auditing/publishing hide task; failed after T does not", () => {
+  const T = T0 + 10_000;
+  for (const [label, status, terminalAt, expectedPending] of [
+    ["(a) auditing", "auditing", null, false],
+    ["(b) publishing", "publishing", null, false],
+    ["(c) failed", "failed", T + 1, true],
+  ] as const) {
+    const h = makeHarness();
+    h.coordinator(C1);
+    release53(h, "DEMO-1", "published", T - 1);
+    release53(h, "DEMO-1", status, terminalAt);
+    const code = round53(h, C1, "DEMO-1", { finishedAt: T });
+    assert.deepEqual(pendingIds(h), expectedPending ? [code.id] : [], label);
+  }
+});
+
+test("PLUG-636 R7: published after code keeps task closed even after newer review", () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  round53(h, C1, "DEMO-1", { finishedAt: T });
+  release53(h, "DEMO-1", "published", T + 1);
+  round53(h, C1, "DEMO-1", { noCode: true, finishedAt: T + 2 });
+  assert.deepEqual(pendingIds(h), []);
+});
+
+test("PLUG-636 R8: published before code keeps code row pending behind newer review", () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  release53(h, "DEMO-1", "published", T - 1);
+  const code = round53(h, C1, "DEMO-1", { finishedAt: T });
+  round53(h, C1, "DEMO-1", { noCode: true, finishedAt: T + 2 });
+  assert.deepEqual(pendingIds(h), [code.id]);
+});
+
+test("PLUG-636 R9: failed newest round is compared against published time", () => {
+  const T = T0 + 10_000;
+  const before = makeHarness();
+  before.coordinator(C1);
+  release53(before, "DEMO-1", "published", T - 1);
+  const failedA = round53(before, C1, "DEMO-1", { status: "failed", finishedAt: T });
+  assert.deepEqual(pendingIds(before), [failedA.id], "(a) published at T - 1");
+
+  const after = makeHarness();
+  after.coordinator(C1);
+  release53(after, "DEMO-1", "published", T + 1);
+  round53(after, C1, "DEMO-1", { status: "failed", finishedAt: T });
+  assert.deepEqual(pendingIds(after), [], "(b) published at T + 1");
+});
+
+test("PLUG-636 R10: published release for another task does not hide DEMO-1", () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  release53(h, "DEMO-2", "published", T + 1);
+  const code = round53(h, C1, "DEMO-1", { finishedAt: T });
+  assert.deepEqual(pendingIds(h), [code.id]);
+});
+
+test("PLUG-636 R11: silent coordinator with new code after old release is reminded at 5, 15, 35", async () => {
+  const T = T0 + 10_000;
+  const h = makeHarness();
+  h.coordinator(C1);
+  release53(h, "DEMO-1", "published", T - 1);
+  round53(h, C1, "DEMO-1", { finishedAt: T });
+  const sent = await quietMinutes(h, 60);
+  assert.deepEqual(sent.map((s) => s.minute), [5, 15, 35]);
+});
+
+test("PLUG-636 R12: single `?` and releases lookup uses releases_task_idx", () => {
+  const h = makeHarness();
+  const sql = (h.store as unknown as {
+    coordinatorPendingCondition(alias?: string): string;
+  }).coordinatorPendingCondition("d");
+  assert.equal(sql.split("?").length - 1, 1);
+  const plan = (h.db
+    .prepare(`EXPLAIN QUERY PLAN SELECT d.id FROM delegations d WHERE d.task_key = 'DEMO-1' AND ${sql}`)
+    .all(0) as { detail: string }[]).map((r) => r.detail);
+  const relReads = plan.filter((d) => /\brel\b|\breleases\b/.test(d) && /^(SCAN|SEARCH)/.test(d));
+  assert.ok(relReads.length >= 1, plan.join("\n"));
+  assert.deepEqual(relReads.filter((d) => /^SCAN/.test(d)), [], plan.join("\n"));
+  assert.ok(relReads.some((d) => /releases_task_idx/.test(d)), plan.join("\n"));
 });

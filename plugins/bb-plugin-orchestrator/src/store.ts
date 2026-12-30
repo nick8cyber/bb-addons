@@ -6122,7 +6122,10 @@ export class DelegationStore {
    * Rows whose staged feature the owner explicitly dropped
    * (`--force-drop-unmerged`) are settled and skipped. §5.6 (r34.1): only
    * rows finished at or after `installedAt`
-   * (`coordinator_watchdog_installed_at`) count. Exactly one `?` —
+   * (`coordinator_watchdog_installed_at`) count. §5.6 п.1 «г» (r34.86,
+   * PLUG-636): a `published` release closes only rows finished at or before
+   * it (`COALESCE(terminal_at, updated_at, created_at) >= finished_at`);
+   * `auditing`/`publishing` hide the task unconditionally. Exactly one `?` —
    * `installedAt`; the §53 epoch goes into the text as an integer.
    */
   private coordinatorPendingCondition(alias = "d"): string {
@@ -6164,9 +6167,13 @@ export class DelegationStore {
              SELECT task_key FROM plugin_staged_features
              WHERE status = 'dropped'
            )
-           AND ${alias}.task_key NOT IN (
-             SELECT task_key FROM releases
-             WHERE status IN ('auditing', 'publishing', 'published')
+           AND NOT EXISTS (
+             SELECT 1 FROM releases rel
+             WHERE rel.task_key = ${alias}.task_key
+               AND (rel.status IN ('auditing', 'publishing')
+                 OR (rel.status = 'published'
+                   AND COALESCE(rel.terminal_at, rel.updated_at, rel.created_at)
+                     >= ${alias}.finished_at))
            )`;
   }
 
