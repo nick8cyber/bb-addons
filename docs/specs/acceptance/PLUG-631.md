@@ -58,7 +58,7 @@
 ## Проверки реализации
 
 - Тесты §53.7 пп. 1–7 зелёные; прежние меняются только в пределах п.8.
-- Файлы — по §53.8. `src/keepalive.ts`, `src/merge.ts` и `src/release.ts` меняются только в точке снятия отметки `wait`, если она не помещается в `markCoordinatorAction`.
+- Файлы — по §53.8. `plugins/bb-plugin-orchestrator/src/keepalive.ts`, `plugins/bb-plugin-orchestrator/src/merge.ts` и `plugins/bb-plugin-orchestrator/src/release.ts` меняются только в точке снятия отметки `wait`, если она не помещается в `markCoordinatorAction`.
 - На 5-секундном такте `coordinatorPass` нет вызовов трекера и git.
 - `npm test`, `tsc --noEmit`, `NODE_ENV=test bash scripts/check-changed-plugins.sh` и Zero-Leak проходят. Числа полного прогона — в комментарии задачи; на каждое падение — прогон того же теста на базе.
 

@@ -6235,11 +6235,11 @@ WHERE status = 'done' AND created_at >= :deployed_at_ms
 
 | Где | Что происходит сейчас | Чем кончается |
 |---|---|---|
-| `prefinishNudge`, `src/watchdog.ts` | для `no_code = 1` не вызывается; фоновый инструмент проверяется только у ревьюеров | оборванный ход сразу `done` |
-| `deliverResult`, `src/watchdog.ts` | уведомление BB найдено → `result_notice = 'bb'`, плагин молчит | координатор читает «в работе» и ждёт закрытый тред |
-| `coordinatorPendingCondition`, `src/store.ts` | берётся `MAX(id)` задачи, строка с `no_code = 1` без коммитов исключается | сторож простоя (5/15/35 минут) задачи не видит |
+| `prefinishNudge`, `plugins/bb-plugin-orchestrator/src/watchdog.ts` | для `no_code = 1` не вызывается; фоновый инструмент проверяется только у ревьюеров | оборванный ход сразу `done` |
+| `deliverResult`, `plugins/bb-plugin-orchestrator/src/watchdog.ts` | уведомление BB найдено → `result_notice = 'bb'`, плагин молчит | координатор читает «в работе» и ждёт закрытый тред |
+| `coordinatorPendingCondition`, `plugins/bb-plugin-orchestrator/src/store.ts` | берётся `MAX(id)` задачи, строка с `no_code = 1` без коммитов исключается | сторож простоя (5/15/35 минут) задачи не видит |
 
-Третье бьёт и по обычным задачам: ревью пишется с `no_code = 1` (`src/delegate.ts`, `effectiveNoCode`), становится последней строкой и прячет невлитый код.
+Третье бьёт и по обычным задачам: ревью пишется с `no_code = 1` (`plugins/bb-plugin-orchestrator/src/delegate.ts`, `effectiveNoCode`), становится последней строкой и прячет невлитый код.
 
 ### 53.1 Термины
 
@@ -6264,7 +6264,7 @@ WHERE status = 'done' AND created_at >= :deployed_at_ms
    - `L` — строка без результата в `done`, `L.coordinator_thread_id = threadId`;
    - `L.finished_at` не раньше `installedAt` и `step_guard_since` и не старше 7 суток (`OPEN_STEP_MAX_AGE_MS` [new]) — иначе список закрытых задач рос бы вечно;
    - после `L` координатор задачу не двигал: нет строки задачи с `merge_status = 'merged'` и `merged_at >= L.finished_at` (отметку `merged-upstream` ставит сам плагин, это не ход координатора), нет выкладки в `auditing` или `publishing` и нет `published` с `terminal_at >= L.finished_at`. Выкладка **до** шага его не прячет: приёмочный прогон идёт как раз после неё.
-2. **Статус трекера — подтверждённый.** `trackerTaskState(key)` [new] в `src/watchdog.ts` читает только `trackerTaskStatusCache`:
+2. **Статус трекера — подтверждённый.** `trackerTaskState(key)` [new] в `plugins/bb-plugin-orchestrator/src/watchdog.ts` читает только `trackerTaskStatusCache`:
 
    | Кеш | Ответ | Надзор за шагом |
    |---|---|---|
@@ -6332,10 +6332,10 @@ WHERE status = 'done' AND created_at >= :deployed_at_ms
 
 ### 53.8 Новые и изменённые сущности
 
-- `src/store.ts`: `coordinatorPendingCondition` [changed]; `coordinatorOpenSteps`, методы отметки ожидания [new].
-- Таблица `coordinator_waits`, метаключ `step_guard_since` [new] — `src/migrations.ts` или рядом с действующими миграциями.
-- `src/watchdog.ts`: `trackerTaskState`, `noCodeFinalNudge`, `NO_CODE_FINAL_RE`, `OPEN_STEP_MAX_AGE_MS` [new]; `coordinatorPass`, `reconcileUpstreamPass`, `coordinatorScanJournal`, `evaluateIdle`, `collectRoundResult`, `deliverResult` [changed].
-- `src/instructions.ts`, `src/delegate.ts`: признак «исполнитель без кода» для `mergeDispatchInstructions` [changed].
+- `plugins/bb-plugin-orchestrator/src/store.ts`: `coordinatorPendingCondition` [changed]; `coordinatorOpenSteps`, методы отметки ожидания [new].
+- Таблица `coordinator_waits`, метаключ `step_guard_since` [new] — `plugins/bb-plugin-orchestrator/src/migrations.ts` или рядом с действующими миграциями.
+- `plugins/bb-plugin-orchestrator/src/watchdog.ts`: `trackerTaskState`, `noCodeFinalNudge`, `NO_CODE_FINAL_RE`, `OPEN_STEP_MAX_AGE_MS` [new]; `coordinatorPass`, `reconcileUpstreamPass`, `coordinatorScanJournal`, `evaluateIdle`, `collectRoundResult`, `deliverResult` [changed].
+- `plugins/bb-plugin-orchestrator/src/instructions.ts`, `plugins/bb-plugin-orchestrator/src/delegate.ts`: признак «исполнитель без кода» для `mergeDispatchInstructions` [changed].
 - `server.ts`: команда `wait`, поле `wait` в `status` и `show` [new].
 - Ключи i18n (RU и EN): `instr.noCodeFinal`, `wd.noCodeNudge`, `wd.noCodeNudgedCoordinator`, `wd.noFinalReport`, `wd.noCodeClosed`, `cli.wait*` [new]; `watchdog.coordinatorNudge` [changed].
 - `README.md`, `README.ru.md`, оба навыка `orchestrator-coordinator`: команда `wait`, маркер, строка закрытия.
