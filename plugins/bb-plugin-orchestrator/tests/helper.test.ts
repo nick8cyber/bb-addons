@@ -2099,3 +2099,314 @@ test("PLUG-552 (review): concurrent resume during events.list does not roll back
   assert.equal(h.store.helper(1)!.status, "stalled");
   assert.deepEqual(h.stops, ["thr_h1"]);
 });
+
+// ── PLUG-640 (§55.8): rejected turn start after a clean turn ─────────
+
+type HelperEntry =
+  | "onThreadIdle"
+  | "onThreadFailed"
+  | "onTurnFailed"
+  | "reconcile-idle"
+  | "reconcile-error";
+
+const ALL_ENTRIES: readonly HelperEntry[] = [
+  "onThreadIdle",
+  "onThreadFailed",
+  "onTurnFailed",
+  "reconcile-idle",
+  "reconcile-error",
+];
+
+const IDLE_ENTRIES: readonly HelperEntry[] = ["onThreadIdle", "reconcile-idle"];
+
+const makeCleanStartEvs = (
+  extra: Array<{ type: string; data: Record<string, unknown>; dt?: number }>,
+): Ev[] => {
+  const base: Array<{ type: string; data: Record<string, unknown>; dt?: number }> = [
+    { type: "turn/started", data: {}, dt: 1_000 },
+    { type: "turn/completed", data: { status: "completed" }, dt: 2_000 },
+    ...extra,
+  ];
+  return base.map((e, i) => ({
+    seq: i + 1,
+    type: e.type,
+    createdAt: T0 + (e.dt ?? 3_000 + i * 100),
+    data: e.data,
+  }));
+};
+
+const refusedPair = (
+  over: {
+    message?: string;
+    detail?: string;
+    reason?: string;
+    requestId?: string;
+    code?: string;
+  } = {},
+): Array<{ type: string; data: Record<string, unknown> }> => {
+  const reqId = over.requestId ?? "req-1";
+  const msg = over.message ?? "start refused";
+  const detail = over.detail ?? msg;
+  return [
+    {
+      type: "client/turn/rejected",
+      data: {
+        requestId: reqId,
+        message: msg,
+        reason: over.reason ?? "other",
+      },
+    },
+    {
+      type: "system/error",
+      data: {
+        code: over.code ?? "thread_command_failed",
+        detail,
+      },
+    },
+  ];
+};
+
+async function runHelperEntry(
+  entry: HelperEntry,
+  evs: Ev[],
+  signal?: { error?: { message?: string }; errorInfo?: { category?: string | null } | null },
+) {
+  const h = makeDeps({
+    caller: {
+      threadId: "thr_demo_call",
+      projectId: "proj_d",
+      environmentId: "env_d",
+    },
+  });
+  h.store.setThreadRole("thr_demo_call", "executor", "hook");
+  const d = h.store.insert({
+    taskKey: "PLUG-1",
+    projectId: "proj_d",
+    coordinatorThreadId: "thr_demo_crd",
+    level: "simple",
+    route: "s",
+    preset: "opus",
+    provider: "claude-code",
+  });
+  h.store.setThreadInfo(d.id, "thr_demo_call");
+  h.store.setStatus(d.id, "running");
+  await runHelper({ prompt: "check tail", threadId: "thr_demo_call" }, h.deps);
+  const tid = "thr_h1";
+  pushEvents(h, tid, evs);
+  const wd = h.helperWd();
+  if (entry === "onThreadIdle") {
+    h.threadDtos.set(tid, { id: tid, status: "idle" });
+    await wd.onThreadIdle({ id: tid, status: "idle" });
+  } else if (entry === "onThreadFailed") {
+    h.threadDtos.set(tid, { id: tid, status: "error" });
+    await wd.onThreadFailed({ id: tid }, signal?.error);
+  } else if (entry === "onTurnFailed") {
+    h.threadDtos.set(tid, { id: tid, status: "error" });
+    await wd.onTurnFailed({ threadId: tid, errorInfo: signal?.errorInfo });
+  } else if (entry === "reconcile-idle") {
+    h.threadDtos.set(tid, { id: tid, status: "idle" });
+    await wd.reconcile();
+  } else {
+    h.threadDtos.set(tid, { id: tid, status: "error" });
+    await wd.reconcile();
+  }
+  return { h, wd, tid, row: h.store.helper(1)! };
+}
+
+test("PLUG-640 H1: rejected start followed by provider/error rate-limit or billing → quota", async () => {
+  for (const cat of ["rate-limit", "billing"] as const) {
+    for (const entry of ALL_ENTRIES) {
+      const evs = makeCleanStartEvs([
+        ...refusedPair(),
+        { type: "provider/error", data: { errorInfo: { category: cat } } },
+      ]);
+      const { h, row } = await runHelperEntry(entry, evs);
+      assert.equal(row.status, "quota", `${cat} / ${entry}`);
+      assert.equal(h.callerLines.length, 1, `${cat} / ${entry} line count`);
+      assert.match(h.callerLines[0]!, new RegExp(`${cat} — start refused`), `${cat} / ${entry}`);
+    }
+  }
+});
+
+test("PLUG-640 H2: provider/error rate-limit before rejected start → quota", async () => {
+  for (const entry of ALL_ENTRIES) {
+    const evs = makeCleanStartEvs([
+      { type: "provider/error", data: { errorInfo: { category: "rate-limit" } } },
+      ...refusedPair(),
+    ]);
+    const { h, row } = await runHelperEntry(entry, evs);
+    assert.equal(row.status, "quota", entry);
+    assert.equal(h.callerLines.length, 1, entry);
+    assert.match(h.callerLines[0]!, /rate-limit — start refused/, entry);
+  }
+});
+
+test("PLUG-640 H3: rejected start without provider/error classifies quota by reason or text", async () => {
+  for (const entry of ALL_ENTRIES) {
+    const byReason = makeCleanStartEvs(refusedPair({ reason: "rate_limited" }));
+    const r1 = await runHelperEntry(entry, byReason);
+    assert.equal(r1.row.status, "quota", `reason / ${entry}`);
+    assert.equal(r1.h.callerLines.length, 1, `reason / ${entry}`);
+
+    const byText = makeCleanStartEvs(refusedPair({ message: "usage limit reached" }));
+    const r2 = await runHelperEntry(entry, byText);
+    assert.equal(r2.row.status, "quota", `text / ${entry}`);
+    assert.equal(r2.h.callerLines.length, 1, `text / ${entry}`);
+  }
+});
+
+test("PLUG-640 H4: rejected start without quota signals → failed with start refused", async () => {
+  for (const entry of ALL_ENTRIES) {
+    const evs = makeCleanStartEvs(refusedPair());
+    const { h, row } = await runHelperEntry(entry, evs);
+    assert.equal(row.status, "failed", entry);
+    assert.equal(h.callerLines.length, 1, entry);
+    assert.match(h.callerLines[0]!, /start refused/, entry);
+  }
+});
+
+test("PLUG-640 H5: post-turn noise without paired thread_command_failed → done, no line", async () => {
+  const cases: Array<{ label: string; extra: Array<{ type: string; data: Record<string, unknown> }> }> = [
+    {
+      label: "only provider/error",
+      extra: [{ type: "provider/error", data: { errorInfo: { category: "rate-limit" } } }],
+    },
+    {
+      label: "rejected without system/error",
+      extra: [{ type: "client/turn/rejected", data: { requestId: "req-1", message: "start refused" } }],
+    },
+    {
+      label: "system/error older than rejected",
+      extra: [
+        { type: "system/error", data: { code: "thread_command_failed", detail: "start refused" } },
+        { type: "client/turn/rejected", data: { requestId: "req-1", message: "start refused" } },
+      ],
+    },
+    {
+      label: "system/error with other code",
+      extra: refusedPair({ code: "other_error" }),
+    },
+  ];
+  for (const c of cases) {
+    for (const entry of IDLE_ENTRIES) {
+      const { h, row } = await runHelperEntry(entry, makeCleanStartEvs(c.extra));
+      assert.equal(row.status, "done", `${c.label} / ${entry}`);
+      assert.deepEqual(h.callerLines, [], `${c.label} / ${entry}`);
+    }
+  }
+});
+
+test("PLUG-640 H6: rejected start followed by a new clean turn → done", async () => {
+  for (const entry of IDLE_ENTRIES) {
+    const evs = makeCleanStartEvs([
+      ...refusedPair(),
+      { type: "turn/started", data: {}, dt: 5_000 },
+      { type: "turn/completed", data: { status: "completed" }, dt: 6_000 },
+    ]);
+    const { h, row } = await runHelperEntry(entry, evs);
+    assert.equal(row.status, "done", entry);
+    assert.deepEqual(h.callerLines, [], entry);
+  }
+});
+
+test("PLUG-640 H7: rejected start then new client/turn/requested", async () => {
+  for (const entry of IDLE_ENTRIES) {
+    const inFlightEvs = makeCleanStartEvs([
+      ...refusedPair({ requestId: "req-1", message: "first refused" }),
+      { type: "client/turn/requested", data: { requestId: "req-2" } },
+    ]);
+    const r1 = await runHelperEntry(entry, inFlightEvs);
+    assert.equal(r1.row.status, "running", `in-flight / ${entry}`);
+    assert.deepEqual(r1.h.callerLines, [], `in-flight / ${entry}`);
+
+    const rejectedAgainEvs = makeCleanStartEvs([
+      ...refusedPair({ requestId: "req-1", message: "first refused" }),
+      { type: "client/turn/requested", data: { requestId: "req-2" } },
+      { type: "client/turn/rejected", data: { requestId: "req-2", message: "second refused" } },
+    ]);
+    const r2 = await runHelperEntry(entry, rejectedAgainEvs);
+    assert.equal(r2.row.status, "failed", `rejected-again / ${entry}`);
+    assert.equal(r2.h.callerLines.length, 1, `rejected-again / ${entry}`);
+    assert.match(r2.h.callerLines[0]!, /first refused/, `rejected-again / ${entry}`);
+  }
+});
+
+test("PLUG-640 H8: two paired rejected starts in a row → failed with newest text", async () => {
+  for (const entry of IDLE_ENTRIES) {
+    const evs = makeCleanStartEvs([
+      ...refusedPair({ requestId: "req-1", message: "older refusal" }),
+      ...refusedPair({ requestId: "req-2", message: "newer refusal" }),
+    ]);
+    const { h, row } = await runHelperEntry(entry, evs);
+    assert.equal(row.status, "failed", entry);
+    assert.equal(h.callerLines.length, 1, entry);
+    assert.match(h.callerLines[0]!, /newer refusal/, entry);
+  }
+});
+
+test("PLUG-640 H9: non-quota rejected start with quota only in signal → quota with signal text", async () => {
+  const evs = makeCleanStartEvs(refusedPair());
+  const r1 = await runHelperEntry("onThreadFailed", evs, { error: { message: "HTTP 429" } });
+  assert.equal(r1.row.status, "quota");
+  assert.equal(r1.h.callerLines.length, 1);
+  assert.match(r1.h.callerLines[0]!, /HTTP 429/);
+
+  const r2 = await runHelperEntry("onTurnFailed", evs, {
+    errorInfo: { category: "quota_exceeded" },
+  });
+  assert.equal(r2.row.status, "quota");
+  assert.equal(r2.h.callerLines.length, 1);
+  assert.match(r2.h.callerLines[0]!, /turn failed \(quota_exceeded\)/);
+});
+
+test("PLUG-640 H10: failed turn/completed boom with thread.failed 429 → quota with signal text", async () => {
+  const evs: Ev[] = [
+    { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+    {
+      seq: 2,
+      type: "turn/completed",
+      createdAt: T0 + 2_000,
+      data: { status: "failed", error: { message: "boom" } },
+    },
+  ];
+  const { h, row } = await runHelperEntry("onThreadFailed", evs, {
+    error: { message: "HTTP 429" },
+  });
+  assert.equal(row.status, "quota");
+  assert.equal(h.callerLines.length, 1);
+  assert.match(h.callerLines[0]!, /HTTP 429/);
+});
+
+test("PLUG-640 H11: rejected start without turn/completed in tail → failed with start refused", async () => {
+  for (const entry of ALL_ENTRIES) {
+    const evs: Ev[] = [
+      { seq: 1, type: "turn/started", createdAt: T0 + 1_000, data: {} },
+      {
+        seq: 2,
+        type: "client/turn/rejected",
+        createdAt: T0 + 2_000,
+        data: { requestId: "req-1", message: "start refused", reason: "other" },
+      },
+      {
+        seq: 3,
+        type: "system/error",
+        createdAt: T0 + 2_100,
+        data: { code: "thread_command_failed", detail: "start refused" },
+      },
+    ];
+    const { h, row } = await runHelperEntry(entry, evs);
+    assert.equal(row.status, "failed", entry);
+    assert.equal(h.callerLines.length, 1, entry);
+    assert.match(h.callerLines[0]!, /start refused/, entry);
+  }
+});
+
+test("PLUG-640 H12: H4 outcome followed by another reconcile → one line, one stop", async () => {
+  const evs = makeCleanStartEvs(refusedPair());
+  const { h, wd, tid, row } = await runHelperEntry("onThreadIdle", evs);
+  assert.equal(row.status, "failed");
+  h.threadDtos.set(tid, { id: tid, status: "idle" });
+  await wd.reconcile();
+  assert.equal(h.callerLines.length, 1);
+  assert.deepEqual(h.stops, [tid]);
+});

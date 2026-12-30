@@ -101,6 +101,7 @@ import {
   RESPONSE_EVENT_TYPES,
   firstResponseWindowSeconds,
 } from "./first-response.js";
+import { eventCategory, rejectedStartVerdict } from "./turn-tail.js";
 import type { CmdRunner } from "./cmd.js";
 import {
   STEP_GUARD_META,
@@ -990,28 +991,10 @@ type TurnTailVerdict =
   | { text: string; at: number; category?: string }
   | { clean: true; completed: boolean; interrupted: boolean; at?: number };
 
-function eventCategory(event: WatchdogThreadEvent): string | undefined {
-  const data = event.data as {
-    errorInfo?: { category?: unknown };
-    error?: { errorInfo?: { category?: unknown } };
-  } | null | undefined;
-  const category = data?.errorInfo?.category ?? data?.error?.errorInfo?.category;
-  return typeof category === "string" && category.length > 0 ? category : undefined;
-}
-
 function errorVerdict(event: WatchdogThreadEvent, text: string): TurnTailVerdict {
   const category = eventCategory(event);
   return { text, at: event.createdAt, ...(category ? { category } : {}) };
 }
-
-const isThreadCommandFailed = (event: WatchdogThreadEvent): boolean =>
-  event.type === "system/error" &&
-  (event.data as { code?: unknown } | null | undefined)?.code === "thread_command_failed";
-
-const requestIdOf = (event: WatchdogThreadEvent): string => {
-  const id = (event.data as { requestId?: unknown } | null | undefined)?.requestId;
-  return typeof id === "string" ? id : "";
-};
 
 /** §5.3 / §5.7 / §55.2: ignore journal entries older than the current turn. */
 export function turnTailVerdict(
@@ -1031,61 +1014,16 @@ export function turnTailVerdict(
   if (completedIdx !== -1) {
     const completed = tail[completedIdx]!;
     // §55.2 (PLUG-623): events newer than C in journal order (order: "desc").
-    const post = tail.slice(0, completedIdx);
-    const rejectedIdx = post.findIndex(
-      (ev, idx) =>
-        ev.type === "client/turn/rejected" &&
-        post.slice(0, idx).some(isThreadCommandFailed),
-    );
-    if (rejectedIdx !== -1) {
-      const rejected = post[rejectedIdx]!;
-      const newerPost = post.slice(0, rejectedIdx);
-      const rejRequestId = requestIdOf(rejected);
-      const inFlight = newerPost.some((ev, idx) => {
-        if (ev.type !== "client/turn/requested") return false;
-        const reqId = requestIdOf(ev);
-        if (reqId === rejRequestId) return false;
-        const rejectedAfter = newerPost.slice(0, idx).some(
-          (newer) =>
-            newer.type === "client/turn/rejected" &&
-            (reqId.length === 0 || requestIdOf(newer) === reqId),
-        );
-        return !rejectedAfter;
-      });
-      if (inFlight) {
+    const rejected = rejectedStartVerdict(tail.slice(0, completedIdx));
+    if (rejected) {
+      if (rejected.kind === "in-flight") {
         return { clean: true, completed: false, interrupted };
       }
-      const pairedError = newerPost.find(isThreadCommandFailed)!;
-      const rejData = (rejected.data ?? {}) as Record<string, unknown>;
-      const errData = (pairedError.data ?? {}) as Record<string, unknown>;
-      const rejMsg =
-        typeof rejData.message === "string" && rejData.message.length > 0
-          ? rejData.message
-          : "";
-      const sysDetail =
-        typeof errData.detail === "string" && errData.detail.length > 0
-          ? errData.detail
-          : "";
-      const text =
-        rejMsg && sysDetail && sysDetail !== rejMsg
-          ? `${rejMsg}: ${sysDetail}`
-          : rejMsg || sysDetail || "client/turn/rejected";
-      let category: string | undefined;
-      for (const ev of post) {
-        if (ev.type !== "provider/error") continue;
-        const evCategory = eventCategory(ev);
-        if (evCategory) {
-          category = evCategory;
-          break;
-        }
-      }
-      if (
-        !category &&
-        (rejData.reason === "rate_limited" || rejData.reason === "rate-limit")
-      ) {
-        category = "rate-limit";
-      }
-      return { text, at: rejected.createdAt, ...(category ? { category } : {}) };
+      return {
+        text: rejected.text,
+        at: rejected.at,
+        ...(rejected.category ? { category: rejected.category } : {}),
+      };
     }
     const data = (completed.data ?? {}) as Record<string, unknown>;
     const errText =
