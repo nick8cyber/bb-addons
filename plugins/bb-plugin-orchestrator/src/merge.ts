@@ -1534,7 +1534,7 @@ export async function procStartEpochMs(pid: number): Promise<number | null> {
 }
 
 const PID_REUSE_TOLERANCE_MS = 2_000;
-const UNKNOWN_GIT_GRACE_MS = 15 * 60 * 1000;
+export const UNKNOWN_GIT_GRACE_MS = 15 * 60 * 1000;
 
 export async function checkLockOwnerLiveness(
   info: LockInfo,

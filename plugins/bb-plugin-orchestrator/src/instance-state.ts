@@ -5,7 +5,7 @@
  * Реестр — единственный процессный разделяемый объект (`globalThis[Symbol.for(...)]`):
  * уход экземпляра из реестра мгновенно делает протухшими все его замки.
  * Всё остальное (`heldCopyLocks`, `finishingReleases`, `cleaningReleases`,
- * ворота самоперезагрузки,
+ * `publishWaits`, ворота самоперезагрузки,
  * `postPublishLocks`, `activeReleaseCopies`, `restoringReleaseCopies`,
  * `activeRemoteCheckAborts`) принадлежит экземпляру и передаётся через `deps` —
  * модульных карт в `src/release.ts` и `src/merge.ts` нет.
@@ -76,6 +76,9 @@ export interface OrchestratorInstanceState {
   cleanupPumpRunning: boolean;
   /** release r11.39 п.4: вторые строки, которые отправляются сейчас. */
   readonly cleanupNoticesInFlight: Set<number>;
+  /** release r11.40 «Повтор публикации после обрыва» п.1 (PLUG-609): выкладки,
+   * о чьём ожидании живого `git` этот экземпляр уже записал в журнал. */
+  readonly publishWaits: Set<number>;
   /** §48.3 п.8: ворота самоперезагрузки — unix ms, до которого новая работа получает plugin-reloading. */
   selfReloadGateUntil: number | null;
   /** §48.1 п.5: бывшие модульные карты из src/release.ts. */
@@ -105,6 +108,7 @@ export function createInstanceState(
     cleaningReleases: new Map(),
     cleanupPumpRunning: false,
     cleanupNoticesInFlight: new Set(),
+    publishWaits: new Set(),
     selfReloadGateUntil: null,
     postPublishLocks: new Map(),
     activeReleaseCopies: new Set(),
