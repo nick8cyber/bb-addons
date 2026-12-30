@@ -3,7 +3,7 @@
 Релиз плагина `orchestrator`. Нормативный текст — [orchestrator-release.md](../orchestrator-release.md) r11.40, §2 «Повтор публикации после обрыва»; пометки — шаг 6 там же и [orchestrator.md](../orchestrator.md) §48.2 п.3, §48.4 п.4, §48.6 п.2. При расхождении этого договора со спекой верна спека.
 
 > [!WARNING]
-> Код по этому договору не начинается, пока спека не прошла `spec_review`. База кода — не раньше `b01c215` (`PLUG-602`).
+> Код по этому договору не начинается, пока спека не прошла `spec_review`. База кода — не раньше b01c215 (`PLUG-602`).
 
 ADR не нужен: инварианты [ADR-0096](../../adr/0096-orchestrator-self-reload-waits-and-instance-owned-locks.md) прежние — идущий `git` не убивается, выкладку в `publishing` доводит насос нового экземпляра.
 
@@ -23,13 +23,13 @@ ADR не нужен: инварианты [ADR-0096](../../adr/0096-orchestrator
 
 | Файл | Что меняется |
 |---|---|
-| `src/release.ts` | `pumpReleases` — проверка перед `publishRelease` только для строки, прочитанной в `publishing`; `pushWithToken` — сверка через `ls-remote` после отказа (обе ветки, `push` и `pr`, зовут её, второго места нет); `ReleaseDeps.copyHeldByGit` [new] |
-| `src/merge.ts` | экспорт `UNKNOWN_GIT_GRACE_MS`; `copyHeldByGit` не меняется |
-| `src/instance-state.ts` | `publishWaits` [new] |
-| `tests/release-publish-retry.test.ts` [new] | P1–P9, V1–V9, S1–S3 |
-| `tests/self-reload-lifecycle.test.ts` | S4: прежний тест «§48.6 п.2(б)» |
+| `plugins/bb-plugin-orchestrator/src/release.ts` | `pumpReleases` — проверка перед `publishRelease` только для строки, прочитанной в `publishing`; `pushWithToken` — сверка через `ls-remote` после отказа (обе ветки, `push` и `pr`, зовут её, второго места нет); `ReleaseDeps.copyHeldByGit` [new] |
+| `plugins/bb-plugin-orchestrator/src/merge.ts` | экспорт `UNKNOWN_GIT_GRACE_MS`; `copyHeldByGit` не меняется |
+| `plugins/bb-plugin-orchestrator/src/instance-state.ts` | `publishWaits` [new] |
+| `plugins/bb-plugin-orchestrator/tests/release-publish-retry.test.ts` [new] | P1–P9, V1–V9, S1–S3 |
+| `plugins/bb-plugin-orchestrator/tests/self-reload-lifecycle.test.ts` | S4: прежний тест «§48.6 п.2(б)» |
 
-Пути — от `plugins/bb-plugin-orchestrator/`. `src/commands.ts` не меняется: публикация идёт через `deps.cmd`, а не через журнал команд. Каталоги `src/i18n`, схема БД и настройки не меняются.
+Пути — от корня монорепозитория. `plugins/bb-plugin-orchestrator/src/commands.ts` не меняется: публикация идёт через `deps.cmd`, а не через журнал команд. Каталоги `plugins/bb-plugin-orchestrator/src/i18n`, схема БД и настройки не меняются.
 
 ## Критерии: ожидание (п.1)
 
@@ -77,7 +77,7 @@ ADR не нужен: инварианты [ADR-0096](../../adr/0096-orchestrator
 
 ## Проверка на базе
 
-На `b01c215` без правки `src/`: S1, S2 и V1 падают, S2 — с `failed` и текстом `cannot lock ref`. Подмена `deps.copyHeldByGit` там не действует, S2 это не мешает.
+На b01c215 без правки `plugins/bb-plugin-orchestrator/src/`: S1, S2 и V1 падают, S2 — с `failed` и текстом `cannot lock ref`. Подмена `deps.copyHeldByGit` там не действует, S2 это не мешает.
 
 ## Прежние тесты
 
