@@ -1050,7 +1050,7 @@ export const RU: Record<string, string> = {
   "cli.helpHooksDirS":
     "Каталог общего pre-push хука и маркеров push",
   "cli.helpJanitorS":
-    "Уборщик: чистка слитых копий, веток и тредов (§15)",
+    "Уборщик: чистка слитых копий, веток, тредов и разбор спасений (§15, §54)",
 
   "tool.delegateInstr":
     "Используй orchestrator_delegate вместо ручных `bb tasks dispatch` " +
@@ -1232,7 +1232,15 @@ export const RU: Record<string, string> = {
   "cli.squashSuspect": " — похоже, влито squash; проверьте и удалите вручную",
   "cli.contentOnTarget": " — содержимое совпадает с целью; проверьте и удалите вручную",
   "cli.notDelivered": " — координатору не дошло",
-  "cli.unknownJanitorSub": "unknown janitor subcommand \"{sub}\" (run|report)",
+  "cli.ackedManually": " — закрыта вручную",
+  "cli.rescuesNone": "записей спасения нет",
+  "cli.rescueProtects": "держит",
+  "cli.rescueReleased": "отпущена ({reason})",
+  "cli.rescueNotFound": "записей спасения для треда {threadId} нет",
+  "cli.rescueAcked": "закрыто записей: {acked} (треды: {threads})",
+  "cli.rescueAckedReleased": "закрыто записей: {acked} (треды: {threads}; снята защита: {released})",
+  "cli.rescueAckNone": "незакрытых записей для закрытия нет",
+  "cli.unknownJanitorSub": "unknown janitor subcommand \"{sub}\" (run|report|rescues)",
   "cli.unknownSub": "unknown subcommand \"{cmd}\"",
   "cli.commandsHint": "commands: delegate, status, show, cancel, merge, helper, role, policy, instructions, reconcile, janitor",
   "cli.worktreeUsage":

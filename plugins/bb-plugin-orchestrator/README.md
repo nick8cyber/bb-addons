@@ -686,7 +686,15 @@ Uncommitted work in an executor's dirty copy is rescued with a snapshot
 deletion — inside the ~5 minute window before BB cleans the environment
 up; every attempt is written to the rescue ledger and shows in
 `bb orchestrator janitor report` (including when the coordinator line
-never arrived). For the round result (§4.1 `result_dirty`) an untracked
+never arrived). Use `bb orchestrator janitor rescues [--pending] [--json]`
+to inspect rescue records together with age, git ref state, and whether each
+row still protects its archived thread from cleanup (records without a
+snapshot expire after 7 days, snapshots with no live recipient expire after
+14 days, and a proven-missing ref releases immediately). To acknowledge
+records without touching SQLite: `bb orchestrator janitor rescues --ack
+<threadId>` closes all pending rows for that thread (even if still
+protecting), and `--ack-stale` closes only rows that no longer protect;
+neither deletes git refs or ledger rows. For the round result (§4.1 `result_dirty`) an untracked
 `node_modules` — a directory or a symlink, at any depth — is
 reproducible dependency state and does not make a copy dirty; every
 other status line does.

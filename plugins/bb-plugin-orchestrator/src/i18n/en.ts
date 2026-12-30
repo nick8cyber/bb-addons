@@ -1040,7 +1040,7 @@ export const EN: Record<string, string> = {
   "cli.helpHooksDirS":
     "Directory of the shared pre-push hook + push token",
   "cli.helpJanitorS":
-    "Janitor: merged copy/branch/thread cleanup (§15)",
+    "Janitor: merged copy/branch/thread cleanup and rescue ledger (§15, §54)",
 
   "tool.delegateInstr":
     "Use orchestrator_delegate instead of running `bb tasks dispatch` " +
@@ -1222,7 +1222,15 @@ export const EN: Record<string, string> = {
   "cli.squashSuspect": " — looks squash-merged; check and remove manually",
   "cli.contentOnTarget": " — content matches the target; check and remove manually",
   "cli.notDelivered": " — never reached the coordinator",
-  "cli.unknownJanitorSub": "unknown janitor subcommand \"{sub}\" (run|report)",
+  "cli.ackedManually": " — acknowledged manually",
+  "cli.rescuesNone": "no rescue records",
+  "cli.rescueProtects": "protects",
+  "cli.rescueReleased": "released ({reason})",
+  "cli.rescueNotFound": "no rescue records for thread {threadId}",
+  "cli.rescueAcked": "acknowledged {acked} rescue(s) (threads: {threads})",
+  "cli.rescueAckedReleased": "acknowledged {acked} rescue(s) (threads: {threads}; released protection: {released})",
+  "cli.rescueAckNone": "no pending rescue records to acknowledge",
+  "cli.unknownJanitorSub": "unknown janitor subcommand \"{sub}\" (run|report|rescues)",
   "cli.unknownSub": "unknown subcommand \"{cmd}\"",
   "cli.commandsHint": "commands: delegate, status, show, cancel, merge, helper, role, policy, instructions, reconcile, janitor",
   "cli.worktreeUsage":

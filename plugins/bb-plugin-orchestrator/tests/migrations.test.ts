@@ -1037,3 +1037,53 @@ test("PLUG-552 migration 83 adds helpers.first_response_at and stamps running he
   ]);
   db.close();
 });
+
+test("PLUG-629 (§54.5, R25): tail migration adds janitor_rescues.acked_at, preserving existing rows with NULL", () => {
+  const idx = MIGRATIONS.findIndex((m) =>
+    m.includes("ALTER TABLE janitor_rescues ADD COLUMN acked_at INTEGER"),
+  );
+  assert.equal(idx, MIGRATIONS.length - 1, "acked_at migration must be at the tail of MIGRATIONS");
+  const db = new Database(":memory:");
+  for (const m of MIGRATIONS.slice(0, idx)) db.exec(m);
+  db.prepare(
+    `INSERT INTO janitor_rescues (
+      thread_id, ref, repo_root, reason, notified, error, created_at
+    ) VALUES
+      ('t-rescue-1', 'refs/orchestrator/rescue/t-rescue-1', '/repo/demo', 'заархивирован', 0, NULL, 1000),
+      ('t-rescue-2', NULL, '/repo/demo', 'удалён', 1, 'rev-parse failed', 2000)`,
+  ).run();
+  db.exec(MIGRATIONS[idx]!);
+  const cols = (
+    db.prepare(`PRAGMA table_info(janitor_rescues)`).all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  assert.ok(cols.includes("acked_at"), "janitor_rescues.acked_at column added");
+  const rows = db
+    .prepare(`SELECT thread_id, ref, notified, error, created_at, acked_at FROM janitor_rescues ORDER BY id`)
+    .all() as Array<{
+      thread_id: string;
+      ref: string | null;
+      notified: number;
+      error: string | null;
+      created_at: number;
+      acked_at: number | null;
+    }>;
+  assert.deepEqual(rows, [
+    {
+      thread_id: "t-rescue-1",
+      ref: "refs/orchestrator/rescue/t-rescue-1",
+      notified: 0,
+      error: null,
+      created_at: 1000,
+      acked_at: null,
+    },
+    {
+      thread_id: "t-rescue-2",
+      ref: null,
+      notified: 1,
+      error: "rev-parse failed",
+      created_at: 2000,
+      acked_at: null,
+    },
+  ]);
+  db.close();
+});
