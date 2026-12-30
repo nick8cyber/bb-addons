@@ -45,6 +45,7 @@ test("server.ts: initializes without ReferenceError and registers CLI and backgr
   // Verify background schedules were registered
   const bgScheduleNames = host.harness.registrations.schedules.map((s: { name: string }) => s.name);
   assert.ok(bgScheduleNames.includes("threads-delete-archived"));
+  assert.ok(bgScheduleNames.includes("threads-cold-store"));
   assert.ok(bgScheduleNames.includes("storage-native-rescan"));
   assert.ok(bgScheduleNames.includes("report-health"));
   assert.ok(bgScheduleNames.includes("threads-archive-idle"));

@@ -459,3 +459,50 @@ test("§9: no RPC API means not checked and unavailable (fail-closed)", async ()
   assert.deepEqual(snapshot.checked, { automations: false, orchestrator: false });
   assert.deepEqual(snapshot.unavailable, ["Plugin RPC API is unavailable"]);
 });
+
+test("C4: current orchestrator response (with or without extra createdAt/created_at fields) leaves orchestratorRescueRecordedAt empty", async () => {
+  const { evaluateThreadVeto } = await import("../src/veto.js");
+  const { DEFAULT_CONFIG } = await import("../src/config.js");
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const oldTs = now - 100 * 24 * 3600 * 1000;
+
+  for (const response of [
+    {
+      undeliveredRescueThreadIds: ["t-veto"],
+      janitorConfigured: true,
+      janitorEnabled: true,
+      janitorExcludedProjectIds: [],
+    },
+    {
+      undeliveredRescueThreadIds: ["t-veto"],
+      janitorConfigured: true,
+      janitorEnabled: true,
+      janitorExcludedProjectIds: [],
+      createdAt: oldTs,
+      created_at: oldTs,
+      rescueCreatedAt: { "t-veto": oldTs },
+    },
+  ]) {
+    const provider = createRpcThreadProtectionProvider({
+      checkAutomationTargets: false,
+      pluginsApi: {
+        callRpc: sdkLikeCallRpc(() => response),
+      },
+    });
+    const snapshot = await provider(["t-veto"]);
+    assert.deepEqual(snapshot.unavailable, []);
+    assert.equal(snapshot.orchestratorRescues.has("t-veto"), true);
+    assert.equal(snapshot.orchestratorRescueRecordedAt?.size ?? 0, 0);
+
+    const veto = evaluateThreadVeto(
+      {
+        threadId: "t-veto",
+        hasOrchestratorRescue: snapshot.orchestratorRescues.has("t-veto"),
+        orchestratorRescueRecordedAt: snapshot.orchestratorRescueRecordedAt?.get("t-veto") ?? null,
+      },
+      DEFAULT_CONFIG.protect,
+      { action: "cold-store", nowMs: now },
+    );
+    assert.equal(veto.allowed, false);
+  }
+});

@@ -5,6 +5,7 @@ export interface ProtectConfig {
   projects: string[];
   automationTargets: boolean;
   orchestratorRescue: boolean;
+  orchestratorRescueColdStoreGraceDays?: number;
 }
 
 export interface BackupCheckConfig {
@@ -22,6 +23,18 @@ export interface ThreadsDeleteArchivedConfig {
   hiddenAfterDays?: number;
   perProject: Record<string, number>;
   maxPerRun: number;
+  schedule: string;
+}
+
+export interface ThreadsColdStoreConfig {
+  enabled: boolean;
+  mode: ModuleMode;
+  afterDays: number;
+  hiddenAfterDays?: number;
+  perProject: Record<string, number>;
+  maxPerRun: number;
+  maxMoving: number;
+  coldDeleteAfterDays: number | null;
   schedule: string;
 }
 
@@ -90,6 +103,7 @@ export interface ReportHealthConfig {
 
 export interface ModulesConfig {
   "threads.deleteArchived": ThreadsDeleteArchivedConfig;
+  "threads.coldStore": ThreadsColdStoreConfig;
   "threads.archiveIdle": ThreadsArchiveIdleConfig;
   "git.copies": GitCopiesConfig;
   "storage.native": StorageNativeConfig;
@@ -106,6 +120,8 @@ export interface HousekeepingConfig {
   modules: ModulesConfig;
   machines: Record<string, Partial<ModulesConfig>>;
 }
+
+export type VetoAction = "delete" | "archive" | "cold-store";
 
 export interface VetoCheckInput {
   threadId: string;
@@ -124,6 +140,7 @@ export interface VetoCheckInput {
   isAutomationTarget?: boolean;
   isDutyThread?: boolean;
   hasOrchestratorRescue?: boolean;
+  orchestratorRescueRecordedAt?: number | null;
 }
 
 export interface VetoEvaluation {
@@ -157,7 +174,7 @@ export interface JournalEntry {
   timestamp: string;
   module: string;
   mode: ModuleMode;
-  action: "report" | "delete" | "archive" | "clean" | "skip" | "error";
+  action: "report" | "delete" | "archive" | "clean" | "skip" | "error" | "cold-store" | "cold-delete";
   targetId: string;
   targetType: "thread" | "thread_tree" | "directory" | "file" | "branch" | "session" | "storage";
   sizeBytes?: number | null;

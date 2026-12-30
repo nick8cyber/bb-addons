@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
@@ -13,18 +14,58 @@ type RpcArgs = { pluginId: string; method: string; input?: unknown; outputSchema
 
 const DAY = 86400000;
 
-/** Read-only `bb--storage-retention` methods with their public inputs (`null`). */
-function storageRetentionResponse(args: RpcArgs): unknown {
-  if (args.input !== null && args.method !== "preview") {
+const daysSchema = z.number().int().min(1).max(3650).nullable();
+const policyV052Schema = z
+  .object({
+    archiveAfterDays: daysSchema,
+    coldStoreAfterDays: daysSchema.default(null),
+    deleteAfterDays: daysSchema,
+    deleteStorageOnArchive: z.boolean().default(false),
+    deleteDevDataOnCheckoutRemoval: z.boolean().default(false),
+  })
+  .strict();
+const policyLegacySchema = z
+  .object({
+    archiveAfterDays: daysSchema,
+    deleteAfterDays: daysSchema,
+    deleteStorageOnArchive: z.boolean().default(false),
+    deleteDevDataOnCheckoutRemoval: z.boolean().default(false),
+  })
+  .strict();
+
+/** Read-only `bb--storage-retention` methods with strict schema validation (0.52.0 or legacy). */
+function storageRetentionResponse(args: RpcArgs, schemaMode: "0.52.0" | "legacy" = "0.52.0"): unknown {
+  if (args.input !== null && args.method !== "preview" && args.method !== "configure") {
     throw new Error("BbHttpError: HTTP 400: rpc input validation failed");
   }
+  const policySchema = schemaMode === "0.52.0" ? policyV052Schema : policyLegacySchema;
   switch (args.method) {
     case "state":
-      return { policy: { archiveAfterDays: null, deleteAfterDays: null, deleteStorageOnArchive: true }, lastRun: null };
+      return {
+        policy:
+          schemaMode === "0.52.0"
+            ? {
+                archiveAfterDays: null,
+                coldStoreAfterDays: null,
+                deleteAfterDays: null,
+                deleteStorageOnArchive: true,
+                deleteDevDataOnCheckoutRemoval: false,
+              }
+            : {
+                archiveAfterDays: null,
+                deleteAfterDays: null,
+                deleteStorageOnArchive: true,
+                deleteDevDataOnCheckoutRemoval: false,
+              },
+        lastRun: null,
+      };
     case "hosts":
     case "scanAll":
       return { hosts: [{ hostId: "host-a", report: null }], entryCleanups: [] };
     case "preview":
+      if (!policySchema.safeParse(args.input).success) {
+        throw new Error("BbHttpError: HTTP 400: rpc input validation failed (preview)");
+      }
       return { archiveCount: 0, deleteCount: 0 };
     default:
       throw new Error(`unexpected storage-retention call ${args.method}`);
@@ -226,9 +267,45 @@ test("integration: report has 0 unavailable protection data and 0 visible thread
     // Thread event counts came from sdk.threads.events.list without any bb.db file.
     assert.ok(eventsListCalls.length > 0);
     assert.ok(eventsListCalls.every((c) => c.order === "desc" && c.limit === "1"));
+
+    // Verify preview call carried exact 0.52.0 policy input.
+    const previewCall = calls.find((c) => c.pluginId === "bb--storage-retention" && c.method === "preview");
+    assert.deepEqual(previewCall?.input, {
+      archiveAfterDays: 30,
+      coldStoreAfterDays: null,
+      deleteAfterDays: 90,
+    });
   } finally {
     if (previousDataDir === undefined) delete process.env.BB_DATA_DIR;
     else process.env.BB_DATA_DIR = previousDataDir;
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("integration: storage.native report passes against legacy bb--storage-retention schema without coldStoreAfterDays", async () => {
+  const calls: RpcArgs[] = [];
+  const host = createFakePluginHost({
+    pluginId: "housekeeping",
+    settings: { configJson: JSON.stringify({ ...DEFAULT_CONFIG, enabled: true }) },
+    sdk: {
+      threads: { list: async () => [] },
+      environments: { list: async () => [] },
+      projects: { get: async () => ({ sources: [{ isDefault: true, path: "/tmp/repo" }] }) },
+      plugins: {
+        callRpc: async (args: RpcArgs) => {
+          calls.push(args);
+          return args.outputSchema!.parse(storageRetentionResponse(args, "legacy"));
+        },
+      },
+    },
+  } as never);
+  await plugin(host.bb);
+
+  const res = await host.harness.runCli(["report", "--module", "storage.native", "--json"]);
+  assert.equal(res.exitCode, 0, res.stderr);
+  const [storage] = JSON.parse(res.stdout) as Array<Record<string, unknown>>;
+  assert.equal(storage.status, "ok", JSON.stringify(storage));
+  assert.equal(storage.error, undefined);
+  const previewCall = calls.find((c) => c.method === "preview");
+  assert.deepEqual(previewCall?.input, { archiveAfterDays: 30, deleteAfterDays: 90 });
 });

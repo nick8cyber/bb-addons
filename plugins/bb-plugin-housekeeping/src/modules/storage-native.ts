@@ -8,8 +8,7 @@ export type StorageRetentionRpcApi = PluginsApiLike;
 /**
  * Output contracts for `bb--storage-retention` calls (public RPC contract of
  * the built-in plugin). The SDK parses every RPC response with `outputSchema`;
- * schemas are permissive for extra fields but strict about what is used here:
- * `hosts`/`scanAll` return `{ hosts: [{ hostId, ... }], ... }`.
+ * schemas are permissive for extra fields but strict about what is used here.
  */
 export const storageRetentionStateOutputSchema = z.record(z.string(), z.unknown());
 export const storageRetentionHostsOutputSchema = z
@@ -17,7 +16,34 @@ export const storageRetentionHostsOutputSchema = z
   .passthrough();
 export const storageRetentionOpaqueOutputSchema = z.unknown();
 
-const PLUGIN_ID = "bb--storage-retention";
+export const storageRetentionColdThreadRowSchema = z
+  .object({
+    threadId: z.string(),
+    projectId: z.string().nullable().optional(),
+    state: z.enum(["moving", "stored"]),
+    storedAt: z.number().nullable(),
+  })
+  .passthrough();
+
+export type StorageRetentionColdThreadRow = z.infer<typeof storageRetentionColdThreadRowSchema>;
+
+export const storageRetentionColdThreadsOutputSchema = z
+  .object({
+    threads: z.array(storageRetentionColdThreadRowSchema),
+    hasMore: z.boolean(),
+    movingCount: z.number().int().nonnegative(),
+  })
+  .passthrough();
+
+export type StorageRetentionColdThreadsPage = z.infer<typeof storageRetentionColdThreadsOutputSchema>;
+
+export const storageRetentionDeleteColdThreadOutputSchema = z
+  .object({
+    ok: z.literal(true),
+  })
+  .passthrough();
+
+export const STORAGE_RETENTION_PLUGIN_ID = "bb--storage-retention";
 
 export interface StorageNativeDeps {
   pluginsApi?: StorageRetentionRpcApi;
@@ -28,6 +54,17 @@ export interface StorageNativeDeps {
     warn(msg: string): void;
     error(msg: string): void;
   };
+}
+
+function extractPolicyObject(state: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!state) return null;
+  const policy = state.policy;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) return null;
+  return policy as Record<string, unknown>;
+}
+
+function hasOwnKey(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 export async function runStorageNative(
@@ -60,7 +97,7 @@ export async function runStorageNative(
   let pluginState: Record<string, unknown> | null = null;
   try {
     pluginState = (await deps.pluginsApi.callRpc({
-      pluginId: PLUGIN_ID,
+      pluginId: STORAGE_RETENTION_PLUGIN_ID,
       method: "state",
       input: null,
       outputSchema: storageRetentionStateOutputSchema,
@@ -73,7 +110,7 @@ export async function runStorageNative(
       module: "storage.native",
       mode,
       action: "skip",
-      targetId: PLUGIN_ID,
+      targetId: STORAGE_RETENTION_PLUGIN_ID,
       targetType: "storage",
       status: "skipped",
       reason,
@@ -84,8 +121,12 @@ export async function runStorageNative(
   }
 
   result.itemsExamined++;
-  // Failures of the read-only calls are surfaced in `error` so the live
-  // `report --module storage.native` sees callRpc regressions (§10).
+  const rawPolicy = extractPolicyObject(pluginState);
+  // Presence of `coldStoreAfterDays` in `state.policy` distinguishes BB builds
+  // with cold storage from older builds whose strict schema rejects the key (§6.4, §8).
+  const supportsColdStorePolicy = rawPolicy !== null && hasOwnKey(rawPolicy, "coldStoreAfterDays");
+
+  // Failures of configure/read-only calls are surfaced in `error` (§6.4, §10).
   const rpcFailures: string[] = [];
   const warnings: Record<string, number> = {};
   const warn = (message: string) => {
@@ -93,28 +134,57 @@ export async function runStorageNative(
     warnings[message] = (warnings[message] ?? 0) + 1;
   };
 
-  // 2. Ensure deleteStorageOnArchive is configured as requested. The native
-  // retention rules stay "never" (§4.1); the other policy flag is preserved.
-  if (modConfig.deleteStorageOnArchive && mode === "apply") {
-    const policy =
-      pluginState && typeof pluginState.policy === "object" && pluginState.policy
-        ? (pluginState.policy as Record<string, unknown>)
-        : {};
-    try {
-      await deps.pluginsApi.callRpc({
-        pluginId: PLUGIN_ID,
-        method: "configure",
-        input: {
-          archiveAfterDays: null,
-          deleteAfterDays: null,
-          deleteStorageOnArchive: true,
-          deleteDevDataOnCheckoutRemoval: policy.deleteDevDataOnCheckoutRemoval === true,
-        },
-        outputSchema: storageRetentionOpaqueOutputSchema,
-      });
-      result.itemsActioned++;
-    } catch (cfgErr) {
-      warn(`Failed to set deleteStorageOnArchive in storage-retention: ${String(cfgErr)}`);
+  // 2. In apply mode, always hold all native auto-rules at null regardless of
+  // `deleteStorageOnArchive`, while preserving unrelated flags (§6.4).
+  if (mode === "apply") {
+    if (!rawPolicy) {
+      rpcFailures.push("configure: state response is missing policy");
+    } else {
+      const configureInput: Record<string, unknown> = {
+        archiveAfterDays: null,
+        ...(supportsColdStorePolicy ? { coldStoreAfterDays: null } : {}),
+        deleteAfterDays: null,
+        deleteStorageOnArchive: modConfig.deleteStorageOnArchive
+          ? true
+          : rawPolicy.deleteStorageOnArchive === true,
+        deleteDevDataOnCheckoutRemoval: rawPolicy.deleteDevDataOnCheckoutRemoval === true,
+      };
+      try {
+        const rawConfigured = await deps.pluginsApi.callRpc({
+          pluginId: STORAGE_RETENTION_PLUGIN_ID,
+          method: "configure",
+          input: configureInput,
+          outputSchema: storageRetentionStateOutputSchema,
+        });
+        const configuredState = storageRetentionStateOutputSchema.parse(rawConfigured) as Record<string, unknown>;
+        const configuredPolicy = extractPolicyObject(configuredState);
+        if (!configuredPolicy) {
+          rpcFailures.push("configure: response is missing policy");
+        } else {
+          const nonNullRules: string[] = [];
+          if (configuredPolicy.archiveAfterDays !== null) {
+            nonNullRules.push(`archiveAfterDays=${String(configuredPolicy.archiveAfterDays)}`);
+          }
+          if (configuredPolicy.deleteAfterDays !== null) {
+            nonNullRules.push(`deleteAfterDays=${String(configuredPolicy.deleteAfterDays)}`);
+          }
+          if (
+            (supportsColdStorePolicy || hasOwnKey(configuredPolicy, "coldStoreAfterDays")) &&
+            configuredPolicy.coldStoreAfterDays !== null
+          ) {
+            nonNullRules.push(`coldStoreAfterDays=${String(configuredPolicy.coldStoreAfterDays)}`);
+          }
+          if (nonNullRules.length > 0) {
+            rpcFailures.push(
+              `configure: native retention auto-rules remained non-null (${nonNullRules.join(", ")})`,
+            );
+          } else {
+            result.itemsActioned++;
+          }
+        }
+      } catch (cfgErr) {
+        rpcFailures.push(`configure: ${String(cfgErr)}`);
+      }
     }
   }
 
@@ -122,7 +192,7 @@ export async function runStorageNative(
   let hostIds: string[] = [];
   try {
     const rawHosts = await deps.pluginsApi.callRpc({
-      pluginId: PLUGIN_ID,
+      pluginId: STORAGE_RETENTION_PLUGIN_ID,
       method: "hosts",
       input: null,
       outputSchema: storageRetentionHostsOutputSchema,
@@ -135,7 +205,7 @@ export async function runStorageNative(
   // 4. Disk report refresh across hosts (`scanAll`, input null)
   try {
     const rawScan = await deps.pluginsApi.callRpc({
-      pluginId: PLUGIN_ID,
+      pluginId: STORAGE_RETENTION_PLUGIN_ID,
       method: "scanAll",
       input: null,
       outputSchema: storageRetentionHostsOutputSchema,
@@ -147,16 +217,16 @@ export async function runStorageNative(
     rpcFailures.push(`scanAll: ${String(err)}`);
   }
 
-  // 5. Native preview of the retention rules
+  // 5. Native preview of the retention rules; include coldStoreAfterDays iff present in state.policy (§6.4)
   let preview: unknown = null;
+  const previewInput = supportsColdStorePolicy
+    ? { archiveAfterDays: 30, coldStoreAfterDays: null, deleteAfterDays: 90 }
+    : { archiveAfterDays: 30, deleteAfterDays: 90 };
   try {
     preview = await deps.pluginsApi.callRpc({
-      pluginId: PLUGIN_ID,
+      pluginId: STORAGE_RETENTION_PLUGIN_ID,
       method: "preview",
-      input: {
-        archiveAfterDays: 30,
-        deleteAfterDays: 90,
-      },
+      input: previewInput,
       outputSchema: storageRetentionOpaqueOutputSchema,
     });
   } catch (err) {
@@ -179,7 +249,7 @@ export async function runStorageNative(
       for (const action of cleanupActions) {
         try {
           await deps.pluginsApi.callRpc({
-            pluginId: PLUGIN_ID,
+            pluginId: STORAGE_RETENTION_PLUGIN_ID,
             method: action.method,
             input: action.input(hostId),
             outputSchema: storageRetentionOpaqueOutputSchema,
@@ -205,7 +275,7 @@ export async function runStorageNative(
     module: "storage.native",
     mode,
     action: mode === "apply" ? "clean" : "report",
-    targetId: PLUGIN_ID,
+    targetId: STORAGE_RETENTION_PLUGIN_ID,
     targetType: "storage",
     details: JSON.stringify({ pluginState, preview, hostsCount: hostIds.length, actions: actionSummary, rpcFailures }),
     status: rpcFailures.length > 0 ? "failed" : "ok",

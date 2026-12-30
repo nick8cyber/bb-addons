@@ -116,11 +116,14 @@ provider is configured and not only here.
 
 | file | what it is |
 | --- | --- |
-| `server.ts` | the provider declaration (`bb.providers.register`) |
-| `host.ts` | the `bb.host` artifact; exports `experimental_providerBridge` |
+| `server.ts` | the provider declaration (`bb.providers.register`), the account RPC and the pick for a new thread |
+| `host.ts` | the `bb.host` artifact; exports `experimental_providerBridge` and, as the default export, the host RPC (`accountStatus`, `selectAccount`, `skipPreserveWait`) |
 | `src/provider-bridge.ts` | the bridge: JSON-RPC handlers, session/turn state, agy → `thread/delta` translation |
 | `src/agy-cli.ts` | everything that knows agy's argv and its NDJSON dialect |
-| `app.tsx` | the `bb.app` frontend; registers the provider mark inline and the settings notice |
+| `src/account-status-contract.ts` | account schemas, RPC contracts and the pure functions behind the pill and the `session/replaced` text; bundled into the browser, so no `node:*` imports |
+| `src/account-status-host.ts` | the Node half: `thread-accounts-state.json`, switch bookkeeping shared by both bridges, the host RPC |
+| `src/AgyAccountStatus.tsx` | the account pill with its popover, the context card row, the context segment and the Info rows |
+| `app.tsx` | the `bb.app` frontend; registers the provider mark inline, the account UI and the settings notice |
 | `src/AgySafetySection.tsx` | that section: the setup steps, then what a turn may do without asking and what gets logged |
 | `icons/agy.svg` | the same mark as a file, served to clients as the provider `logoUrl` |
 | `harness.mjs` | protocol suite against the real agy (see below) |
@@ -130,6 +133,7 @@ provider is configured and not only here.
 | `harness-installs.mjs`, `harness-installs-commands.mjs` | the parallel-installs suites: strict per-install binary routing, live registry edits, `--rebind` under a running pool; the commands suite drives add-account/import staging, refusals and binding-write retries through `AGY_FAKE_CHECKPOINT_DIR` stop points |
 | `harness-quota-reconcile.mjs` | regression suite for live `agy -p /usage` quota cooldown reconciliation after subscription upgrade/renewal, sticky-owner preservation on `thread/resume`, and independent Gemini vs 3P (`claude-*`/`gpt-*`) bucket cooldowns |
 | `harness-plug624.mjs` | fail-closed sweep of orphaned `acp-shim/ctl-*.ndjson` files (§12.3) and `test:harnesses` runner checks |
+| `harness-plug626.mjs` | account visibility and the manual pick: live state deltas, `session/replaced` texts, the read-only host RPC, the server, "don't wait". Each scenario runs in its own process, a few at once; `PLUG626_ONLY=V1.3,V7` narrows it, `PLUG626_JOBS=<n>` sets how many run together |
 | `scripts/test-harnesses.mjs` | sequential runner for all offline `harness-*.mjs` suites (`npm run test:harnesses`) |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
@@ -611,6 +615,12 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   instance-local (keeper never syncs it), allowing the wrapper to restore an
   unknown thread's session after a wrapper restart.
 
+- **Shown account state (`thread-accounts-state.json`)**: the last account
+  state per `threadId` — label, status, deadlines, the last switch — plus the
+  account picked by hand and the "don't wait" request. Instance-local, at most
+  2 000 threads. It never decides who owns a conversation: that stays in
+  `conversations-state.json`.
+
 The shim always receives its own environment: every request carrying options
 (`thread/start|resume`, `turn/start`, `turn/steer`, internal starts) passes
 through `rewriteOptions`, ensuring `acpLaunchSpec` contains the environment
@@ -844,6 +854,37 @@ account up in the ledger and falls back when unknown.
 accounts that each refuse their first request, the rotation across homes
 with the proxy following its account, cooldowns in the ledger, and a sticky
 second turn that reuses the live child.
+
+### Seeing and choosing the account
+
+The pill next to the model picker shows which pool account the thread is on;
+in the new-thread composer, which one it would get.
+
+| pill | meaning |
+| --- | --- |
+| `● Авто: a1` / `📌 a1` | working on `a1`; chosen by the pool / by hand |
+| `● Авто → a1 · 3/5` | a new thread would start on `a1`; 3 of the 5 accounts that fit the model are open |
+| `⏳ a1 · сброс 3м 12с` | the quota is closed or the thread is waiting it out on the same account |
+| `↻ a1 → a2 · сброс 1ч 12м` | the next message moves the thread to `a2` |
+| `● a1 → a2` | the thread moved; the popover says why, when, and when `a1` reopens |
+| `📌 a1 → a2` | picked by hand: moves with the next message, or has already moved (see the tooltip) |
+| `⛔ a1`, `⛔ нет аккаунта` | parked with nowhere to go; nobody can take the model |
+
+The popover lists the pool with separate `Gemini` and `Claude / 3P` clocks.
+Clicking an open account picks it. An existing thread moves with its next
+message: a **new conversation that starts from a short handoff**, because agy
+cannot carry a conversation between accounts. The pick is a wish, not a lock —
+a long quota, parking or a model refusal still moves the thread on and returns
+it to "Auto". A keepalive ping or `/compact` leaves the pick for the next turn.
+While a thread waits out a short window, "Не ждать" moves it to a free account.
+
+Where plugin actions are hidden (a compact composer) the same text sits in the
+context row above the composer; wide panes have it in the thread context card
+and the Info tab. `session/replaced` names both accounts and the reason:
+`Account switched a1 → a2: the quota window closed on a1 (resets at …); …`.
+
+The browser gets account labels — often e-mail addresses — but never tokens,
+proxies, paths, install environments or raw error texts.
 
 ### Running through the agent-proxy core (many accounts, many IPs)
 
