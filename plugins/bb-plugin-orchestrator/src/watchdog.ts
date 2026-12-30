@@ -14,6 +14,7 @@
  * `delegate` and `cancel` cannot interleave.
  */
 import { delegationAdmissionContext, launchZeroLeakInputs, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { unlink } from "node:fs/promises";
 import {
@@ -158,6 +159,21 @@ import {
   resolveTaskSpecContract,
 } from "./spec-gate.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
+import type { KeepAliveDeps, KeepAliveProviderUsage } from "./keepalive.js";
+import {
+  BUILTIN_LONG_QUOTA_PATTERNS,
+  classifyQuotaHold,
+  createQuotaProbe,
+  DEFAULT_LONG_QUOTA_HOLD_MINUTES,
+  describeHold,
+  matchesPatterns,
+  probeAllowedFor,
+  QUOTA_CATEGORIES,
+  resetHoldPlan,
+  usageResetAt,
+  type QuotaHoldPlan,
+  type QuotaRefusal,
+} from "./quota-hold.js";
 import {
   createTrackerStatusClient,
   type TrackerLookup,
@@ -177,11 +193,17 @@ export const BUILTIN_QUOTA_PATTERNS = [
 /** §5.3: a start failure before the first turn reads as `unavailable`. */
 const THREAD_START_FAILED = "thread.start failed";
 
-/** §5.2 typed signal: `errorInfo.category` values that mean quota. */
-const QUOTA_CATEGORIES = new Set(["rate-limit", "billing"]);
 /** §18.5 (PLUG-245): дефолты policy.timing — значения переопределяются
  * ключами `timing` политики. */
 const DEFAULT_QUOTA_HOLD_MINUTES = 15;
+/** §52.2 п.2 (PLUG-591): a refusal without a text gets one more journal
+ * read after this long — the error event may still be on its way. */
+const QUOTA_TEXT_RETRY_MS = 5_000;
+/** §52.1 п.5: one `usageLimits` answer serves every refusal this long. */
+const QUOTA_USAGE_SHARE_MS = 60_000;
+const QUOTA_USAGE_TIMEOUT_MS = 15_000;
+/** `turnTailVerdict` placeholders — an error event that names no cause. */
+const TEXTLESS_ERRORS = new Set(["provider/error", "system/error", "turn failed"]);
 const DEFAULT_APPROVAL_REPEAT_MINUTES = 10;
 const DEFAULT_POST_DISPATCH_GRACE_MINUTES = 5;
 const DEFAULT_BB_NOTIFY_WAIT_SECONDS = 120;
@@ -277,6 +299,8 @@ const requestText = (e: WatchdogThreadEvent): string =>
     .join("")
     .trim();
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const unrefSleep = (ms: number) =>
+  new Promise<void>((resolve) => void setTimeout(resolve, ms).unref?.());
 
 /**
  * §16.1 shared loop: drop the thread's queued BB auto-retry rows before
@@ -371,6 +395,8 @@ export interface WatchdogThreadDto {
   /** §16.5 binding verify: the executor's parent link and notify mode. */
   parentThreadId?: string | null;
   parentNotifications?: string | null;
+  /** §52.4 п.5 (PLUG-591): the probe's personal folder, removed after it. */
+  environmentId?: string | null;
   /** §5.6 (r33.11): the coordinator's bb project — the backlog check
    * lists tasks of the tracker projects linked to it. */
   projectId?: string | null;
@@ -419,6 +445,8 @@ export interface WatchdogThreads {
     input: unknown[];
   }): Promise<unknown>;
   stop(args: { threadId: string }): Promise<unknown>;
+  /** §52.4 п.5 (PLUG-591): a finished quota probe is archived. */
+  archive?(args: { threadId: string }): Promise<unknown>;
   updatePluginMetadata?(args: {
     threadId: string;
     pluginId: "orchestrator";
@@ -584,6 +612,9 @@ export interface WatchdogDeps {
   policy?(): Policy | null;
   project?: any;
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
+  /** §52.1 п.5 (PLUG-591): `bb.sdk.system.usageLimits`. Absent → a hold
+   * keeps the term its refusal text gave. */
+  usageLimits?: KeepAliveDeps["usageLimits"];
   /** §18.6 + §41.9 п.4: handoff path (per-project with global fallback). */
   handoffPath?(projectId?: string | null): string;
   /** §36.4а HANDOFF п.3 (PLUG-564): decorate a delegation result for an orchestrator/architect. */
@@ -1070,8 +1101,9 @@ export function createWatchdog(deps: WatchdogDeps) {
   const t = deps.t ?? T_RU;
   /** `system/thread/interrupted` seen in the stream since the latest turn. */
   const interrupted = new Set<number>();
-  /** Latest provider/system error text per delegation, for `failed` reports. */
-  const lastErrorText = new Map<number, string>();
+  /** Latest provider/system error per delegation, for `failed` reports;
+   * `at` is the event's own time (§52.2 п.1). */
+  const lastErrorText = new Map<number, QuotaRefusal>();
 
   const clearMarks = (id: number) => {
     interrupted.delete(id);
@@ -1122,11 +1154,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
   };
 
-
-  const matchesQuota = (text: string, patterns: readonly string[]) => {
-    const hay = text.toLowerCase();
-    return patterns.some((p) => hay.includes(p.toLowerCase()));
-  };
+  const matchesQuota = matchesPatterns;
 
   /**
    * §5.3 `unavailable`: a `thread.start failed` error while no turn ever
@@ -1220,6 +1248,10 @@ export function createWatchdog(deps: WatchdogDeps) {
       }
       return cachedGroups;
     };
+    const longPatterns = [
+      ...BUILTIN_LONG_QUOTA_PATTERNS,
+      ...(route?.longQuotaPatterns ?? []),
+    ];
     return {
       load,
       projectPolicyInvalid,
@@ -1228,7 +1260,13 @@ export function createWatchdog(deps: WatchdogDeps) {
       level: load.policy?.levels[row.level],
       route,
       quotaGroups,
-      patterns: [...BUILTIN_QUOTA_PATTERNS, ...(route?.quotaPatterns ?? [])],
+      // §52.1 п.3: a long-limit text is a quota outcome by itself.
+      patterns: [
+        ...BUILTIN_QUOTA_PATTERNS,
+        ...(route?.quotaPatterns ?? []),
+        ...longPatterns,
+      ],
+      longPatterns,
       unavailablePatterns: [
         ...BUILTIN_UNAVAILABLE_PATTERNS,
         ...(route?.unavailablePatterns ?? []),
@@ -2322,7 +2360,94 @@ export function createWatchdog(deps: WatchdogDeps) {
     await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "stalled", detail);
   };
 
-  const toQuota = async (row: DelegationRow, detail: string) => {
+  /** §52.2 п.2: the refusal the journal holds for the current turn. */
+  const refusalFromJournal = async (row: DelegationRow): Promise<QuotaRefusal | undefined> => {
+    const verdict = await lastTurnError(row);
+    return verdict && "text" in verdict && !TEXTLESS_ERRORS.has(verdict.text)
+      ? { text: verdict.text, at: verdict.at }
+      : undefined;
+  };
+
+  let usageShared: { at: number; data: Promise<Record<string, KeepAliveProviderUsage> | null> } | null = null;
+  /** §52.1 п.5: one bounded request shared by every refusal of a minute;
+   * a failed one is shared too — the limit it asks about is still there. */
+  const sharedUsage = (): Promise<Record<string, KeepAliveProviderUsage> | null> => {
+    const at = now();
+    if (usageShared && at - usageShared.at < QUOTA_USAGE_SHARE_MS) return usageShared.data;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const data = Promise.race([
+      Promise.resolve()
+        .then(() => deps.usageLimits!({ refresh: true, signal: controller.signal }))
+        .catch((e) => {
+          log.warn?.(`orchestrator: quota-hold usageLimits: ${message(e)}`);
+          return null;
+        }),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve(null);
+        }, QUOTA_USAGE_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+    usageShared = { at, data };
+    return data;
+  };
+
+  /**
+   * §52.1 п.5 / §52.2 п.2: sharpen a `short` or `long` hold in the
+   * background — the reissue never waits for it. Every write goes through
+   * the hold's own token, so a newer hold is never touched.
+   */
+  const refineQuotaHold = async (input: {
+    row: DelegationRow;
+    groups: readonly string[];
+    token: string;
+    setAt: number;
+    textMissing: boolean;
+    classify(refusal: QuotaRefusal): QuotaHoldPlan;
+    longMinutes: number;
+    probeAllowed: boolean;
+  }): Promise<void> => {
+    const { row, token, setAt } = input;
+    const rewrite = (plan: QuotaHoldPlan, reason?: string) => {
+      for (const group of input.groups) {
+        const done = store.replaceHold(group, token, {
+          kind: plan.kind,
+          until: plan.until,
+          probe_at: plan.probeAt,
+          ...(reason ? { reason: reason.slice(0, 200) } : {}),
+        });
+        if (done) {
+          log.info?.(describeHold("refine", { quota_group: group, kind: plan.kind, until: plan.until }));
+        }
+      }
+    };
+    if (input.textMissing) {
+      await (deps.sleep ?? unrefSleep)(QUOTA_TEXT_RETRY_MS);
+      const refusal = await refusalFromJournal(row);
+      const plan = refusal ? input.classify(refusal) : undefined;
+      if (plan && plan.kind !== "short") rewrite(plan, refusal!.text);
+      if (plan?.kind === "reset") return;
+    }
+    // §52.1 п.5: usage answers for the accounts of this machine only.
+    if (!deps.usageLimits || row.remote_host_id) return;
+    const usage = (await sharedUsage())?.[row.provider];
+    const resetAt = await usageResetAt(
+      usage,
+      async () => (await presetModelMap(deps.bbCli)).get(row.preset),
+      now(),
+    );
+    if (resetAt === null) return;
+    rewrite(resetHoldPlan({
+      resetAt, setAt, longMinutes: input.longMinutes, probeAllowed: input.probeAllowed,
+    }));
+  };
+
+  /** `refusal` is the provider's FULL text (§52.2 п.1); `detail` is what
+   * people read. Without it the turn's journal tail is asked. */
+  const toQuota = async (row: DelegationRow, detail: string, refusal?: QuotaRefusal) => {
     await stopRemoteCheckpointLoop(row.id);
     const fresh0 = store.get(row.id);
     if (!fresh0 || !(isActive(fresh0.status) || fresh0.status === "failed")) {
@@ -2332,6 +2457,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       const gate = await gateRemoteDelegationForFailover(fresh0, {
         kind: "quota",
         detail,
+        ...(refusal ? { refusal } : {}),
         infrastructureFailover: false,
       });
       if (gate === "quarantined") return;
@@ -2348,11 +2474,44 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     clearMarks(fresh.id);
     const info = await routeInfo(fresh);
-    const p2 = info.monitoringPolicy;
-    const holdMs =
-      (p2?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
-    for (const group of await info.quotaGroups()) {
-      store.hold(group, now() + holdMs, detail.slice(0, 200));
+    const timing = info.monitoringPolicy?.timing;
+    if (!refusal) {
+      refusal = await refusalFromJournal(fresh);
+      if (refusal) detail = `${detail} — ${refusal.text.slice(0, 200)}`;
+    }
+    const groups = await info.quotaGroups();
+    const probeAllowed = probeAllowedFor(
+      (await deps.loadPolicy().catch(() => null))?.policy, fresh.route, fresh.provider,
+    );
+    const setAt = now();
+    const longMinutes = timing?.longQuotaHoldMinutes ?? DEFAULT_LONG_QUOTA_HOLD_MINUTES;
+    const classify = (r: QuotaRefusal) => classifyQuotaHold({
+      ...r,
+      now: setAt,
+      longPatterns: info.longPatterns,
+      shortMinutes: timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES,
+      longMinutes,
+      probeAllowed,
+    });
+    const plan = classify(refusal ?? { text: "", at: setAt });
+    const token = randomUUID();
+    for (const group of groups) {
+      const written = store.hold(group, plan.until, detail.slice(0, 200), "quota", {
+        now: setAt,
+        kind: plan.kind,
+        token,
+        probeAt: plan.probeAt,
+        probeRoute: fresh.route,
+      });
+      if (written) {
+        log.info?.(describeHold("set", { quota_group: group, kind: plan.kind, until: plan.until }));
+      }
+    }
+    if (plan.kind !== "reset") {
+      void refineQuotaHold({
+        row: fresh, groups, token, setAt, classify, longMinutes, probeAllowed,
+        textMissing: refusal === undefined,
+      }).catch((e) => log.warn?.(`orchestrator: quota-hold refine: ${message(e)}`));
     }
     await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "quota", detail);
   };
@@ -2393,7 +2552,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     const p3 = await monitoringPolicyForRow(fresh);
     const holdMs =
       (p3?.timing?.quotaHoldMinutes ?? DEFAULT_QUOTA_HOLD_MINUTES) * 60_000;
-    store.hold(fresh.route, now() + holdMs, reason);
+    store.hold(fresh.route, now() + holdMs, reason, "quota", { now: now() });
     store.addSetupError(fresh.id, "outcome-detail", reason);
     await outcomeAndMaybeReissue(store.get(fresh.id) ?? fresh, "unavailable", detail);
   };
@@ -2429,7 +2588,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       markReleaseAuditReissuePending(curBefore, "unavailable");
     }
     store.setOutcomeStatus(row.id, "stalled", now());
-    store.hold(row.route, now() + holdMs, reason);
+    store.hold(row.route, now() + holdMs, reason, "quota", { now: now() });
     store.addSetupError(row.id, "outcome-detail", reason);
     await outcomeAndMaybeReissue(store.get(row.id) ?? row, "unavailable", text);
     return true;
@@ -2454,6 +2613,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     {
       kind: "lease" | "failed" | "stalled" | "quota" | "unavailable";
       detail: string;
+      /** §52.2 п.1: the full refusal text outlives the lease barrier. */
+      refusal?: QuotaRefusal;
       infrastructureFailover: boolean;
     }
   >();
@@ -2742,6 +2903,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     opts: {
       kind: "lease" | "failed" | "stalled" | "quota" | "unavailable";
       detail: string;
+      refusal?: QuotaRefusal;
       infrastructureFailover: boolean;
       alreadyFenced?: boolean;
       alreadyBootChanged?: boolean;
@@ -2842,8 +3004,11 @@ export function createWatchdog(deps: WatchdogDeps) {
       prevPending && prevPending.kind !== "lease" && opts.kind === "lease"
         ? prevPending.kind
         : opts.kind;
+    const refusal =
+      opts.refusal ?? (nextKind === prevPending?.kind ? prevPending.refusal : undefined);
     quarantinePending.set(cur.id, {
       kind: nextKind,
+      ...(refusal ? { refusal } : {}),
       detail:
         prevPending && nextKind === prevPending.kind && opts.kind === "lease"
           ? prevPending.detail
@@ -2908,7 +3073,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (kind === "stalled") {
       await toStalled(afterFence, detail);
     } else if (kind === "quota") {
-      await toQuota(afterFence, detail);
+      await toQuota(afterFence, detail, pending?.refusal);
     } else if (kind === "unavailable") {
       await toUnavailable(afterFence, detail);
     } else {
@@ -3432,7 +3597,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     if (ev.type === "provider/error" || ev.type === "system/error") {
       const text = errorTextOf(data);
-      if (text) lastErrorText.set(id, text);
+      const refusal = text ? { text, at: ev.createdAt } : undefined;
+      if (refusal) lastErrorText.set(id, refusal);
       // §5.2 rev 13: a provider that says "I will retry" is not a quota.
       if (data.willRetry === true) return false;
       // §16.1: mid-turn quota is decided by the typed category ONLY — a
@@ -3443,7 +3609,11 @@ export function createWatchdog(deps: WatchdogDeps) {
         data.errorInfo as { category?: unknown } | undefined
       )?.category;
       if (typeof category === "string" && QUOTA_CATEGORIES.has(category)) {
-        await toQuota(row, `${ev.type}: ${category}`);
+        await toQuota(
+          row,
+          `${ev.type}: ${category}${text ? ` — ${text.slice(0, 200)}` : ""}`,
+          refusal,
+        );
         return true;
       }
       return false;
@@ -3455,10 +3625,11 @@ export function createWatchdog(deps: WatchdogDeps) {
         data.error as Record<string, unknown> | undefined,
       );
       if (errText) {
-        lastErrorText.set(id, errText);
+        const refusal = { text: errText, at: ev.createdAt };
+        lastErrorText.set(id, refusal);
         const info = await routeInfo(row);
         if (matchesQuota(errText, info.patterns)) {
-          await toQuota(row, `turn/completed: ${errText.slice(0, 200)}`);
+          await toQuota(row, `turn/completed: ${errText.slice(0, 200)}`, refusal);
           return true;
         }
       }
@@ -3558,8 +3729,8 @@ export function createWatchdog(deps: WatchdogDeps) {
    */
   const lastTurnError = async (
     row: DelegationRow,
-  ): Promise<{ text: string } | { clean: true; completed: boolean } | null> => {
-    if (!row.thread_id) return { clean: true, completed: false };
+  ): Promise<TurnTailVerdict | null> => {
+    if (!row.thread_id) return { clean: true, completed: false, interrupted: false };
     let events: WatchdogThreadEvent[];
     try {
       events = await deps.threads.events.list({
@@ -3584,16 +3755,17 @@ export function createWatchdog(deps: WatchdogDeps) {
    */
   const handleErrored = async (
     row: DelegationRow,
-    text: string,
+    refusal: QuotaRefusal,
     at: number,
   ) => {
+    const { text } = refusal;
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return;
     // §16.1: a queued BB auto-retry is not an `errored` — checked first.
     if (await retryBlocksOutcome(fresh)) return;
     const info = await routeInfo(fresh);
     if (matchesQuota(text, info.patterns)) {
-      await toQuota(fresh, `errored: ${text.slice(0, 200)}`);
+      await toQuota(fresh, `errored: ${text.slice(0, 200)}`, refusal);
       return;
     }
     if (isUnavailable(fresh, text, info.unavailablePatterns)) {
@@ -5266,7 +5438,7 @@ ${specNextStep}` : "");
       const verdict = await lastTurnError(row);
       if (verdict === null) return; // unreadable journal is not a clean one
       if ("text" in verdict) {
-        await handleErrored(row, verdict.text, now());
+        await handleErrored(row, verdict, now());
         return;
       }
       // §17.2 (С2): `done` stands on the last turn's `turn/completed`
@@ -6660,10 +6832,11 @@ ${specNextStep}` : "");
     }
     // §5.2: the failed-vs-quota decision needs the turn's events read.
     if (!streamRead) return;
-    const text = error ?? lastErrorText.get(fresh.id) ?? "thread failed";
+    const last = lastErrorText.get(fresh.id);
+    const text = error ?? last?.text ?? "thread failed";
     const info = await routeInfo(fresh);
     if (matchesQuota(text, info.patterns)) {
-      await toQuota(fresh, `thread.failed: ${text.slice(0, 200)}`);
+      await toQuota(fresh, `thread.failed: ${text.slice(0, 200)}`, { text, at: last?.at ?? now() });
     } else if (isUnavailable(fresh, text, info.unavailablePatterns)) {
       await toUnavailable(fresh, `thread.failed: ${text.slice(0, 200)}`);
     } else {
@@ -6698,12 +6871,11 @@ ${specNextStep}` : "");
     }
     // §5.2: the failed-vs-quota decision needs the turn's events read.
     if (!streamRead) return;
-    const text =
-      lastErrorText.get(fresh.id) ??
-      `turn failed${category ? ` (${category})` : ""}`;
+    const last = lastErrorText.get(fresh.id);
+    const text = last?.text ?? `turn failed${category ? ` (${category})` : ""}`;
     const info = await routeInfo(fresh);
     if (matchesQuota(text, info.patterns)) {
-      await toQuota(fresh, `turn.failed: ${text.slice(0, 200)}`);
+      await toQuota(fresh, `turn.failed: ${text.slice(0, 200)}`, { text, at: last?.at ?? now() });
     } else if (isUnavailable(fresh, text, info.unavailablePatterns)) {
       await toUnavailable(fresh, `turn.failed: ${text.slice(0, 200)}`);
     } else {
@@ -8307,10 +8479,11 @@ ${specNextStep}` : "");
       } else if (thread.status === "error") {
         // §16.1: a queued BB auto-retry is not an outcome — checked first.
         if (!(await retryBlocksOutcome(fresh))) {
-          const text = lastErrorText.get(fresh.id) ?? "thread failed";
+          const last = lastErrorText.get(fresh.id);
+          const text = last?.text ?? "thread failed";
           const info = await routeInfo(fresh);
           if (matchesQuota(text, info.patterns)) {
-            await toQuota(fresh, `thread.error: ${text.slice(0, 200)}`);
+            await toQuota(fresh, `thread.error: ${text.slice(0, 200)}`, { text, at: last?.at ?? now() });
           } else if (isUnavailable(fresh, text, info.unavailablePatterns)) {
             await toUnavailable(fresh, `thread.error: ${text.slice(0, 200)}`);
           } else {
@@ -8935,7 +9108,22 @@ ${specNextStep}` : "");
     await evaluateIdle(cur, thread, streamRead);
   };
 
+  const quotaProbe = createQuotaProbe({
+    store,
+    bbCli: deps.bbCli,
+    threads: deps.threads,
+    loadPolicy: deps.loadPolicy,
+    cancelRetries: (threadId) => cancelProviderRetries(deps.providerRetry, threadId),
+    turnTailVerdict,
+    quotaPatterns: BUILTIN_QUOTA_PATTERNS,
+    now,
+    log,
+  });
+
   return {
+    /** §52.4 (PLUG-591): the 60 s quota-probe beat — OFF `enqueue`: it
+     * spawns a thread and must not serialise against dispatch/finalize. */
+    probeQuotaHolds: () => quotaProbe.tick(),
     /** §17.2 (e2e 1): force the row's bookkeeping up to date (merge). */
     syncDelegation: (row: DelegationRow) =>
       deps.enqueue(() => syncDelegationRow(row)),

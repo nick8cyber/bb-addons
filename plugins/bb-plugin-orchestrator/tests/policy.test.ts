@@ -934,3 +934,27 @@ test("PLUG-540 (CR6/CR7) policy rolePack accepts a bare id and release-audit rej
   const error = audit.errors.find(({ path }) => path === "levels.release-audit.rolePack");
   assert.match(error?.message ?? "", /^role-level-mismatch:/);
 });
+
+test("PLUG-591 (§52.5 п.1–2): longQuotaHoldMinutes bounds and longQuotaPatterns rules", () => {
+  const load = (extra: Record<string, unknown>, route: Record<string, unknown> = {}) =>
+    parsePolicy(JSON.stringify({
+      version: 1,
+      publicProjects: ["proj_main"],
+      levels: { simple: { chain: ["r"] } },
+      routes: { r: { preset: "r", provider: "agy", ...route } },
+      ...extra,
+    }));
+  for (const ok of [60, 1440, 10_080]) {
+    assert.equal(load({ timing: { longQuotaHoldMinutes: ok } }).policy!.timing!.longQuotaHoldMinutes, ok);
+  }
+  for (const bad of [59, 10_081, "day"]) {
+    const res = load({ timing: { longQuotaHoldMinutes: bad } });
+    assert.deepEqual(res.errors, []);
+    assert.equal(res.policy!.timing?.longQuotaHoldMinutes, undefined);
+    assert.ok(res.warnings.some((w) => w.path === "timing.longQuotaHoldMinutes"));
+  }
+  assert.deepEqual(load({}, { longQuotaPatterns: [" monthly cap "] }).policy!.routes.r!.longQuotaPatterns, ["monthly cap"]);
+  assert.equal(load({}, { longQuotaPatterns: "x" }).errors[0]!.path, "routes.r.longQuotaPatterns");
+  assert.equal(load({}, { longQuotaPatterns: ["x", ""] }).errors[0]!.path, "routes.r.longQuotaPatterns[1]");
+  assert.equal(load({}, { longQuotaPatterns: Array(21).fill("x") }).errors[0]!.path, "routes.r.longQuotaPatterns");
+});

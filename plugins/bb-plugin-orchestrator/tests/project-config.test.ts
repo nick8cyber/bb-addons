@@ -160,6 +160,7 @@ test("PLUG-532 (P1) routes: null deletion, timing patch, new route missing provi
     ["quotaGroup", "medium"],
     ["maxActive", 2],
     ["quotaPatterns", ["429"]],
+    ["longQuotaPatterns", ["monthly cap"]],
     ["unavailablePatterns", ["missing"]],
     ["confidentialPathsAllowed", false],
   ];
@@ -179,6 +180,29 @@ test("PLUG-532 (P1) routes: null deletion, timing patch, new route missing provi
       `expected pol.projectQuotaShared for ${field}, got ${JSON.stringify(res.load.errors)}`,
     );
   }
+});
+
+test("PLUG-591 (§52.5 п.3): a project layer cannot set the long hold; its own new route may name patterns", () => {
+  const { text, load } = parseGlobal();
+  for (const value of [1440, 120, null]) {
+    const res = resolveEffectivePolicy(
+      text,
+      { policy: { timing: { longQuotaHoldMinutes: value } } },
+      { projectId: "proj_alpha", globalLoad: load, t: T },
+    );
+    assert.equal(res.load.policy, null);
+    assert.deepEqual(res.load.errors, [{
+      path: "projectConfigs.proj_alpha.policy.timing.longQuotaHoldMinutes",
+      message: T("pol.projectQuotaShared"),
+    }]);
+  }
+  const own = resolveEffectivePolicy(
+    text,
+    { policy: { routes: { own: { preset: "own", provider: "agy", longQuotaPatterns: ["monthly cap"] } } } },
+    { projectId: "proj_alpha", globalLoad: load, t: T },
+  );
+  assert.deepEqual(own.load.errors, []);
+  assert.deepEqual(own.load.policy!.routes.own!.longQuotaPatterns, ["monthly cap"]);
 });
 
 test("PLUG-532 (P1) new route quota inheritance, deleted global route, presetAliases, ambiguous groups", () => {

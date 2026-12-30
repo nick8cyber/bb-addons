@@ -39,6 +39,8 @@ export interface PolicyRoute {
   provider: string;
   quotaGroup?: string;
   quotaPatterns?: string[];
+  /** §52.1 п.3 (PLUG-591): monthly/weekly limit texts of this route. */
+  longQuotaPatterns?: string[];
   unavailablePatterns?: string[];
   /** §2 rule 4: per-route first-response window, overrides the global one. */
   firstResponseSeconds?: number;
@@ -168,6 +170,9 @@ export type PolicyNodePolicy = Record<string, PolicyNodeConfig>;
 export interface PolicyTiming {
   /** Холд квоты/маршрута после quota/unavailable (default 15). */
   quotaHoldMinutes?: number;
+  /** §52.5 п.1 (PLUG-591): холд месячного/недельного лимита без времени
+   * сброса и шаг пробы (default 1440). */
+  longQuotaHoldMinutes?: number;
   /** Повторная строка «ждёт решения» не чаще (default 10). */
   approvalRepeatMinutes?: number;
   /** Окно неизвестного результата раздачи (default 5). */
@@ -367,7 +372,7 @@ export function parsePolicy(
       }
       // Rules 5 + 6: quota and removed-model pattern lists share the shape.
       const patternsOf = (
-        key: "quotaPatterns" | "unavailablePatterns",
+        key: "quotaPatterns" | "longQuotaPatterns" | "unavailablePatterns",
       ): string[] | undefined => {
         const raw = value[key];
         if (raw === undefined) return undefined;
@@ -384,6 +389,7 @@ export function parsePolicy(
         return raw.map((p) => (p as string).trim());
       };
       const quotaPatterns = patternsOf("quotaPatterns");
+      const longQuotaPatterns = patternsOf("longQuotaPatterns");
       const unavailablePatterns = patternsOf("unavailablePatterns");
       // Rule 4, per route: a cold-start-heavy provider gets its own window.
       let routeFirst: number | undefined;
@@ -466,6 +472,7 @@ export function parsePolicy(
             ? { quotaGroup: value.quotaGroup }
             : {}),
           ...(quotaPatterns ? { quotaPatterns } : {}),
+          ...(longQuotaPatterns ? { longQuotaPatterns } : {}),
           ...(unavailablePatterns ? { unavailablePatterns } : {}),
           ...(routeFirst !== undefined
             ? { firstResponseSeconds: routeFirst }
@@ -809,6 +816,7 @@ export function parsePolicy(
         Record<keyof PolicyTiming, [number, number]>
       > = {
         quotaHoldMinutes: [1, 1440],
+        longQuotaHoldMinutes: [60, 10_080],
         approvalRepeatMinutes: [1, 1440],
         postDispatchGraceMinutes: [1, 1440],
         bbNotifyWaitSeconds: [5, 3600],

@@ -56,8 +56,9 @@
   (`not-a-coordinator`).
 - **Сторож** (фоновый сервис, §5): окно первого ответа
   (`firstResponseSeconds`) → `stalled` + остановка; определение квоты
-  (`errorInfo.category`, затем текстовые паттерны) → `quota`, 15-минутный
-  `route_holds` на квотную группу; снятая модель (`thread.start failed`
+  (`errorInfo.category`, затем текстовые паттерны) → `quota` и запись
+  `route_holds` на квотную группу (см. «Удержание квоты»); снятая модель
+  (`thread.start failed`
   до первого хода, паттерны `model not found`) → `unavailable`:
   `stalled`, 15-минутный холд на сам маршрут, без остановки — исполнитель
   не запускался; исходы `done`/`cancelled`/`failed`/`approval`/`timeout`;
@@ -458,6 +459,18 @@ BB, плагин шлёт только строку запуска и строк
   (по умолчанию 1200) раздача идёт на следующий маршрут цепочки либо
   проваливается `route-busy-timeout`, если альтернатив нет. Очередь
   считается в `limits.maxActive`.
+- **Удержание квоты** (§52): группа, получившая отказ, закрыта до времени
+  сброса из текста отказа или из полностью израсходованного окна
+  `usageLimits`; месячный или недельный лимит без времени —
+  `timing.longQuotaHoldMinutes` (по умолчанию 1440); остальное —
+  `timing.quotaHoldMinutes`. `routes.<имя>.longQuotaPatterns` (до 20 строк)
+  добавляет к встроенным тексты месячного и недельного лимита этого
+  маршрута. Пока длинное удержание живо, один скрытый запрос за
+  `longQuotaHoldMinutes` проверяет, не открылся ли лимит: он идёт в личном
+  проекте, заход задачи не тратит и через маршрут `public` не отправляется.
+  Короткое удержание не заменяет длинное. `bb orchestrator holds [--json]`
+  показывает живые удержания квоты, `bb orchestrator holds clear <группа>`
+  снимает одно раньше срока (владелец, координатор или архитектор).
 - **Алиасы политики** (§20.3): `routeAliases`, `presetAliases` и
   `quotaGroupAliases` переводят имена маршрутов, пресетов и квотных
   групп — зашитых имён провайдеров нет. Прямое совпадение в конфиге
@@ -930,7 +943,9 @@ reloadPlugins: true`, `prBody: "Источник: bb тред {thread}\n\nЗад
 должны (`setsid`, двойной fork): ушедший из группы процесс уборку
 переживёт.
 Таймауты сторожа — `policy.timing`:
-`quotaHoldMinutes` (15), `approvalRepeatMinutes` (10),
+`quotaHoldMinutes` (15), `longQuotaHoldMinutes` (1440, 60–10080, только
+в общей политике — слой проекта его не задаёт),
+`approvalRepeatMinutes` (10),
 `postDispatchGraceMinutes` (5), `bbNotifyWaitSeconds` (120),
 `coordinatorWatchdogEnabled` (true), `coordinatorIdleMinutes` (5),
 `coordinatorMaxNudges` (3). Значения

@@ -51,6 +51,7 @@ import {
   type Policy,
   type PolicyIssue,
   type PolicyLoad,
+  canonicalQuotaGroup,
 } from "./src/policy.js";
 import { collectSpecPostCodeEvidence, findVerifiedCodeTip, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
 import {
@@ -169,6 +170,7 @@ import {
   providerRetryCli,
   type WatchdogThreads,
 } from "./src/watchdog.js";
+import { describeHold } from "./src/quota-hold.js";
 import {
   cancelHelper,
   createHelperWatchdog,
@@ -6610,6 +6612,7 @@ export async function createPlugin(
     },
     send: (a) => bb.sdk.threads.send(a as never),
     stop: (a) => bb.sdk.threads.stop(a),
+    archive: (a) => bb.sdk.threads.archive(a),
     updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a as never),
     output: (a) => bb.sdk.threads.output(a),
     update: (a) => bb.sdk.threads.update(a as never),
@@ -7661,6 +7664,8 @@ export async function createPlugin(
     trackerStatusClient,
     experimentalDataDir: bb.server?.experimental_dataDir,
     enqueue,
+    // §52.1 п.5 (PLUG-591): the same source the keepalive reads.
+    usageLimits: (a) => bb.sdk.system.usageLimits(a as never) as Promise<never>,
     handoffPath,
     // §36.4а HANDOFF п.3 (PLUG-564): reminder line on delegation results.
     handoffReminder: (threadId: string, text: string) =>
@@ -8073,6 +8078,7 @@ export async function createPlugin(
         // `enqueue`, single-flight inside the watchdog.
         run(live(() => watchdog.reconcileUpstream()));
         run(live(() => watchdog.reconcileCoordinatorFailovers()));
+        run(live(() => watchdog.probeQuotaHolds()));
         run(live(() => coordinatorRebinder.reconcileCoordinatorRebinds("reconcile")));
         run(live(() => coordinatorRebinder.orphanAuditPass()));
         run(live(reconcileSettingConfirmations));
@@ -9761,6 +9767,11 @@ export async function createPlugin(
         name: "policy",
         summary: t("cli.helpPolicyS"),
         usage: "bb orchestrator policy [show|validate] [--project <id>] [--json]",
+      },
+      {
+        name: "holds",
+        summary: t("cli.helpHoldsS"),
+        usage: "bb orchestrator holds [clear <group>] [--json]",
       },
       {
         name: "project-config",
@@ -12285,6 +12296,69 @@ export async function createPlugin(
             "invalid-arguments",
             "укажи подкоманду: bb orchestrator live-checkout <setup|approve|reject|list>",
           );
+        }
+
+        // §52.5 п.4–5 (PLUG-591): quota holds only — sandbox blocks are
+        // neither listed nor lifted here.
+        if (cmd === "holds") {
+          const sub = positional[1];
+          if (sub === undefined) {
+            const holds = store.listHolds(now(), "quota");
+            if (json) {
+              return jsonOk({
+                ok: true,
+                holds: holds.map((h) => ({
+                  group: h.quota_group,
+                  kind: h.kind,
+                  until: h.until,
+                  probeAt: h.probe_at,
+                  reason: h.reason,
+                })),
+              });
+            }
+            const iso = (ms: number) => new Date(ms).toISOString();
+            return {
+              exitCode: 0,
+              stdout: holds.length
+                ? holds.map((h) => t("cli.holdLine", {
+                    group: h.quota_group,
+                    kind: h.kind,
+                    until: iso(h.until),
+                    probe: h.probe_at === null ? "—" : iso(h.probe_at),
+                    reason: h.reason.replace(/\s+/g, " "),
+                  }) + "\n").join("")
+                : t("cli.holdsNone") + "\n",
+            };
+          }
+          const group = positional[2];
+          if (sub !== "clear" || !group || positional.length > 3) {
+            throw new OrchestratorError(
+              "invalid-arguments",
+              "usage: bb orchestrator holds [clear <group>] [--json]",
+            );
+          }
+          const callerId = ctx.threadId ?? process.env.BB_THREAD_ID;
+          const callerRole = callerId ? store.threadRole(callerId) : undefined;
+          // An architect may; a delegated one is an executor of its task.
+          const isArchitect =
+            callerRole?.role === "architect" && callerRole.source !== "delegate";
+          if (callerId && !isArchitect && !isCoordinator(await callerFacts(callerId), probes)) {
+            throw new OrchestratorError(
+              "caller-not-allowed",
+              `thread ${callerId} may not clear a quota hold`,
+              "allowed: the owner, a coordinator, an architect",
+            );
+          }
+          const held = [group, canonicalQuotaGroup(group, policyLoad.policy)]
+            .map((g) => store.getHold(g, now(), "quota"))
+            .find((h) => h !== undefined);
+          if (!held || !store.clearQuotaHold(held.quota_group)) {
+            throw new OrchestratorError("not-found", t("cli.holdNotFound", { group }));
+          }
+          bb.log.info(describeHold("clear", held));
+          return json
+            ? jsonOk({ ok: true, group: held.quota_group })
+            : { exitCode: 0, stdout: t("cli.holdCleared", { group: held.quota_group }) + "\n" };
         }
 
         if (cmd === "reconcile") {

@@ -14,7 +14,11 @@ import { OrchestratorError, PLUGIN_DISPOSED_CODE } from "./errors.js";
 import type { EventHookSetting } from "./events.js";
 import { T_RU, type T } from "./i18n/index.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
-import { ROUTE_HOLDS_SCOPE_MIGRATION, type RouteHoldScope } from "./migrations.js";
+import {
+  ROUTE_HOLDS_PROBE_MIGRATION,
+  ROUTE_HOLDS_SCOPE_MIGRATION,
+  type RouteHoldScope,
+} from "./migrations.js";
 import { attachReleaseRepoBinding, withoutPresetSnapshot, withPresetSnapshot, type PresetSnapshot } from "./zero-leak-gate.js";
 
 export const MIGRATIONS: readonly string[] = [
@@ -839,6 +843,8 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
    WHERE kind = 'behavior_change'
      AND TRIM(COALESCE(prepared_base_sha, '')) <> ''
      AND TRIM(COALESCE(spec_sha, '')) <> '';`,
+  // §52.3 п.1 (r34.80, PLUG-591): hold kind, owner token and probe state.
+  ROUTE_HOLDS_PROBE_MIGRATION,
 ];
 
 /**
@@ -1044,7 +1050,22 @@ export interface RouteHoldRow {
   scope: RouteHoldScope;
   until: number;
   reason: string;
+  /** §52.1 п.1: which rule set the term. */
+  kind: RouteHoldKind;
+  set_at: number;
+  /** §52.3 п.3: the refine step and the probe recognize their hold by it. */
+  token: string | null;
+  /** When to probe; null — never. */
+  probe_at: number | null;
+  /** The refused route (`preset:<name>` for a one-off). */
+  probe_route: string | null;
+  probe_started_at: number | null;
+  probe_thread_id: string | null;
 }
+
+/** §52.1 п.1: `short` — the plain minutes, `long` — a monthly/weekly limit
+ * without a time, `reset` — until the announced reset. */
+export type RouteHoldKind = "short" | "long" | "reset";
 
 export type { RouteHoldScope } from "./migrations.js";
 
@@ -5348,14 +5369,143 @@ export class DelegationStore {
   }
 
   /** Write (or extend) the hold of `group` in its own `scope` only — a
-   * sandbox hold never overwrites the quota hold of the same key. */
-  hold(group: string, until: number, reason: string, scope: RouteHoldScope = "quota"): void {
+   * sandbox hold never overwrites the quota hold of the same key. §52.3
+   * п.3: a live `quota` hold ending later than `until` stays as it is;
+   * returns whether the row was written. */
+  hold(
+    group: string,
+    until: number,
+    reason: string,
+    scope: RouteHoldScope = "quota",
+    extra: {
+      now?: number;
+      kind?: RouteHoldKind;
+      token?: string;
+      probeAt?: number | null;
+      probeRoute?: string;
+    } = {},
+  ): boolean {
+    const at = extra.now ?? Date.now();
+    const res = this.db
+      .prepare(
+        `INSERT OR REPLACE INTO route_holds
+           (quota_group, scope, until, reason, kind, set_at, token, probe_at, probe_route)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (
+           SELECT 1 FROM route_holds
+           WHERE quota_group = ? AND scope = ? AND scope = 'quota'
+             AND until > ? AND until > ?
+         )`,
+      )
+      .run(
+        group, scope, until, reason,
+        extra.kind ?? "short", at, extra.token ?? null,
+        extra.probeAt ?? null, extra.probeRoute ?? null,
+        group, scope, at, until,
+      );
+    return res.changes > 0;
+  }
+
+  /** §52.3 п.3: the only way to shorten a quota hold — by its owner. A
+   * hold replaced meanwhile carries another token and is left alone. */
+  replaceHold(
+    group: string,
+    token: string,
+    patch: Partial<Pick<RouteHoldRow, "until" | "reason" | "kind" | "set_at" | "probe_at">>,
+  ): boolean {
+    const cols = Object.keys(patch) as (keyof typeof patch)[];
+    if (!cols.length) return false;
+    return this.db
+      .prepare(
+        `UPDATE route_holds SET ${cols.map((c) => `${c} = ?`).join(", ")}
+         WHERE quota_group = ? AND scope = 'quota' AND token = ?`,
+      )
+      .run(...cols.map((c) => patch[c] ?? null), group, token).changes > 0;
+  }
+
+  quotaHoldsByToken(token: string): RouteHoldRow[] {
+    return this.db
+      .prepare(`SELECT * FROM route_holds WHERE scope = 'quota' AND token = ? ORDER BY quota_group`)
+      .all(token) as RouteHoldRow[];
+  }
+
+  /** §52.4 п.5: a successful probe opens every group it was run for. */
+  releaseHolds(token: string): number {
+    return this.db
+      .prepare(`DELETE FROM route_holds WHERE scope = 'quota' AND token = ?`)
+      .run(token).changes;
+  }
+
+  /** §52.5 п.5: lift the quota hold of `group`, never a sandbox one. */
+  clearQuotaHold(group: string): boolean {
+    return this.db
+      .prepare(`DELETE FROM route_holds WHERE quota_group = ? AND scope = 'quota'`)
+      .run(group).changes > 0;
+  }
+
+  /**
+   * §52.4 п.4: claim the most overdue probe — every hold of that route at
+   * once. The next step is written before the launch, so a second tick, a
+   * second instance or a restart never repeats it within the step. Empty —
+   * nothing is due, or a probe is already running.
+   */
+  claimProbe(input: {
+    now: number;
+    stepMs: number;
+    minHoldMs: number;
+    token: string;
+  }): RouteHoldRow[] {
+    const { now, token } = input;
+    const next = now + input.stepMs;
+    const changes = this.db
+      .prepare(
+        `UPDATE route_holds
+         SET probe_started_at = @now,
+             probe_thread_id = NULL,
+             token = @token,
+             until = MAX(until, @minUntil),
+             probe_at = CASE WHEN kind = 'reset' AND until <= @next THEN NULL ELSE @next END
+         WHERE scope = 'quota' AND probe_at <= @now AND until > @now
+           AND probe_route = (
+             SELECT probe_route FROM route_holds
+             WHERE scope = 'quota' AND probe_at <= @now AND until > @now
+               AND probe_route IS NOT NULL
+             ORDER BY probe_at, quota_group LIMIT 1
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM route_holds
+             WHERE scope = 'quota' AND probe_started_at IS NOT NULL
+           )`,
+      )
+      .run({ now, token, next, minUntil: now + input.minHoldMs }).changes;
+    return changes > 0 ? this.quotaHoldsByToken(token) : [];
+  }
+
+  setProbeThread(token: string, threadId: string): void {
+    this.db
+      .prepare(`UPDATE route_holds SET probe_thread_id = ? WHERE scope = 'quota' AND token = ?`)
+      .run(threadId, token);
+  }
+
+  /** The probe is over; the hold itself stays. */
+  finishProbe(token: string): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO route_holds (quota_group, scope, until, reason)
-         VALUES (?, ?, ?, ?)`,
+        `UPDATE route_holds SET probe_started_at = NULL, probe_thread_id = NULL
+         WHERE scope = 'quota' AND token = ?`,
       )
-      .run(group, scope, until, reason);
+      .run(token);
+  }
+
+  /** §52.4 п.6: the probe a previous instance left running. */
+  activeProbeHold(): RouteHoldRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM route_holds
+         WHERE scope = 'quota' AND probe_started_at IS NOT NULL AND token IS NOT NULL
+         ORDER BY probe_started_at LIMIT 1`,
+      )
+      .get() as RouteHoldRow | undefined;
   }
 
   /** Zero-Leak §3.2 п.1: lift only the holds of `group` whose reason

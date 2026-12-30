@@ -106,15 +106,19 @@ function makeHarness(
     resolveRepoRoot?: WatchdogDeps["resolveRepoRoot"];
     /** PLUG-564 §36.4а HANDOFF п.3: keepalive decoration of coordinator messages. */
     handoffReminder?: WatchdogDeps["handoffReminder"];
+    /** PLUG-591: any other dependency, applied last. */
+    deps?: Partial<WatchdogDeps>;
   } = {},
 ) {
   const db = opts.db ?? new Database(":memory:");
   if (!opts.db) for (const m of MIGRATIONS) db.exec(m);
   const store = new DelegationStore(db);
   const calls: string[][] = [];
+  const cliOpts = new Map<string[], Parameters<BbCli["run"]>[1]>();
   const cli: BbCli = {
-    run: async (args) => {
+    run: async (args, runOpts) => {
       calls.push(args);
+      cliOpts.set(args, runOpts);
       const custom = opts.cli?.(args);
       if (custom) return custom;
       const key = args.join(" ");
@@ -454,6 +458,7 @@ function makeHarness(
     enqueue,
     now: () => nowVal,
     log: { warn: (m) => warns.push(m), info: () => {}, error: () => {} },
+    ...opts.deps,
   });
 
   const insertActive = (input: {
@@ -497,6 +502,7 @@ function makeHarness(
     threads,
     stepsDeps,
     calls,
+    cliOpts,
     sends,
     stops,
     updates,
@@ -9952,6 +9958,7 @@ function makeRemoteBaseRound(opts: {
   base?: string | null;
   pin?: boolean;
   headSha?: string;
+  deps?: Partial<WatchdogDeps>;
 }) {
   const made = makeBaseRepo({ onBase: opts.tip === "with-base" });
   const { repo, base } = made;
@@ -9980,6 +9987,7 @@ function makeRemoteBaseRound(opts: {
       releaseDelegateSlot: (id: number) => released.push(id),
     } as never,
     resolveRepoRoot: async () => repo,
+    ...(opts.deps ? { deps: opts.deps } : {}),
   });
   const row = startBaseRound(h, {
     base: opts.base === undefined ? base : opts.base,
@@ -10107,4 +10115,583 @@ test("PLUG-608 (§50.6 п.6е): a remote opt-out is final at once, whatever the 
     assert.match(diagnostics(r.h)[0]!, /конфликт с базой/);
     assert.equal(sendsTo(r.h, "thr_coord").length, 1);
   }
+});
+
+// ── PLUG-591 (§52): a quota group is held until its limit resets ───────
+
+const MIN_591 = 60_000;
+const DAY_591 = 24 * 60 * MIN_591;
+const PI_429 =
+  "429 You've reached your monthly Google AI Ultra allowance in third-party apps. " +
+  "Upgrade or wait for it to reset.";
+const POLICY_591 = JSON.stringify({
+  version: 1,
+  publicProjects: ["proj_bb", "proj_main"],
+  firstResponseSeconds: 30,
+  maxRunSeconds: 300,
+  levels: { simple: { chain: ["pi", "pi-two", "spare"], autoFallback: true } },
+  routes: {
+    pi: { preset: "simple", provider: "acp-opencode", trust: "trusted-cloud", quotaGroup: "ultra" },
+    "pi-two": { preset: "simple", provider: "acp-opencode", trust: "trusted-cloud", quotaGroup: "ultra" },
+    spare: { preset: "simple-alt", provider: "agy" },
+  },
+});
+type Harness591 = ReturnType<typeof makeHarness>;
+type HarnessOpts591 = NonNullable<Parameters<typeof makeHarness>[0]>;
+const ultra = (h: Harness591) => h.store.getHold("ultra", h.getNow(), "quota");
+const LONG_591 = { kind: "long", until: T0 + DAY_591 + 60 * MIN_591, probe_at: T0 + DAY_591 };
+const termOf = (row: ReturnType<typeof ultra>) =>
+  row && { kind: row.kind, until: row.until, probe_at: row.probe_at };
+/** Let the background refine step run to its end. */
+const drain591 = async () => {
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+};
+const start591 = (h: Harness591, extra: Parameters<Harness591["insertActive"]>[0] = {}) => {
+  const row = h.insertActive({ threadId: "thr_e1", route: "pi", ...extra });
+  h.threadDtos.set("thr_e1", dto("thr_e1", "error"));
+  return row;
+};
+const quotaEvents = (text: string | null, at = T0) => [
+  ev(1, "turn/started", at - 1000),
+  ev(2, "provider/error", at, {
+    ...(text === null ? {} : { message: text }),
+    errorInfo: { category: "rate-limit" },
+  }),
+];
+
+test("PLUG-591 (§52.2): the refusal text reaches the hold on every path", async () => {
+  const typed = { threadId: "thr_e1", errorInfo: { category: "rate-limit" } };
+  const paths: Record<string, (h: Harness591) => Promise<unknown>> = {
+    "provider/error": (h) => h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 2 }),
+    "turn.failed": (h) => h.wd.onTurnFailed(typed),
+    "thread.failed": (h) => {
+      h.eventLog.set("thr_e1", [ev(1, "turn/started", T0 - 1000)]);
+      return h.wd.onThreadFailed(dto("thr_e1", "error"), PI_429);
+    },
+    "thread.error": (h) => {
+      h.eventLog.set("thr_e1", [ev(1, "turn/started", T0 - 1000), ev(2, "provider/error", T0, { message: PI_429 })]);
+      return h.wd.reconcile();
+    },
+  };
+  for (const [path, fire] of Object.entries(paths)) {
+    const h = makeHarness({ policyText: POLICY_591 });
+    const row = start591(h);
+    h.eventLog.set("thr_e1", quotaEvents(PI_429));
+    await fire(h);
+    assert.deepEqual(termOf(ultra(h)), LONG_591, path);
+    const typedPath = path === "provider/error" || path === "turn.failed";
+    assert.ok(
+      ultra(h)!.reason.startsWith(`${path}: ${typedPath ? "rate-limit — " : ""}429 You've reached`),
+      ultra(h)!.reason,
+    );
+    assert.equal(ultra(h)!.probe_route, "pi", path);
+    assert.equal(h.store.get(row.id)!.status, "reissued", path);
+    assert.equal(h.store.listActive()[0]!.route, "spare", `${path}: no other route of the group`);
+    assert.match(h.store.findSetupError(h.store.get(row.id)!, "outcome-detail")!.message, /monthly/, path);
+  }
+});
+
+test("PLUG-591 (§52.2 п.2): a typed refusal without a text re-reads the journal once", async () => {
+  const run = async (before: (h: Harness591) => void, later: (h: Harness591) => void) => {
+    const waits: number[] = [];
+    let wake = () => {};
+    const h = makeHarness({
+      policyText: POLICY_591,
+      deps: { sleep: (ms) => { waits.push(ms); return new Promise<void>((r) => { wake = r; }); } },
+    });
+    start591(h);
+    before(h);
+    await h.wd.onTurnFailed({ threadId: "thr_e1", errorInfo: { category: "rate-limit" } });
+    const first = termOf(ultra(h));
+    later(h);
+    wake();
+    await drain591();
+    return { first, last: termOf(ultra(h)), waits };
+  };
+  const short = { kind: "short", until: T0 + 15 * MIN_591, probe_at: null };
+  const nothing = () => {};
+  const withText = (h: Harness591) => void h.eventLog.set("thr_e1", quotaEvents(PI_429));
+  assert.deepEqual(await run(nothing, withText), { first: short, last: LONG_591, waits: [5000] });
+  assert.deepEqual(await run(nothing, nothing), { first: short, last: short, waits: [5000] });
+  const textless = await run((h) => void h.eventLog.set("thr_e1", quotaEvents(null)), nothing);
+  assert.deepEqual(textless, { first: short, last: short, waits: [5000] });
+  const unreadable = await run((h) => { withText(h); h.eventsBlocked.add("thr_e1"); }, nothing);
+  assert.deepEqual(unreadable, { first: short, last: short, waits: [5000] });
+  assert.deepEqual(await run(withText, nothing), { first: LONG_591, last: LONG_591, waits: [] });
+});
+
+test("PLUG-591 (§52.2 п.1): a reset time past the 200th character, counted from the event", async () => {
+  const text = `Individual quota reached. ${"x".repeat(300)} Resets in 2h2m2s.`;
+  const until = T0 + (2 * 60 + 2) * MIN_591 + 2000 + MIN_591;
+  for (const path of ["event", "thread.failed"]) {
+    const h = makeHarness({ policyText: POLICY_591 });
+    start591(h);
+    h.setNow(T0 + 60 * MIN_591);
+    h.eventLog.set("thr_e1", path === "event"
+      ? quotaEvents(text)
+      : [ev(1, "turn/started", T0 - 1000), ev(2, "provider/error", T0, { message: text })]);
+    if (path === "event") await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 2 });
+    else await h.wd.onThreadFailed(dto("thr_e1", "error"), text);
+    assert.deepEqual(termOf(ultra(h)), { kind: "reset", until, probe_at: null }, path);
+  }
+});
+
+test("PLUG-591 (§52.2 п.1): the full text survives the lease quarantine of a remote round", async () => {
+  const r = makeRemoteBaseRound({ tip: "without-base", fenced: false, deps: { remoteLeaseExpireMs: 300 } });
+  const text = `Individual quota reached. ${"x".repeat(300)} Resets in 2h.`;
+  r.h.eventLog.set("thr_e1", quotaEvents(text, T0 + 5));
+  await r.h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 2 });
+  assert.ok(stepOf(r.h, r.row.id, "remote-lease-quarantine"));
+  assert.equal(r.h.store.listHolds(r.h.getNow(), "quota").length, 0, "held only after the barrier");
+  r.h.setNow(T0 + 30 * MIN_591);
+  for (let i = 0; i < 100 && r.h.store.get(r.row.id)!.status === "running"; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const holds = r.h.store.listHolds(r.h.getNow(), "quota");
+  assert.equal(holds.length, 1);
+  assert.equal(holds[0]!.kind, "reset");
+  assert.equal(holds[0]!.until, T0 + 5 + 121 * MIN_591);
+  await r.h.wd.stopAllRemoteLeases();
+});
+
+test("PLUG-591 (§52.1 п.3): a route's own long pattern is a quota outcome by itself; `public` gets no probe", async () => {
+  const policy = JSON.parse(POLICY_591);
+  policy.routes.pi.longQuotaPatterns = ["plan cap hit"];
+  delete policy.routes.pi.trust;
+  policy.timing = { longQuotaHoldMinutes: 120 };
+  const h = makeHarness({ policyText: JSON.stringify(policy) });
+  start591(h);
+  h.eventLog.set("thr_e1", [ev(1, "turn/started", T0 - 1000), ev(2, "provider/error", T0, { message: "Plan CAP hit" })]);
+  await h.wd.onThreadFailed(dto("thr_e1", "error"), "Plan CAP hit");
+  assert.deepEqual(termOf(ultra(h)), { kind: "long", until: T0 + 120 * MIN_591, probe_at: null });
+});
+
+test("PLUG-591 (§52.3 п.3): `unavailable` on a route named like its group leaves the long hold", async () => {
+  const policy = JSON.parse(POLICY_591);
+  delete policy.routes.pi.quotaGroup;
+  const h = makeHarness({ policyText: JSON.stringify(policy) });
+  const other = h.insertActive({ taskKey: "PLUG-2", threadId: "thr_e2", route: "pi" });
+  h.threadDtos.set("thr_e2", dto("thr_e2", "error"));
+  start591(h);
+  h.eventLog.set("thr_e1", quotaEvents(PI_429));
+  await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 2 });
+  await h.wd.onThreadFailed(dto("thr_e2", "error"), "model not found");
+  assert.notEqual(h.store.get(other.id)!.status, "running");
+  assert.deepEqual(termOf(h.store.getHold("pi", T0, "quota")), LONG_591);
+});
+
+// §52.1 п.5: usage.
+
+const usage591 = (windows: { usedPercent: number; hours: number; model?: string }[], status = "ok") => ({
+  "acp-opencode": {
+    status,
+    windows: windows.map((w) => ({
+      label: "weekly",
+      usedPercent: w.usedPercent,
+      resetsAt: new Date(T0 + w.hours * 60 * MIN_591).toISOString(),
+      ...(w.model ? { model: w.model } : {}),
+    })),
+  },
+}) as never;
+
+const refuse591 = async (
+  text: string,
+  usageLimits: NonNullable<WatchdogDeps["usageLimits"]>,
+  policyText = POLICY_591,
+) => {
+  const h = makeHarness({ policyText, deps: { usageLimits, sleep: async () => {} } });
+  const row = start591(h);
+  h.eventLog.set("thr_e1", quotaEvents(text));
+  await h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 2 });
+  await drain591();
+  return { h, row };
+};
+
+test("PLUG-591 (§52.1 п.5): an exhausted usage window turns the hold into `reset` and re-plans the probe", async () => {
+  const publicPolicy = JSON.parse(POLICY_591);
+  delete publicPolicy.routes.pi.trust;
+  const cases: [string, number, string, number | null][] = [
+    [PI_429, 72, POLICY_591, T0 + DAY_591],
+    ["429 slow down", 72, POLICY_591, T0 + DAY_591],
+    [PI_429, 5, POLICY_591, null],
+    ["429 slow down", 5, POLICY_591, null],
+    [PI_429, 72, JSON.stringify(publicPolicy), null],
+  ];
+  for (const [text, hours, policy, probe_at] of cases) {
+    const { h } = await refuse591(text, async () => usage591([{ usedPercent: 100, hours }]), policy);
+    const until = T0 + hours * 60 * MIN_591 + MIN_591;
+    assert.deepEqual(termOf(ultra(h)), { kind: "reset", until, probe_at }, `${text} ${hours}`);
+    assert.equal(ultra(h)!.set_at, T0);
+  }
+});
+
+test("PLUG-591 (§52.1 п.5): usage that proves nothing leaves the term", async () => {
+  const answers: Record<string, NonNullable<WatchdogDeps["usageLimits"]>> = {
+    "99 %": async () => usage591([{ usedPercent: 99, hours: 72 }]),
+    "status error": async () => usage591([{ usedPercent: 100, hours: 72 }], "error"),
+    "no provider": async () => ({}),
+    "throws": async () => { throw new Error("usage down"); },
+    "another model": async () => usage591([{ usedPercent: 100, hours: 72, model: "sonnet" }]),
+  };
+  for (const [name, usage] of Object.entries(answers)) {
+    assert.deepEqual(termOf(ultra((await refuse591(PI_429, usage)).h)), LONG_591, name);
+  }
+});
+
+test("PLUG-591 (§52.1 п.5): usage is given 15 seconds, then aborted", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let signal: AbortSignal | undefined;
+  const { h } = await refuse591(PI_429, (a) => {
+    signal = a!.signal;
+    return new Promise(() => {});
+  });
+  t.mock.timers.tick(14_999);
+  assert.equal(signal!.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal!.aborted, true);
+  await drain591();
+  assert.deepEqual(termOf(ultra(h)), LONG_591);
+});
+
+test("PLUG-591 (§52.1 п.5): the reissue does not wait for usage; a newer hold is not touched; one request a minute", async () => {
+  let answer!: (v: never) => void;
+  let asked = 0;
+  const { h, row } = await refuse591(PI_429, () => {
+    asked++;
+    return new Promise((resolve) => { answer = resolve as never; });
+  });
+  assert.equal(h.store.get(row.id)!.status, "reissued");
+  assert.deepEqual(termOf(ultra(h)), LONG_591);
+  h.setNow(T0 + 30_000);
+  const refuse = async (thread: string, message: string, extra: Parameters<Harness591["insertActive"]>[0]) => {
+    h.insertActive({ threadId: thread, ...extra });
+    h.threadDtos.set(thread, dto(thread, "error"));
+    h.eventLog.set(thread, quotaEvents(message, T0 + 30_000));
+    await h.wd.onThreadEvents({ thread: dto(thread), sequence: 2 });
+  };
+  await refuse("thr_e2", "Resets in 100h", { taskKey: "PLUG-2", route: "pi" });
+  const newer = termOf(ultra(h));
+  assert.equal(newer!.kind, "reset");
+  // A second `short`/`long` refusal within the minute shares the request.
+  await refuse("thr_e3", "429", { taskKey: "PLUG-3", route: "spare", preset: "simple-alt", provider: "agy" });
+  answer(usage591([{ usedPercent: 100, hours: 72 }]));
+  await drain591();
+  assert.deepEqual(termOf(ultra(h)), newer);
+  assert.equal(asked, 1);
+});
+
+test("PLUG-591 (§52.1 п.5): a remote round never asks usage", async () => {
+  let asked = 0;
+  const r = makeRemoteBaseRound({
+    tip: "without-base",
+    deps: { usageLimits: async () => { asked++; return {}; } },
+  });
+  r.h.eventLog.set("thr_e1", quotaEvents("429 slow down", T0 + 5));
+  await r.h.wd.onThreadEvents({ thread: dto("thr_e1"), sequence: 2 });
+  await drain591();
+  assert.equal(r.h.store.listHolds(r.h.getNow(), "quota").length, 1);
+  assert.equal(asked, 0);
+  await r.h.wd.stopAllRemoteLeases();
+});
+
+// §52.4: the probe.
+
+const PROBE_THREAD = "thr_probe";
+function probeHarness(opts: {
+  policy?: string;
+  kind?: "long" | "reset";
+  until?: number;
+  route?: string;
+  groups?: string[];
+  cli?: HarnessOpts591["cli"];
+  preset?: Record<string, unknown> | null;
+  /** The database of a previous instance — its holds are kept. */
+  db?: import("better-sqlite3").Database;
+} = {}) {
+  /** Cleanup calls in order. */
+  const cleanup: string[] = [];
+  const h = makeHarness({
+    policyText: opts.policy ?? POLICY_591,
+    ...(opts.db ? { db: opts.db } : {}),
+    cli: (args) => {
+      const key = args.join(" ");
+      if (key.startsWith("environment delete")) cleanup.push(key);
+      const custom = opts.cli?.(args);
+      if (custom) return custom;
+      if (key === "project list --include-personal --json") {
+        return ok(JSON.stringify([{ id: "proj_std", kind: "standard" }, { id: "proj_mine", kind: "personal" }]));
+      }
+      if (key.startsWith("tasks preset show") && opts.preset !== undefined) {
+        return opts.preset === null
+          ? { exitCode: 1, stdout: "", stderr: "preset not found" }
+          : ok(JSON.stringify({ preset: opts.preset }));
+      }
+      if (key.startsWith("thread spawn")) {
+        h.threadDtos.set(PROBE_THREAD, dto(PROBE_THREAD, "starting"));
+        // The spawn answer has no environment yet (§52.7).
+        return ok(JSON.stringify({ id: PROBE_THREAD, environmentId: null }));
+      }
+      return undefined;
+    },
+  });
+  (h.threads as WatchdogDeps["threads"]).archive = async ({ threadId }) => {
+    cleanup.push(`archive ${threadId}`);
+    h.threadDtos.get(threadId)!.archivedAt = h.getNow();
+  };
+  if (!opts.db) {
+    for (const group of opts.groups ?? ["ultra"]) {
+      h.store.hold(group, opts.until ?? LONG_591.until, "monthly", "quota", {
+        now: T0, kind: opts.kind ?? "long", token: "t0", probeAt: T0 + DAY_591, probeRoute: opts.route ?? "pi",
+      });
+    }
+  }
+  h.setNow(P0);
+  return {
+    h,
+    cleanup,
+    spawns: () => h.calls.filter((c) => c[0] === "thread" && c[1] === "spawn"),
+    /** The probe's thread as BB shows it at the next tick. */
+    answer: (status: string, events: WatchdogThreadEvent[], output: string | null = null) => {
+      h.threadDtos.set(PROBE_THREAD, dto(PROBE_THREAD, status, { environmentId: "env_probe" }));
+      h.eventLog.set(PROBE_THREAD, events);
+      h.outputs.set(PROBE_THREAD, output);
+    },
+    tick: async (minutes = 1) => {
+      h.setNow(h.getNow() + minutes * MIN_591);
+      await h.wd.probeQuotaHolds();
+    },
+    /** Everything a probe must leave untouched. */
+    trace: () => ({
+      delegations: h.db.prepare(`SELECT count(*) n, max(round) r FROM delegations`).get(),
+      events: h.db.prepare(`SELECT count(*) n FROM events`).get(),
+      comments: h.calls.filter((c) => c[0] === "tasks" && c[1] === "comment").length,
+      sends: h.sends.length,
+    }),
+  };
+}
+const P0 = T0 + DAY_591;
+const CLEANUP_591 = [`archive ${PROBE_THREAD}`, "environment delete env_probe"];
+const turn591 = (...tail: WatchdogThreadEvent[]) => [ev(1, "turn/started", P0 + 1000), ...tail];
+const DONE_591 = turn591(ev(2, "turn/completed", P0 + 2000, { status: "completed" }));
+
+test("PLUG-591 (§52.4 п.2, п.5): the probe waits for its term and starts exactly once", async () => {
+  const p = probeHarness();
+  p.h.setNow(P0 - 1);
+  await p.h.wd.probeQuotaHolds();
+  assert.equal(p.spawns().length, 0);
+  p.h.setNow(P0);
+  await Promise.all([p.h.wd.probeQuotaHolds(), p.h.wd.probeQuotaHolds()]);
+  await p.h.wd.probeQuotaHolds();
+  assert.equal(p.spawns().length, 1);
+  const args = p.spawns()[0]!;
+  assert.deepEqual(args, [
+    "thread", "spawn", "--project", "proj_mine", "--new-environment", "personal",
+    "--visibility", "hidden", "--title", "Quota probe", "--provider", "acp-opencode",
+    "--model", "m1", "--reasoning-level", "medium", "--permission-mode", "auto",
+    "--prompt", "Reply with OK. Do not use tools.", "--json",
+  ]);
+  assert.deepEqual(p.h.cliOpts.get(args)?.unsetEnv, ["BB_THREAD_ID"]);
+  assert.ok(p.h.store.heldGroups(p.h.getNow(), "quota").has("ultra"), "closed while the probe runs");
+  assert.equal(ultra(p.h)!.probe_thread_id, PROBE_THREAD);
+});
+
+test("PLUG-591 (§52.4 п.5): a finished turn with an answer opens the group and cleans up", async () => {
+  for (const opts of [{}, { kind: "reset" as const, until: T0 + 57 * 60 * MIN_591 }]) {
+    const p = probeHarness(opts);
+    const before = p.trace();
+    await p.h.wd.probeQuotaHolds();
+    p.answer("active", DONE_591, "OK");
+    await p.tick();
+    assert.ok(ultra(p.h), "`turn/completed` on a thread not idle yet is no outcome");
+    p.answer("idle", DONE_591, null);
+    await p.tick();
+    assert.ok(ultra(p.h), "an unread answer is no outcome");
+    p.answer("idle", DONE_591, "OK");
+    p.h.retryPendingRows.set(PROBE_THREAD, [{}]);
+    await p.tick();
+    assert.equal(ultra(p.h), undefined);
+    assert.deepEqual(p.h.retryCancels, [PROBE_THREAD]);
+    assert.deepEqual(p.h.stops, [], "an idle thread needs no stop");
+    assert.deepEqual(p.cleanup, CLEANUP_591);
+    assert.deepEqual(p.trace(), before);
+    assert.equal(p.spawns().length, 1);
+  }
+});
+
+test("PLUG-591 (§52.4 п.5): a quota refusal of the probe is read at the next tick, from any signal", async () => {
+  const at = P0 + 2000;
+  const now = P0 + MIN_591;
+  type Signal = { name: string; status: string; events: WatchdogThreadEvent[]; dto?: Record<string, unknown> };
+  const signals = (text: string): Signal[] => [
+    { name: "turn", status: "idle", events: turn591(ev(2, "turn/completed", at, { status: "failed", error: { message: text } })) },
+    { name: "rejected", status: "idle", events: [ev(1, "client/turn/rejected", at, { message: text, reason: "provider" })] },
+    { name: "thread", status: "error", events: [], dto: { error: text } },
+  ];
+  const run = async (signal: Signal, opts: Parameters<typeof probeHarness>[0]) => {
+    const p = probeHarness(opts);
+    const before = p.trace();
+    await p.h.wd.probeQuotaHolds();
+    p.answer(signal.status, signal.events);
+    Object.assign(p.h.threadDtos.get(PROBE_THREAD)!, signal.dto ?? {});
+    await p.tick();
+    assert.deepEqual(p.cleanup, CLEANUP_591);
+    assert.deepEqual(p.trace(), before);
+    assert.equal(ultra(p.h)!.probe_started_at, null);
+    return termOf(ultra(p.h));
+  };
+  const reset = { kind: "reset" as const, until: T0 + 57 * 60 * MIN_591 };
+  for (const signal of signals(PI_429)) {
+    assert.deepEqual(
+      await run(signal, {}),
+      { kind: "long", until: now + DAY_591 + 60 * MIN_591, probe_at: now + DAY_591 }, signal.name,
+    );
+    assert.deepEqual(await run(signal, reset), { ...reset, probe_at: P0 + DAY_591 }, signal.name);
+  }
+  for (const signal of signals("Individual quota reached. Resets in 3h.")) {
+    // Without a journal event the refusal is dated by the read itself.
+    const from = signal.name === "thread" ? now : at;
+    const want = { kind: "reset", until: from + 181 * MIN_591, probe_at: null };
+    assert.deepEqual(await run(signal, {}), want, signal.name);
+    assert.deepEqual(await run(signal, reset), want, signal.name);
+  }
+});
+
+test("PLUG-591 (§52.4 п.5): any other end leaves the hold and is not repeated within the step", async () => {
+  const LICENSE = "You do not have a valid license of this product. Contact us (#3501)";
+  const cases: Record<string, (p: ReturnType<typeof probeHarness>) => void> = {
+    "other error": (p) => p.answer("error", turn591(ev(2, "provider/error", P0 + 2000, { message: "boom" }))),
+    "rejected": (p) => p.answer("idle", [ev(1, "client/turn/rejected", P0, { message: "bad model" })]),
+    "interrupted": (p) => p.answer("idle", turn591(
+      ev(2, "system/thread/interrupted", P0 + 1500, { reason: "manual-stop" }),
+      ev(3, "turn/completed", P0 + 2000, { status: "interrupted" }),
+    ), "OK"),
+    "refusal answer": (p) => p.answer("idle", DONE_591, LICENSE),
+    "timeout": (p) => {
+      p.answer("active", turn591());
+      p.h.setNow(P0 + 10 * MIN_591);
+    },
+    "thread gone": (p) => {
+      p.answer("idle", DONE_591, "OK");
+      p.h.threadDtos.get(PROBE_THREAD)!.deletedAt = P0;
+    },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    const p = probeHarness();
+    const before = p.trace();
+    await p.h.wd.probeQuotaHolds();
+    arrange(p);
+    await p.tick();
+    assert.equal(ultra(p.h)!.until, LONG_591.until, name);
+    assert.equal(ultra(p.h)!.kind, "long", name);
+    assert.equal(ultra(p.h)!.probe_started_at, null, name);
+    assert.deepEqual(p.cleanup, CLEANUP_591, name);
+    assert.deepEqual(p.h.stops, name === "timeout" ? [PROBE_THREAD] : [], name);
+    await p.tick(5);
+    await p.tick(30);
+    assert.equal(p.spawns().length, 1, name);
+    assert.deepEqual(p.trace(), before, name);
+    p.h.setNow(LONG_591.until);
+    assert.equal(ultra(p.h), undefined, `${name}: the ordinary dispatch decides next`);
+  }
+});
+
+test("PLUG-591 (§52.4 п.5): a transient read failure is not an outcome", async () => {
+  const p = probeHarness();
+  await p.h.wd.probeQuotaHolds();
+  p.answer("idle", DONE_591, "OK");
+  p.h.eventsBlocked.add(PROBE_THREAD);
+  await p.tick();
+  assert.ok(ultra(p.h)!.probe_started_at);
+  p.h.eventsBlocked.clear();
+  await p.tick();
+  assert.equal(ultra(p.h), undefined);
+});
+
+test("PLUG-591 (§52.4 п.3): the route and its trust are checked again right before the launch", async () => {
+  const changed = (edit: (routes: Record<string, Record<string, unknown>>) => void) => {
+    const doc = JSON.parse(POLICY_591);
+    edit(doc.routes);
+    if (!doc.routes.pi) doc.levels.simple.chain = ["pi-two", "spare"];
+    return JSON.stringify(doc);
+  };
+  const refused: Record<string, Parameters<typeof probeHarness>[0]> = {
+    "became public": { policy: changed((r) => { r.pi!.trust = "public"; }) },
+    "removed": { policy: changed((r) => { delete r.pi; }) },
+    "preset moved to another provider": { preset: { providerId: "acp-web-gemini", modelId: "m" } },
+    "preset gone": { preset: null },
+    "one-off on a public provider": { route: "preset:once", preset: { providerId: "acp-opencode", modelId: "m" } },
+    "one-off preset gone": { route: "preset:once", preset: null },
+    "no personal project": { cli: (a) => (a[0] === "project" ? ok("[]") : undefined) },
+    "spawn failed": { cli: (a) => (a[1] === "spawn" ? { exitCode: 1, stdout: "", stderr: "no" } : undefined) },
+  };
+  for (const [name, opts] of Object.entries(refused)) {
+    const p = probeHarness(opts);
+    await p.h.wd.probeQuotaHolds();
+    await p.tick(5);
+    assert.equal(p.spawns().length, name === "spawn failed" ? 1 : 0, name);
+    assert.equal(ultra(p.h)!.until, LONG_591.until, name);
+    assert.equal(ultra(p.h)!.probe_started_at, null, name);
+  }
+});
+
+test("PLUG-591 (§52.4 п.3–4): a trusted one-off is probed by its preset, once for all its groups", async () => {
+  const p = probeHarness({
+    route: "preset:once",
+    groups: ["preset:once", "ultra"],
+    preset: { providerId: "agy", modelId: "gem", reasoningLevel: null, permissionMode: "full", serviceTier: "fast" },
+  });
+  await p.h.wd.probeQuotaHolds();
+  assert.equal(p.spawns().length, 1);
+  assert.match(
+    p.spawns()[0]!.join(" "),
+    /--provider agy --model gem --permission-mode full --service-tier fast --prompt/,
+  );
+  assert.ok(p.h.calls.some((c) => c.join(" ") === "tasks preset show once --json"));
+  p.answer("idle", DONE_591, "OK");
+  await p.tick();
+  assert.equal(p.h.store.listHolds(p.h.getNow(), "quota").length, 0);
+});
+
+test("PLUG-591 (§52.4 п.5): a failed cleanup changes nothing about the outcome", async () => {
+  const p = probeHarness({
+    cli: (a) => (a[0] === "environment" ? { exitCode: 1, stdout: "", stderr: "threads are live" } : undefined),
+  });
+  await p.h.wd.probeQuotaHolds();
+  p.answer("idle", DONE_591, "OK");
+  await p.tick();
+  await p.tick();
+  assert.equal(ultra(p.h), undefined);
+  assert.equal(p.h.warns.filter((w) => w.includes("environment delete")).length, 1);
+  assert.deepEqual(p.cleanup, CLEANUP_591, "no retry");
+});
+
+test("PLUG-591 (§52.4 п.6): a restart neither loses nor repeats the probe", async () => {
+  const first = probeHarness();
+  await first.h.wd.probeQuotaHolds();
+  const second = probeHarness({ db: first.h.db });
+  second.answer("idle", DONE_591, "OK");
+  await second.tick();
+  assert.equal(ultra(second.h), undefined);
+  assert.equal(second.spawns().length, 0);
+  assert.deepEqual(second.cleanup, CLEANUP_591);
+
+  // Crashed between the claim and the thread id.
+  const crashed = probeHarness();
+  crashed.h.store.claimProbe({ now: P0, stepMs: DAY_591, minHoldMs: 15 * MIN_591, token: "dead" });
+  const after = probeHarness({ db: crashed.h.db });
+  await after.tick();
+  await after.tick(5);
+  assert.equal(after.spawns().length, 0);
+  assert.equal(ultra(after.h)!.until, LONG_591.until);
+  assert.equal(ultra(after.h)!.probe_started_at, null);
+});
+
+test("PLUG-591 (§52.4): a hold set during the probe outlives its success", async () => {
+  const p = probeHarness();
+  await p.h.wd.probeQuotaHolds();
+  p.h.store.hold("ultra", P0 + 5 * DAY_591, "fresh", "quota", { now: P0, kind: "reset", token: "new" });
+  p.answer("idle", DONE_591, "OK");
+  await p.tick();
+  assert.equal(ultra(p.h)!.reason, "fresh");
+  assert.deepEqual(p.cleanup, CLEANUP_591, "the probe thread is still cleaned up");
 });
