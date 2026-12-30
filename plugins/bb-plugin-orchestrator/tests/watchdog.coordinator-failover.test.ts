@@ -31,7 +31,13 @@ const gone = (code?: string) => makeBbThreadGoneError(code);
 const event = (type: string, createdAt = AT, data?: Record<string, unknown>, seq = 1): WatchdogThreadEvent =>
   ({ type, createdAt, data, seq });
 
-function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
+function harness(
+  t: TestContext,
+  config?: Partial<CoordinatorFailoverConfig>,
+  options?: {
+    loadPolicyForProject?: WatchdogDeps["loadPolicyForProject"];
+  },
+) {
   const db = new Database(":memory:");
   for (const migration of MIGRATIONS) db.exec(migration);
   t.after(() => db.close());
@@ -105,6 +111,7 @@ function harness(t: TestContext, config?: Partial<CoordinatorFailoverConfig>) {
     experimentalDataDir: "/tmp/bb-test-data",
     policy: () => policy,
     loadPolicy: async () => ({ policy, errors: [], warnings: [], unavailableRoutes: [] }),
+    ...(options?.loadPolicyForProject ? { loadPolicyForProject: options.loadPolicyForProject } : {}),
     dispatch: async () => { throw new Error("unexpected worker dispatch"); },
     finalize: async () => { throw new Error("unexpected worker finalize"); },
     retrySetup: async () => [],
@@ -1090,5 +1097,177 @@ test("PLUG-623 §55.5 (R12): selfStopped detected lock clears on new clean turn,
     await h.scan();
     assert.notEqual(h.lock(), null);
     assert.equal(h.handoffs().length, 1);
+  });
+});
+
+// ── PLUG-638 §5.7 п.6 (R1–R8): candidate recheck uses project policy ────
+
+function projectPolicy(config: Partial<CoordinatorFailoverConfig>): Policy {
+  return {
+    version: 1,
+    levels: {},
+    routes: {},
+    coordinatorFailover: {
+      enabled: true,
+      cooldownMinutes: 30,
+      maxFailoversPerHour: 2,
+      chain: [{ provider: "agy", model: "gemini-4-neon", effort: "high" }],
+      ...config,
+    },
+  };
+}
+
+function projectLoad(policy: Policy | null) {
+  return {
+    policy,
+    errors: policy ? [] : [{ path: "coordinatorFailover", message: "invalid project layer" }],
+    warnings: [],
+    unavailableRoutes: [],
+    projectId: PROJECT,
+    source: "project" as const,
+  };
+}
+
+test("PLUG-638 §5.7 п.6 (R1–R8): transferCoordinator rechecks candidates and cooldown by project policy", async (t) => {
+  const onlyProject = (requested: Array<string | null | undefined>) => {
+    assert.ok(requested.length > 0, "expected loadPolicyForProject to be called");
+    assert.deepEqual([...new Set(requested)], [PROJECT]);
+  };
+
+  await t.test("R1: global has no coordinatorFailover block, project has agy", async (t) => {
+    const requested: Array<string | null | undefined> = [];
+    const proj = projectPolicy({ chain: [{ provider: "agy" }] });
+    const h = harness(t, undefined, {
+      loadPolicyForProject: async (pid) => {
+        requested.push(pid);
+        return projectLoad(proj);
+      },
+    });
+    delete h.policy.coordinatorFailover;
+    await h.fail();
+    assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy"]);
+    assert.equal(h.lock()?.state, "done");
+    assert.equal(h.payloads("coordinator.failover").length, 1);
+    assert.equal(h.payloads("coordinator.failover_blocked").length, 0);
+    onlyProject(requested);
+  });
+
+  await t.test("R2: global has claude-code, project has agy", async (t) => {
+    const requested: Array<string | null | undefined> = [];
+    const proj = projectPolicy({ chain: [{ provider: "agy" }] });
+    const h = harness(t, { chain: [{ provider: "claude-code" }] }, {
+      loadPolicyForProject: async (pid) => {
+        requested.push(pid);
+        return projectLoad(proj);
+      },
+    });
+    await h.fail();
+    assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy"]);
+    assert.equal(h.lock()?.state, "done");
+    onlyProject(requested);
+  });
+
+  await t.test("R3: cooldownMinutes uses project value (45m) instead of global (30m)", async (t) => {
+    const requested: Array<string | null | undefined> = [];
+    const proj = projectPolicy({ cooldownMinutes: 45, chain: [{ provider: "agy" }] });
+    const h = harness(t, { cooldownMinutes: 30, chain: [{ provider: "agy" }] }, {
+      loadPolicyForProject: async (pid) => {
+        requested.push(pid);
+        return projectLoad(proj);
+      },
+    });
+    await h.fail();
+    assert.equal(h.lock()?.state, "done");
+    assert.equal(h.store.isHeld("coordinator-failover:codex", AT + 45 * 60_000 - 1, "quota"), true);
+    assert.equal(h.store.isHeld("coordinator-failover:codex", AT + 45 * 60_000, "quota"), false);
+    onlyProject(requested);
+  });
+
+  await t.test("R4: global disabled, project has agy then claude-code; first handoff fails with exit code 1", async (t) => {
+    const requested: Array<string | null | undefined> = [];
+    const proj = projectPolicy({ chain: [{ provider: "agy" }, { provider: "claude-code" }] });
+    const h = harness(t, { enabled: false }, {
+      loadPolicyForProject: async (pid) => {
+        requested.push(pid);
+        return projectLoad(proj);
+      },
+    });
+    h.setHandoff(async (provider) => {
+      if (provider === "agy") return failed();
+      h.history.unshift({ sourceThreadId: ROOT, targetThreadId: NEXT, at: h.now(), targetProvider: provider });
+      return ok();
+    });
+    await h.fail();
+    assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy", "claude-code"]);
+    assert.equal(h.lock()?.state, "done");
+    onlyProject(requested);
+  });
+
+  for (const mode of ["drop-candidate", "disable", "invalid-null"] as const) {
+    await t.test(`R5 (${mode}): project policy change during failed first handoff stops second candidate`, async (t) => {
+      const requested: Array<string | null | undefined> = [];
+      let currentProj: Policy | null = projectPolicy({ chain: [{ provider: "agy" }, { provider: "claude-code" }] });
+      const h = harness(t, { chain: [{ provider: "agy" }, { provider: "claude-code" }] }, {
+        loadPolicyForProject: async (pid) => {
+          requested.push(pid);
+          return projectLoad(currentProj);
+        },
+      });
+      h.setHandoff(async () => {
+        if (mode === "drop-candidate") {
+          currentProj = projectPolicy({ chain: [{ provider: "agy" }] });
+        } else if (mode === "disable") {
+          currentProj = projectPolicy({ enabled: false, chain: [{ provider: "agy" }, { provider: "claude-code" }] });
+        } else {
+          currentProj = null;
+        }
+        return failed();
+      });
+      await h.fail();
+      assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy"]);
+      assert.equal(h.lock()?.state, "failed");
+      assert.equal(h.lock()?.reason, "handoff-failed");
+      assert.equal(h.lock()?.selfStopped, true);
+      onlyProject(requested);
+    });
+  }
+
+  await t.test("R6: global disabled, project has agy; reconcile resumes detected selfStopped idle lock", async (t) => {
+    const requested: Array<string | null | undefined> = [];
+    const proj = projectPolicy({ chain: [{ provider: "agy" }] });
+    const h = harness(t, { enabled: false }, {
+      loadPolicyForProject: async (pid) => {
+        requested.push(pid);
+        return projectLoad(proj);
+      },
+    });
+    h.seedLock("detected", { selfStopped: true });
+    h.root.status = "idle";
+    h.setJournal([]);
+    await h.scan();
+    assert.deepEqual(h.handoffs().map(({ args }) => args[3]), ["agy"]);
+    assert.equal(h.lock()?.state, "done");
+    onlyProject(requested);
+  });
+
+  await t.test("R7: project policy becomes null during threads.stop -> fail-closed no-candidate", async (t) => {
+    const requested: Array<string | null | undefined> = [];
+    let currentProj: Policy | null = projectPolicy({ chain: [{ provider: "agy" }] });
+    const h = harness(t, { chain: [{ provider: "agy" }] }, {
+      loadPolicyForProject: async (pid) => {
+        requested.push(pid);
+        return projectLoad(currentProj);
+      },
+    });
+    h.setBeforeStop(async () => {
+      currentProj = null;
+    });
+    await h.fail();
+    assert.equal(h.handoffs().length, 0);
+    assert.equal(h.lock()?.state, "failed");
+    assert.equal(h.lock()?.reason, "no-candidate");
+    assert.equal(h.lock()?.selfStopped, true);
+    assert.equal(h.payloads("coordinator.failover_blocked").length, 1);
+    onlyProject(requested);
   });
 });

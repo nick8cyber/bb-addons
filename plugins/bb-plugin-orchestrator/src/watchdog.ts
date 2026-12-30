@@ -6493,7 +6493,7 @@ ${specNextStep}` : "");
     }
   };
 
-  const failoverPolicy = async (projectId?: string | null) => {
+  const failoverPolicy = async (projectId: string | null | undefined) => {
     if (deps.loadPolicyForProject && projectId) {
       return (await deps.loadPolicyForProject(projectId)).policy;
     }
@@ -6796,7 +6796,7 @@ ${specNextStep}` : "");
     let last = detected;
     let previous = JSON.stringify(detected);
     for (const candidate of candidates) {
-      const policy = await failoverPolicy();
+      const policy = await failoverPolicy(detected.projectId);
       if (!policy?.coordinatorFailover?.enabled || !candidatesFor(policy, detected.fromProvider)
         .some((route) => route.provider === candidate.provider &&
           route.model === candidate.model && route.effort === candidate.effort)) continue;
@@ -6847,7 +6847,7 @@ ${specNextStep}` : "");
       return;
     }
     if (existing && existing.state.state !== "detected") return;
-    const globalPolicy = await failoverPolicy();
+    const globalPolicy = await failoverPolicy(null);
     const anyEnabled = anyFailoverEnabled(globalPolicy);
     noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled);
     let dto: WatchdogThreadDto | null = null;
@@ -7022,7 +7022,7 @@ ${specNextStep}` : "");
     if (coordFailoverReconcileInFlight) return;
     coordFailoverReconcileInFlight = true;
     try {
-      const globalPolicy = await failoverPolicy();
+      const globalPolicy = await failoverPolicy(null);
       const anyEnabled = anyFailoverEnabled(globalPolicy);
       noteCoordinatorFailoverPolicy(store, globalPolicy, now(), anyEnabled);
       const locks = () => store.metaListByPrefix(COORD_FAILOVER_PREFIX);
