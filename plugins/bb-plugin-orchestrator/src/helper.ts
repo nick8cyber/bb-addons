@@ -33,6 +33,7 @@ import {
   firstResponseWindowSeconds,
   isResponseEvent,
 } from "./first-response.js";
+import { rejectedStartVerdict } from "./turn-tail.js";
 import {
   delegationEffectiveProjectId,
   policyLoadRefusalError,
@@ -1215,10 +1216,11 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
   };
 
   /** §19.1: the turn's tail, newest first, up to `turn_started_at` —
-   * same reading as the delegation watchdog's `lastTurnError`. */
+   * rejected starts after a clean `turn/completed` share §55.2 rules via
+   * `rejectedStartVerdict` (§55.8). */
   type TailVerdict =
     | { kind: "done" }
-    | { kind: "error"; text: string }
+    | { kind: "error"; text: string; category?: string }
     | { kind: "interrupted" }
     | { kind: "manual-stop" }
     | { kind: "in-flight" }
@@ -1259,8 +1261,19 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
       if (ev.type === "turn/started") break;
       tail.push(ev);
     }
-    const completed = tail.find((e) => e.type === "turn/completed");
-    if (completed) {
+    const completedIdx = tail.findIndex((e) => e.type === "turn/completed");
+    if (completedIdx !== -1) {
+      const completed = tail[completedIdx]!;
+      // §55.8 п.2: inspect events newer than `turn/completed` first.
+      const rejected = rejectedStartVerdict(tail.slice(0, completedIdx));
+      if (rejected) {
+        if (rejected.kind === "in-flight") return { kind: "in-flight" };
+        return {
+          kind: "error",
+          text: rejected.text,
+          ...(rejected.category ? { category: rejected.category } : {}),
+        };
+      }
       const data = (completed.data ?? {}) as Record<string, unknown>;
       const errText =
         tailErrorText(
@@ -1402,6 +1415,49 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
       );
   };
 
+  /** §55.8 п.3: one quota-vs-failed classifier shared by `idleOutcome`,
+   * `failedOutcome`, and `onTurnFailed`. */
+  const classifyHelperError = (
+    verdict: TailVerdict,
+    signal: string | undefined,
+    fallback: string,
+  ): { status: "quota" | "failed"; detail: string } => {
+    if (verdict?.kind === "error") {
+      if (QUOTA_TEXT.test(verdict.text)) {
+        return { status: "quota", detail: verdict.text };
+      }
+      if (verdict.category && QUOTA_CATEGORIES.has(verdict.category)) {
+        return {
+          status: "quota",
+          detail: `${verdict.category} — ${verdict.text}`,
+        };
+      }
+    }
+    if (signal && QUOTA_TEXT.test(signal)) {
+      return { status: "quota", detail: signal };
+    }
+    const detail =
+      verdict?.kind === "error" ? verdict.text : (signal ?? fallback);
+    return { status: "failed", detail };
+  };
+
+  const finishError = async (
+    r: HelperRow,
+    verdict: TailVerdict,
+    signal: string | undefined,
+    fallback: string,
+  ) => {
+    const { status, detail } = classifyHelperError(verdict, signal, fallback);
+    await finish(
+      r,
+      status,
+      t()(status === "quota" ? "wd.helperQuota" : "wd.helperFailed", {
+        id: r.id,
+        detail: detail.slice(0, 200),
+      }),
+    );
+  };
+
   /** The idle-thread outcome — shared by `onThreadIdle` and the
    * reconcile pass: the journal decides done / error / interruption. */
   const idleOutcome = async (r: HelperRow) => {
@@ -1424,35 +1480,15 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
       );
       return;
     }
-    const quota = QUOTA_TEXT.test(verdict.text);
-    await finish(
-      r,
-      quota ? "quota" : "failed",
-      t()(quota ? "wd.helperQuota" : "wd.helperFailed", {
-        id: r.id,
-        detail: verdict.text.slice(0, 200),
-      }),
-    );
+    await finishError(r, verdict, undefined, verdict.text);
   };
 
   /** The failed-thread outcome — shared by `onThreadFailed` and the
-   * reconcile pass: the journal error text (or the event's message)
-   * classifies quota vs failed. */
+   * reconcile pass: the journal error text/category (or the event's
+   * message) classifies quota vs failed. */
   const failedOutcome = async (r: HelperRow, hint?: string) => {
     const verdict = await helperTurnTail(r);
-    const text =
-      verdict?.kind === "error"
-        ? verdict.text
-        : hint ?? "thread failed";
-    const quota = QUOTA_TEXT.test(text);
-    await finish(
-      r,
-      quota ? "quota" : "failed",
-      t()(quota ? "wd.helperQuota" : "wd.helperFailed", {
-        id: r.id,
-        detail: text.slice(0, 200),
-      }),
-    );
+    await finishError(r, verdict, hint, "thread failed");
   };
 
   return {
@@ -1526,23 +1562,12 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
         );
         return;
       }
-      const detail =
-        verdict?.kind === "error"
-          ? verdict.text
-          : category
-            ? `turn failed (${category})`
-            : event.inputAccepted === false
-              ? "turn failed (input refused)"
-              : "turn failed";
-      const quota = QUOTA_TEXT.test(detail);
-      await finish(
-        r,
-        quota ? "quota" : "failed",
-        t()(quota ? "wd.helperQuota" : "wd.helperFailed", {
-          id: r.id,
-          detail: detail.slice(0, 200),
-        }),
-      );
+      const signal = category ? `turn failed (${category})` : undefined;
+      const fallback =
+        event.inputAccepted === false
+          ? "turn failed (input refused)"
+          : "turn failed";
+      await finishError(r, verdict, signal, fallback);
     },
 
     /** §19.1 `approval`: one reminder line to the caller. */
