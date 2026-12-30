@@ -1244,6 +1244,112 @@ test("R29: approve, reject, resume, recover-spec-amend refuse on silence and oth
   assert.equal(showCalls(h), 0);
 });
 
+test("R29: approve without a copy of project A and cwd in repoB never reads git in repoB or writes its HEAD", async () => {
+  const repoB = makeGitRepo("plug601-r29-nocopy-b");
+  const gitB = (...args: string[]) =>
+    execFileSync("git", ["-C", repoB.repo, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  mkdirSync(join(repoB.repo, "docs/specs"), { recursive: true });
+  writeFileSync(join(repoB.repo, "docs/specs/foreign.md"), "# Foreign spec\n");
+  gitB("add", "docs/specs/foreign.md");
+  gitB("commit", "-m", "docs: foreign spec");
+  const foreignSha = gitB("rev-parse", "HEAD");
+
+  // 1) spec_sha points to a commit in repoB and contract has no spec_path:
+  //    resolveApproveContractForTask must not run diff-tree in repoB.
+  {
+    let h!: Harness;
+    h = await createPluginHarness({
+      workGraph: "strict",
+      coordinatorProject: C,
+      projects: [{ id: B, path: repoB.repo }],
+      onTasksShow: answersA,
+    });
+    insertRow(h.store, { confirmationMode: "manual" });
+    h.store.updateTask(KEY, {
+      node: "owner_gate",
+      status: "waiting_approval",
+      spec_sha: foreignSha,
+      payload: JSON.stringify({ gate_stage: "pre_code", project_id: B }),
+    });
+    await cli(h, ["approve", KEY], { threadId: undefined, projectId: B, cwd: repoB.repo });
+    const row = h.store.getTask(KEY)!;
+    assert.deepEqual([row.project_id, row.project_source], [A, "tracker"]);
+    for (const call of gitCalls(h)) {
+      assert.ok(![call.cwd, ...call.args].includes(repoB.repo), `unexpected git call in repoB: ${JSON.stringify(call)}`);
+    }
+    assert.notEqual(h.store.getSpecContract(KEY)?.spec_path, "docs/specs/foreign.md");
+  }
+
+  // 2) strict mode with behavior_change contract and no spec_sha:
+  //    must refuse with spec-gate-violation instead of reading HEAD from repoB.
+  {
+    let h!: Harness;
+    h = await createPluginHarness({
+      workGraph: "strict",
+      coordinatorProject: C,
+      projects: [{ id: B, path: repoB.repo }],
+      onTasksShow: answersA,
+    });
+    insertRow(h.store, { confirmationMode: "manual" });
+    h.store.updateTask(KEY, {
+      node: "owner_gate",
+      status: "waiting_approval",
+      spec_sha: null,
+      payload: JSON.stringify({ gate_stage: "pre_code", project_id: B }),
+    });
+    h.store.saveSpecContract({
+      taskKey: KEY,
+      projectId: B,
+      kind: "behavior_change",
+      specPath: "docs/specs/demo.md",
+      specSha: "",
+    });
+    const res = await cli(h, ["approve", KEY], { threadId: undefined, projectId: B, cwd: repoB.repo });
+    assert.equal(res.error?.code, "spec-gate-violation", JSON.stringify(res));
+    assert.equal(h.store.getTask(KEY)!.status, "waiting_approval");
+    assert.notEqual(h.store.getSpecContract(KEY)?.spec_sha, foreignSha);
+    for (const call of gitCalls(h)) {
+      assert.ok(![call.cwd, ...call.args].includes(repoB.repo), `unexpected git call in repoB: ${JSON.stringify(call)}`);
+    }
+  }
+
+  // 3) shadow mode with behavior_change contract and spec_sha="base":
+  //    post-transition branch must not fall back to cwd repoB to resolve HEAD.
+  {
+    let h!: Harness;
+    h = await createPluginHarness({
+      workGraph: "shadow",
+      coordinatorProject: C,
+      projects: [{ id: B, path: repoB.repo }],
+      onTasksShow: answersA,
+    });
+    insertRow(h.store, { confirmationMode: "manual" });
+    h.store.updateTask(KEY, {
+      node: "code",
+      status: "running",
+      spec_sha: "base",
+      payload: JSON.stringify({ project_id: B }),
+    });
+    h.store.saveSpecContract({
+      taskKey: KEY,
+      projectId: B,
+      kind: "behavior_change",
+      specPath: "docs/specs/demo.md",
+      specSha: "base",
+    });
+    const res = await cli(h, ["approve", KEY], { threadId: undefined, projectId: B, cwd: repoB.repo });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.notEqual(h.store.getSpecContract(KEY)?.spec_sha, foreignSha);
+    assert.match(h.store.getSpecContract(KEY)?.spec_sha ?? "", /^sha-/);
+    for (const call of gitCalls(h)) {
+      assert.ok(![call.cwd, ...call.args].includes(repoB.repo), `unexpected git call in repoB: ${JSON.stringify(call)}`);
+    }
+  }
+});
+
 test("R30: dequeue never waits for the tracker and runs Git only in a copy of the recorded project", async () => {
   for (const surface of ["cli", "rpc"] as const) {
     for (const hasCopy of [true, false]) {
@@ -1859,6 +1965,6 @@ test("the old resolvers are gone and no command falls back to the caller's proje
   for (const file of files) {
     const text = readFileSync(file, "utf8");
     assert.doesNotMatch(text, /resolveTaskProjectId|healTaskProject|canHealTaskProjectHistory/, file);
-    assert.doesNotMatch(text, /\?\?\s*(?:ctx|input\.caller)\.projectId/, file);
+    assert.doesNotMatch(text, /\?\?\s*(?:ctx|input\.caller|params\.caller)\.projectId/, file);
   }
 });

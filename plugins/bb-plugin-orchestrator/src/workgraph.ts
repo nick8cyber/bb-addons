@@ -2737,8 +2737,12 @@ async function resolveApproveContractForTask(params: {
   deps: {
     ctx: PluginCliContext;
     cmd?: CmdRunner;
+    repoRoot?: string;
     project?: any;
     resolveProject?: (projectId: string) => Promise<any> | any;
+    resolveTaskRepoContext?: (
+      task: TaskQueueRow,
+    ) => Promise<{ repoRoot: string } | null> | { repoRoot: string } | null;
   };
 }): Promise<SpecContract | null> {
   const { key, store, payloadObj, task, deps } = params;
@@ -2749,10 +2753,16 @@ async function resolveApproveContractForTask(params: {
     approvedContract.specPath.includes("/acceptance/")
   ) {
     const targetSha = params.targetShaOverride ?? task.spec_sha;
+    const hasScopedRepoResolver = typeof deps.resolveTaskRepoContext === "function";
+    const tRepo = hasScopedRepoResolver
+      ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
+      : null;
     const proj = task.project_id && deps.resolveProject
       ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
       : deps.project ?? null;
-    const repoRoot = deps.ctx?.cwd ?? proj?.repoPath ?? proj?.repoRoot ?? process.cwd();
+    const repoRoot = hasScopedRepoResolver
+      ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+      : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd ?? process.cwd());
     if (targetSha && !targetSha.startsWith("sha-") && repoRoot) {
       try {
         const cmdRunner = deps.cmd ?? {
@@ -2865,6 +2875,7 @@ export async function runApprove(
   }
 
   const now = deps.now ? deps.now() : Date.now();
+  const hasScopedRepoResolver = typeof deps.resolveTaskRepoContext === "function";
 
   // PLUG-432 manual path: on owner_gate(pre_code) in a post-code amendment
   // cycle the contract must be provable before approve moves the task.  The
@@ -2882,9 +2893,8 @@ export async function runApprove(
         `spec-gate-violation: правка спецификации задачи ${key} не имеет доказанной базы или вершины`,
       );
     }
-    const hasScopedRepoResolver = typeof (deps as any).resolveTaskRepoContext === "function";
     const tRepo = hasScopedRepoResolver
-      ? await Promise.resolve((deps as any).resolveTaskRepoContext(task)).catch(() => null)
+      ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
       : null;
     const proj = task.project_id && (deps as any).resolveProject
       ? await Promise.resolve((deps as any).resolveProject(task.project_id)).catch(() => null)
@@ -3090,14 +3100,15 @@ export async function runApprove(
         deps,
       });
       if (preContract && preContract.kind === "behavior_change") {
-        const tRepo = typeof deps.resolveTaskRepoContext === "function"
-          ? await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null)
+        const tRepo = hasScopedRepoResolver
+          ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
           : null;
         const proj = task.project_id && typeof deps.resolveProject === "function"
           ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
           : deps.project ?? null;
-        const repoRoot =
-          tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
+        const repoRoot = hasScopedRepoResolver
+          ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+          : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd);
         const cmdRunner: CmdRunner | undefined = deps.cmd ?? (deps.ctx as any)?.cmd;
 
         let preSpecSha: string | undefined = (task.spec_sha ||
@@ -3251,13 +3262,15 @@ export async function runApprove(
           (payloadObj?.spec_sha ?? payloadObj?.specSha) ||
           task.acceptance_sha) as string | undefined;
         if (!specSha || specSha === "base") {
-          const tRepo = deps.resolveTaskRepoContext
-            ? await Promise.resolve(deps.resolveTaskRepoContext(task)).catch(() => null)
+          const tRepo = hasScopedRepoResolver
+            ? await Promise.resolve(deps.resolveTaskRepoContext!(task)).catch(() => null)
             : null;
           const proj = task.project_id && deps.resolveProject
             ? await Promise.resolve(deps.resolveProject(task.project_id)).catch(() => null)
             : deps.project ?? null;
-          const repoRoot = tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd;
+          const repoRoot = hasScopedRepoResolver
+            ? (tRepo?.repoRoot ?? proj?.repoPath ?? proj?.repoRoot)
+            : (proj?.repoPath ?? proj?.repoRoot ?? deps.repoRoot ?? deps.ctx?.cwd);
           const cmdRunner = deps.cmd ?? (deps.ctx as any)?.cmd;
           if (cmdRunner && repoRoot) {
             try {

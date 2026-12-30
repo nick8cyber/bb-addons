@@ -1505,7 +1505,7 @@ export async function runDelegate(
   const synthesizedSpecEvidence = specOpeningApplies && !taskRow && specPostCodeEvidence?.anyEvidence
     ? synthesizeSpecEvidenceTask(store, taskKey, {
         policy,
-        projectId: params.projectId ?? params.caller.projectId ?? null,
+        projectId: effectiveProjectId,
         coordinatorThreadId: params.caller.threadId,
       })
     : null;

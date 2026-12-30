@@ -360,7 +360,7 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
       confirmedProject: {
         status: "confirmed",
         taskKey: "NO-CTX-1",
-        projectId: "proj_updated",
+        projectId: "proj_demo_updated",
         attempts: 1,
         elapsedMs: 1,
       },
@@ -371,7 +371,7 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
   assert.equal(res2.reissued, true);
   assert.equal(
     res2.task.project_id,
-    "proj_updated",
+    "proj_demo_updated",
     "Re-enqueue must move the closed queue row to the confirmed tracker project (§58.2 / R5)",
   );
   assert.equal(
@@ -381,7 +381,7 @@ test("6) Тест на enqueue задачи без ctx.projectId (проект �
   );
   assert.equal(
     store.getTask("NO-CTX-1")?.project_id,
-    "proj_updated",
+    "proj_demo_updated",
     "Database record must store the confirmed tracker project_id",
   );
   assert.equal(

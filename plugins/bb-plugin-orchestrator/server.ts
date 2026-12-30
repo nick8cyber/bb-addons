@@ -7664,11 +7664,6 @@ export async function createPlugin(
     ).catch(() => null);
     if (trusted?.repoRoot && await resolveRepoIdentity(cmdRunner, trusted.repoRoot)) return trusted;
     if (!callCwd) return null;
-    const rev = await cmdRunner
-      .run("git", ["rev-parse", "--show-toplevel"], { cwd: callCwd })
-      .catch(() => null);
-    const cwdRepoRoot = rev && rev.exitCode === 0 ? rev.stdout.trim() : "";
-    if (!cwdRepoRoot) return null;
     const binding = worktreeStore.liveByThread(task.coordinator_thread_id);
     const references = new Set<string>();
     if (binding && (!projectId || binding.project_id === projectId)) {
@@ -7676,6 +7671,11 @@ export async function createPlugin(
       if (binding.repo_root) references.add(binding.repo_root);
     }
     if (references.size === 0) return null;
+    const rev = await cmdRunner
+      .run("git", ["rev-parse", "--show-toplevel"], { cwd: callCwd })
+      .catch(() => null);
+    const cwdRepoRoot = rev && rev.exitCode === 0 ? rev.stdout.trim() : "";
+    if (!cwdRepoRoot) return null;
     const cwdIdentity = await resolveRepoIdentity(cmdRunner, cwdRepoRoot);
     if (!cwdIdentity) return null;
     for (const reference of references) {
