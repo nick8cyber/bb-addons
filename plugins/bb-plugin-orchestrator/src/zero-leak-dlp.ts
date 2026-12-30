@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, open, realpath, unlink, type FileHandle } from "node:fs/promises";
-import { isIPv4 } from "node:net";
+import { isIPv4, isIPv6 } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isAlias, isScalar, parseAllDocuments, visit, type Scalar } from "yaml";
@@ -114,6 +114,99 @@ function dlpViolation(
 
 function eachMatch(text: string, re: RegExp, fn: (m: RegExpMatchArray) => void): void {
   for (const m of text.matchAll(new RegExp(re.source, re.flags))) fn(m);
+}
+
+/** Marker of the one-way `outbound` mode (keepalive §36.15 п.4). */
+export const OUTBOUND_REDACTED = "[REDACTED]";
+
+const OUTBOUND_MAX_ROUNDS = 8;
+/** One value after a key: quoted, or up to the next space. A `Bearer`/`Basic`
+ * scheme and nested `name:` labels belong to the value, so nothing after them
+ * is left behind. */
+const OUTBOUND_VALUE =
+  "\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|`[^`\\n]*`|(?:(?:Bearer|Basic|[^\\s]{0,64}[:=])\\s{1,8}){0,4}\\S+";
+const OUTBOUND_KEYWORD =
+  "(?:password|passwd|passphrase|pwd|secret|token|(?:api|access|private)[ _-]?key)[A-Za-z0-9_]{0,24}" +
+  "|(?:парол[а-яё]{0,4}|токен[а-яё]{0,4}|ключ(?:а|у|ом|е|и|ей|ам|ами|ах)?)(?![а-яё])";
+const OUTBOUND_KEY_VALUE_RE = new RegExp(
+  `((?:${OUTBOUND_KEYWORD})["'\`*)\\]]{0,4}(?:\\s{0,8}(?::=|=>|[:=\u2013\u2014])|\\s{1,8}-{1,2}(?=\\s))[*_]{0,2}\\s{0,8}(?:[-*\u2022]\\s{1,8})?)(${OUTBOUND_VALUE})`,
+  "gi",
+);
+const OUTBOUND_FLAG_RE = new RegExp(
+  `(--[A-Za-z-]{0,32}(?:password|passwd|pwd|token|secret|api[-_]?key)(?:\\s{1,8}|=))(${OUTBOUND_VALUE})`,
+  "gi",
+);
+const OUTBOUND_COOKIE_RE =
+  /((?:set-)?cookie["'`]?\s{0,8}[:=]\s{0,8}["'`]?)([^\s;]+(?:\s{0,8};\s{0,8}[^\s;]+)*)/gi;
+const OUTBOUND_AUTH_HEADER_RE =
+  /(authorization["'`]?\s{0,8}[:=]\s{0,8}["'`]?(?:(?:Bearer|Basic|Token|ApiKey|Digest|Negotiate|OAuth)\s{1,8})?)(\S+)/gi;
+const OUTBOUND_AUTH_SCHEME_RE = /(?<![\p{L}\p{N}_])((?:Bearer|Basic)\s+)(\S+)/giu;
+
+/** Rules that replace the whole match, applied in this order. */
+const OUTBOUND_WHOLE_RES: readonly RegExp[] = [
+  // Home paths, to the next space or quote.
+  /(?:\/(?:home|Users)\/|\/root(?![\p{L}\p{N}_.-])|~\/|[A-Za-z]:[\\/]+Users[\\/]+)[^\s"'`<>]*/giu,
+  // JWT and well-known token shapes.
+  /eyJ[A-Za-z0-9_-]{5,512}(?:\.[A-Za-z0-9_-]*){1,4}/g,
+  /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,}/g,
+  /(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|xai-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{10,}|AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g,
+  /xox[a-z]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]{10,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,}|\d{8,10}:[A-Za-z0-9_-]{30,}/g,
+  // `name@domain`, `user@host`.
+  /[\p{L}\p{N}._%+-]{1,64}@[\p{L}\p{N}](?:[\p{L}\p{N}.-]{0,253}[\p{L}\p{N}])?(?::\d{1,5}(?!\d))?/gu,
+];
+const OUTBOUND_IPV6_RE =
+  /(?<![\p{L}\p{N}_])\[?([0-9a-f:][0-9a-f:.]{1,44})(?:%[\w.-]{1,32})?\]?(?::\d{1,5})?(?![\p{L}\p{N}_:])/giu;
+const OUTBOUND_IPV4_RE = /(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?:\/\d{1,2}(?!\d))?(?::\d{1,5}(?!\d))?/g;
+const OUTBOUND_BB_ID_RE = /(?<![A-Za-z0-9])(?:thr|proj|env|host)_[A-Za-z0-9]+/gi;
+const OUTBOUND_DOMAIN_RE =
+  /(?<![\p{L}\p{N}_-])(?:[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N}_])?\.){1,10}(?:internal|local|lan|corp|private|arpa|com|net|org|io|app|dev|ai|cloud|me|co|ru|рф|xn--p1ai)(?![\p{L}\p{N}_-])(?::\d{1,5}(?!\d))?/giu;
+const OUTBOUND_LONG_RE = /[A-Za-z0-9+/_=-]{32,}/g;
+const OUTBOUND_PHONE_RE = /(?<!\d)\+?\d(?:[ \t().-]{0,3}\d){9,}/g;
+
+/** One round of the outbound rules. Rules with a prefix keep it and leave a
+ * value that already is the marker alone. */
+function outboundRound(text: string, known: RegExp | null): string {
+  const M = OUTBOUND_REDACTED;
+  const keepPrefix = (m: string, prefix: string, value: string) =>
+    value === M ? m : `${prefix}${M}`;
+  let out = text.replace(DLP_SECRET_TOKEN_RE, M);
+  if (known) out = out.replace(known, M);
+  // PEM of any kind; without END — to the end of the text.
+  out = out.replace(/-{4,}\s?BEGIN\b[\s\S]*?(?:-{4,}\s?END\b[^\n]*?-{4,}|$)/gi, M);
+  // The pair goes as a whole: `secretValues` reports it with its left part.
+  out = out.replace(/PrivateKey\s*=\s*\S+/gi, M);
+  out = out.replace(
+    /(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|clickhouse|mssql|sqlserver|vless|vmess|trojan|hysteria2?)(?:\+[a-z0-9]{1,16})?:\/\/\S+/gi,
+    M,
+  );
+  out = out.replace(
+    /(?:server|data source|host)\s{0,4}=[^;\n]{0,512};[^\n]{0,2000}?(?:password|pwd)\s{0,4}=[^\n]*/gi,
+    M,
+  );
+  out = out.replace(
+    /(?:password|pwd)\s{0,4}=[^;\n]{0,512};[^\n]{0,2000}?(?:server|data source|host)\s{0,4}=[^\n]*/gi,
+    M,
+  );
+  out = out.replace(OUTBOUND_COOKIE_RE, keepPrefix);
+  out = out.replace(OUTBOUND_AUTH_HEADER_RE, keepPrefix);
+  out = out.replace(OUTBOUND_KEY_VALUE_RE, keepPrefix);
+  out = out.replace(OUTBOUND_FLAG_RE, keepPrefix);
+  out = out.replace(OUTBOUND_AUTH_SCHEME_RE, keepPrefix);
+  // The authority of any URL: credentials, host and port together.
+  out = out.replace(/(:\/\/)([^\s/"'<>]+)/g, keepPrefix);
+  for (const re of OUTBOUND_WHOLE_RES) out = out.replace(re, M);
+  out = out.replace(OUTBOUND_IPV6_RE, (m, address: string) => {
+    // A trailing dot or colon belongs to the sentence, not to the address.
+    const bare = address.replace(/[.:]+$/, "");
+    return isIPv6(address) || isIPv6(bare) || (address.includes("::") && isIPv6(`${bare}::`)) ? M : m;
+  });
+  out = out.replace(OUTBOUND_IPV4_RE, M);
+  out = out.replace(OUTBOUND_BB_ID_RE, M);
+  out = out.replace(OUTBOUND_DOMAIN_RE, M);
+  out = out.replace(OUTBOUND_LONG_RE, (m) => (/[A-Za-z]/.test(m) && /\d/.test(m) ? M : m));
+  out = out.replace(OUTBOUND_PHONE_RE, M);
+  // Brackets around a replaced value would read as a nested marker.
+  return out.replace(/\[*\[REDACTED\]\]*/g, M);
 }
 
 /** Secret-shaped values covered by the shared leak templates plus the
@@ -306,8 +399,34 @@ export class DlpRedactionEngine {
   /** Basic scrubbing for trusted-cloud stderr: secrets are masked, while
    * topology and reversible host/IP aliases are left to the stricter public
    * pipeline. */
-  redactSecretsOnly(text: string, sourceFile?: string): string {
+  redactSecretsOnly(
+    text: string,
+    sourceFile?: string,
+    opts: { outbound?: boolean } = {},
+  ): string {
+    if (opts.outbound) return this.redactOutbound(text);
     return this.redactSecretsText(text, sourceFile);
+  }
+
+  /** Keepalive §36.15 п.4 (PLUG-630): one-way scrubbing of text that leaves
+   * for a third party. Every finding becomes `[REDACTED]`; nothing is written
+   * to the map. Rounds repeat until the text is stable, so a second call
+   * returns its input unchanged. */
+  private redactOutbound(text: string): string {
+    const secrets = [...new Set([...(this.options.knownSecrets ?? []), ...this.secretOriginals()])]
+      .filter((secret) => secret && !OUTBOUND_REDACTED.includes(secret))
+      .sort((a, b) => b.length - a.length);
+    // Existing markers are matched first: a known value never eats into one.
+    const known = secrets.length
+      ? new RegExp([escapeRe(OUTBOUND_REDACTED), ...secrets.map(escapeRe)].join("|"), "g")
+      : null;
+    let out = text;
+    for (let round = 0; round < OUTBOUND_MAX_ROUNDS; round += 1) {
+      const next = outboundRound(out, known);
+      if (next === out) break;
+      out = next;
+    }
+    return out;
   }
 
   private replaceKnownHost(out: string, hostInput: string): string {
