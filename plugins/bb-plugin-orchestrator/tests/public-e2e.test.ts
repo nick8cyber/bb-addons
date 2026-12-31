@@ -36,6 +36,7 @@ import {
   registerSandboxProber,
 } from "../src/zero-leak-sandbox.js";
 import { PUBLIC_EGRESS_SAMPLES as S } from "./fixtures/leak-samples.js";
+import "./helpers/public-round.js"; // keeps this machine's provider settings out
 import { makeTempDir } from "./helpers/temp.js";
 
 const exec = promisify(execFile);
@@ -51,12 +52,16 @@ const PRESETS: Record<string, { providerId: string; modelId: string }> = {
   "p-other": { providerId: "acp-opencode", modelId: "m-other" },
   "p-trusted": { providerId: "claude-code", modelId: "m-trusted" },
   "p-trusted2": { providerId: "codex", modelId: "m-trusted2" },
+  "p-studio": { providerId: "acp-web-gemini-aistudio", modelId: "m-studio" },
+  "p-gemini": { providerId: "acp-web-gemini", modelId: "m-gemini" },
 };
 const ROUTES = {
   guarded: { preset: "p-guard", provider: "pi", quotaGroup: "a6api" },
   other: { preset: "p-other", provider: "acp-opencode" },
   trusted: { preset: "p-trusted", provider: "claude-code", trust: "trusted-cloud" },
   trusted2: { preset: "p-trusted2", provider: "codex", trust: "trusted-cloud" },
+  studio: { preset: "p-studio", provider: "acp-web-gemini-aistudio", trust: "trusted-cloud" },
+  gemini: { preset: "p-gemini", provider: "acp-web-gemini", trust: "trusted-cloud" },
 };
 
 async function freePort(): Promise<number> {
@@ -103,12 +108,23 @@ interface Options {
   task?: { title?: string; description?: string };
   attachments?: Record<string, unknown>[];
   files?: Record<string, Buffer | string>;
+  /** §64.2 п.7: read anew at every choice of a route. */
+  graphMode?: () => string;
+  /** Chain of the `review` level. */
+  reviewChain?: string[];
+  /** Ordinary presets make a managed worktree from `origin/main`. */
+  worktree?: boolean;
   /** Leave `onPublicEgressDenied` out: only the watchdog pass decides. */
   noDeniedCallback?: boolean;
 }
 
 async function harness(t: { after(fn: () => Promise<void>): void }, opts: Options) {
   const repo = await makeRepo();
+  if (opts.worktree) {
+    const origin = path.join(makeTempDir("pub-e2e-origin-"), "origin.git");
+    await exec("git", ["clone", "-q", "--bare", repo.dir, origin]);
+    await repo.git("remote", "add", "origin", origin);
+  }
   const dir = makeTempDir("pub-e2e-host-");
   const port = await freePort();
   const upstream: string[] = [];
@@ -137,6 +153,7 @@ async function harness(t: { after(fn: () => Promise<void>): void }, opts: Option
     levels: {
       simple: { chain: opts.chain, role: "executor", autoFallback: opts.autoFallback ?? true },
       research: { chain: opts.chain, role: "researcher" },
+      review: { chain: opts.reviewChain ?? opts.chain, role: "auditor", autoFallback: true },
     },
     publicProjects: ["proj-pub"],
     confidentialPaths: ["private/**"],
@@ -182,7 +199,7 @@ async function harness(t: { after(fn: () => Promise<void>): void }, opts: Option
         return ok({
           preset: {
             ...PRESETS[args[3]!], reasoningLevel: "medium", permissionMode: "auto",
-            environmentKind: "project-default", instructions: "INTERNAL-PRESET-TEXT",
+            environmentKind: opts.worktree && args[3] !== "p-guard" ? "worktree" : "project-default", baseBranch: null, instructions: "INTERNAL-PRESET-TEXT",
           },
         });
       }
@@ -195,7 +212,11 @@ async function harness(t: { after(fn: () => Promise<void>): void }, opts: Option
       if (key.startsWith("thread show")) {
         return ok({ thread: { parentThreadId: COORD, parentNotifications: "auto", visibility: "hidden" } });
       }
-      if (key === "project list --json") return ok([]);
+      if (key === "project list --json") {
+        return ok(opts.worktree
+          ? [{ id: projectId, sources: [{ type: "local_path", hostId: "host-local", path: repo.dir }] }]
+          : []);
+      }
       return ok({});
     },
   };
@@ -247,11 +268,13 @@ async function harness(t: { after(fn: () => Promise<void>): void }, opts: Option
     localHostId: () => "host-local",
     now: () => clock,
     policy: () => load.policy,
+    ...(opts.graphMode ? { workGraphMode: opts.graphMode, specBeforeCode: false } : {}),
     ...(opts.noDeniedCallback ? {} : { onPublicEgressDenied: (id: number) => void wd.onPublicEgressDenied(id) }),
   };
   const wd = createWatchdog({
     store, bbCli: cli, threads, cmd, log, enqueue, now: () => clock,
     publicEgress: runtime,
+    ...(opts.graphMode ? { workGraphMode: opts.graphMode } : {}),
     resolveRepoRoot: async () => repo.dir,
     loadPolicy: async () => load,
     dispatch: (row: any, o: any) => dispatchToRoute(row, o ?? {}, steps as never),
@@ -474,35 +497,127 @@ for (const [name, task, expected] of [
   });
 }
 
+const acceptContract = (h: Harness) => h.store.saveSpecContract({
+  taskKey: TASK, projectId: h.projectId, kind: "mechanical", mechanicalBasis: "rename", approvalId: `appr:${h.projectId}:${TASK}`,
+});
+
 async function runQueue(h: Harness, level: string, route: string) {
-  h.store.insertTask({
-    taskKey: TASK, projectId: h.projectId, coordinatorThreadId: COORD, route, level, confirmationMode: "auto",
-  } as never);
-  h.store.saveSpecContract({
-    taskKey: TASK, projectId: h.projectId, kind: "mechanical", mechanicalBasis: "rename", approvalId: `appr:${h.projectId}:${TASK}`,
-  });
+  if (!h.store.getTask(TASK)) {
+    h.store.insertTask({
+      taskKey: TASK, projectId: h.projectId, coordinatorThreadId: COORD, route, level, confirmationMode: "auto",
+    } as never);
+    acceptContract(h);
+  }
   const launches: any[] = [];
-  await runRunQueue({
+  const error = await runRunQueue({
     store: h.store, policy: h.load.policy, routePolicy: () => h.load, bbCli: h.cli, cmd: h.cmd,
     publicEgress: h.runtime, workGraphMode: "strict", repoRoot: h.repo.dir, t: T_RU, log: { warn: (m: string) => void h.logs.push(m), info: () => {} },
     dispatchNode: async (_task: unknown, _node: unknown, launch: unknown) => void launches.push(launch),
-  } as never);
-  return { launches, task: h.store.getTask(TASK)! };
+  } as never).then(() => null, (e: unknown) => e as { code?: string });
+  return { launches, error, task: h.store.getTask(TASK)! };
 }
+const tells = (h: Harness) => h.calls.filter((args) => args[0] === "thread" && args[1] === "tell").map((args) => args.at(-1)!);
+const assessed = (h: Harness) => h.logs.filter((line) => line.startsWith("public-egress: assessed")).length;
 
-test("B2c/T17, T20: run-queue admits a clean task, blocks a blocked one and keeps no-code nodes off the guard", async (t) => {
-  const clean = await runQueue(await harness(t, { chain: ["guarded"] }), "simple", "simple");
-  assert.notEqual(clean.task.status, "blocked");
-  assert.deepEqual(clean.launches.map((l) => l.executionMode), ["snapshot-sandbox"]);
+test("B2c/T17, T20: a manual launch admits a clean packet, refuses a blocked one and keeps no-code runs off the guard", async (t) => {
+  const clean = await harness(t, { chain: ["guarded"] });
+  assert.equal((await clean.delegate()).executionMode, "snapshot-sandbox");
+  assert.equal(clean.spawns.length, 1);
 
-  const h = await harness(t, { chain: ["guarded", "other"], project: "public", task: BLOCKED });
-  const blocked = await runQueue(h, "simple", "simple");
-  assert.equal(blocked.task.status, "blocked");
-  assert.equal(h.store.listTransitions(TASK).at(-1)?.reason, "public-egress-blocked");
-  assert.equal(blocked.launches.length, 0);
+  // `strict` skips the guarded route without looking at the packet, so the
+  // blocked packet is a matter of the manual launch now.
+  const blocked = await harness(t, { chain: ["guarded", "other"], project: "public", task: BLOCKED });
+  await assert.rejects(blocked.delegate(), code("public-egress-blocked"));
+  assert.equal(blocked.spawns.length, 0);
+  assert.equal(blocked.rows().length, 0);
 
-  const research = await runQueue(await harness(t, { chain: ["guarded", "trusted"] }), "research", "research");
-  assert.deepEqual(research.launches.map((l) => l.executionMode), ["standard"]);
+  const research = await harness(t, { chain: ["guarded", "trusted"] });
+  assert.equal((await research.delegate({ level: "research" })).route, "trusted");
+});
+
+test("T17 a, d: a strict queue blocks a task whose only route is behind the guard", async (t) => {
+  for (const [level, route] of [["simple", "simple"], ["research", "research"]] as const) {
+    const h = await harness(t, { chain: ["guarded"] });
+    const { task, launches } = await runQueue(h, level, route);
+    assert.equal(task.status, "blocked", level);
+    assert.equal(h.store.listTransitions(TASK).at(-1)?.reason, "needs-configuration");
+    assert.equal(tells(h).filter((line) => line.includes("needs-configuration") && line.includes("workgraph-strict")).length, 1);
+    assert.deepEqual([launches.length, h.spawns.length, h.upstream.length, assessed(h)], [0, 0, 0, 0]);
+  }
+});
+
+test("T17 b: next to an available trusted route the strict queue launches there", async (t) => {
+  // A packet that would be blocked: in `strict` nobody assesses it, and an
+  // ordinary `public` route of a public project goes by §33.0 as before.
+  for (const [chain, project] of [[["guarded", "trusted"], "private"], [["guarded", "other", "trusted"], "public"]] as const) {
+    const h = await harness(t, { chain: [...chain], project, task: BLOCKED });
+    const { task, launches } = await runQueue(h, "simple", "simple");
+    assert.notEqual(task.status, "blocked");
+    assert.deepEqual(launches.map((launch) => launch.executionMode), ["standard"]);
+    assert.equal(assessed(h), 0);
+  }
+});
+
+test("T17 c: a trusted route on hold keeps the strict task queued until the hold ends", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"] });
+  h.store.hold("trusted", Date.now() + 3_600_000, "quota");
+  const held = await runQueue(h, "simple", "simple");
+  assert.equal(held.task.status, "queued", String(held.error));
+  assert.equal(held.launches.length, 0);
+  assert.equal(tells(h).length, 0);
+  h.store.unhold("trusted", "quota");
+  const free = await runQueue(h, "simple", "simple");
+  assert.deepEqual(free.launches.map((launch) => launch.executionMode), ["standard"]);
+});
+
+test("T17 e: a first refusal of an ordinary public route decides at once, as without a guarded route", async (t) => {
+  const h = await harness(t, { chain: ["other", "guarded", "trusted"] });
+  h.store.hold("trusted", Date.now() + 3_600_000, "quota");
+  const { task, launches } = await runQueue(h, "simple", "simple");
+  assert.equal(task.status, "blocked");
+  assert.equal(h.store.listTransitions(TASK).at(-1)?.reason, "sandbox-not-implemented");
+  assert.deepEqual([launches.length, h.upstream.length], [0, 0]);
+});
+
+test("T5: `workGraph: strict` closes the guarded route at every choice, whenever the mode was switched", async (t) => {
+  let mode = "strict";
+  const manual = await harness(t, { chain: ["guarded", "trusted"], graphMode: () => mode });
+  for (const params of [{ route: "guarded" }, { preset: "p-guard" }]) {
+    await assert.rejects(manual.delegate({ ...params, specBeforeCode: false }), (e: any) => {
+      assert.deepEqual([e.code, e.details?.reasons], ["needs-configuration", ["workgraph-strict"]]);
+      return true;
+    });
+  }
+  const passed = await manual.delegate({ specBeforeCode: false });
+  assert.equal(passed.route, "trusted");
+  assert.equal(assessed(manual), 0);
+
+  // Before a reissue.
+  mode = "shadow";
+  const reissue = await harness(t, { chain: ["trusted", "guarded", "trusted2"], graphMode: () => mode });
+  acceptContract(reissue); // `strict` also enforces the spec gate
+  const first = await reissue.delegate({ specBeforeCode: false });
+  mode = "strict";
+  await reissue.quota(first.threadId!);
+  assert.equal(reissue.rows().at(-1)!.route, "trusted2");
+
+  // Before a parked launch gets its slot.
+  mode = "shadow";
+  const parked = await harness(t, {
+    chain: ["guarded", "trusted"], graphMode: () => mode,
+    policy: { routes: { ...ROUTES, guarded: { ...ROUTES.guarded, maxActive: 1, routeBusyWaitSeconds: 600 } } },
+  });
+  const holder = parked.store.insert({
+    taskKey: "DEMO-2", coordinatorThreadId: COORD, projectId: parked.projectId, level: "simple",
+    route: "guarded", preset: "p-guard", provider: "pi",
+  } as never);
+  parked.store.setThreadInfo(holder.id, "holder");
+  parked.store.setStatus(holder.id, "running");
+  assert.equal((await parked.delegate({ specBeforeCode: false })).status, "queued");
+  parked.store.setStatus(holder.id, "done");
+  mode = "strict";
+  await assert.rejects(dispatchToRoute(parked.rows()[0]!, { specBeforeCode: false }, parked.steps as never), code("needs-configuration"));
+  assert.equal(parked.spawns.length, 0);
 });
 
 // ── B3: the end of a round ───────────────────────────────────────────
@@ -697,4 +812,108 @@ test("B4: extractSpecSections matches exact numbers, skips code fences and unkno
   assert.deepEqual(extractSpecSections(md, "§2").map((s) => s.heading), ["2. A"]);
   assert.match(extractSpecSections(md, "§2")[0]!.content, /fenced/);
   assert.deepEqual(extractSpecSections(md, "§2.1, 2.10; 9"), [{ heading: "2.10 B", content: "b" }]);
+});
+
+// ── §64.7 п.6: a public result stays data until a static review says OK ──
+
+/** One finished public round over `h`: its row and its commit. */
+async function publicResult(h: Harness, text = "export const mode = 3;\nexport const keep = 2;\n", params = {}) {
+  const res = await h.delegate({ route: "guarded", ...params });
+  const { round } = activeRound(h);
+  await writeFile(path.join(round.sandbox.sandboxDir, "src/app.ts"), text);
+  await h.finish(res.threadId!, "Done.");
+  const row = h.store.get(res.delegationId)!;
+  assert.equal(row.status, "done", JSON.stringify([row.setup_errors, h.logs]));
+  assert.ok(row.result_sha);
+  return row;
+}
+const finishReview = (h: Harness, threadId: string, verdict: "OK" | "CHANGES") =>
+  h.finish(threadId, `Report\n{"verdict":"${verdict}","blockers":${verdict === "OK" ? 0 : 1}}`);
+const baseOf = (spawn: { environment: any }) => spawn.environment.workspace.baseBranch;
+
+test("T59/T60: the commit is on record; no trusted launch reaches it before OK, whatever leads there", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], worktree: true });
+  const row = await publicResult(h);
+  const sha = row.result_sha!;
+  assert.deepEqual(attachPublicEgress(row.attach)?.shas, [sha]);
+  await h.repo.git("branch", "harmless", sha);
+  const tree = await h.repo.git("rev-parse", `${sha}^{tree}`);
+  const child = await h.repo.git("commit-tree", tree, "-p", sha, "-m", "own");
+  const before = h.spawns.length;
+  const refused = code("public-result-not-admitted");
+  await assert.rejects(h.delegate({ route: "trusted" }), refused);
+  for (const from of [sha, row.result_branch!, "harmless", child]) {
+    await assert.rejects(h.delegate({ route: "trusted", from }), refused, from);
+    await assert.rejects(h.delegate({ taskKey: "DEMO-2", route: "trusted", from }), refused, `another task: ${from}`);
+  }
+  // A round that failed after its commit was recorded counts all the same.
+  h.store.setStatusIf(row.id, "done", "failed");
+  await assert.rejects(h.delegate({ taskKey: "DEMO-2", route: "trusted", from: sha }), refused);
+  assert.equal(h.spawns.length, before);
+  assert.equal(h.store.listActive().length, 0);
+
+  const own = await h.delegate({ route: "trusted", fresh: true });
+  assert.ok(own.threadId, "a launch from the last trusted base is available");
+  assert.deepEqual(baseOf(h.spawns.at(-1)!), { kind: "named", name: h.repo.head });
+});
+
+test("T60: the target branch itself is checked, not only --from", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], worktree: true });
+  const row = await publicResult(h);
+  await h.repo.git("push", "-q", "origin", `${row.result_sha}:refs/heads/main`);
+  await assert.rejects(h.delegate({ route: "trusted", fresh: true }), code("public-result-not-admitted"));
+});
+
+test("T61: the review gets the pinned range and stands on the target branch; its OK opens the work on the SHA", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], reviewChain: ["trusted", "trusted2", "studio"], worktree: true });
+  const first = await publicResult(h);
+  const review = await h.delegate({ level: "review" });
+  assert.equal(review.route, "studio", "routes that run commands are passed over");
+  const spawn = h.spawns.at(-1)!;
+  assert.deepEqual(baseOf(spawn), { kind: "named", name: h.repo.head });
+  assert.ok(spawn.prompt.split("\n").includes(`Диапазон проверки кода: ${h.repo.head}..${first.result_sha}`), spawn.prompt);
+  assert.match(spawn.prompt, new RegExp(`^Проверяемый итог: коммит ${first.result_sha}`, "m"));
+  const pinned = () => (JSON.parse(h.store.get(review.delegationId)!.attach!) as { public_review: object }).public_review;
+  assert.deepEqual(pinned(), { base: h.repo.head, head: first.result_sha });
+  await finishReview(h, review.threadId!, "CHANGES");
+  await assert.rejects(h.delegate({ route: "trusted" }), code("public-result-not-admitted"));
+
+  // A public fix on top: the next range starts at the last admitted base.
+  const second = await publicResult(h, "export const mode = 4;\nexport const keep = 2;\n");
+  assert.equal(await h.repo.git("rev-parse", `${second.result_sha}^`), first.result_sha);
+  const again = await h.delegate({ level: "review" });
+  assert.ok(h.spawns.at(-1)!.prompt.includes(`Диапазон проверки кода: ${h.repo.head}..${second.result_sha}`));
+  await h.repo.git("branch", "-f", second.result_branch!, h.repo.head);
+  // The report may name any range: the pinned one decides.
+  await h.finish(again.threadId!, `Диапазон проверки кода: ${first.result_sha}..${second.result_sha}\n{"verdict":"OK","blockers":0}`);
+  const work = await h.delegate({ route: "trusted" });
+  assert.ok(work.threadId);
+  assert.ok(h.spawns.at(-1)!.prompt.includes(second.result_sha!), "the admitted SHA, not the moved name");
+  assert.equal(h.spawns.at(-1)!.prompt.includes("Диапазон проверки кода"), false);
+});
+
+test("T61 c, e: a manual route or preset outside the list is refused before any environment", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], reviewChain: ["trusted", "trusted2", "guarded"], worktree: true });
+  await publicResult(h);
+  const before = h.spawns.length;
+  for (const params of [{}, { route: "trusted" }, { route: "trusted2" }, { route: "guarded" }, { preset: "p-trusted" }]) {
+    await assert.rejects(h.delegate({ level: "review", ...params }), code("public-review-route-unavailable"), JSON.stringify(params));
+  }
+  assert.equal(h.spawns.length, before);
+  const own = await h.delegate({ level: "review", route: "gemini" });
+  assert.equal(own.route, "gemini");
+});
+
+test("T61 c: a reissued review moves only to a static route and keeps its range", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], reviewChain: ["studio", "trusted", "gemini", "trusted2"], worktree: true });
+  const { result_sha } = await publicResult(h);
+  const review = await h.delegate({ level: "review" });
+  await h.quota(review.threadId!);
+  const next = h.rows().at(-1)!;
+  assert.equal(next.route, "gemini");
+  assert.ok(h.spawns.at(-1)!.prompt.includes(`Диапазон проверки кода: ${h.repo.head}..${result_sha}`));
+  const spawned = h.spawns.length;
+  await h.quota(next.thread_id!);
+  assert.equal(h.spawns.length, spawned, "no route outside the list is taken");
+  assert.match(h.store.get(next.id)!.setup_errors, /public-review-route-unavailable/);
 });

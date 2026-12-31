@@ -6,6 +6,7 @@
  * `pumpReleases` — driven from the watchdog beats — reads the auditor's
  * strict JSON verdict and runs steps 6–7 after APPROVE.
  */
+import { requirePublicAdmission } from "./public-admission.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
@@ -4963,6 +4964,13 @@ async function runReleaseMergedUpstream(
       }),
     );
   }
+  // §64.7 п.6: the published work and the commit it became.
+  for (const ref of new Set([executor.result_sha, executor.merged_sha])) {
+    if (!ref) continue;
+    await requirePublicAdmission({
+      store: deps.store, repoRoot: repo, ref, projectId: delegationProjectId, t,
+    });
+  }
   if (project.requireNote && !input.kb && !input.noKb) {
     throw new OrchestratorError(
       "release-refused",
@@ -5253,6 +5261,13 @@ async function runReleaseSteps(
   // полным прогоном sync + проверок.
   await git(deps, repo, ["fetch", "origin"], { timeoutMs: 180_000 });
   const preSyncSha = await git(deps, repo, ["rev-parse", branch]);
+  // §64.7 п.6: both sides of the coming sync, before the branch is switched,
+  // merged or checked.
+  for (const ref of [preSyncSha, `refs/remotes/origin/${project.target.branch}`]) {
+    await requirePublicAdmission({
+      store: deps.store, repoRoot: repo, ref, projectId: ctx.delegationProjectId, t,
+    });
+  }
 
   // §17.3 (ревью PLUG-214): the fast-forward gate against the task's
   // previous published tip belongs to step 1 — refusing here costs

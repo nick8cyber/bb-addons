@@ -312,6 +312,8 @@ export interface GuardedRouteArgs {
   policy: Policy | null | undefined;
   projectId: string | null | undefined;
   levelRole?: string;
+  /** §64.2 п.7: the mode is read at every choice of a route. */
+  workGraphStrict: boolean;
   /** §64.4 п.1: an earlier candidate already closed every `public` route. */
   allPublicClosed?: boolean;
 }
@@ -332,6 +334,7 @@ export function guardedRouteState(
     levelName: row.level,
     levelRole: args.levelRole,
     noCode: row.no_code === 1,
+    workGraphStrict: args.workGraphStrict,
   });
   const attach = store.get(row.id)?.attach ?? row.attach;
   return {

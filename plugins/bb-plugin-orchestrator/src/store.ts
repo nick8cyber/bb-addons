@@ -2790,6 +2790,22 @@ export class DelegationStore {
       .run(attach, Date.now(), id);
   }
 
+  /** orchestrator §64.7 п.6 (PLUG-648): every row that may have produced a
+   * public commit, in any task, project and status. */
+  publicOriginRows(): DelegationRow[] {
+    return this.db
+      .prepare(`SELECT * FROM delegations WHERE attach LIKE '%"public_egress"%' ORDER BY id`)
+      .all() as DelegationRow[];
+  }
+
+  /** §64.7 п.6: finished code reviews of a pinned public range, oldest
+   * first. The verdict lives in their `attach.public_review`. */
+  publicReviewRows(): DelegationRow[] {
+    return this.db
+      .prepare(`SELECT * FROM delegations WHERE attach LIKE '%"public_review"%' AND status = 'done' ORDER BY id`)
+      .all() as DelegationRow[];
+  }
+
   addSetupError(id: number, step: string, message: string): void {
     const row = this.get(id);
     if (!row) return;
@@ -8690,6 +8706,16 @@ export class DelegationStore {
             )
             .run(at, row.id).changes > 0;
         if (claimed) {
+          // §64.7 п.6: events are pruned with time, an admission is not —
+          // the verdict on a pinned public range stays with the review.
+          const attach = parseJsonObject(this.get(row.id)?.attach);
+          if (attach?.public_review) {
+            const { verdict, blockers, target } = opts.reviewVerdict;
+            this.setAttach(row.id, JSON.stringify({
+              ...attach,
+              public_review: { ...(attach.public_review as JsonObject), verdict, blockers, ...(target ? { target } : {}) },
+            }));
+          }
           this.emitEvent(
             "review.verdict",
             {

@@ -152,6 +152,15 @@ import {
   type ZeroLeakReleaseRepoBinding,
 } from "./zero-leak-gate.js";
 import {
+  attachPublicReview,
+  isStaticReviewProvider,
+  publicAdmission,
+  publicResultNotAdmitted,
+  publicReviewRouteUnavailable,
+  withPublicReview,
+} from "./public-admission.js";
+import { publicReviewRangeLine } from "./public-review-range.js";
+import {
   classifyGuardedRoute,
   formatPublicEgressHeader,
   formatPublicEgressLog,
@@ -1767,6 +1776,15 @@ export async function runDelegate(
   };
 
   const taskProjectId = effectiveProjectId ?? undefined;
+  // §64.7 п.6: a code review of an unadmitted public result goes only to a
+  // provider that reads it as data. `dispatchToRoute` pins the range and
+  // checks the same once more; here it steers the choice of the route.
+  const reviewHead = params.headSha ?? params.from ?? continueFrom;
+  const staticReviewOnly = role === "auditor" && level !== "release-audit" &&
+    params.kind !== "spec_review" && Boolean(reviewHead) &&
+    !(await publicAdmission({
+      store, repoRoot: deps.repoRoot, ref: reviewHead!, projectId: taskProjectId,
+    })).admitted;
   let routeName: string;
   let route: PolicyRoute;
   let presetSnapshot: PresetSnapshot;
@@ -1819,6 +1837,7 @@ export async function runDelegate(
     }
     presetSnapshot = snapshot;
     routeName = `preset:${params.preset}`;
+    if (staticReviewOnly && !isStaticReviewProvider(provider)) throw publicReviewRouteUnavailable(t, routeName);
     const oneOffCls = classifyGuardedRoute({
       route: { provider },
       preset: snapshot,
@@ -1827,6 +1846,7 @@ export async function runDelegate(
       levelName: level,
       levelRole: role,
       noCode: isNoCodeRun,
+      workGraphStrict: delegateGraphMode === "strict",
     });
     const oneOffVerdict = oneOffCls.guarded && !oneOffCls.configViolation && linkedTaskProjectId
       ? await runPublicPacketAssessment()
@@ -1925,6 +1945,7 @@ export async function runDelegate(
       unavailableRoutes: new Set(load.unavailableRoutes),
       heldGroups: held,
       skipSameModelAsExecutor: isReview,
+      staticReviewOnly,
       lastExecutorRoute: lastExecRoute,
       lastExecutorProvider: lastExecProvider,
       lastExecutorModel: lastExecModel,
@@ -1936,6 +1957,7 @@ export async function runDelegate(
         sandboxAvailable: (rn) =>
           hasGuardedGateways ? guardedSandbox.available(rn) : sandbox.available(rn),
         noCode: isNoCodeRun,
+        workGraphStrict: delegateGraphMode === "strict",
         publicEgressDenied: taskChainPublicDenied,
         egressGuardReady: (_rn, gw) => guardedReadyByGateway.get(gw) ?? false,
       },
@@ -3137,10 +3159,15 @@ export async function dispatchToRoute(
     const deniedRoutes: string[] = [];
     const candidates =
       idx === -1 ? level.chain : level.chain.slice(idx + 1);
+    const pinnedReview = attachPublicReview(store.get(row.id)?.attach ?? row.attach);
     for (const name of candidates) {
       if (isSkipped(name) || isUnavailable(name)) continue;
       const next = findRoute(policy, name);
       if (!next) continue;
+      if (pinnedReview && !isStaticReviewProvider(next.provider)) {
+        sandboxError ??= publicReviewRouteUnavailable(t, name);
+        continue;
+      }
       // §33.0: a forbidden public route is skipped in chain order like a
       // quota-held route; the zero-leak refusal is terminal only when the
       // chain offers no trusted successor.
@@ -3169,6 +3196,7 @@ export async function dispatchToRoute(
         projectId: context.projectId,
         unconfirmedRepository: context.unconfirmedRepository,
         levelRole: roleForLevel(row.level, policy),
+        workGraphStrict: isGraphStrict(deps, rowProjectId),
         allPublicClosed,
         verdict,
       }, deps);
@@ -3309,6 +3337,13 @@ export async function dispatchToRoute(
         }
       : undefined;
 
+  // §64.7 п.6: decided on commits, before any copy is made. From here on the
+  // resolved SHA is used, never the name again.
+  const publicLaunch = await admitPublicLaunch(row, opts, deps, {
+    role, route: policyRoute, policy, projectId: rowProjectId,
+  });
+  const continueFrom = publicLaunch.sha ?? row.continue_from;
+
   let instructions: string | undefined;
   if (row.level !== "release-audit") {
     // §2.2: the «Работа с git» section leads --instructions; a continuation
@@ -3370,6 +3405,7 @@ export async function dispatchToRoute(
         opts.routeWarning?.trim(),
         dispatchInstructions?.trim(),
         attachLine?.trim(),
+        publicLaunch.review && publicReviewRangeLine(publicLaunch.review.base, publicLaunch.review.head),
         specReviewPrompt?.trim(),
         mechanicalPrompt?.trim(),
         targetAheadLine,
@@ -3383,17 +3419,17 @@ export async function dispatchToRoute(
           ? undefined
           : deps.gitInstructions?.(rowProjectId),
         extra,
-        row.continue_from && role !== "researcher"
+        continueFrom && (row.continue_from || publicLaunch.review) && role !== "researcher"
           ? role === "auditor" || role === "architect"
             ? reviewRoundLine(
-                row.continue_from,
+                continueFrom,
                 resultRef?.branch,
                 resultRef?.round,
                 t,
               )
             : roundSection(
                 row.round,
-                row.continue_from,
+                continueFrom,
                 resultRef?.branch,
                 t,
               )
@@ -3448,6 +3484,73 @@ export async function dispatchToRoute(
       "dispatch-failed",
     );
   }
+}
+
+/** §64.2 п.7: the effective graph mode of the row's project, read anew. */
+const isGraphStrict = (deps: Pick<DispatchStepsDeps, "workGraphMode">, projectId: string | null | undefined): boolean =>
+  (typeof deps.workGraphMode === "function" ? deps.workGraphMode(projectId ?? undefined) : deps.workGraphMode) === "strict";
+
+/** §64.7 п.6 at the one point every launch passes: manual, queued, parked,
+ * advanced and reissued alike. A guarded round may work on an unadmitted
+ * commit — it runs in the sandbox; a code review of one gets the pinned range
+ * and a static provider; anything else is refused before a copy exists. */
+async function admitPublicLaunch(
+  row: DelegationRow,
+  opts: DispatchOpts,
+  deps: DispatchStepsDeps,
+  launch: {
+    role: string;
+    route: PolicyRoute | undefined;
+    policy: Policy | null;
+    projectId: string | null;
+  },
+): Promise<{ sha: string | null; review: { base: string; head: string } | null }> {
+  const { store } = deps;
+  const t = deps.t ?? T_RU;
+  const none = { sha: null, review: null };
+  if (row.level === "release-audit") return none; // `release` admits its own commit
+  const attach = store.get(row.id)?.attach ?? row.attach;
+  const guarded = classifyGuardedRoute({
+    route: launch.route ?? { provider: row.provider },
+    preset: attachPresetSnapshot(attach),
+    policy: launch.policy,
+    projectId: launch.projectId,
+    levelName: row.level,
+    levelRole: launch.role,
+    noCode: row.no_code === 1,
+    workGraphStrict: isGraphStrict(deps, launch.projectId),
+  });
+  if (guarded.guarded && !guarded.configViolation) return none;
+
+  const spec = parseDelegateAttach(attach) as { kind?: unknown; from?: unknown; headSha?: unknown };
+  const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  const codeReview = launch.role === "auditor" && spec.kind !== "spec_review";
+  const start = attachContinueBase(attach) ?? text(opts.from) ?? row.continue_from ?? text(spec.from);
+  const repoRoot = await packetRepoRoot(row, deps);
+  let sha: string | null = null;
+  let review: { base: string; head: string } | null = null;
+  for (const ref of new Set([start, text(spec.headSha)])) {
+    if (!ref) continue;
+    const state = await publicAdmission({ store, repoRoot, ref, projectId: launch.projectId });
+    if (state.admitted) {
+      if (ref === start) sha = state.sha;
+      continue;
+    }
+    if (!codeReview || !state.sha || !state.base || (review && review.head !== state.sha)) {
+      return refuseDispatch(row, opts, deps, publicResultNotAdmitted(t));
+    }
+    if (guarded.guarded || !isStaticReviewProvider(row.provider)) {
+      return refuseDispatch(row, opts, deps, publicReviewRouteUnavailable(t, row.route));
+    }
+    review = { base: state.base, head: state.sha };
+    sha = state.sha;
+  }
+  // A reissue copies `attach`: an old range or verdict never survives.
+  if (review || attachPublicReview(attach)) {
+    row.attach = withPublicReview(attach, review);
+    store.setAttach(row.id, row.attach);
+  }
+  return { sha, review };
 }
 
 /** §57.5 п.3: the published target is not merged into `baseSha`. No ref, no
@@ -4269,6 +4372,7 @@ async function dispatchViaSpawn(
       t("del.dispatchUnknownHint"),
     );
   const refuse = (detail: string) => refuseDispatch(row, opts, deps, detail);
+  const publicReview = attachPublicReview(store.get(row.id)?.attach ?? row.attach);
 
   const readPreset = async () => {
     const { preset } = await runJsonStep<PresetShowResponse>(
@@ -4365,6 +4469,7 @@ async function dispatchViaSpawn(
       row, route, preset: current, policy,
       projectId: context.projectId,
       levelRole: roleForLevel(row.level, policy),
+      workGraphStrict: isGraphStrict(deps, dispatchRowProjectId),
     };
     const state = guardedRouteState(routeArgs, store);
     const guarded = state.needsAssessment
@@ -4492,8 +4597,10 @@ async function dispatchViaSpawn(
         hostId,
         workspace: {
           type: "managed-worktree",
+          // §64.7 п.6 «Просмотр до OK»: the copy of a public review stands on
+          // the target branch; the public tree is read from Git objects.
           baseBranch:
-            opts.immutableBaseSha && (row.role_pack_base_sha === opts.immutableBaseSha || (row.round === 1 && !opts.from))
+            !publicReview && opts.immutableBaseSha && (row.role_pack_base_sha === opts.immutableBaseSha || (row.round === 1 && !opts.from))
               ? { kind: "named", name: opts.immutableBaseSha }
               : base.kind === "skip"
                 ? p!.baseBranch
@@ -4597,6 +4704,7 @@ async function dispatchViaSpawn(
     row: liveRow, route: finalRoute, preset: finalPreset, policy: finalPolicy,
     projectId: liveContext.projectId,
     levelRole: roleForLevel(row.level, finalPolicy),
+    workGraphStrict: isGraphStrict(deps, dispatchRowProjectId),
   };
   const finalState = guardedRouteState(finalRouteArgs, store);
   const finalCls = finalState.cls;
@@ -4625,6 +4733,23 @@ async function dispatchViaSpawn(
       (finalGuarded.sandboxAvailable ?? finalInputs.sandboxAvailable) && !launchTarget.unresolved,
   }, t);
   if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
+  // §64.7 п.6: the tree the thread starts on, whatever branch names it — a
+  // checkout already runs the project's hooks.
+  if (!finalCls.guarded && !isReleaseAudit) {
+    const branch = environment.type === "host" && environment.workspace.type === "managed-worktree"
+      ? environment.workspace.baseBranch
+      : null;
+    const start = await publicAdmission({
+      store,
+      repoRoot: await packetRepoRoot(liveRow, deps),
+      ref: branch ? (branch.kind === "named" ? branch.name : "refs/remotes/origin/HEAD") : "HEAD",
+      projectId: spawnProjectId,
+    });
+    if (!start.admitted) return refuseDispatch(row, opts, deps, publicResultNotAdmitted(t));
+    if (start.sha && environment.type === "host" && environment.workspace.type === "managed-worktree") {
+      environment.workspace.baseBranch = { kind: "named", name: start.sha };
+    }
+  }
   if (finalGate.executionMode === "snapshot-sandbox" && projectDefaultBinding) {
     environment = {
       type: "host",
@@ -4736,6 +4861,7 @@ async function dispatchViaSpawn(
       row: preSpawnRow, route: preSpawnRoute, preset: finalPreset, policy: preSpawnPolicy,
       projectId: preSpawnContext.projectId,
       levelRole: roleForLevel(preSpawnRow.level, preSpawnPolicy),
+      workGraphStrict: isGraphStrict(deps, dispatchRowProjectId),
     }, store);
     const preSpawnGate = zeroLeakGate({
       ...preSpawnContext,
@@ -4781,7 +4907,8 @@ async function dispatchViaSpawn(
   let remotePreparedRepoKey: string | null = null;
   let remotePrepared: Extract<PrepareRemoteDelegationResult, { mode: "remote" }> | null = null;
   // §64.13: a guarded round never goes to a remote worker.
-  if (!isReleaseAudit && !finalCls.guarded && deps.workerPoolHealth) {
+  // §64.7 п.6: nor does an unadmitted commit under review.
+  if (!isReleaseAudit && !finalCls.guarded && !publicReview && deps.workerPoolHealth) {
     const canonicalRepo =
       deps.repoRoot ??
       (deps.resolveRepoRoot ? await deps.resolveRepoRoot(liveRow).catch(() => undefined) : undefined);

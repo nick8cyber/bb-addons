@@ -22,6 +22,7 @@ import {
   classifyGuardedRoute,
   DEFAULT_PUBLIC_EGRESS_PORT,
   MAX_PUBLIC_EGRESS_GATEWAYS,
+  STATIC_REVIEW_PROVIDERS,
 } from "./public-egress.js";
 
 /** §20.1 п.5: the queue wait when the route sets no
@@ -1448,6 +1449,8 @@ export interface PickRouteZeroLeak {
   noCode?: boolean;
   /** §64.2 п.7: whether the launch is a helper (guarded routes forbid it). */
   isHelper?: boolean;
+  /** §64.2 п.7: the project's effective `workGraph` is `strict` right now. */
+  workGraphStrict?: boolean;
   /** §64.3: packet assessment verdict for guarded routes (`clean` | `redacted` | `blocked`). */
   egressVerdict?: {
     verdict: "clean" | "redacted" | "blocked";
@@ -1515,6 +1518,7 @@ export async function pickVerifiedRoute<
                 levelRole: policy.levels[level]?.role,
                 noCode: opts.zeroLeak.noCode,
                 isHelper: opts.zeroLeak.isHelper,
+                workGraphStrict: opts.zeroLeak.workGraphStrict,
               });
               if (cls.guarded && !cls.configViolation) {
                 throw new EgressAssessmentRequired();
@@ -1556,6 +1560,9 @@ export function pickRoute(
     requested?: string;
     unavailableRoutes?: ReadonlySet<string>;
     heldGroups?: ReadonlySet<string>;
+    /** §64.7 п.6: a review of an unadmitted public result — only providers
+     * that read the pinned range and run nothing on the host. */
+    staticReviewOnly?: boolean;
     skipSameModelAsExecutor?: boolean;
     lastExecutorRoute?: string;
     lastExecutorProvider?: string;
@@ -1602,6 +1609,7 @@ export function pickRoute(
       levelRole: level.role,
       noCode: zl.noCode,
       isHelper: zl.isHelper,
+      workGraphStrict: zl.workGraphStrict,
     });
     const sandboxAvailable = typeof zl.sandboxAvailable === "function"
       ? zl.sandboxAvailable(resolved.name)
@@ -1716,7 +1724,17 @@ export function pickRoute(
       !canonHeld.has(qg)
     );
   };
+  const reviewsStatically = (name: string): boolean =>
+    opts.staticReviewOnly !== true ||
+    (STATIC_REVIEW_PROVIDERS as readonly string[]).includes(resolvePolicyRoute(policy, name)?.route.provider ?? "");
+  const reviewRouteError = (name: string | null) => new OrchestratorError(
+    "public-review-route-unavailable",
+    `public-review-route-unavailable: ${name ? `route "${name}"` : `level "${levelName}"`} cannot review a result of an untrusted gateway`,
+    `providers: ${STATIC_REVIEW_PROVIDERS.join(", ")}`,
+    { skippedRoutes: [...zeroLeakSkipped] },
+  );
   const usable = (name: string) => {
+    if (!reviewsStatically(name)) return false;
     if (!baseUsable(name)) {
       noteHeldSandboxRefusal(name);
       return false;
@@ -1763,8 +1781,9 @@ export function pickRoute(
         `routes: ${Object.keys(policy.routes).join(", ")}`,
       );
     }
+    if (!reviewsStatically(resolved.name)) throw reviewRouteError(resolved.name);
     const zeroError = zeroLeakErrorFor(resolved.name);
-    if (zeroError) throw zeroError;
+    if (zeroError) throw opts.staticReviewOnly ? reviewRouteError(resolved.name) : zeroError;
     if (!baseUsable(resolved.name) && !baseUsable(opts.requested)) {
       noteHeldSandboxRefusal(resolved.name);
       const sandboxError = zeroLeakErrors.get(resolved.name);
@@ -1804,13 +1823,25 @@ export function pickRoute(
   }
 
   if (!name) {
+    // A suitable route that is only on hold will be back: an ordinary refusal.
+    if (opts.staticReviewOnly && !level.chain.some((n) => reviewsStatically(n) && !baseUsable(n))) {
+      throw reviewRouteError(null);
+    }
     if (zeroLeakSkipped.length) {
       const first = zeroLeakErrors.get(zeroLeakSkipped[0]!) ??
         [...zeroLeakErrors.values()][0];
       if (first) {
+        // §64.4 п.2: `skippedRoutes` does not say that the rest is merely on
+        // hold. The mark is set only when the gate itself refused every route,
+        // and not for a sandbox that may be back in a minute.
+        const chainRefused = level.chain.every((n) => {
+          const error = zeroLeakErrors.get(resolvePolicyRoute(policy, n)?.name ?? n);
+          return error !== undefined && error.code !== "sandbox-unavailable" && baseUsable(n);
+        });
         throw new OrchestratorError(first.code, first.message, first.hint, {
           ...(first.details ?? {}),
           skippedRoutes: [...zeroLeakSkipped],
+          ...(chainRefused ? { chainRefused: true } : {}),
         });
       }
     }

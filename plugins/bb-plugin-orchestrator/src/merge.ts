@@ -37,6 +37,7 @@
  * git operations run off the `delegate` queue (§16.8): the autofix
  * delegation itself goes through `delegate`, which is queued internally.
  */
+import { requirePublicAdmission } from "./public-admission.js";
 import {
   rolePackPinOf,
   rolePackViolationSummary,
@@ -384,6 +385,8 @@ async function runMarkMerged(
   } catch {
     throw noRepo(t("mg.settingsProjectUnknown"));
   }
+  // §64.7 п.6: a mark is a merge as well — it opens the way to `release`.
+  await requirePublicAdmission({ store: deps.store, repoRoot: repo, ref: resultSha, projectId: rowProjectId, t });
   const target = resolveProject(config, pid)?.target?.branch ?? "main";
   const git: UpstreamGit = (r, args, opts) => deps.git(r, args, opts);
   const fetch = await fetchTargetBranch(git, repo, target);
@@ -595,6 +598,8 @@ export async function runMerge(
     );
   }
   const repo = env.path;
+  // §64.7 п.6: before the lock, the switch and the merge commit's hooks.
+  await requirePublicAdmission({ store, repoRoot: repo, ref: resultSha, projectId: rowProjectId, t });
   // §41.6 п.2: When `projectConfigs` is non-empty, resolve the repository's
   // canonical bb project fail-closed (no silent fallback on git/list failure or
   // ambiguity; clean no-match falls back to delegation.project_id with warning).

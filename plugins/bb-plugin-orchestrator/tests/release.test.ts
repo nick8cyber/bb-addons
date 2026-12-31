@@ -80,6 +80,7 @@ import { createT, type T } from "../src/i18n/index.js";
 import { renderPrePush } from "../src/release.js";
 import { OrchestratorError } from "../src/errors.js";
 import { dispatchToRoute } from "../src/delegate.js";
+import { withPublicSha } from "../src/public-egress.js";
 import { withDispatchInstructions } from "../src/zero-leak-gate.js";
 import {
   isPluginUiFile,
@@ -13823,4 +13824,53 @@ test("PLUG-607 §57.4 п.6: sync=rebase keeps its refusal", async () => {
     }),
   });
   assert.match(await plug607Refusal(repo, tip, deps), /rebase/);
+});
+
+// ── orchestrator §64.7 п.6 (PLUG-648, T60): a public result and `release` ──
+
+/** Mark `sha` as the commit of a finished public round of some other task. */
+function recordPublicCommit(store: DelegationStore, sha: string): void {
+  const row = store.insert({
+    taskKey: "PLUG-9", projectId: "proj_main", coordinatorThreadId: "thr_coord",
+    level: "complex", route: "g", preset: "g", provider: "pi",
+  });
+  store.setStatus(row.id, "failed");
+  store.setAttach(row.id, withPublicSha(null, sha));
+}
+
+test("§64.7 T60: release refuses an unadmitted public commit before the switch, the hooks and the checks", async () => {
+  const { coord, workTip } = makeMergedCoordinatorCopy();
+  const { deps, store, exec, bindReview } = makeDeps("/nonexistent-exec", { coordPath: coord });
+  store.setMerged(exec.id, { into: "work", sha: workTip });
+  bindReview(workTip);
+  recordPublicCommit(store, workTip);
+  const ran: string[] = [];
+  const realRun = deps.cmd.run;
+  deps.cmd = { run: async (file, args, o) => { ran.push([file, ...args].join(" ")); return realRun(file, args, o); } };
+  // An ordinary OK on the same commit is there: it is not the review of §64.7.
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, deps), { code: "public-result-not-admitted" });
+  assert.equal(gitR(coord, ["symbolic-ref", "--short", "HEAD"]), "work-2");
+  assert.deepEqual(ran.filter((line) => /^git .* (?:switch|merge|commit|worktree add) |^npm /.test(line)), []);
+  assert.equal(store.latestReleaseByTask("PLUG-1"), undefined);
+});
+
+test("§64.7 T60: release refuses a target branch that already holds an unadmitted public commit", async () => {
+  const { repo, seed } = makeRepo();
+  const { deps, store } = makeDeps(repo);
+  writeFileSync(join(seed, "foreign.txt"), "foreign\n");
+  gitR(seed, ["add", "."]);
+  gitR(seed, ["commit", "-m", "foreign"]);
+  gitR(seed, ["push", "origin", "main"]);
+  recordPublicCommit(store, gitR(seed, ["rev-parse", "HEAD"]));
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, deps), { code: "public-result-not-admitted" });
+});
+
+test("§64.7 T60: a work landed outside is not released before its public commit is admitted", async () => {
+  const { repo, remote } = makeRepo();
+  const resultSha = gitR(repo, ["rev-parse", "HEAD"]);
+  gitR(repo, ["push", remote, "HEAD:refs/heads/main"]);
+  const { deps, store, exec } = makeDeps(repo);
+  store.markMergedUpstream(exec.id, resultSha, "origin/main", resultSha);
+  recordPublicCommit(store, resultSha);
+  await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, deps), { code: "public-result-not-admitted" });
 });

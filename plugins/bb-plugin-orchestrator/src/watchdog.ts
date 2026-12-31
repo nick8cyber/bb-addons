@@ -62,6 +62,12 @@ import {
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import {
+  attachPublicReview,
+  isStaticReviewProvider,
+  publicAdmission,
+  publicReviewRouteUnavailable,
+} from "./public-admission.js";
+import {
   attachPublicShas,
   finishPublicRound,
   formatPublicEgressLog,
@@ -2288,9 +2294,15 @@ export function createWatchdog(deps: WatchdogDeps) {
           await deps.resolveRepoRoot?.(row).catch(() => undefined),
         ),
       );
+      const pinnedReview = attachPublicReview(row.attach);
       for (const name of candidates) {
         const r = findRoute(policy, name);
         if (!r || isUsed(name) || isUnavailable(name)) continue;
+        // §64.7 п.6: a public result is reviewed by a static provider only.
+        if (pinnedReview && !isStaticReviewProvider(r.provider)) {
+          admissionError ??= publicReviewRouteUnavailable(t, name);
+          continue;
+        }
         const qg = quotaGroupOf(r, name, policy);
         // §5.2 holds sit on quota groups, §5.3 `unavailable` on route
         // names — a candidate is out when either is held.
@@ -2314,6 +2326,7 @@ export function createWatchdog(deps: WatchdogDeps) {
             projectId: context.projectId,
             unconfirmedRepository: context.unconfirmedRepository,
             levelRole: levelRole(policy, row.level),
+            workGraphStrict: deps.workGraphMode?.(context.reissueProjectId ?? rowEffectiveProjectId(row)) === "strict",
             allPublicClosed,
             verdict,
           }, { store, publicEgress: deps.publicEgress, now });
@@ -6310,6 +6323,15 @@ ${specNextStep}` : "");
           confidentialPaths: activePublic.confidentialPaths,
           launchFilePath: activePublic.launchFilePath,
           projectId: rowEffectiveProjectId(row),
+          // The next review reads from the last admitted base (§64.7 п.6).
+          reviewBase: async (base) => {
+            const state = await publicAdmission({
+              store, repoRoot: activePublic.repoRoot, ref: base, projectId: rowEffectiveProjectId(row),
+            });
+            if (state.admitted) return base;
+            if (!state.base) throw new Error("no admitted base");
+            return state.base;
+          },
           // A pinned pack that cannot be read allows no path at all.
           scope: row.role_pack_rev == null
             ? null

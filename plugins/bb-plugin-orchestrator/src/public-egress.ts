@@ -61,6 +61,10 @@ export {
 /** §64.2 п.4: gateways that must NEVER be dispatched directly (even on `publicProjects`). */
 export const ALWAYS_GUARDED_GATEWAYS = ["a6api"] as const;
 
+/** §64.7 п.6: providers whose review reads the pinned range as Git objects and
+ * runs no command on the host. Only their OK opens a public result. */
+export const STATIC_REVIEW_PROVIDERS = ["acp-web-gemini", "acp-web-gemini-aistudio"] as const;
+
 /** §64.2 п.1: defaults and ceilings for `policy.publicEgress`. */
 export const DEFAULT_PUBLIC_EGRESS_PORT = 18791;
 export const MAX_PUBLIC_EGRESS_GATEWAYS = 32;
@@ -296,6 +300,7 @@ export type GuardedConfigViolation =
   | "elevated-untrusted-gateway"
   | "gateway-not-configured"
   | "missing-confidential-paths"
+  | "workgraph-strict"
   | "unsupported-role";
 
 export interface GuardedRouteClassification {
@@ -327,6 +332,8 @@ export function classifyGuardedRoute(input: {
   levelRole?: string;
   noCode?: boolean;
   isHelper?: boolean;
+  /** §64.2 п.7: the project's effective `workGraph` is `strict` right now. */
+  workGraphStrict?: boolean;
 }): GuardedRouteClassification {
   const providerId = input.preset?.providerId ?? input.route.provider;
   const rawModel = input.preset?.model ?? input.preset?.modelId ?? input.route.model;
@@ -383,6 +390,17 @@ export function classifyGuardedRoute(input: {
   }
 
   // From here: trust === "public", providerId === "pi", `<gw>-guard/<model>`, `<gw>` in `publicEgress.gateways`.
+  // §64.2 п.7: in `strict` the `checks` node comes before the review and would
+  // run a tree nobody has admitted.
+  if (input.workGraphStrict === true) {
+    return {
+      guarded: true,
+      touchesGuardedGateway: true,
+      gatewayId: parsed.gatewayId,
+      upstreamModelId: parsed.modelId,
+      configViolation: "workgraph-strict",
+    };
+  }
   // §64.2 п.7: only code-producing `executor` delegations may run under the guard.
   const unsupportedRole =
     input.isHelper === true ||
@@ -953,8 +971,9 @@ export interface FinishPublicRoundOptions {
   handle: SandboxHandle;
   repoRoot: string;
   baseSha: string;
-  /** §64.7 п.6: the last admitted base; the review will read `reviewBaseSha..result`. */
-  reviewBaseSha?: string;
+  /** §64.7 п.6: the last admitted base of `baseSha`; the review will read
+   * everything from it to the result. Without it — the base itself. */
+  reviewBase?: (base: string) => Promise<string>;
   taskKey: string;
   round: number;
   route: string;
@@ -1123,7 +1142,7 @@ export async function finishPublicRound(
       throw new PublicReturnError("public-scope-violation");
     }
 
-    const view = await collectPublicReviewView(copy, attributes, opts.reviewBaseSha ?? base, tree);
+    const view = await collectPublicReviewView(copy, attributes, await opts.reviewBase?.(base) ?? base, tree);
     await scanPublicTree(copy, attributes, view, opts.seams?.scan);
     const rules = await loadStaticReviewProjectRules(opts.projectId ?? null).catch(() => {
       throw new PublicReturnError("public-scope-violation");

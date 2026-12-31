@@ -4,6 +4,7 @@
  * queue CLI commands (enqueue, dequeue, defer, reject, resume, approve,
  * release-note, run-queue) and owner-only guards.
  */
+import { publicAdmission } from "./public-admission.js";
 import { createHash } from "node:crypto";
 import fs, { existsSync, readFileSync, unlinkSync } from "node:fs";
 import os from "node:os";
@@ -1200,7 +1201,7 @@ export async function runEnqueue(
           const tdd = deps.runTddCheck
             ? await deps.runTddCheck(existing, accSha)
             : await runTddFailFirstVerification(
-                { cmd: deps.cmd, repoRoot, acceptanceDir },
+                { cmd: deps.cmd, repoRoot, acceptanceDir, store: deps.store },
                 { ...existing, acceptance_sha: accSha, payload: JSON.stringify(existingPayload) },
                 accSha,
                 DEFAULT_ALLOWED_RUNNERS,
@@ -3853,8 +3854,25 @@ export function buildChecksEnvironment(
   return env;
 }
 
+/** §64.7 п.6 for the graph's own runs. Asked only when there is something to
+ * run. `refusal` ends the check as `notRun`: no fix round, no counters. */
+async function admitChecksTree(
+  store: Pick<DelegationStore, "publicOriginRows" | "publicReviewRows" | "get" | "setAttach"> | undefined,
+  repoRoot: string | undefined,
+  ref: string,
+  task: Pick<TaskQueueRow, "project_id">,
+): Promise<{ sha: string | null; refusal?: string }> {
+  if (!store) return { sha: null };
+  const state = await publicAdmission({ store, repoRoot, ref, projectId: task.project_id });
+  return state.admitted
+    ? { sha: state.sha }
+    : { sha: null, refusal: "public-result-not-admitted: в истории этого дерева есть результат нетрастового шлюза без принятого ревью кода" };
+}
+
 export async function executeChecks(
   deps: {
+    /** §64.7 п.6: where public results and their reviews are recorded. */
+    store?: Parameters<typeof admitChecksTree>[0];
     cmd?: CmdRunner;
     repoRoot?: string;
     worktreeDir?: string;
@@ -3931,6 +3949,16 @@ export async function executeChecks(
   let tmpWorktree: string | null = null;
   let workRoot = deps.worktreeDir ?? deps.repoRoot ?? process.cwd();
 
+  // §64.7 п.6: the tree the commands will run on, before a copy of it exists.
+  const treeRef = deps.worktreeDir ? "HEAD" : targetSha ?? "HEAD";
+  const notAdmitted = (refusal: string) => ({ ok: false, exitCode: 1, notRun: true, output: `checks-not-run: ${refusal}` });
+  let checkoutRef = targetSha;
+  if (deps.cmd) {
+    const tree = await admitChecksTree(deps.store, workRoot, treeRef, task);
+    if (tree.refusal) return notAdmitted(tree.refusal);
+    checkoutRef = tree.sha ?? targetSha;
+  }
+
   if (!deps.worktreeDir && targetSha && deps.cmd && deps.repoRoot) {
     try {
       const headRes = await deps.cmd.run("git", ["-C", deps.repoRoot, "rev-parse", "HEAD"]);
@@ -3949,7 +3977,7 @@ export async function executeChecks(
           "add",
           "--detach",
           tmp,
-          targetSha,
+          checkoutRef ?? targetSha,
         ]);
         if (addRes.exitCode === 0) {
           tmpWorktree = tmp;
@@ -3981,6 +4009,12 @@ export async function executeChecks(
         output: `checks-not-run: failed to setup isolated checks worktree: ${err?.message ?? err}`,
       };
     }
+  }
+
+  // No copy was needed or possible: the commands run on the HEAD of the folder.
+  if (deps.cmd && treeRef !== "HEAD" && !tmpWorktree) {
+    const head = await admitChecksTree(deps.store, workRoot, "HEAD", task);
+    if (head.refusal) return notAdmitted(head.refusal);
   }
 
   try {
@@ -4427,7 +4461,12 @@ export interface TddVerificationResult {
 }
 
 export async function runTddFailFirstVerification(
-  deps: { cmd?: CmdRunner; repoRoot?: string; acceptanceDir?: string },
+  deps: {
+    cmd?: CmdRunner;
+    repoRoot?: string;
+    acceptanceDir?: string;
+    store?: Parameters<typeof admitChecksTree>[0];
+  },
   task: TaskQueueRow,
   acceptanceSha: string | null,
   allowedRunners: readonly string[] = DEFAULT_ALLOWED_RUNNERS,
@@ -4523,6 +4562,20 @@ export async function runTddFailFirstVerification(
     };
   }
 
+  // §64.7 п.6: creating the copy already runs post-checkout, so even a check
+  // that would end as `skipped_new_test` needs an admitted tree.
+  const tree = await admitChecksTree(deps.store, deps.repoRoot, acceptanceSha, task);
+  if (tree.refusal) {
+    return {
+      ok: false,
+      failedAsExpected: false,
+      notRun: true,
+      outcome: "not_run",
+      commands,
+      output: tree.refusal,
+    };
+  }
+
   // §34.5 (ADR-0037): Run checks in an isolated worktree at acceptanceSha
   let tmpDir: string | null = null;
   try {
@@ -4548,7 +4601,7 @@ export async function runTddFailFirstVerification(
       "add",
       "--detach",
       tmpDir,
-      acceptanceSha,
+      tree.sha ?? acceptanceSha,
     ]);
     if (addRes.exitCode !== 0) {
       return {
@@ -6802,6 +6855,8 @@ async function checkWorkgraphZeroLeakAdmission(
         touchesConfidentialPaths: inputs.touchesConfidentialPaths,
         sandboxAvailable: guardedSandbox.available,
         noCode: NO_CODE_NODES.has(targetNode),
+        workGraphStrict: (deps.getWorkGraphMode?.(task.project_id) ??
+          resolveWorkGraphMode(task.project_id, deps.workGraphMode, deps.workGraphProjects)) === "strict",
         // §64.5 п.8: the mark of any earlier delegation of the task.
         publicEgressDenied: deps.store
           .delegationsByTask(task.task_key)
@@ -6812,7 +6867,7 @@ async function checkWorkgraphZeroLeakAdmission(
     if (picked.warning) deps.log?.warn?.(`orchestrator: ${task.task_key}: ${picked.warning}`);
     return { refusal: null, launch: { ...inputs, executionMode: picked.executionMode } };
   } catch (e) {
-    if (isZeroLeakRefusal(e)) {
+    if (isTerminalGateRefusal(e)) {
       return { refusal: e as OrchestratorError };
     }
     // Б5: strict/confidential work with every trusted route out of reach
@@ -6834,14 +6889,25 @@ async function checkWorkgraphZeroLeakAdmission(
   }
 }
 
+/** §64.4 п.2: does this error end the node for good? `needs-configuration` is
+ * also an ordinary preset mistake, so `isZeroLeakRefusal` does not know it: it
+ * counts only from the gate and only when the gate refused the whole chain. */
+function isTerminalGateRefusal(error: unknown): boolean {
+  if (isZeroLeakRefusal(error)) return true;
+  const e = error as { code?: unknown; details?: { zeroLeak?: unknown; chainRefused?: unknown } } | null;
+  return e?.code === "needs-configuration" && e.details?.zeroLeak === true && e.details.chainRefused === true;
+}
+
 async function blockWorkgraphTaskForZeroLeak(
   deps: RunQueueDeps,
   task: TaskQueueRow,
   transitions: TaskTransitionRow[] | undefined,
-  refusal: Pick<OrchestratorError, "code">,
+  refusal: Pick<OrchestratorError, "code" | "details">,
 ): Promise<void> {
   const now = deps.now ? deps.now() : Date.now();
   const reason = refusal.code;
+  const causes = (refusal.details as { reasons?: unknown } | undefined)?.reasons;
+  const detail = Array.isArray(causes) && causes.length ? ` (${causes.join(", ")})` : "";
   const blocked = deps.store.transitionTask(
     {
       taskKey: task.task_key,
@@ -6868,7 +6934,7 @@ async function blockWorkgraphTaskForZeroLeak(
         "thread",
         "tell",
         task.coordinator_thread_id,
-        `[orchestrator] Задача ${task.task_key} заблокирована: ${reason}`,
+        `[orchestrator] Задача ${task.task_key} заблокирована: ${reason}${detail}`,
       ]).catch(() => {});
     }
   }
@@ -6899,7 +6965,7 @@ async function dispatchTaskNode(
     // §33.0: a zero-leak refusal is not a retryable dispatch failure. The
     // queue row is terminally blocked with the machine reason; only the
     // owner's explicit resume can take it out.
-    if (isZeroLeakRefusal(e)) {
+    if (isTerminalGateRefusal(e)) {
       await blockWorkgraphTaskForZeroLeak(deps, task, undefined, e as OrchestratorError);
       return;
     }
@@ -7146,7 +7212,7 @@ async function startQueuedTask(
     const tdd = deps.runTddCheck
       ? await deps.runTddCheck(task, acceptanceSha)
       : await runTddFailFirstVerification(
-          { cmd: deps.cmd, repoRoot, acceptanceDir },
+          { cmd: deps.cmd, repoRoot, acceptanceDir, store: deps.store },
           task,
           acceptanceSha,
           DEFAULT_ALLOWED_RUNNERS,
@@ -8776,7 +8842,7 @@ async function advanceActiveTask(
           const tdd = deps.runTddCheck
             ? await deps.runTddCheck(task, task.acceptance_sha)
             : await runTddFailFirstVerification(
-                { cmd: deps.cmd, repoRoot, acceptanceDir },
+                { cmd: deps.cmd, repoRoot, acceptanceDir, store: deps.store },
                 task,
                 task.acceptance_sha,
                 DEFAULT_ALLOWED_RUNNERS,
@@ -9329,7 +9395,7 @@ async function advanceActiveTask(
       const checkResult = deps.runChecks
         ? await deps.runChecks(task)
         : await executeChecks(
-            { cmd: deps.cmd, repoRoot, acceptanceDir },
+            { cmd: deps.cmd, repoRoot, acceptanceDir, store: deps.store },
             task,
             DEFAULT_ALLOWED_RUNNERS,
             deps.policy?.checks,

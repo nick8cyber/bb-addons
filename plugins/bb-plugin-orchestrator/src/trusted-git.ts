@@ -28,6 +28,7 @@ export function trustedGitEnv(extra: Readonly<Record<string, string>> = {}): Nod
     GIT_OPTIONAL_LOCKS: "0",
     GIT_NO_LAZY_FETCH: "1",
     GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_GRAFT_FILE: "/dev/null",
     GIT_PAGER: "cat",
     GIT_EDITOR: "false",
     ...extra,
@@ -231,8 +232,9 @@ async function inspectProject(projectRoot: string): Promise<ProjectRepository> {
         throw new PublicGitUnsafeError(key.startsWith("remote.") ? "promisor remote" : "unknown repository extension");
       }
     }
-    const grafts = await gitPath("info/grafts");
-    await stat(grafts).then(
+    // Not `--git-path`: that answers with our own GIT_GRAFT_FILE.
+    const common = await line(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    await stat(path.join(common, "info", "grafts")).then(
       () => { throw new PublicGitUnsafeError("info/grafts is present"); },
       (error: unknown) => { if (!isMissing(error)) throw error; },
     );

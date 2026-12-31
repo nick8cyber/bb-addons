@@ -288,7 +288,7 @@ test("T58 d: two rounds under the limit, together over it", async () => {
   const first = await publicRound(repo, { edit: { "a.txt": half } });
   assert.ok(first.result.ok && first.result.applied);
   const second = { edit: { "b.txt": half }, round: 2, baseSha: first.result.resultSha };
-  await assertRefused(repo, "public-scope-violation", { ...second, reviewBaseSha: repo.base });
+  await assertRefused(repo, "public-scope-violation", { ...second, reviewBase: async () => repo.base });
   // The same patch is small enough on its own.
   const alone = await publicRound(repo, second);
   assert.ok(alone.result.ok && alone.result.applied);
