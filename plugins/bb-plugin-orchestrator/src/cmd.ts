@@ -11,6 +11,8 @@ import type { BbCliResult } from "./bb-cli.js";
 export interface CmdRunOptions {
   cwd?: string;
   timeoutMs?: number;
+  /** Maximum stdout/stderr buffer in bytes (defaults to `CMD_MAX_BUFFER`). */
+  maxBuffer?: number;
   /** Extra environment (merged over `process.env`). */
   env?: NodeJS.ProcessEnv;
   /** Fed to the child's stdin (closed afterwards). */
@@ -33,6 +35,37 @@ export interface CmdPipeResult {
   timedOut?: boolean;
 }
 
+export interface PreparedCmdStage {
+  file: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+/**
+ * §63.6 А п.2 (PLUG-644): self-contained execution spec prepared by `cmd.ts`
+ * (normalized git flags, `GIT_*`-stripped env, timeout, buffer cap, encoding)
+ * so both direct execution and the out-of-process git launcher run identical commands.
+ */
+export interface PreparedCmdRun {
+  file: string;
+  args: string[];
+  cwd?: string;
+  env: Record<string, string>;
+  timeoutMs: number;
+  maxBuffer: number;
+  stdin?: string;
+  encoding: "utf8" | "buffer";
+}
+
+export interface PreparedCmdPipe {
+  source: PreparedCmdStage;
+  sinks: PreparedCmdStage[];
+  cwd?: string;
+  timeoutMs: number;
+  maxBuffer: number;
+  stdin?: string;
+}
+
 export interface CmdRunner {
   run(
     file: string,
@@ -50,8 +83,24 @@ export interface CmdRunner {
   ): Promise<CmdPipeResult>;
 }
 
-const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_BUFFER = 16 * 1024 * 1024;
+export const CMD_DEFAULT_TIMEOUT_MS = 60_000;
+export const CMD_MAX_BUFFER = 16 * 1024 * 1024;
+
+const DEFAULT_CMD_RUNNER = Symbol("orchestrator.defaultCmdRunner");
+
+export function isDefaultCmdRunner(cmd: CmdRunner): boolean {
+  return Boolean((cmd as unknown as Record<symbol, unknown>)[DEFAULT_CMD_RUNNER]);
+}
+
+const stripUndefinedEnv = (
+  raw: NodeJS.ProcessEnv,
+): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+};
 
 /**
  * `process.env` minus every `GIT_*` variable. A stray inherited
@@ -81,21 +130,63 @@ const normalizeStageArgs = (file: string, args: string[]): string[] =>
         "diff.mnemonicPrefix=false",
         ...args,
       ]
-    : args;
+    : [...args];
 
 const buildStageEnv = (
   file: string,
   opts?: CmdRunOptions,
-): NodeJS.ProcessEnv | undefined =>
+): Record<string, string> =>
   opts?.cleanEnv
     ? opts?.env
-      ? { ...opts.env }
+      ? stripUndefinedEnv(opts.env)
       : {}
     : basename(file) === "git"
-      ? { ...envWithoutGit(), ...opts?.env }
+      ? stripUndefinedEnv({ ...envWithoutGit(), ...opts?.env })
       : opts?.env
-        ? { ...process.env, ...opts.env }
-        : undefined;
+        ? stripUndefinedEnv({ ...process.env, ...opts.env })
+        : stripUndefinedEnv(process.env);
+
+/** §63.6 А п.2: prepare a single command spec without spawning. */
+export function prepareCmdRun(
+  file: string,
+  args: string[],
+  opts?: CmdRunOptions,
+): PreparedCmdRun {
+  return {
+    file,
+    args: normalizeStageArgs(file, args),
+    ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    env: buildStageEnv(file, opts),
+    timeoutMs: opts?.timeoutMs ?? CMD_DEFAULT_TIMEOUT_MS,
+    maxBuffer: opts?.maxBuffer ?? CMD_MAX_BUFFER,
+    ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+    encoding: opts?.encoding ?? "utf8",
+  };
+}
+
+/** §63.6 А п.2: prepare a fan-out pipe command spec without spawning. */
+export function prepareCmdPipe(
+  source: CmdPipeStage,
+  sinks: readonly CmdPipeStage[],
+  opts?: CmdRunOptions,
+): PreparedCmdPipe {
+  return {
+    source: {
+      file: source.file,
+      args: normalizeStageArgs(source.file, source.args),
+      env: buildStageEnv(source.file, opts),
+    },
+    sinks: sinks.map((s) => ({
+      file: s.file,
+      args: normalizeStageArgs(s.file, s.args),
+      env: buildStageEnv(s.file, opts),
+    })),
+    ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    timeoutMs: opts?.timeoutMs ?? CMD_DEFAULT_TIMEOUT_MS,
+    maxBuffer: opts?.maxBuffer ?? CMD_MAX_BUFFER,
+    ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+  };
+}
 
 const killChild = (child: ChildProcess | null): void => {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -107,32 +198,33 @@ const killChild = (child: ChildProcess | null): void => {
 };
 
 export function createCmd(): CmdRunner {
-  return {
-    run: (file, args, opts) =>
-      new Promise<BbCliResult>((resolve) => {
+  const runner: CmdRunner = {
+    run: (file, args, opts) => {
+      const spec = prepareCmdRun(file, args, opts);
+      return new Promise<BbCliResult>((resolve) => {
         const child = execFile(
-          file,
+          spec.file,
           // §17.4 (мелко 11): every `git` call gets neutral path
           // rendering — a user's `core.quotePath`/`diff.mnemonicPrefix`
           // config must not mangle paths the plugin parses (`ls-files`,
           // `status`, `worktree list`, merge-tree conflicts).
-          normalizeStageArgs(file, args),
+          spec.args,
           {
-            cwd: opts?.cwd,
-            env: buildStageEnv(file, opts),
-            timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+            cwd: spec.cwd,
+            env: spec.env,
+            timeout: spec.timeoutMs,
             killSignal: "SIGKILL",
-            maxBuffer: MAX_BUFFER,
-            ...(opts?.encoding === "buffer" ? { encoding: "buffer" as const } : {}),
+            maxBuffer: spec.maxBuffer,
+            ...(spec.encoding === "buffer" ? { encoding: "buffer" as const } : {}),
           },
           (error, stdout, stderr) => {
             if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
               resolve({
                 exitCode: 127,
                 stdout: "",
-                stderr: `command not found: ${file}`,
+                stderr: `command not found: ${spec.file}`,
                 spawnError: "ENOENT",
-                ...(opts?.encoding === "buffer" ? { stdoutBuffer: Buffer.alloc(0) } : {}),
+                ...(spec.encoding === "buffer" ? { stdoutBuffer: Buffer.alloc(0) } : {}),
               });
               return;
             }
@@ -156,7 +248,7 @@ export function createCmd(): CmdRunner {
                 typeof error?.code === "number" ? error.code : error ? 1 : 0,
               stdout: stdoutStr,
               stderr: timedOut
-                ? `timed out after ${opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms\n${stderrStr}`
+                ? `timed out after ${spec.timeoutMs}ms\n${stderrStr}`
                 : stderrStr,
               ...(stdoutBuf ? { stdoutBuffer: stdoutBuf } : {}),
               ...(timedOut ? { timedOut } : {}),
@@ -165,31 +257,34 @@ export function createCmd(): CmdRunner {
             });
           },
         );
-        if (opts?.stdin === undefined) {
+        if (spec.stdin === undefined) {
           child.stdin?.end();
         } else {
           // a dead child may close the pipe early — not a run error
           child.stdin?.on("error", () => {});
-          child.stdin?.end(opts.stdin);
+          child.stdin?.end(spec.stdin);
         }
-      }),
+      });
+    },
 
-    pipe: (sourceStage, sinkStages, opts) =>
-      new Promise<CmdPipeResult>((resolve) => {
-        const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    pipe: (sourceStage, sinkStages, opts) => {
+      const spec = prepareCmdPipe(sourceStage, sinkStages, opts);
+      return new Promise<CmdPipeResult>((resolve) => {
+        const timeoutMs = spec.timeoutMs;
+        const maxBuffer = spec.maxBuffer;
         let timedOut = false;
         let aborted = false;
         let sourceEnded = false;
 
-        const spawnStage = (stage: CmdPipeStage): ChildProcess =>
-          spawn(stage.file, normalizeStageArgs(stage.file, stage.args), {
-            cwd: opts?.cwd,
-            env: buildStageEnv(stage.file, opts),
+        const spawnStage = (stage: PreparedCmdStage): ChildProcess =>
+          spawn(stage.file, stage.args, {
+            cwd: spec.cwd,
+            env: stage.env,
             stdio: ["pipe", "pipe", "pipe"],
           });
 
-        const src = spawnStage(sourceStage);
-        const sinks = sinkStages.map((s) => spawnStage(s));
+        const src = spawnStage(spec.source);
+        const sinks = spec.sinks.map((s) => spawnStage(s));
         const allProcs: ChildProcess[] = [src, ...sinks];
 
         let srcStderrBytes = 0;
@@ -219,6 +314,11 @@ export function createCmd(): CmdRunner {
           if (aborted) return;
           aborted = true;
           pendingDrains.clear();
+          // Signal children before closing stdin pipes so a sink blocked on
+          // stdin cannot race on EOF and exit 0 during an abort.
+          for (const proc of allProcs) {
+            killChild(proc);
+          }
           try {
             src.stdout?.pause();
             src.stdout?.destroy();
@@ -236,9 +336,6 @@ export function createCmd(): CmdRunner {
             } catch {
               // ignore
             }
-          }
-          for (const proc of allProcs) {
-            killChild(proc);
           }
         };
 
@@ -260,7 +357,7 @@ export function createCmd(): CmdRunner {
               ? {
                   exitCode: 127,
                   stdout: "",
-                  stderr: `command not found: ${sourceStage.file}`,
+                  stderr: `command not found: ${spec.source.file}`,
                   spawnError: "ENOENT",
                 }
               : {
@@ -284,7 +381,7 @@ export function createCmd(): CmdRunner {
                 };
 
           const sinkResults: BbCliResult[] = sinkStates.map((st, idx) => {
-            const stage = sinkStages[idx]!;
+            const stage = spec.sinks[idx]!;
             const stderrStr = Buffer.concat(st.stderrChunks).toString("utf8");
             if (st.spawnError === "ENOENT") {
               return {
@@ -409,7 +506,7 @@ export function createCmd(): CmdRunner {
         });
 
         src.stderr?.on("data", (chunk: Buffer) => {
-          if (srcStderrBytes + chunk.length <= MAX_BUFFER) {
+          if (srcStderrBytes + chunk.length <= maxBuffer) {
             srcStderrChunks.push(chunk);
             srcStderrBytes += chunk.length;
           } else {
@@ -438,7 +535,7 @@ export function createCmd(): CmdRunner {
           const st = sinkStates[i]!;
 
           sink.stdout?.on("data", (chunk: Buffer) => {
-            if (st.stdoutBytes + chunk.length <= MAX_BUFFER) {
+            if (st.stdoutBytes + chunk.length <= maxBuffer) {
               st.stdoutChunks.push(chunk);
               st.stdoutBytes += chunk.length;
             } else {
@@ -448,7 +545,7 @@ export function createCmd(): CmdRunner {
           });
 
           sink.stderr?.on("data", (chunk: Buffer) => {
-            if (st.stderrBytes + chunk.length <= MAX_BUFFER) {
+            if (st.stderrBytes + chunk.length <= maxBuffer) {
               st.stderrChunks.push(chunk);
               st.stderrBytes += chunk.length;
             } else {
@@ -474,11 +571,17 @@ export function createCmd(): CmdRunner {
         }
 
         // Feed source stdin after all listeners are attached.
-        if (opts?.stdin === undefined) {
+        if (spec.stdin === undefined) {
           src.stdin?.end();
         } else {
-          src.stdin?.end(opts.stdin);
+          src.stdin?.end(spec.stdin);
         }
-      }),
+      });
+    },
   };
+  Object.defineProperty(runner, DEFAULT_CMD_RUNNER, {
+    value: true,
+    enumerable: false,
+  });
+  return runner;
 }

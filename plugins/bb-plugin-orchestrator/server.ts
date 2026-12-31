@@ -14137,10 +14137,17 @@ export async function createPlugin(
               // failure, not a quiet skip — `janitor run` exits
               // non-zero so cron/a caller sees it; the run row in
               // the ledger carries the reason for `janitor report`.
-              if (res.skipped === "unsupported-git") {
+              if (
+                res.skipped === "unsupported-git" ||
+                res.skipped === "environments-unproven" ||
+                res.skipped === "git-launcher-failed"
+              ) {
                 throw new OrchestratorError(
-                  "unsupported-git",
-                  res.errors[0] ?? t("cli.gitTooOld"),
+                  res.skipped,
+                  res.errors[0] ??
+                    (res.skipped === "unsupported-git"
+                      ? t("cli.gitTooOld")
+                      : res.skipped),
                 );
               }
               const keptText = Object.entries(res.kept)

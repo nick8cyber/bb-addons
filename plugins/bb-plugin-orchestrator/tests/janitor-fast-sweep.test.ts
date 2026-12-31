@@ -199,7 +199,33 @@ function makeWorld(opts: {
   const bbCli: BbCli = {
     run: async (args) => {
       if (args[0] === "environment" && args[1] === "list") {
-        return { exitCode: 0, stdout: JSON.stringify(envs), stderr: "" };
+        const limIdx = args.indexOf("--limit");
+        const offIdx = args.indexOf("--offset");
+        const offset =
+          offIdx >= 0 ? Math.max(0, Number(args[offIdx + 1]) || 0) : 0;
+        const limit =
+          limIdx >= 0
+            ? Math.max(0, Number(args[limIdx + 1]) || 0)
+            : envs.length;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(envs.slice(offset, offset + limit)),
+          stderr: "",
+        };
+      }
+      if (args[0] === "environment" && args[1] === "show") {
+        const envId = args[2]!;
+        const env = envs.find((e) => e.id === envId);
+        return env
+          ? { exitCode: 0, stdout: JSON.stringify(env), stderr: "" }
+          : {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                error: { code: "environment_not_found" },
+              }),
+              stderr: "no such environment",
+            };
       }
       if (args[0] === "thread" && args[1] === "list") {
         threadListCalls += 1;
