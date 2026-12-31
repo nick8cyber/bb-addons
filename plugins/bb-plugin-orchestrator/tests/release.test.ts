@@ -6635,19 +6635,27 @@ test("r10 п.5: тред координатора удалён — текст к
 });
 
 test("PLUG-557 (§46.3 п.3/5): deliverReleaseNotice — thread_not_found и старый not_found уходят комментарием с notified_at, plugin_not_found повторяется", async () => {
-  // 1. Legacy code "not_found" (BbHttpError shape) -> same outcome as default thread_not_found.
+  // 1. Legacy code "not_found" (BbHttpError shape) -> §61.1 (release r11.43):
+  // does NOT remove role or fall back to task comment; retries until delivery succeeds.
   {
     const { repo } = makeRepo();
     const { deps, store, sent, comments } = makeDeps(repo, {
       auditVerdict: APPROVE,
-      sendThreadGone: "not_found",
+      sendFails: 1,
+      sendError: () => makeBbThreadGoneError("not_found"),
     });
     await runRelease({ taskKey: "PLUG-1", caller: COORD }, deps);
     await auditDone(deps, store);
     const rel = store.releasesByStatuses(["published"])[0]!;
     assert.equal(sent.length, 0);
-    assert.ok(comments.some((c) => /выложено PLUG-1:/.test(c)));
-    assert.ok(rel.notified_at! > 0);
+    assert.ok(
+      !comments.some((c) => /выложено PLUG-1:/.test(c)),
+      "not_found must not fall back to task comment",
+    );
+    assert.equal(rel.notified_at, null, "notified_at must stay null for retry");
+    await pumpReleases(deps);
+    assert.equal(sent.filter((m) => /выложено PLUG-1:/.test(m)).length, 1);
+    assert.ok(store.getRelease(rel.id)!.notified_at! > 0);
   }
 
   // 2. Foreign 404 code "plugin_not_found" -> transient retry, notified_at stays null, no task comment.

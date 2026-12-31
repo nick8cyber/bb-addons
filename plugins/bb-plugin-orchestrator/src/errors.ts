@@ -62,6 +62,12 @@ export function isThreadGoneError(e: unknown): boolean {
   return typeof code === "string" && THREAD_GONE_CODE_SET.has(code);
 }
 
+/** Only confirmed thread deletion removes a coordinator role (§61.1). */
+export function isThreadDeletedError(e: unknown): boolean {
+  if (typeof e !== "object" || e === null) return false;
+  return (e as { code?: unknown }).code === "thread_not_found";
+}
+
 /** §48.3 п.8 / §48.4 п.2 (r34.72, PLUG-595): self-reload gate and closed-DB barrier codes. */
 export const PLUGIN_RELOADING_CODE = "plugin-reloading";
 export const PLUGIN_DISPOSED_CODE = "plugin-disposed";

@@ -198,11 +198,15 @@ test("PLUG-558 §47.9 п.1: six orchestrators in the home project — nothing mo
 
   await e.pass();
   assert.equal(e.pushes.length, 1);
-  // §60.7 п.3: the status line plus the owner's phrase with the id and the command.
-  const [line, hint, ...more] = e.bodyOf(e.pushes[0]!)!.split("\n");
-  assert.equal(line, entry!.line, "push text is the status line");
-  assert.ok(hint!.includes(`продолжи за ${C}`) && hint!.includes(`bb orchestrator takeover ${C}`));
-  assert.deepEqual(more, []);
+  // §61.4 (PLUG-578): compact push body within 180 chars, no takeover command.
+  const pushBody = e.bodyOf(e.pushes[0]!)!;
+  assert.ok(pushBody.length <= 180, `push length ${pushBody.length}: ${pushBody}`);
+  assert.ok(pushBody.includes("Old main chat"));
+  assert.ok(pushBody.includes("раздач 1"));
+  assert.ok(pushBody.includes(`продолжи за ${C}`));
+  assert.ok(pushBody.includes("AAA-1"));
+  assert.ok(!pushBody.includes("bb orchestrator takeover"));
+  assert.ok(!pushBody.includes("\n"));
   assert.deepEqual(e.pushes[0]!.slice(-2), ["--thread", "thr_owner_chat"]);
   await e.pass();
   await e.pass();

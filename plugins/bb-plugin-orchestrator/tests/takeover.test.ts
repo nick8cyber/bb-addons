@@ -1350,7 +1350,8 @@ test("T40: a set pushed before the release is not pushed again; a new one carrie
   await e.pass();
   assert.equal(e.pushes.length, 1);
   const body = e.pushes[0]!.join(" ");
-  assert.ok(body.includes(`продолжи за ${A}`) && body.includes(`bb orchestrator takeover ${A}`));
+  assert.ok(body.includes(`продолжи за ${A}`));
+  assert.ok(!body.includes(`bb orchestrator takeover ${A}`));
 });
 
 test("T41: an archived coordinator is only a status line", async (t) => {

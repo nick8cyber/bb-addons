@@ -46,7 +46,7 @@ import { fileURLToPath } from "node:url";
 import { TextDecoder } from "node:util";
 import {
   isPluginDisposedError,
-  isThreadGoneError,
+  isThreadDeletedError,
   OrchestratorError,
   PLUGIN_DISPOSED_CODE,
   PLUGIN_RELOADING_CODE,
@@ -6315,9 +6315,9 @@ async function commentForWithdrawnCoordinator(
  * the claimResultDelivery protocol) is retaken by the next tick. A
  * gone coordinator thread is not an eternal retry: the text lands as
  * a task comment and the notice is confirmed (spec п.5). */
-/** §2 п.5 (см. §46.1): подтверждённое отсутствие треда определяется только
- * структурным кодом ошибки SDK (`isThreadGoneError`), не по тексту сообщения:
- * ENOTFOUND/DNS и чужой 404 — временный сбой с обычным повтором, а не
+/** §2 п.5 (см. §61.1 / release r11.43): для снятия роли и закрытия доставки
+ * нужно подтверждённое удаление треда (`isThreadDeletedError`), не общий
+ * `not_found`: прочие ошибки — временный сбой с обычным повтором, а не
  * комментарий в задачу. */
 export async function deliverReleaseNotice(
   deps: ReleaseNoticeDeps,
@@ -6358,8 +6358,9 @@ export async function deliverReleaseNotice(
     });
     decorated.accepted();
   } catch (e) {
-    if (isThreadGoneError(e)) {
-      // orchestrator §47.7 пп. 1–2 (r11.33): the coordinator is withdrawn —
+    if (isThreadDeletedError(e)) {
+      // orchestrator §61.1 п.3 (release r11.43): only confirmed deletion
+      // detaches the coordinator and falls back to a task comment.
       // detach it, comment once and release the claim at once: only the
       // line to the successor after the transfer is the delivery.
       deps.markCoordinatorGone?.(fresh.coordinator_thread_id);
@@ -8795,7 +8796,7 @@ export async function deliverCleanupNotice(
       decorated.accepted();
     } catch (e) {
       if (isPluginDisposedError(e)) throw e;
-      if (!isThreadGoneError(e)) {
+      if (!isThreadDeletedError(e)) {
         patchCleanupMark(deps.store, id, { claimedAt: null });
         deps.log?.warn?.(`orchestrator: release notify: ${message(e)}`);
         return false;

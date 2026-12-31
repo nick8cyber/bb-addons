@@ -36,6 +36,7 @@ import {
   PLUGIN_DISPOSED_CODE,
   errorJson,
   isPluginDisposedError,
+  isThreadDeletedError,
   isThreadGoneError,
   toErrorBody,
 } from "./src/errors.js";
@@ -1002,6 +1003,42 @@ export function orphanOwnerHint(
   return t("status.orphanOwnerHint", { threadId, title: orphanWho(mark, t) });
 }
 
+/** §61.4 п.1 (PLUG-578): BB trims `push-notifications send --body` at 180 chars. */
+export const ORPHAN_PUSH_BODY_MAX = 180;
+
+/** §61.4 пп. 2–4 (PLUG-578): one-line push body keeping non-zero counts and
+ * the owner's phrase inside BB's 180-character limit; keys fit whole (max 5). */
+export function orphanPushBody(
+  threadId: string,
+  mark: Pick<OrphanMark, "title" | "deleted" | "taskKeys" | "counts">,
+  t: T,
+): string {
+  const rawWho = orphanWho(mark, t);
+  const who = rawWho.length > 32 ? `${rawWho.slice(0, 31)}…` : rawWho;
+  const counts = (
+    [
+      [mark.counts.delegations, "orphan.pushDelegations"],
+      [mark.counts.releases, "orphan.pushReleases"],
+      [mark.counts.helpers, "orphan.pushHelpers"],
+      [mark.counts.tasks, "orphan.pushTasks"],
+    ] as const
+  )
+    .filter(([n]) => n > 0)
+    .map(([n, key]) => t(key, { n }))
+    .join(", ");
+  const head = t("orphan.pushBody", { who, counts, threadId });
+  const total = mark.taskKeys.length;
+  for (let k = Math.min(total, 5); k >= 1; k--) {
+    const extra = total - k;
+    const keys =
+      mark.taskKeys.slice(0, k).join(", ") +
+      (extra > 0 ? t("orphan.moreKeys", { n: extra }) : "");
+    const candidate = head + t("orphan.pushKeys", { keys });
+    if (candidate.length <= ORPHAN_PUSH_BODY_MAX) return candidate;
+  }
+  return head;
+}
+
 /** §47.6 п.3 / п.5: the one line for the owner — what waits, whose and how
  * much. No command, no thread id, no advice. */
 export function orphanLine(
@@ -1122,7 +1159,7 @@ export function orphanStatusEntries(
 type ThreadDto = KeepAliveThreadDto & { title?: string | null };
 type ThreadRead =
   | { state: "ok"; dto: ThreadDto }
-  | { state: "gone"; dto?: ThreadDto }
+  | { state: "gone"; dto?: ThreadDto; confirmedDeleted: boolean }
   | { state: "transient"; error: unknown };
 type ThreadReadCache = Map<string, ThreadRead>;
 
@@ -1550,9 +1587,14 @@ export function createCoordinatorRebinder(deps: {
     let read: ThreadRead;
     try {
       const dto = await threads.get({ threadId });
-      read = dto?.deletedAt != null ? { state: "gone", dto } : { state: "ok", dto };
+      read =
+        dto?.deletedAt != null
+          ? { state: "gone", dto, confirmedDeleted: true }
+          : { state: "ok", dto };
     } catch (e) {
-      read = isThreadGoneError(e) ? { state: "gone" } : { state: "transient", error: e };
+      read = isThreadGoneError(e)
+        ? { state: "gone", confirmedDeleted: isThreadDeletedError(e) }
+        : { state: "transient", error: e };
     }
     cache.set(threadId, read);
     return read;
@@ -1764,13 +1806,23 @@ export function createCoordinatorRebinder(deps: {
     const work = new Set<string>();
     for (const r of waiting) if (r.projectId) work.add(r.projectId);
     if (!work.size) return false;
-    if (store.orphanWorkRows(candidateId).some((r) => r.projectId && work.has(r.projectId))) {
+    const freshAfter = now() - ORPHAN_FRESH_MS;
+    if (
+      store
+        .orphanWorkRows(candidateId)
+        .some(
+          (r) =>
+            r.projectId &&
+            work.has(r.projectId) &&
+            (r.live || r.freshAt >= freshAfter),
+        )
+    ) {
       return true;
     }
     return store.hasRecentDelegationInProjects(
       candidateId,
       [...work],
-      now() - ORPHAN_FRESH_MS,
+      freshAfter,
     );
   };
 
@@ -1956,7 +2008,7 @@ export function createCoordinatorRebinder(deps: {
               deleted: false,
               archived: read.dto.archivedAt != null,
             }
-          : read.state === "gone"
+          : read.state === "gone" && read.confirmedDeleted
             ? { title: read.dto?.title?.trim() || null, deleted: true, archived: false }
             : { archived: null };
       markView = view;
@@ -2316,7 +2368,7 @@ export function createCoordinatorRebinder(deps: {
       if (isDetached()) {
         const read = await readThread(old, cache);
         oldDto = read.state === "transient" ? undefined : read.dto;
-        deleted = read.state === "gone";
+        deleted = read.state === "gone" && read.confirmedDeleted;
         return nothing();
       }
       if (store.threadRole(old)?.role !== "orchestrator") throw refuse("not-coordinator");
@@ -2324,8 +2376,13 @@ export function createCoordinatorRebinder(deps: {
 
     // Step 4: the old thread and the owner's word.
     const oldRead = await readThread(old, cache);
-    if (oldRead.state === "transient") throw refuse("read-failed");
-    deleted = oldRead.state === "gone";
+    if (
+      oldRead.state === "transient" ||
+      (oldRead.state === "gone" && !oldRead.confirmedDeleted)
+    ) {
+      throw refuse("read-failed");
+    }
+    deleted = oldRead.state === "gone" && oldRead.confirmedDeleted;
     oldDto = oldRead.dto;
     const home =
       oldDto?.projectId?.trim() || store.threadFacts(old)?.projectId?.trim() || null;
@@ -2375,7 +2432,7 @@ export function createCoordinatorRebinder(deps: {
         const running = dto.archivedAt == null && RUNNING_THREAD_STATUSES.has(dto.status);
         return { busy: running || queue.length > 0, queue, retries };
       } catch (e) {
-        if (isThreadGoneError(e)) {
+        if (isThreadDeletedError(e)) {
           deleted = true;
           return { busy: false, queue: [], retries: [] };
         }
@@ -2679,7 +2736,7 @@ export function createCoordinatorRebinder(deps: {
         "--title",
         t()("orphan.push"),
         "--body",
-        `${orphanLine(mark, t())}\n${orphanOwnerHint(orphan, mark, t())}`,
+        orphanPushBody(orphan, mark, t()),
         ...(target ? ["--thread", target] : []),
       ];
       try {
@@ -2868,7 +2925,7 @@ export function createCoordinatorRebinder(deps: {
         store.metaDelete(`archived_work:${id}`);
         if (dto?.deletedAt != null) markCoordinatorGone(id);
       } catch (e) {
-        if (!isThreadGoneError(e)) continue;
+        if (!isThreadDeletedError(e)) continue;
         store.metaDelete(`archived_work:${id}`);
         markCoordinatorGone(id);
       }
@@ -6099,10 +6156,10 @@ export async function createPlugin(
           ],
         });
       } catch (e) {
-        // §47.7 п.1 (PLUG-558): a confirmed-gone caller coordinator is
-        // detached (never an executor or helper caller — the rebinder
+        // §61.1 п.3 (PLUG-578): only confirmed deletion detaches a caller
+        // coordinator (never an executor or helper caller — the rebinder
         // refuses those); this helper's own line is not re-sent.
-        if (isThreadGoneError(e)) coordinatorRebinder.markCoordinatorGone(threadId);
+        if (isThreadDeletedError(e)) coordinatorRebinder.markCoordinatorGone(threadId);
         throw e;
       }
     },

@@ -59,7 +59,7 @@ import {
   PLUGIN_DISPOSED_CODE,
   PLUGIN_RELOADING_CODE,
   isPluginDisposedError,
-  isThreadGoneError,
+  isThreadDeletedError,
 } from "./errors.js";
 import {
   isLiveInstance,
@@ -2391,8 +2391,8 @@ async function notifyCoordinator(
       input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
     });
   } catch (e) {
-    // §47.7 п.1 (PLUG-558): a confirmed-gone coordinator is detached.
-    if (isThreadGoneError(e)) deps.markCoordinatorGone?.(row.coordinator_thread_id);
+    // §61.1 п.3 (PLUG-578): only confirmed deletion detaches a coordinator.
+    if (isThreadDeletedError(e)) deps.markCoordinatorGone?.(row.coordinator_thread_id);
     deps.log?.warn?.(
       `orchestrator: notify ${row.coordinator_thread_id}: ${message(e)}`,
     );
