@@ -73,6 +73,8 @@ export interface CustomEndpointDef {
   /** Saved so refresh applies the same price-safety policy as the original save. */
   pricingPolicy?: PricingPolicy;
   requiresExplicitModels?: boolean;
+  /** §64.9 п.2: pricing table ceiling inherited from preset (e.g. a6api). */
+  ratioCatalogue?: { url: string; maxRatio: number };
   /** How the entry entered the manifest. v1 entries are all `created`. */
   origin: ManifestOrigin;
   /** sha256 of the canonical block as last written or adopted by us; drift detector. */
@@ -90,10 +92,63 @@ export function isCustomDef(entry: OwnedEntry | undefined): entry is CustomEndpo
   return entry !== undefined && !("builtin" in entry);
 }
 
+export interface GuardRecord {
+  sourceId: string;
+  guardId: string;
+  port: number;
+  fingerprint?: string;
+  updatedAt?: string;
+}
+
 export interface Manifest {
   version: 2;
   /** ids this plugin owns in models.json; builtins recorded so they can never be taken over. */
   owned: Record<string, OwnedEntry>;
+  /** §64.9 п.4: guard entries (`<id>-guard`) linked to source gateway ids. */
+  guards?: Record<string, GuardRecord>;
+}
+
+export const DEFAULT_GUARD_PORT = 18791;
+export const GUARD_API_KEY = "bb-guard";
+export const GUARD_ID_SUFFIX = "-guard";
+
+export function guardEntryId(sourceId: string): string {
+  return `${sourceId}${GUARD_ID_SUFFIX}`;
+}
+
+/** §64.9 п.4: always includes `/v1` regardless of source gateway's `baseUrl`. */
+export function guardBaseUrl(sourceId: string, port: number = DEFAULT_GUARD_PORT): string {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error(`guard port must be an integer in 1024–65535, got ${String(port)}`);
+  }
+  return `http://127.0.0.1:${port}/gw/${sourceId}/v1`;
+}
+
+/** Build the `<id>-guard` block for `models.json`: no real key, no real URL, no headers. */
+export function buildGuardProviderBlock(opts: {
+  sourceId: string;
+  sourceName?: string;
+  models: readonly unknown[];
+  port?: number;
+}): Record<string, unknown> {
+  const safeModels: ModelEntry[] = [];
+  for (const raw of opts.models) {
+    if (!raw || typeof raw !== "object") continue;
+    const m = raw as Record<string, unknown>;
+    if (typeof m.id !== "string" || !m.id) continue;
+    const entry: ModelEntry = { id: m.id };
+    if (typeof m.name === "string") entry.name = m.name;
+    if (typeof m.contextWindow === "number") entry.contextWindow = m.contextWindow;
+    if (typeof m.maxTokens === "number") entry.maxTokens = m.maxTokens;
+    safeModels.push(entry);
+  }
+  return {
+    name: `${opts.sourceName ?? opts.sourceId} (guard)`,
+    baseUrl: guardBaseUrl(opts.sourceId, opts.port ?? DEFAULT_GUARD_PORT),
+    api: "openai-completions",
+    apiKey: GUARD_API_KEY,
+    models: safeModels,
+  };
 }
 
 const MANIFEST_VERSION = 2;
@@ -601,6 +656,107 @@ export async function probeEndpoint(
 }
 
 // ---------------------------------------------------------------------------
+// Ratio catalogue price ceiling (§64.9 п.2)
+
+export interface RatioCatalogueEntry {
+  modelName: string;
+  quotaType?: number;
+  modelRatio?: number;
+  completionRatio?: number;
+  modelPrice?: number;
+}
+
+export async function fetchRatioCatalogue(
+  url: string,
+  signal?: AbortSignal,
+): Promise<Map<string, RatioCatalogueEntry>> {
+  const response = await fetchWithTimeout(
+    url,
+    { method: "GET", headers: { accept: "application/json" } },
+    15_000,
+    signal,
+  );
+  if (!response.ok) {
+    throw new Error(`pricing catalogue answered HTTP ${response.status}`);
+  }
+  const body = (await response.json()) as { data?: unknown } | unknown[];
+  const items = Array.isArray(body)
+    ? body
+    : body && typeof body === "object" && Array.isArray((body as { data?: unknown }).data)
+      ? ((body as { data: unknown[] }).data)
+      : null;
+  if (!items) {
+    throw new Error("pricing catalogue returned no pricing list");
+  }
+  const table = new Map<string, RatioCatalogueEntry>();
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const name = typeof item.model_name === "string"
+      ? item.model_name
+      : typeof item.id === "string"
+        ? item.id
+        : typeof item.model === "string"
+          ? item.model
+          : "";
+    if (!name) continue;
+    table.set(name, {
+      modelName: name,
+      quotaType: typeof item.quota_type === "number" ? item.quota_type : undefined,
+      modelRatio: typeof item.model_ratio === "number" ? item.model_ratio : undefined,
+      completionRatio: typeof item.completion_ratio === "number" ? item.completion_ratio : undefined,
+      modelPrice: typeof item.model_price === "number" ? item.model_price : undefined,
+    });
+  }
+  return table;
+}
+
+export type RatioCheckResult =
+  | { ok: true; modelRatio: number; effectiveCompletionRatio: number }
+  | { ok: false; reason: string };
+
+/** §64.9 п.2: check `model_ratio` (and with `completion_ratio`) against `maxRatio`;
+ * reject unknown entries, per-call pricing (`quota_type === 1` or `model_price > 0`),
+ * or ratios above ceiling. */
+export function checkModelRatio(
+  modelId: string,
+  table: ReadonlyMap<string, RatioCatalogueEntry>,
+  maxRatio: number,
+): RatioCheckResult {
+  const entry = table.get(modelId);
+  if (!entry) return { ok: false, reason: "not listed in pricing table" };
+  if (entry.quotaType === 1 || (typeof entry.modelPrice === "number" && entry.modelPrice > 0)) {
+    return { ok: false, reason: "per-call pricing is not allowed" };
+  }
+  if (
+    typeof entry.modelRatio !== "number" ||
+    !Number.isFinite(entry.modelRatio) ||
+    entry.modelRatio < 0
+  ) {
+    return { ok: false, reason: "unknown model_ratio" };
+  }
+  if (entry.modelRatio > maxRatio) {
+    return { ok: false, reason: `model_ratio ${entry.modelRatio} exceeds ceiling ${maxRatio}` };
+  }
+  let effectiveCompletionRatio = entry.modelRatio;
+  if (entry.completionRatio !== undefined) {
+    if (!Number.isFinite(entry.completionRatio) || entry.completionRatio < 0) {
+      return { ok: false, reason: "invalid completion_ratio" };
+    }
+    if (entry.completionRatio > 0) {
+      effectiveCompletionRatio = entry.modelRatio * entry.completionRatio;
+    }
+  }
+  if (effectiveCompletionRatio > maxRatio) {
+    return {
+      ok: false,
+      reason: `effective completion ratio ${effectiveCompletionRatio} exceeds ceiling ${maxRatio}`,
+    };
+  }
+  return { ok: true, modelRatio: entry.modelRatio, effectiveCompletionRatio };
+}
+
+// ---------------------------------------------------------------------------
 // Selection for saving
 
 export interface SelectionPolicy {
@@ -610,6 +766,7 @@ export interface SelectionPolicy {
   selectedModelIds?: string[];
   pricingPolicy?: PricingPolicy;
   requiresExplicitModels?: boolean;
+  ratioCatalogue?: { url: string; maxRatio: number };
 }
 
 export interface SelectionOptions {
@@ -623,12 +780,18 @@ export interface SelectionOptions {
   liveModels?: readonly unknown[];
   /** Allow pinning ids the catalogue does not list (unreachable catalogue, limited entry). */
   allowUnverifiedModels?: boolean;
+  /** §64.9 п.2: pre-fetched pricing table when `def.ratioCatalogue` is set. */
+  ratioTable?: ReadonlyMap<string, RatioCatalogueEntry>;
+  /** Error message when `ratioCatalogue` fetch failed (refresh keeps live list + warning). */
+  ratioTableError?: string;
 }
 
 export interface SelectionResult {
   models: ModelEntry[];
   /** Selected ids the catalogue no longer lists but which were kept anyway. */
   missing: string[];
+  /** Warning when refresh kept existing models due to unreachable pricing table. */
+  warning?: string;
 }
 
 function liveModelById(liveModels: readonly unknown[] | undefined, id: string): ModelEntry {
@@ -707,6 +870,38 @@ export function selectModelsForSave(
         return model;
       })
       .sort((a, b) => a.id.localeCompare(b.id));
+  }
+  if (def.ratioCatalogue) {
+    if (!opts.ratioTable) {
+      if (mode === "refresh") {
+        // §64.9 п.2 / T51: pricing table unreachable during refresh -> keep existing list & warn.
+        const kept = (opts.liveModels ?? [])
+          .filter((entry): entry is Record<string, unknown> =>
+            Boolean(entry) && typeof entry === "object" && typeof (entry as { id?: unknown }).id === "string")
+          .map((entry) => liveModelById(opts.liveModels, entry.id as string));
+        if (kept.length > 0) {
+          return {
+            models: kept,
+            missing: [],
+            warning: `pricing table unavailable (${opts.ratioTableError ?? "fetch failed"}); kept existing ${kept.length} model(s) unchanged`,
+          };
+        }
+      }
+      throw new Error(
+        `pricing table is unavailable (${opts.ratioTableError ?? "fetch failed"}); refusing to save models without price verification`,
+      );
+    }
+    const rejected: string[] = [];
+    for (const model of models) {
+      if (missing.includes(model.id)) continue;
+      const check = checkModelRatio(model.id, opts.ratioTable, def.ratioCatalogue.maxRatio);
+      if (!check.ok) rejected.push(`${model.id} (${check.reason})`);
+    }
+    if (rejected.length > 0) {
+      throw new Error(
+        `refusing models above price ceiling (maxRatio=${def.ratioCatalogue.maxRatio}): ${rejected.slice(0, 5).join(", ")}`,
+      );
+    }
   }
   if (models.length === 0) {
     throw new Error(

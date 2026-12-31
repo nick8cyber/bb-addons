@@ -344,6 +344,13 @@ export class DlpRedactionEngine {
     return this.entryFor("secret", value, sourceFile).masked;
   }
 
+  /** §64.3 п.3: register an additional one-way secret/address/id mask in the
+   * same `__BB_REDACTED_SECRET_<N>__` namespace so identical values share one
+   * mask across packet, snapshot and every request of a guarded round. */
+  maskOneWaySecret(value: string, sourceFile?: string): string {
+    return this.maskSecret(value, sourceFile);
+  }
+
   private maskReversible(
     kind: "host" | "ipv4" | "thread" | "task",
     value: string,

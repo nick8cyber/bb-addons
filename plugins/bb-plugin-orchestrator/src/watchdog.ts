@@ -62,6 +62,17 @@ import {
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import {
+  attachPublicEgress,
+  classifyGuardedRoute,
+  finishPublicRound,
+  formatPublicEgressLog,
+  isPublicEgressDenied,
+  parsePiGatewayModel,
+  withPublicEgressDenied,
+} from "./public-egress.js";
+import type { PublicEgressRuntime } from "./egress-guard.js";
+import {
+  attachZeroLeakLaunch,
   effectiveRouteTrust,
   isZeroLeakRefusal,
   zeroLeakGate,
@@ -109,6 +120,7 @@ import {
 } from "./first-response.js";
 import {
   eventCategory,
+  eventHttpStatus,
   isThreadCommandFailed,
   rejectedStart,
   rejectedStartVerdict,
@@ -185,6 +197,8 @@ import {
   createQuotaProbe,
   DEFAULT_LONG_QUOTA_HOLD_MINUTES,
   describeHold,
+  EMPTY_BALANCE_PATTERNS,
+  isEmptyBalance,
   matchesPatterns,
   probeAllowedFor,
   QUOTA_CATEGORIES,
@@ -520,7 +534,7 @@ export interface WatchdogThreads {
 /** The `turn.failed` lifecycle event fields the watchdog consumes. */
 export interface TurnFailedInfo {
   threadId: string;
-  errorInfo?: { category?: string | null } | null;
+  errorInfo?: { category?: string | null; httpStatusCode?: number | null } | null;
 }
 
 /** §4.1 round result: the executor environment facts the watchdog needs. */
@@ -546,6 +560,8 @@ export interface WatchdogDeps {
   /** custom-roles §10.3 (PLUG-539): role-pack gate seams (git runner, env). */
   rolePackGate?: RolePackGateDeps;
   coordinatorWorktreeStore?: CoordinatorWorktreeStore;
+  /** §64 (PLUG-648): local egress guard runtime for guarded public rounds and direct balance probe. */
+  publicEgress?: PublicEgressRuntime;
   /** Zero-Leak §3.2 п.3: the task's repository for its diff (reissue gate). */
   resolveRepoRoot?: (row: DelegationRow) => Promise<string | undefined>;
   /** §5.7 п.6/п.7.4 / §43.5 п.1 (PLUG-553): unified role-write tail for failover detach. */
@@ -1008,12 +1024,18 @@ const errorTextOf = (
 };
 
 type TurnTailVerdict =
-  | { text: string; at: number; category?: string }
+  | { text: string; at: number; category?: string; status?: number }
   | { clean: true; completed: boolean; interrupted: boolean; at?: number };
 
 function errorVerdict(event: WatchdogThreadEvent, text: string): TurnTailVerdict {
   const category = eventCategory(event);
-  return { text, at: event.createdAt, ...(category ? { category } : {}) };
+  const status = eventHttpStatus(event);
+  return {
+    text,
+    at: event.createdAt,
+    ...(category ? { category } : {}),
+    ...(status !== undefined ? { status } : {}),
+  };
 }
 
 /** §5.3 / §5.7 / §55.2: ignore journal entries older than the current turn. */
@@ -1043,6 +1065,7 @@ export function turnTailVerdict(
         text: rejected.text,
         at: rejected.at,
         ...(rejected.category ? { category: rejected.category } : {}),
+        ...(rejected.status !== undefined ? { status: rejected.status } : {}),
       };
     }
     const data = (completed.data ?? {}) as Record<string, unknown>;
@@ -1087,7 +1110,7 @@ export function turnTailVerdict(
 }
 
 export interface ErroredThreadCause {
-  quota?: { category?: string; text?: string; at: number };
+  quota?: { category?: string; text?: string; at: number; status?: number };
   unavailableTexts: string[];
   fallbackError?: { text: string; at: number };
   waitForProviderError: boolean;
@@ -1158,11 +1181,13 @@ export function erroredThreadCause(
     QUOTA_CATEGORIES.has(newestErrorCat)
   ) {
     const text = errorTextOf(newestCategorizedError.data);
+    const status = eventHttpStatus(newestCategorizedError);
     return {
       quota: {
         category: newestErrorCat,
         ...(text ? { text } : {}),
         at: newestCategorizedError.createdAt,
+        ...(status !== undefined ? { status } : {}),
       },
       unavailableTexts,
       ...(fallbackError ? { fallbackError } : {}),
@@ -1176,6 +1201,7 @@ export function erroredThreadCause(
         category: verdictError.category,
         text: verdictError.text,
         at: verdictError.at,
+        ...(verdictError.status !== undefined ? { status: verdictError.status } : {}),
       },
       unavailableTexts,
       ...(fallbackError ? { fallbackError } : {}),
@@ -1218,23 +1244,54 @@ export function erroredThreadCause(
       };
     }
   }
-  // 4) Quota text pattern in verdict text or newest non-retrying provider/error after turn/completed.
-  if (verdictError && matchesPatterns(verdictError.text, quotaPatterns)) {
+  // 4) Quota text pattern or empty-balance predicate (§64.8) in verdict or newest non-retrying provider/error.
+  if (
+    verdictError &&
+    (matchesPatterns(verdictError.text, quotaPatterns) ||
+      isEmptyBalance(verdictError.text, verdictError.status))
+  ) {
     return {
       quota: {
         text: verdictError.text,
         at: verdictError.at,
+        ...(verdictError.status !== undefined ? { status: verdictError.status } : {}),
       },
       unavailableTexts,
       ...(fallbackError ? { fallbackError } : {}),
       waitForProviderError,
     };
   }
-  if (providerErrorText && matchesPatterns(providerErrorText, quotaPatterns)) {
+  const postProviderStatus = newestPostProviderError
+    ? eventHttpStatus(newestPostProviderError)
+    : undefined;
+  if (
+    (providerErrorText && matchesPatterns(providerErrorText, quotaPatterns)) ||
+    isEmptyBalance(providerErrorText, postProviderStatus)
+  ) {
     return {
       quota: {
-        text: providerErrorText,
+        ...(providerErrorText ? { text: providerErrorText } : {}),
         at: newestPostProviderError!.createdAt,
+        ...(postProviderStatus !== undefined ? { status: postProviderStatus } : {}),
+      },
+      unavailableTexts,
+      ...(fallbackError ? { fallbackError } : {}),
+      waitForProviderError,
+    };
+  }
+  // Also check newest non-retrying provider/error in window for HTTP 402 / empty balance.
+  const newestProviderStatus = newestProviderError
+    ? eventHttpStatus(newestProviderError)
+    : undefined;
+  const newestProviderText = newestProviderError
+    ? errorTextOf(newestProviderError.data)
+    : null;
+  if (newestProviderError && isEmptyBalance(newestProviderText, newestProviderStatus)) {
+    return {
+      quota: {
+        ...(newestProviderText ? { text: newestProviderText } : {}),
+        at: newestProviderError.createdAt,
+        ...(newestProviderStatus !== undefined ? { status: newestProviderStatus } : {}),
       },
       unavailableTexts,
       ...(fallbackError ? { fallbackError } : {}),
@@ -1259,9 +1316,14 @@ export const COORDINATOR_QUOTA_PATTERNS = [
 ] as const;
 
 export function isCoordinatorQuotaError(
-  text: string | null | undefined, category: string | null | undefined, providerId: string, policy: Policy,
+  text: string | null | undefined,
+  category: string | null | undefined,
+  providerId: string,
+  policy: Policy,
+  status?: number | null,
 ): boolean {
   if (category && QUOTA_CATEGORIES.has(category)) return true;
+  if (isEmptyBalance(text, status)) return true;
   if (!text) return false;
   const normalized = text.toLowerCase();
   const patterns = Object.values(policy.routes)
@@ -1315,7 +1377,7 @@ export function noteCoordinatorFailoverPolicy(
 }
 
 type CoordinatorRole = "orchestrator" | "architect";
-type CoordinatorSignal = { error?: string; category?: string };
+type CoordinatorSignal = { error?: string; category?: string; status?: number };
 type SuccessorFailure =
   "first-turn-quota" | "first-turn-failed" | "first-turn-timeout" | "successor-gone";
 type CoordinatorFailoverReason = SuccessorFailure |
@@ -1325,7 +1387,7 @@ const RETRYABLE_FAILOVER_REASONS: ReadonlySet<CoordinatorFailoverReason | undefi
   "no-candidate", "handoff-failed",
   "first-turn-quota", "first-turn-failed", "first-turn-timeout", "successor-gone",
 ] as const);
-type SuccessorOutcome = { reason: SuccessorFailure; quota: boolean; text: string; at: number };
+type SuccessorOutcome = { reason: SuccessorFailure; quota: boolean; text: string; at: number; status?: number };
 type FirstTurn =
   | { kind: "ok" }
   | { kind: "wait"; working?: boolean }
@@ -1465,7 +1527,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
   };
 
-  const matchesQuota = matchesPatterns;
+  const matchesQuota = (text: string, patterns: readonly string[], status?: number): boolean =>
+    matchesPatterns(text, patterns) || isEmptyBalance(text, status);
 
   /**
    * §5.3 `unavailable`: a `thread.start failed` error while no turn ever
@@ -1574,6 +1637,7 @@ export function createWatchdog(deps: WatchdogDeps) {
       // §52.1 п.3: a long-limit text is a quota outcome by itself.
       patterns: [
         ...BUILTIN_QUOTA_PATTERNS,
+        ...EMPTY_BALANCE_PATTERNS,
         ...(route?.quotaPatterns ?? []),
         ...longPatterns,
       ],
@@ -2223,11 +2287,28 @@ export function createWatchdog(deps: WatchdogDeps) {
         try {
           const snapshot = await readPresetSnapshotForAdmission(deps.bbCli, target.route.preset, t);
           assertVerifiedPresetForRoute(target.name, target.route, snapshot, t);
+          const candCls = classifyGuardedRoute({
+            route: target.route,
+            preset: snapshot,
+            policy,
+            projectId: context.projectId,
+            levelName: row.level,
+            levelRole: levelRole(policy, row.level),
+            noCode: row.no_code === 1,
+          });
+          const candGuardReady = candCls.guarded && candCls.gatewayId
+            ? (deps.publicEgress ? (await deps.publicEgress.checkRouteReady(candCls.gatewayId)).ok : false)
+            : undefined;
           const gate = zeroLeakGate({
             ...context, route: target.route, routeName: target.name, policy,
             ...(await launchZeroLeakInputs(
               context, policy, { store, cmd: deps.cmd, now }, target.name, target.route,
             )),
+            guarded: candCls.guarded,
+            guardedConfigViolation: candCls.configViolation ?? null,
+            egressVerdict: attachPublicEgress(row.attach),
+            publicEgressDenied: isPublicEgressDenied(row.attach),
+            egressGuardReady: candGuardReady,
           }, t);
           if (!gate.allowed) {
             if (
@@ -2664,12 +2745,17 @@ export function createWatchdog(deps: WatchdogDeps) {
     await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "stalled", detail);
   };
 
-  /** §52.2 п.2: the refusal the journal holds for the current turn. */
+  /** §52.2 п.2 / §64.8 п.2: the refusal the journal holds for the current turn. */
   const refusalFromJournal = async (row: DelegationRow): Promise<QuotaRefusal | undefined> => {
     const verdict = await lastTurnError(row);
-    return verdict && "text" in verdict && !TEXTLESS_ERRORS.has(verdict.text)
-      ? { text: verdict.text, at: verdict.at }
-      : undefined;
+    if (!verdict || !("text" in verdict)) return undefined;
+    const hasText = !TEXTLESS_ERRORS.has(verdict.text);
+    if (!hasText && verdict.status === undefined) return undefined;
+    return {
+      text: hasText ? verdict.text : "",
+      at: verdict.at,
+      ...(verdict.status !== undefined ? { status: verdict.status } : {}),
+    };
   };
 
   let usageShared: { at: number; data: Promise<Record<string, KeepAliveProviderUsage> | null> } | null = null;
@@ -2779,13 +2865,40 @@ export function createWatchdog(deps: WatchdogDeps) {
     clearMarks(fresh.id);
     const info = await routeInfo(fresh);
     const timing = info.monitoringPolicy?.timing;
-    if (!refusal) {
-      refusal = await refusalFromJournal(fresh);
-      if (refusal) detail = `${detail} — ${refusal.text.slice(0, 200)}`;
+    const hadRefusal = refusal !== undefined;
+    if (!refusal || !refusal.text) {
+      const fromJournal = await refusalFromJournal(fresh);
+      if (fromJournal) {
+        refusal = {
+          text: fromJournal.text || refusal?.text || "",
+          at: fromJournal.at,
+          ...(fromJournal.status !== undefined
+            ? { status: fromJournal.status }
+            : refusal?.status !== undefined
+              ? { status: refusal.status }
+              : {}),
+        };
+        if (refusal.text) detail = `${detail} — ${refusal.text.slice(0, 200)}`;
+      }
     }
     const groups = await info.quotaGroups();
+    const globalPolicy = (await deps.loadPolicy().catch(() => null))?.policy;
+    const enabledGateways = new Set(globalPolicy?.publicEgress?.gateways ?? []);
+    const routeDef = findRoute(globalPolicy, fresh.route);
+    const parsedPiModel =
+      fresh.provider === "pi"
+        ? parsePiGatewayModel(
+            routeDef?.model ?? (await presetModelMap(deps.bbCli).catch(() => new Map())).get(fresh.preset),
+          )
+        : null;
+    const isGuardedRoute = Boolean(
+      routeDef &&
+      effectiveRouteTrust(routeDef).trust === "public" &&
+      parsedPiModel?.isGuardEntry &&
+      enabledGateways.has(parsedPiModel.gatewayId),
+    );
     const probeAllowed = probeAllowedFor(
-      (await deps.loadPolicy().catch(() => null))?.policy, fresh.route, fresh.provider,
+      globalPolicy, fresh.route, fresh.provider, isGuardedRoute,
     );
     const setAt = now();
     const longMinutes = timing?.longQuotaHoldMinutes ?? DEFAULT_LONG_QUOTA_HOLD_MINUTES;
@@ -2814,7 +2927,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (plan.kind !== "reset") {
       void refineQuotaHold({
         row: fresh, groups, token, setAt, classify, longMinutes, probeAllowed,
-        textMissing: refusal === undefined,
+        textMissing: !hadRefusal && refusal === undefined,
       }).catch((e) => log.warn?.(`orchestrator: quota-hold refine: ${message(e)}`));
     }
     await afterOutcomeStatus(store.get(fresh.id) ?? fresh, "quota", detail);
@@ -3913,21 +4026,29 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     if (ev.type === "provider/error" || ev.type === "system/error") {
       const text = errorTextOf(data);
-      const refusal = text ? { text, at: ev.createdAt } : undefined;
+      const status = eventHttpStatus(ev);
+      const refusal = text || status !== undefined
+        ? { text: text ?? "", at: ev.createdAt, ...(status !== undefined ? { status } : {}) }
+        : undefined;
       if (refusal) lastErrorText.set(id, refusal);
       // §5.2 rev 13: a provider that says "I will retry" is not a quota.
       if (data.willRetry === true) return false;
-      // §16.1: mid-turn quota is decided by the typed category ONLY — a
-      // text pattern while the turn still runs is noise, not a verdict;
-      // the text check stays for turn-ending signals (turn/completed,
-      // thread.failed, the idle tail, `errored`).
+      // §16.1: mid-turn quota is decided by the typed category (and §64.8 empty balance).
       const category = (
         data.errorInfo as { category?: unknown } | undefined
       )?.category;
-      if (typeof category === "string" && QUOTA_CATEGORIES.has(category)) {
+      if (
+        (typeof category === "string" && QUOTA_CATEGORIES.has(category)) ||
+        isEmptyBalance(text, status)
+      ) {
+        const label = typeof category === "string" && QUOTA_CATEGORIES.has(category)
+          ? category
+          : status === 402
+            ? "HTTP 402"
+            : "empty-balance";
         await toQuota(
           row,
-          `${ev.type}: ${category}${text ? ` — ${text.slice(0, 200)}` : ""}`,
+          `${ev.type}: ${label}${text ? ` — ${text.slice(0, 200)}` : ""}`,
           refusal,
         );
         return true;
@@ -3940,12 +4061,17 @@ export function createWatchdog(deps: WatchdogDeps) {
       const errText = errorTextOf(
         data.error as Record<string, unknown> | undefined,
       );
-      if (errText) {
-        const refusal = { text: errText, at: ev.createdAt };
+      const status = eventHttpStatus(ev);
+      if (errText || status === 402) {
+        const refusal = {
+          text: errText ?? "",
+          at: ev.createdAt,
+          ...(status !== undefined ? { status } : {}),
+        };
         lastErrorText.set(id, refusal);
         const info = await routeInfo(row);
-        if (matchesQuota(errText, info.patterns)) {
-          await toQuota(row, `turn/completed: ${errText.slice(0, 200)}`, refusal);
+        if (matchesQuota(errText ?? "", info.patterns, status)) {
+          await toQuota(row, `turn/completed: ${(errText ?? `HTTP ${status}`).slice(0, 200)}`, refusal);
           return true;
         }
       }
@@ -4082,7 +4208,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     const info = await routeInfo(fresh);
     if (
       (category !== undefined && QUOTA_CATEGORIES.has(category)) ||
-      matchesQuota(text, info.patterns)
+      matchesQuota(text, info.patterns, refusal.status)
     ) {
       await toQuota(fresh, `errored: ${text.slice(0, 200)}`, refusal);
       return;
@@ -6109,6 +6235,75 @@ ${specNextStep}` : "");
         }
         // verdict present — the ordinary done path below
       }
+      // §64.7 п.3–5: guarded public round finish — revoke guard token, apply patch
+      // via `finishPublicRound`, commit to `bb/<key>-public-<round>`, deliver sanitized report.
+      if (
+        attachPublicEgress(row.attach) !== null &&
+        attachZeroLeakLaunch(row.attach).executionMode === "snapshot-sandbox" &&
+        deps.publicEgress
+      ) {
+        const activePublic = deps.publicEgress.activeRounds.get(row.id);
+        if (!activePublic) {
+          await toFailed(row, "public-egress-restart");
+          return;
+        }
+        deps.publicEgress.guard.revokeSession(activePublic.token);
+        deps.publicEgress.activeRounds.delete(row.id);
+        const rawReport = await readExecutorAnswer(row);
+        const publicRes = await finishPublicRound({
+          handle: activePublic.sandbox,
+          repoRoot: activePublic.repoRoot,
+          baseSha: activePublic.baseSha,
+          taskKey: row.task_key,
+          round: row.round,
+          route: row.route,
+          dlp: activePublic.dlp,
+          reportText: rawReport ?? "",
+          confidentialPaths: activePublic.confidentialPaths,
+          launchFilePath: activePublic.launchFilePath,
+        });
+        if (!publicRes.ok) {
+          store.setAttach(row.id, withPublicEgressDenied(store.get(row.id)?.attach ?? row.attach));
+          log.warn?.(
+            formatPublicEgressLog({
+              action: "denied",
+              taskKey: row.task_key,
+              verdict: "blocked",
+              reasons: [publicRes.code],
+            }),
+          );
+          await toFailed(row, publicRes.code);
+          return;
+        }
+        log.info?.(
+          formatPublicEgressLog({
+            action: "finished",
+            taskKey: row.task_key,
+            verdict: "clean",
+          }),
+        );
+        if (!store.setStatusIf(row.id, "running", "done")) return;
+        clearMarks(row.id);
+        if (publicRes.applied) {
+          store.setRoundResult(row.id, {
+            envId: null,
+            branch: publicRes.branch,
+            sha: publicRes.resultSha,
+            commits: 1,
+            dirty: false,
+          });
+        }
+        const finished = store.get(row.id) ?? row;
+        const summary = publicRes.sanitizedReport.trim();
+        await report(
+          finished,
+          publicRes.applied
+            ? `${finished.task_key} (${finished.route}, branch ${publicRes.branch}, ${publicRes.resultSha.slice(0, 7)}): ${summary}`
+            : `${finished.task_key} (${finished.route}, no commits): ${summary}`,
+        );
+        store.setResultNotified(finished.id, "plugin");
+        return;
+      }
       // §6.2 п.1, §6.4 п.3 (PLUG-486, ADR-0070): for remote non-auditor delegations,
       // stop checkpoints, read output via `threads.output`, execute final quarantine pull
       // + `specRoundCodePaths` + two-phase CAS STRICTLY BEFORE `setStatusIf("running", "done")`.
@@ -7094,13 +7289,21 @@ ${specNextStep}` : "");
         (thread.status === "error" ? { text: signal.error ?? "thread failed", at: now() } : null);
       if (!failure) return null;
       const cause = erroredThreadCause(tail, null, patterns);
+      const failureStatus = "status" in failure ? failure.status : undefined;
       const quota = cause.quota !== undefined ||
-        isCoordinatorQuotaError(signal.error, signal.category, provider, policy) ||
-        isCoordinatorQuotaError(failure.text, failure.category, provider, policy);
+        isCoordinatorQuotaError(signal.error, signal.category, provider, policy, signal.status) ||
+        isCoordinatorQuotaError(failure.text, failure.category, provider, policy, failureStatus);
       const texts = [signal.error, failure.text, cause.quota?.text].filter((text) => text);
       return {
         quota, wait: cause.waitForProviderError,
         text: [...new Set(texts)].join("\n"), at: cause.quota?.at ?? failure.at,
+        ...(cause.quota?.status !== undefined
+          ? { status: cause.quota.status }
+          : failureStatus !== undefined
+            ? { status: failureStatus }
+            : signal.status !== undefined
+              ? { status: signal.status }
+              : {}),
       };
     };
 
@@ -7119,7 +7322,14 @@ ${specNextStep}` : "");
       failure = readFailure(events);
     }
     if (failure?.quota) {
-      return { kind: "bad", reason: "first-turn-quota", quota: true, text: failure.text, at: failure.at };
+      return {
+        kind: "bad",
+        reason: "first-turn-quota",
+        quota: true,
+        text: failure.text,
+        at: failure.at,
+        ...(failure.status !== undefined ? { status: failure.status } : {}),
+      };
     }
     if (failure) {
       try {
@@ -7170,6 +7380,7 @@ ${specNextStep}` : "");
       if (outcome.quota) {
         const plan = classifyQuotaHold({
           text: outcome.text, at: outcome.at, now: at,
+          ...(outcome.status !== undefined ? { status: outcome.status } : {}),
           longPatterns: [
             ...BUILTIN_LONG_QUOTA_PATTERNS,
             ...Object.values(policy?.routes ?? {})
@@ -7335,7 +7546,9 @@ ${specNextStep}` : "");
   };
 
   const mergeCoordinatorSignal = (older: CoordinatorSignal, newer?: CoordinatorSignal): CoordinatorSignal => ({
-    error: newer?.error || older.error, category: newer?.category || older.category,
+    error: newer?.error || older.error,
+    category: newer?.category || older.category,
+    ...(newer?.status !== undefined ? { status: newer.status } : older.status !== undefined ? { status: older.status } : {}),
   });
 
   async function coordinatorFailoverPass(id: string, initialSignal?: CoordinatorSignal): Promise<void> {
@@ -7378,20 +7591,22 @@ ${specNextStep}` : "");
       let live = initialSignal !== undefined || coordFailoverSignals.has(id);
       coordFailoverSignals.delete(id);
       let verdict: TurnTailVerdict | null = null;
-      if (!isCoordinatorQuotaError(signal.error, signal.category, dto.providerId, policy)) {
+      if (!isCoordinatorQuotaError(signal.error, signal.category, dto.providerId, policy, signal.status)) {
         verdict = await coordinatorTurnError(id);
         const pending = coordFailoverSignals.get(id);
         live ||= pending !== undefined;
         signal = mergeCoordinatorSignal(signal, pending);
         coordFailoverSignals.delete(id);
       }
-      const directQuota = isCoordinatorQuotaError(signal.error, signal.category, dto.providerId, policy);
+      const directQuota = isCoordinatorQuotaError(signal.error, signal.category, dto.providerId, policy, signal.status);
       const turnError = verdict && "text" in verdict ? verdict : undefined;
       if (!directQuota && (!turnError ||
-          !isCoordinatorQuotaError(turnError.text, turnError.category, dto.providerId, policy))) return;
+          !isCoordinatorQuotaError(turnError.text, turnError.category, dto.providerId, policy, turnError.status))) return;
       const at = now();
       if ((live ? at : turnError?.at ?? -1) < failoverEpoch()) return;
-      error = directQuota ? signal.error || signal.category || "" : turnError!.text;
+      error = directQuota
+        ? signal.error || signal.category || (signal.status !== undefined ? `HTTP ${signal.status}` : "")
+        : turnError!.text;
 
       if (!current) {
         // §59.3 п.2: an unconfirmed successor never gets a transfer of its own.
@@ -7674,12 +7889,14 @@ ${specNextStep}` : "");
   ) => {
     const last = lastErrorText.get(fresh.id);
     const signalText = opts.error ?? last?.text ?? opts.fallback;
+    const signalStatus = last?.status;
     const info = await routeInfo(fresh);
-    // 1) Signal text quota match (as before).
-    if (matchesQuota(signalText, info.patterns)) {
+    // 1) Signal text quota match (as before) + §64.8 empty balance.
+    if (matchesQuota(signalText, info.patterns, signalStatus)) {
       await toQuota(fresh, `${opts.entry}: ${signalText.slice(0, 200)}`, {
         text: signalText,
         at: last?.at ?? now(),
+        ...(signalStatus !== undefined ? { status: signalStatus } : {}),
       });
       return;
     }
@@ -7698,15 +7915,17 @@ ${specNextStep}` : "");
       );
       // 3) Quota from tail.
       if (cause.quota) {
-        const { category: qCat, text: qText, at: qAt } = cause.quota;
+        const { category: qCat, text: qText, at: qAt, status: qStatus } = cause.quota;
         const hasText = Boolean(qText && !TEXTLESS_ERRORS.has(qText));
         const detail = qCat
           ? `${opts.entry}: ${qCat}${hasText ? ` — ${qText!.slice(0, 200)}` : ""}`
-          : `${opts.entry}: ${(qText ?? "").slice(0, 200)}`;
+          : `${opts.entry}: ${(qText ?? (qStatus !== undefined ? `HTTP ${qStatus}` : "")).slice(0, 200)}`;
         await toQuota(
           target,
           detail,
-          hasText ? { text: qText!, at: qAt } : undefined,
+          hasText || qStatus !== undefined
+            ? { text: hasText ? qText! : "", at: qAt, ...(qStatus !== undefined ? { status: qStatus } : {}) }
+            : undefined,
         );
         return "decided";
       }
@@ -7783,7 +8002,13 @@ ${specNextStep}` : "");
   };
 
   const onTurnFailed = async (event: TurnFailedInfo) => {
-    onCoordinatorFailed(event.threadId, { category: event.errorInfo?.category ?? undefined });
+    const status = typeof event.errorInfo?.httpStatusCode === "number"
+      ? event.errorInfo.httpStatusCode
+      : undefined;
+    onCoordinatorFailed(event.threadId, {
+      category: event.errorInfo?.category ?? undefined,
+      ...(status !== undefined ? { status } : {}),
+    });
     const row = store.byThreadId(event.threadId);
     if (!row) return;
     // §16.1: a queued BB auto-retry is not an outcome — checked first,
@@ -7794,11 +8019,15 @@ ${specNextStep}` : "");
     ) {
       return;
     }
-    // §5.2 first signal: the typed category — it wins even over a `failed`
-    // a premature thread.failed already committed (rev 13 ordering).
+    // §5.2 first signal: the typed category (and §64.8 HTTP 402 status) — it wins
+    // even over a `failed` a premature thread.failed already committed (rev 13 ordering).
     const category = event.errorInfo?.category;
-    if (category && QUOTA_CATEGORIES.has(category)) {
-      await toQuota(row, `turn.failed: ${category}`);
+    if ((category && QUOTA_CATEGORIES.has(category)) || isEmptyBalance(undefined, status)) {
+      await toQuota(
+        row,
+        `turn.failed: ${category ?? `HTTP ${status}`}`,
+        status !== undefined ? { text: "", at: now(), status } : undefined,
+      );
       return;
     }
     if (!(isActive(row.status) || row.status === "failed")) return;
@@ -9540,6 +9769,19 @@ ${specNextStep}` : "");
         startRemoteCheckpoints(row, rowPolicy);
       }
     }
+    // §64.7 п.5 (T39): plugin restarted mid-round — in-memory guard token & DLP map
+    // are gone, so fail with `public-egress-restart` and reissue.
+    if (
+      attachPublicEgress(row.attach) !== null &&
+      attachZeroLeakLaunch(row.attach).executionMode === "snapshot-sandbox" &&
+      deps.publicEgress &&
+      !deps.publicEgress.activeRounds.has(row.id)
+    ) {
+      await toFailed(row, "public-egress-restart");
+      void deps.publicEgress.cleanupOrphanedSnapshots().catch(() => undefined);
+      s.finalized++;
+      return;
+    }
     const thread = await getThread(row.thread_id);
     if (!thread) {
       await toCancelled(row, t("wd.threadNotFound"));
@@ -10210,6 +10452,12 @@ ${specNextStep}` : "");
     cancelRetries: (threadId) => cancelProviderRetries(deps.providerRetry, threadId),
     turnTailVerdict,
     quotaPatterns: BUILTIN_QUOTA_PATTERNS,
+    ...(deps.publicEgress
+      ? {
+          probeGuardedGateway: (gatewayId, modelId, patterns) =>
+            deps.publicEgress!.guard.probeGateway(gatewayId, modelId, patterns),
+        }
+      : {}),
     now,
     log,
   });

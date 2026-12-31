@@ -554,6 +554,10 @@ export function resolveEffectivePolicy(
           err(`${basePath}.policy.quotaGroupAliases`, t("pol.projectQuotaShared"));
           continue;
         }
+        if (k === "publicEgress") {
+          err(`${basePath}.policy.publicEgress`, t("pol.projectPublicEgress"));
+          continue;
+        }
         if (!ALLOWED_POLICY_DELTA_KEYS.has(k)) {
           err(`${basePath}.policy.${k}`, t("pol.projectUnknownKey", { key: k }));
           continue;

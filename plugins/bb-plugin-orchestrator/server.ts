@@ -71,6 +71,12 @@ import {
   ZERO_LEAK_SANDBOX_AVAILABLE,
 } from "./src/zero-leak-gate.js";
 import {
+  createPublicEgressRuntime,
+} from "./src/egress-guard.js";
+import {
+  classifyGuardedRoute,
+} from "./src/public-egress.js";
+import {
   createRemoteSandboxProber,
   probeSandbox,
   probeSandboxForTarget,
@@ -5193,6 +5199,7 @@ export async function createPlugin(
     void loadParsedProjectConfigs(true)
       .then((parsed) => {
         policyLoad = parsed.globalLoad;
+        void publicEgressRuntime.syncPolicy(policyLoad.policy).catch(() => undefined);
         for (const w of parsed.globalLoad.warnings) {
           bb.log.warn(`orchestrator: ${w.path}: ${w.message}`);
         }
@@ -5553,6 +5560,7 @@ export async function createPlugin(
     untrustedChecksLoggedKey = "";
     untrustedChecksLoggedPids = new Set<string>();
     policyLoad = getParsedProjectConfigs().globalLoad;
+    void publicEgressRuntime.syncPolicy(policyLoad.policy).catch(() => undefined);
     noteCoordinatorFailoverPolicy(
       store,
       policyLoad.policy,
@@ -7899,8 +7907,14 @@ export async function createPlugin(
       version,
     };
   };
+  // §64 (PLUG-648): local egress guard runtime (listens ONLY when `policy.publicEgress.gateways` is non-empty).
+  const publicEgressRuntime = createPublicEgressRuntime({ log: bb.log });
+  void publicEgressRuntime.syncPolicy(policyLoad.policy).catch(() => undefined);
+  void publicEgressRuntime.cleanupOrphanedSnapshots().catch(() => undefined);
+
   const stepsDeps = {
     store,
+    publicEgress: publicEgressRuntime,
     serverCapabilities,
     bbCli,
     threads: bb.sdk.threads as unknown as DelegateThreads,
@@ -8981,6 +8995,7 @@ export async function createPlugin(
     deliveriesHeld: coordinatorHold.deliveriesHeld,
     serverCapabilities,
     store,
+    publicEgress: publicEgressRuntime,
     resolveRepoRoot: stepsDeps.resolveRepoRoot,
     workerPoolHealth,
     bbCli,
@@ -13382,8 +13397,27 @@ export async function createPlugin(
           const combinedWarnings = [...effLoad.warnings, ...extraWarnings];
 
           const zeroLeakRoutes = Object.entries(effLoad.policy?.routes ?? {}).map(
-            ([name, route]) => ({ name, ...effectiveRouteTrust(route) }),
+            ([name, route]) => {
+              const cls = classifyGuardedRoute({
+                route,
+                policy: effLoad.policy,
+              });
+              return {
+                name,
+                ...effectiveRouteTrust(route),
+                ...(cls.guarded ? { guarded: true } : {}),
+              };
+            },
           );
+          const guardStatus = publicEgressRuntime.guard.getStatus();
+          const guardLabel =
+            guardStatus.status === "listening"
+              ? "слушает"
+              : guardStatus.status === "port-busy"
+                ? "порт занят"
+                : "выключен";
+          const guardGateways = effLoad.policy?.publicEgress?.gateways ?? [];
+          const guardLine = `zero-leak: привратник: ${guardLabel}; шлюзы: ${guardGateways.length ? guardGateways.join(", ") : "—"}`;
           // §33.0 п.7 / Zero-Leak §3.2 п.3: the status line of the current
           // mode plus the live `bwrap` preflight (a fresh probe outside
           // tests) and the routes held by `sandbox-unavailable:`. While
@@ -13405,14 +13439,23 @@ export async function createPlugin(
             ...(probe && probe.available === false ? { preflightReason: probe.reason } : {}),
             sandboxHolds: diag.heldRoutes,
             publicProjects: effLoad.policy?.publicProjects ?? [],
+            publicEgress: {
+              status: guardStatus.status,
+              port: guardStatus.port,
+              gateways: guardGateways,
+              line: guardLine,
+            },
             routes: zeroLeakRoutes,
             status: ZERO_LEAK_SANDBOX_AVAILABLE
-              ? t("zl.visibilityActive", { status: preflightStatus })
-              : `${t("zl.visibility")}\n${t("zl.preflight", { status: preflightStatus })}`,
+              ? `${t("zl.visibilityActive", { status: preflightStatus })}\n${guardLine}`
+              : `${t("zl.visibility")}\n${t("zl.preflight", { status: preflightStatus })}\n${guardLine}`,
           };
           const zeroLeakText =
             zeroLeakRoutes
-              .map((r) => `route ${r.name}: trust=${r.trust} source=${r.trustSource}\n`)
+              .map(
+                (r) =>
+                  `route ${r.name}: trust=${r.trust} source=${r.trustSource}${r.guarded ? " guarded" : ""}\n`,
+              )
               .join("") + zeroLeak.status + "\n";
           if (sub === "show") {
             const text = currentSettings.policy ?? "";
@@ -15149,6 +15192,7 @@ abandoned: ${res.reported
     for (const request of settingCardRequests.values()) clearTimeout(request.graceTimer);
     unsubscribeNodeHealthy();
     workerPoolHealth.stopPolling();
+    void publicEgressRuntime.stop().catch(() => {});
     void watchdog.stopAllRemoteLeases().catch(() => {});
     void watchdog.stopAllRemoteCheckpoints().catch(() => {});
     bb.log.info("bb-plugin-orchestrator disposed");

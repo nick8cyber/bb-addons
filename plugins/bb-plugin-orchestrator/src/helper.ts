@@ -33,7 +33,8 @@ import {
   firstResponseWindowSeconds,
   isResponseEvent,
 } from "./first-response.js";
-import { rejectedStartVerdict } from "./turn-tail.js";
+import { eventCategory, eventHttpStatus, rejectedStartVerdict } from "./turn-tail.js";
+import { isEmptyBalance } from "./quota-hold.js";
 import {
   delegationEffectiveProjectId,
   policyLoadRefusalError,
@@ -55,6 +56,7 @@ import type {
 } from "./store.js";
 import type { T } from "./i18n/index.js";
 import { zeroLeakGate, zeroLeakSandboxImplemented, type ZeroLeakExecutionMode } from "./zero-leak-gate.js";
+import { classifyGuardedRoute } from "./public-egress.js";
 import { sandboxAdmission, type SandboxAdmission, type SandboxProbeTarget } from "./zero-leak-sandbox.js";
 
 /** The launch host of a helper — the host of the caller's reused
@@ -495,11 +497,21 @@ async function resolveRoute(
     }
     const snapshot = await readPreset(route.preset);
     verifyHelperRoute(name, route, snapshot, deps.t);
+    const cls = classifyGuardedRoute({
+      route,
+      preset: snapshot,
+      policy,
+      projectId,
+      levelName: input.level,
+      isHelper: true,
+    });
     const gate = zeroLeakGate({
       route, routeName: name, projectId, policy,
       privacy: zl.privacy,
       touchesConfidentialPaths: zl.touchesConfidentialPaths,
       sandboxAvailable: zl.sandbox.available(name),
+      guarded: cls.guarded,
+      guardedConfigViolation: cls.configViolation ?? null,
     }, deps.t);
     if (!gate.allowed) throw gate.error;
     return {
@@ -543,6 +555,7 @@ async function resolveRoute(
       privacy: zl.privacy,
       touchesConfidentialPaths: zl.touchesConfidentialPaths,
       sandboxAvailable: zl.sandbox.available,
+      isHelper: true,
     },
   }, readPreset);
   return {
@@ -753,12 +766,22 @@ export async function runHelper(
         if (!r || isUnavailable(name)) continue;
         const snapshot = await readPreset(r.preset);
         verifyHelperRoute(name, r, snapshot, deps.t);
+        const cls = classifyGuardedRoute({
+          route: r,
+          preset: snapshot,
+          policy: load.policy,
+          projectId: caller.projectId,
+          levelName: route.level,
+          isHelper: true,
+        });
         const zlGate = zeroLeakGate(
           {
             route: r, routeName: name, projectId: caller.projectId, policy: load.policy,
             privacy: zl.privacy,
             touchesConfidentialPaths: zl.touchesConfidentialPaths,
             sandboxAvailable: zl.sandbox.available(name),
+            guarded: cls.guarded,
+            guardedConfigViolation: cls.configViolation ?? null,
           },
           deps.t,
         );
@@ -865,10 +888,20 @@ export async function runHelper(
       }
       // The final gate: the re-read policy, the caller delegation's
       // privacy/paths/task diff and the live preflight of this decision.
+      const finalCls = classifyGuardedRoute({
+        route: liveRoute,
+        preset: fresh,
+        policy: livePolicy,
+        projectId: liveCaller.projectId,
+        levelName: route.level,
+        isHelper: true,
+      });
       const gate = zeroLeakGate({
         route: liveRoute, routeName: route.routeName,
         projectId: liveCaller.projectId, policy: livePolicy,
         ...finishLaunchInputs(prepared, livePolicy, route.routeName, liveRoute),
+        guarded: finalCls.guarded,
+        guardedConfigViolation: finalCls.configViolation ?? null,
       }, deps.t);
       if (!gate.allowed) throw gate.error;
       // §33.0 п.4: the spawn runs in the mode of this last admission.
@@ -1220,7 +1253,7 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
    * `rejectedStartVerdict` (§55.8). */
   type TailVerdict =
     | { kind: "done" }
-    | { kind: "error"; text: string; category?: string }
+    | { kind: "error"; text: string; category?: string; status?: number }
     | { kind: "interrupted" }
     | { kind: "manual-stop" }
     | { kind: "in-flight" }
@@ -1272,6 +1305,7 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
           kind: "error",
           text: rejected.text,
           ...(rejected.category ? { category: rejected.category } : {}),
+          ...(rejected.status !== undefined ? { status: rejected.status } : {}),
         };
       }
       const data = (completed.data ?? {}) as Record<string, unknown>;
@@ -1280,9 +1314,13 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
           (data.error as Record<string, unknown> | undefined) ?? {},
         ) ?? tailErrorText(data);
       if (data.status === "failed" || data.error != null) {
+        const category = eventCategory(completed);
+        const status = eventHttpStatus(completed);
         return {
           kind: "error",
           text: errText ?? `turn/completed: status ${String(data.status)}`,
+          ...(category ? { category } : {}),
+          ...(status !== undefined ? { status } : {}),
         };
       }
       return { kind: "done" };
@@ -1290,12 +1328,26 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
     for (const ev of tail) {
       const data = (ev.data ?? {}) as Record<string, unknown>;
       if (ev.type === "turn.failed" || ev.type === "turn/failed") {
-        return { kind: "error", text: tailErrorText(data) ?? "turn failed" };
+        const category = eventCategory(ev);
+        const status = eventHttpStatus(ev);
+        return {
+          kind: "error",
+          text: tailErrorText(data) ?? "turn failed",
+          ...(category ? { category } : {}),
+          ...(status !== undefined ? { status } : {}),
+        };
       }
       if (ev.type === "provider/error" || ev.type === "system/error") {
         // `willRetry` — the provider is still retrying; no verdict yet.
         if (data.willRetry === true) return { kind: "in-flight" };
-        return { kind: "error", text: tailErrorText(data) ?? ev.type };
+        const category = eventCategory(ev);
+        const status = eventHttpStatus(ev);
+        return {
+          kind: "error",
+          text: tailErrorText(data) ?? ev.type,
+          ...(category ? { category } : {}),
+          ...(status !== undefined ? { status } : {}),
+        };
       }
       if (ev.type === "system/thread/interrupted") {
         return data.reason === "manual-stop"
@@ -1421,9 +1473,10 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
     verdict: TailVerdict,
     signal: string | undefined,
     fallback: string,
+    signalStatus?: number,
   ): { status: "quota" | "failed"; detail: string } => {
     if (verdict?.kind === "error") {
-      if (QUOTA_TEXT.test(verdict.text)) {
+      if (QUOTA_TEXT.test(verdict.text) || isEmptyBalance(verdict.text, verdict.status)) {
         return { status: "quota", detail: verdict.text };
       }
       if (verdict.category && QUOTA_CATEGORIES.has(verdict.category)) {
@@ -1433,8 +1486,8 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
         };
       }
     }
-    if (signal && QUOTA_TEXT.test(signal)) {
-      return { status: "quota", detail: signal };
+    if ((signal && QUOTA_TEXT.test(signal)) || isEmptyBalance(signal, signalStatus)) {
+      return { status: "quota", detail: signal ?? `HTTP ${signalStatus}` };
     }
     const detail =
       verdict?.kind === "error" ? verdict.text : (signal ?? fallback);
@@ -1532,19 +1585,25 @@ export function createHelperWatchdog(deps: HelperWatchdogDeps) {  /** In-memory 
      * continuation and `failed`. */
     onTurnFailed: async (event: {
       threadId: string;
-      errorInfo?: { category?: string | null } | null;
+      errorInfo?: { category?: string | null; httpStatusCode?: number | null } | null;
       inputAccepted?: boolean;
     }) => {
       const r = deps.store.helperByThreadId(event.threadId);
       if (!r || !HELPER_ACTIVE.has(r.status) || !r.thread_id) return;
       const category = event.errorInfo?.category;
-      if (typeof category === "string" && QUOTA_CATEGORIES.has(category)) {
+      const httpStatus = typeof event.errorInfo?.httpStatusCode === "number"
+        ? event.errorInfo.httpStatusCode
+        : undefined;
+      if (
+        (typeof category === "string" && QUOTA_CATEGORIES.has(category)) ||
+        isEmptyBalance(undefined, httpStatus)
+      ) {
         await finish(
           r,
           "quota",
           t()("wd.helperQuota", {
             id: r.id,
-            detail: `turn failed (${category})`,
+            detail: `turn failed (${category ?? `HTTP ${httpStatus}`})`,
           }),
         );
         return;

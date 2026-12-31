@@ -58,6 +58,10 @@ import {
   filterOutboundResponse,
 } from "./zero-leak-egress.js";
 import {
+  redactPublicText,
+  scanPublicText,
+} from "./public-egress.js";
+import {
   MAX_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
   MIN_REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
   REMOTE_SANDBOX_PROBE_CACHE_TTL_MS,
@@ -900,13 +904,19 @@ export interface ConfidentialMount {
 }
 
 export interface SandboxManifestExclude {
-  category: "confidentialPaths" | "lockFiles" | "sourceMaps" | "caches";
+  category: "confidentialPaths" | "lockFiles" | "sourceMaps" | "caches" | "redactFiles";
   reason:
     | "confidential-path"
     | "build-artifact-leak-prevention"
-    | "build-cache-leak-prevention";
+    | "build-cache-leak-prevention"
+    | "snapshot-redaction-excluded";
   patterns: string[];
   matchedPaths: string[];
+}
+
+export interface RedactedExcludedFile {
+  path: string;
+  reason: "filename-finding" | "file-too-large" | "binary-or-invalid-utf8" | "residual-finding";
 }
 
 export interface SandboxManifest {
@@ -918,6 +928,16 @@ export interface SandboxManifest {
   files: { path: string; shortHash: string; mtime: string }[];
   excludes: SandboxManifestExclude[];
   noMountCaches: string[];
+  /** §64.7 п.1: files excluded during `redactFiles` pass (binary, >2 MiB, unmasked finding, finding in filename). */
+  redactedExcludedFiles?: RedactedExcludedFile[];
+}
+
+export interface RedactSnapshotFilesOptions {
+  /** Maximum file size in bytes (default 2 MiB per §64.7 п.1). */
+  maxFileBytes?: number;
+  hostname?: string;
+  knownSecrets?: readonly string[];
+  extraScanner?: (text: string) => readonly string[];
 }
 
 export interface CreateSandboxOptions {
@@ -929,6 +949,8 @@ export interface CreateSandboxOptions {
   dlp: DlpRedactionEngine;
   /** Parent of the one-shot directory; `/tmp` by default (§3.1 п.1). */
   baseDir?: string;
+  /** §64.7 п.1: redact and re-scan every snapshot file before `git init`. */
+  redactFiles?: boolean | RedactSnapshotFilesOptions;
 }
 
 export interface SandboxHandle {
@@ -947,6 +969,8 @@ export interface SandboxHandle {
   placeholderRelPaths: string[];
   confidentialMounts: ConfidentialMount[];
   manifest: SandboxManifest;
+  /** §64.7 п.1: files excluded during `redactFiles` pass. */
+  redactedExcludedFiles?: RedactedExcludedFile[];
 }
 
 export class SandboxError extends Error {
@@ -1163,6 +1187,91 @@ async function redactPackageManagerConfigs(
   }
 }
 
+const SANDBOX_REDACT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+/** §64.7 п.1: redact and re-scan every regular file in the snapshot before
+ * `git init`. Files that are binary, invalid UTF-8, > 2 MiB, have a finding
+ * in their filename, or retain any residual finding after redaction are
+ * deleted from the snapshot and recorded in the manifest. */
+async function redactSnapshotFiles(
+  sandboxDir: string,
+  dlp: DlpRedactionEngine,
+  opts: RedactSnapshotFilesOptions,
+): Promise<RedactedExcludedFile[]> {
+  const maxBytes = opts.maxFileBytes ?? SANDBOX_REDACT_MAX_FILE_BYTES;
+  const targets: string[] = [];
+  await walk(sandboxDir, async (relPath, kind) => {
+    if (kind === "dir" && relPath === ".git") return "skip";
+    if (kind === "file") targets.push(relPath);
+  });
+
+  const excluded: RedactedExcludedFile[] = [];
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+
+  for (const relPath of targets) {
+    const file = path.join(sandboxDir, relPath);
+    // 1. Check filename itself for secret/leak findings.
+    const nameScan = scanPublicText(relPath, {
+      file: relPath,
+      hostname: opts.hostname,
+      knownSecrets: opts.knownSecrets,
+      extraScanner: opts.extraScanner,
+    });
+    if (!nameScan.clean) {
+      await rm(file, { force: true });
+      excluded.push({ path: relPath, reason: "filename-finding" });
+      continue;
+    }
+
+    // 2. Read raw bytes without following symlinks.
+    const raw = await readRegularFileNoFollow(file);
+    if (raw === null) {
+      await rm(file, { force: true });
+      excluded.push({ path: relPath, reason: "binary-or-invalid-utf8" });
+      continue;
+    }
+    if (raw.length > maxBytes) {
+      await rm(file, { force: true });
+      excluded.push({ path: relPath, reason: "file-too-large" });
+      continue;
+    }
+    if (raw.includes(0)) {
+      await rm(file, { force: true });
+      excluded.push({ path: relPath, reason: "binary-or-invalid-utf8" });
+      continue;
+    }
+    let text: string;
+    try {
+      text = decoder.decode(raw);
+    } catch {
+      await rm(file, { force: true });
+      excluded.push({ path: relPath, reason: "binary-or-invalid-utf8" });
+      continue;
+    }
+
+    // 3. Redact with the round's shared DLP engine (registering `sourceFile`).
+    const { redacted } = redactPublicText(text, dlp, { sourceFile: relPath });
+
+    // 4. Re-scan redacted text; residual finding → exclude file from snapshot.
+    const contentScan = scanPublicText(redacted, {
+      file: relPath,
+      hostname: opts.hostname,
+      knownSecrets: opts.knownSecrets,
+      extraScanner: opts.extraScanner,
+    });
+    if (!contentScan.clean) {
+      await rm(file, { force: true });
+      excluded.push({ path: relPath, reason: "residual-finding" });
+      continue;
+    }
+
+    if (redacted !== text) {
+      await writeExistingFileNoFollow(file, redacted);
+    }
+  }
+  return excluded;
+}
+
 async function initSandboxGit(sandboxDir: string): Promise<void> {
   const env = {
     ...safeEnv(),
@@ -1308,6 +1417,11 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
     );
     await physicalCleanup(sandboxDir, confidentialPaths);
     await redactPackageManagerConfigs(sandboxDir, opts.dlp);
+    let redactedExcludedFiles: RedactedExcludedFile[] | undefined;
+    if (opts.redactFiles) {
+      const redactOpts = typeof opts.redactFiles === "object" ? opts.redactFiles : {};
+      redactedExcludedFiles = await redactSnapshotFiles(sandboxDir, opts.dlp, redactOpts);
+    }
     await initSandboxGit(sandboxDir);
     // Host-owned reference copy BEFORE placeholders exist (§3.2 п.2 шаг 5).
     await cp(path.join(sandboxDir, ".git"), partial.hostGitDir, {
@@ -1357,8 +1471,19 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
             (f) => cacheMatch(f) && !isLockFile(f) && !isSourceMap(f) && !matched.includes(f),
           ),
         },
+        ...(redactedExcludedFiles
+          ? [
+              {
+                category: "redactFiles" as const,
+                reason: "snapshot-redaction-excluded" as const,
+                patterns: ["binary", "invalid-utf8", ">2MiB", "residual-finding", "filename-finding"],
+                matchedPaths: redactedExcludedFiles.map((e) => e.path),
+              },
+            ]
+          : []),
       ],
       noMountCaches: [...NO_MOUNT_CACHES],
+      ...(redactedExcludedFiles ? { redactedExcludedFiles } : {}),
     };
     await writeNewFileNoFollow(partial.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -1371,6 +1496,7 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
       placeholderRelPaths,
       confidentialMounts: mounts,
       manifest,
+      ...(redactedExcludedFiles ? { redactedExcludedFiles } : {}),
     };
   } catch (error) {
     await destroySnapshotSandbox(partial);

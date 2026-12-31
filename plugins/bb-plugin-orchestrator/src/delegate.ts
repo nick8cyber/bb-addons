@@ -152,7 +152,26 @@ import {
   type ZeroLeakReleaseRepoBinding,
 } from "./zero-leak-gate.js";
 import {
+  attachPublicEgress,
+  assessPublicPacket,
+  classifyGuardedRoute,
+  formatPublicEgressHeader,
+  formatPublicEgressLog,
+  isPublicEgressDenied,
+  readAttachmentFile,
+  withPublicEgress,
+  withPublicEgressDenied,
+  type AssessPublicPacketResult,
+} from "./public-egress.js";
+import {
+  writePublicLaunchFile,
+  type ActivePublicRound,
+  type PublicEgressRuntime,
+} from "./egress-guard.js";
+import {
   createRemoteSandboxProber,
+  createSnapshotSandbox,
+  destroySnapshotSandbox,
   probeSandboxForTarget,
   sandboxAdmission,
   type SandboxProbeResult,
@@ -509,6 +528,8 @@ export interface DelegateDeps {
     | "manual"
     | ((projectId?: string | null) => "auto" | "manual" | null)
     | null;
+  /** §64 (PLUG-648): local egress guard runtime for untrusted `public` gateways. */
+  publicEgress?: PublicEgressRuntime;
   /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
   workerPoolHealth?: WorkerPoolHealth;
   /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
@@ -572,6 +593,8 @@ export interface DispatchStepsDeps {
     | "manual"
     | ((projectId?: string | null) => "auto" | "manual" | null)
     | null;
+  /** §64 (PLUG-648): local egress guard runtime for untrusted `public` gateways. */
+  publicEgress?: PublicEgressRuntime;
   /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
   workerPoolHealth?: WorkerPoolHealth;
   /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
@@ -720,6 +743,11 @@ function throwIfZeroLeakDenied(args: {
   privacy?: ZeroLeakPrivacy;
   touchesConfidentialPaths?: boolean;
   sandboxAvailable?: boolean;
+  guarded?: boolean;
+  guardedConfigViolation?: string | null;
+  egressVerdict?: { verdict: "clean" | "redacted" | "blocked"; reasons?: readonly string[] } | null;
+  publicEgressDenied?: boolean;
+  egressGuardReady?: boolean;
   t: T;
 }): ZeroLeakExecutionMode {
   const gate = zeroLeakGate(
@@ -733,6 +761,11 @@ function throwIfZeroLeakDenied(args: {
       privacy: args.privacy,
       touchesConfidentialPaths: args.touchesConfidentialPaths,
       sandboxAvailable: args.sandboxAvailable,
+      guarded: args.guarded,
+      guardedConfigViolation: args.guardedConfigViolation,
+      egressVerdict: args.egressVerdict,
+      publicEgressDenied: args.publicEgressDenied,
+      egressGuardReady: args.egressGuardReady,
     },
     args.t,
   );
@@ -756,7 +789,7 @@ export async function prepareLaunchInputs(
     DelegationAdmissionContext,
     "privacy" | "touchesConfidentialPaths" | "attachPaths" | "diffs"
   >,
-  policyHint: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
+  policyHint: Pick<Policy, "confidentialPaths" | "routes" | "publicEgress"> | null | undefined,
   deps: {
     store: DelegationStore;
     cmd?: CmdRunner;
@@ -766,20 +799,21 @@ export async function prepareLaunchInputs(
   /** Zero-Leak §3.2 п.1 / Б4: the launch host the live probe must verify. */
   target?: SandboxProbeTarget | null,
 ): Promise<PreparedLaunchInputs> {
+  const hasGuardedGateways = (policyHint?.publicEgress?.gateways?.length ?? 0) > 0;
   const localHostId =
-    zeroLeakSandboxImplemented() && target?.targetHostId && deps.localHostId
+    (zeroLeakSandboxImplemented() || hasGuardedGateways) && target?.targetHostId && deps.localHostId
       ? await Promise.resolve(deps.localHostId()).catch(() => undefined)
       : undefined;
   return {
     privacy: context.privacy ?? "normal",
     storedTouch: context.touchesConfidentialPaths === true,
     attachPaths: context.attachPaths ?? [],
-    // Skipped only when the known policy declares no confidential path; a
-    // path declared by the final read then counts as a touch (fail-closed).
+    // Skipped only when the known policy declares no confidential path and no guarded gateways.
     diffs: await collectTaskDiffs(deps.cmd, context.diffs ?? [], {
-      skip: policyHint != null && !(policyHint.confidentialPaths ?? []).length,
+      skip: policyHint != null && !(policyHint.confidentialPaths ?? []).length && !hasGuardedGateways,
     }),
     sandbox: await sandboxAdmission(deps.store, policyHint, {
+      ...(hasGuardedGateways ? { implemented: true } : {}),
       now: deps.now,
       target,
       ...(localHostId !== undefined ? { localHostId } : {}),
@@ -1435,6 +1469,25 @@ export async function runDelegate(
     cmd: deps.cmd,
   });
   const sandbox = await sandboxAdmission(store, policy, { now: deps.now });
+  const hasGuardedGateways = (policy.publicEgress?.gateways?.length ?? 0) > 0;
+  const guardedSandbox = hasGuardedGateways
+    ? await sandboxAdmission(store, policy, { implemented: true, now: deps.now })
+    : sandbox;
+  const guardedReadyByGateway = new Map<string, boolean>();
+  if (hasGuardedGateways) {
+    for (const gw of policy.publicEgress!.gateways) {
+      if (deps.publicEgress) {
+        const check = await deps.publicEgress.checkRouteReady(gw);
+        guardedReadyByGateway.set(gw, check.ok);
+      } else {
+        guardedReadyByGateway.set(gw, false);
+      }
+    }
+  }
+  const previousTaskDelegations = store.delegationsByTask(taskKey);
+  const taskChainPublicDenied = previousTaskDelegations.some((r) => isPublicEgressDenied(r.attach));
+  let assessedPublicPacket: AssessPublicPacketResult | null = null;
+  let publicEgressHeaderNote: string | undefined;
 
   const held = store.heldGroups(Date.now(), sandbox.holdScope);
   const role = delegateRolePack?.extends ?? roleForLevel(level, policy);
@@ -1716,6 +1769,15 @@ export async function runDelegate(
     }
     presetSnapshot = snapshot;
     routeName = `preset:${params.preset}`;
+    const oneOffCls = classifyGuardedRoute({
+      route: { provider },
+      preset: snapshot,
+      policy,
+      projectId: linkedTaskProjectId,
+      levelName: level,
+      levelRole: role,
+      noCode: Boolean(params.noCode || role === "auditor" || role === "researcher" || role === "architect"),
+    });
     executionMode = throwIfZeroLeakDenied({
       routeName,
       route: { preset: params.preset, provider },
@@ -1724,7 +1786,11 @@ export async function runDelegate(
       policy,
       privacy,
       touchesConfidentialPaths,
-      sandboxAvailable: sandbox.available(routeName),
+      sandboxAvailable: oneOffCls.guarded ? guardedSandbox.available(routeName) : sandbox.available(routeName),
+      guarded: oneOffCls.guarded,
+      guardedConfigViolation: oneOffCls.configViolation ?? null,
+      publicEgressDenied: taskChainPublicDenied,
+      egressGuardReady: oneOffCls.gatewayId ? (guardedReadyByGateway.get(oneOffCls.gatewayId) ?? false) : undefined,
       t,
     });
     const presetModels = await presetModelMap(bbCli);
@@ -1792,6 +1858,54 @@ export async function runDelegate(
         }
       }
     }
+    const isNoCodeRun = Boolean(
+      params.noCode || role === "auditor" || role === "researcher" || role === "architect",
+    );
+    const runPublicPacketAssessment = async () => {
+      if (assessedPublicPacket) return assessedPublicPacket;
+      const diffSources = taskDiffSourcesFor({
+        repoRoot: deps.repoRoot ?? null,
+        base: params.baseSha ?? null,
+        head: params.headSha ?? null,
+        taskHead: continueFrom ?? store.latestResultByTask?.(taskKey)?.result_sha ?? null,
+      });
+      const collectedDiffs = await collectTaskDiffs(deps.cmd, diffSources, { skip: false });
+      const shownForAssess = await runJson<TaskShowResponse>(
+        bbCli,
+        ["tasks", "show", taskKey, "--json"],
+        { timeoutMs: 15_000 },
+      ).catch(() => null);
+      const rawAttachments = (shownForAssess?.attachments ?? [])
+        .filter((a) => Boolean(a.fileName || (a as { path?: string }).path))
+        .map((a) => {
+          const attPath = (a as { path?: string }).path;
+          return {
+            name: a.fileName ?? attPath ?? "attachment",
+            path: attPath ?? a.fileName,
+            read: attPath ? () => readAttachmentFile(attPath) : undefined,
+          };
+        });
+      assessedPublicPacket = await assessPublicPacket({
+        title: shownForAssess?.task?.title ?? "",
+        description: shownForAssess?.task?.description ?? "",
+        instructions: params.instructions ?? null,
+        attachments: rawAttachments,
+        savedPaths: params.attach ?? [],
+        changedFiles: collectedDiffs.paths,
+        diffFailed: collectedDiffs.unreadable,
+        confidentialPaths: policy.confidentialPaths,
+      });
+      deps.log?.info?.(
+        formatPublicEgressLog({
+          action: "assessed",
+          taskKey,
+          verdict: assessedPublicPacket.verdict,
+          reasons: assessedPublicPacket.reasons,
+          counts: assessedPublicPacket.counts,
+        }),
+      );
+      return assessedPublicPacket;
+    };
     const picked = await pickVerifiedRoute(policy, level, {
       requested: params.route,
       unavailableRoutes: new Set(load.unavailableRoutes),
@@ -1805,14 +1919,27 @@ export async function runDelegate(
         unconfirmedRepository: isTaskProjectMismatch(effectiveProjectId, linkedTaskProjectId),
         privacy,
         touchesConfidentialPaths,
-        sandboxAvailable: sandbox.available,
+        sandboxAvailable: (rn) =>
+          hasGuardedGateways ? guardedSandbox.available(rn) : sandbox.available(rn),
+        noCode: isNoCodeRun,
+        publicEgressDenied: taskChainPublicDenied,
+        egressGuardReady: (_rn, gw) => guardedReadyByGateway.get(gw) ?? false,
       },
-    }, (name) => readPresetSnapshotForAdmission(bbCli, name, t).catch(() => null));
+    }, (name) => readPresetSnapshotForAdmission(bbCli, name, t).catch(() => null), runPublicPacketAssessment);
     routeName = picked.name;
     route = picked.route;
     presetSnapshot = picked.snapshot;
     executionMode = picked.executionMode;
-    reviewerWarning = picked.warning;
+    const assessedAfterPick = assessedPublicPacket as AssessPublicPacketResult | null;
+    if (assessedAfterPick) {
+      publicEgressHeaderNote = formatPublicEgressHeader({
+        verdict: assessedAfterPick.verdict,
+        replacements: assessedAfterPick.replacements,
+        reasons: assessedAfterPick.reasons,
+        chosenRoute: routeName,
+      });
+    }
+    reviewerWarning = [picked.warning, publicEgressHeaderNote].filter(Boolean).join("\n") || undefined;
     if (picked.warning) {
       if (deps.log?.warn) {
         deps.log.warn(`[orchestrator] ${picked.warning}`);
@@ -2570,18 +2697,27 @@ export async function runDelegate(
       // queue and the final pre-spawn comparison. §5.4 (r34.75): the
       // call's instructions (plus `design_check_packet`) ride in
       // `attach.dispatch_instructions`.
-      attach: withContinueBase(
-        withDispatchInstructions(
-          withZeroLeakLaunch(
-            withPresetSnapshot(
-              JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+      attach: (() => {
+        let a = withContinueBase(
+          withDispatchInstructions(
+            withZeroLeakLaunch(
+              withPresetSnapshot(
+                JSON.stringify(attachSpec), presetSnapshot, params.preset === undefined ? "policy" : "one-off",
+              ),
+              { privacy, touchesConfidentialPaths },
             ),
-            { privacy, touchesConfidentialPaths },
+            dispatchInstructions,
           ),
-          dispatchInstructions,
-        ),
-        continueBaseSha,
-      ),
+          continueBaseSha,
+        );
+        const assessedForAttach = assessedPublicPacket as AssessPublicPacketResult | null;
+        if (assessedForAttach) {
+          a = withPublicEgress(a, assessedForAttach.attachRecord);
+        } else if (taskChainPublicDenied) {
+          a = withPublicEgressDenied(a);
+        }
+        return a;
+      })(),
     });
   } catch (e) {
     if (
@@ -3026,9 +3162,26 @@ export async function dispatchToRoute(
         if (e instanceof OrchestratorError) return refuseDispatch(row, opts, deps, e);
         throw e;
       }
+      const candCls = classifyGuardedRoute({
+        route: targetRoute,
+        preset: snapshot,
+        policy,
+        projectId: context.projectId,
+        levelName: row.level,
+        levelRole: roleForLevel(row.level, policy),
+        noCode: row.no_code === 1,
+      });
+      const candGuardReady = candCls.guarded && candCls.gatewayId
+        ? (deps.publicEgress ? (await deps.publicEgress.checkRouteReady(candCls.gatewayId)).ok : false)
+        : undefined;
       const gate = zeroLeakGate({
         route: targetRoute, routeName: targetName, policy, ...context,
         ...(await launchZeroLeakInputs(context, policy, deps, targetName, targetRoute)),
+        guarded: candCls.guarded,
+        guardedConfigViolation: candCls.configViolation ?? null,
+        egressVerdict: attachPublicEgress(row.attach),
+        publicEgressDenied: isPublicEgressDenied(row.attach),
+        egressGuardReady: candGuardReady,
       }, t);
       if (!gate.allowed) {
         sandboxError = gate.error;
@@ -4397,10 +4550,68 @@ async function dispatchViaSpawn(
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
   knownPolicy = finalPolicy ?? knownPolicy;
   const finalInputs = finishLaunchInputs(finalPrepared, finalPolicy, row.route, finalRoute);
+  const finalCls = classifyGuardedRoute({
+    route: finalRoute,
+    preset: finalPreset,
+    policy: finalPolicy,
+    projectId: liveContext.projectId,
+    levelName: row.level,
+    levelRole: roleForLevel(row.level, finalPolicy),
+    noCode: row.no_code === 1,
+  });
+  let freshPublicAssessment: AssessPublicPacketResult | null = null;
+  let finalEgressGuardReady: boolean | undefined;
+  const rowPublicDenied = isPublicEgressDenied(liveRow.attach);
+  if (finalCls.guarded && !finalCls.configViolation && !isReleaseAudit) {
+    // §64.3 п.6 (T13): re-assemble and re-assess packet right before spawn;
+    // any change to description/attachments produces a new SHA-256 and fresh verdict.
+    const rawAttachments = (shown?.attachments ?? [])
+      .filter((a) => Boolean(a.fileName || (a as { path?: string }).path))
+      .map((a) => {
+        const attPath = (a as { path?: string }).path;
+        return {
+          name: a.fileName ?? attPath ?? "attachment",
+          path: attPath ?? a.fileName,
+          read: attPath ? () => readAttachmentFile(attPath) : undefined,
+        };
+      });
+    freshPublicAssessment = await assessPublicPacket({
+      title: shown?.task?.title ?? "",
+      description: shown?.task?.description ?? "",
+      instructions: instructions ?? null,
+      attachments: rawAttachments,
+      savedPaths: finalPrepared.attachPaths,
+      changedFiles: finalPrepared.diffs.paths,
+      diffFailed: finalPrepared.diffs.unreadable,
+      confidentialPaths: finalPolicy?.confidentialPaths,
+    });
+    store.setAttach(
+      row.id,
+      withPublicEgress(store.get(row.id)?.attach ?? liveRow.attach, freshPublicAssessment.attachRecord),
+    );
+    deps.log?.info?.(
+      formatPublicEgressLog({
+        action: "assessed",
+        taskKey: row.task_key,
+        verdict: freshPublicAssessment.verdict,
+        reasons: freshPublicAssessment.reasons,
+        counts: freshPublicAssessment.counts,
+      }),
+    );
+    finalEgressGuardReady =
+      finalCls.gatewayId && deps.publicEgress
+        ? (await deps.publicEgress.checkRouteReady(finalCls.gatewayId)).ok
+        : false;
+  }
   const finalGate = zeroLeakGate({
     ...liveContext, route: finalRoute, routeName: row.route, policy: finalPolicy,
     ...finalInputs,
     sandboxAvailable: finalInputs.sandboxAvailable && !launchTarget.unresolved,
+    guarded: finalCls.guarded,
+    guardedConfigViolation: finalCls.configViolation ?? null,
+    egressVerdict: freshPublicAssessment ?? attachPublicEgress(liveRow.attach),
+    publicEgressDenied: rowPublicDenied,
+    egressGuardReady: finalEgressGuardReady,
   }, t);
   if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
   if (finalGate.executionMode === "snapshot-sandbox" && projectDefaultBinding) {
@@ -4426,7 +4637,7 @@ async function dispatchViaSpawn(
     return refuseDispatch(row, opts, deps, "launch project changed during admission", "needs-configuration");
   }
 
-  const title = auditInput?.title ?? delegatedThreadTitle(task!.key!, task!.title!);
+  let title = auditInput?.title ?? delegatedThreadTitle(task!.key!, task!.title!);
   let prompt = auditInput?.prompt ?? buildSeedPrompt({
     task: { key: task!.key!, title: task!.title!, description: task!.description },
     project: shown?.project ?? {},
@@ -4682,6 +4893,116 @@ async function dispatchViaSpawn(
     });
   };
 
+  // §64.7: guarded public round setup — redacted snapshot, guard session token,
+  // `<sandboxDir>.launch.json` (0600 outside snapshot), neutral title `public · <round>`,
+  // assessed public packet prompt, and unmanaged existing-folder workspace.
+  let activePublicRound: ActivePublicRound | null = null;
+  const cleanupPublicRoundOnAbort = async () => {
+    if (!activePublicRound) return;
+    const r = activePublicRound;
+    activePublicRound = null;
+    deps.publicEgress?.guard.revokeSession(r.token);
+    deps.publicEgress?.activeRounds.delete(row.id);
+    const { rm } = await import("node:fs/promises");
+    await rm(r.launchFilePath, { force: true }).catch(() => undefined);
+    await destroySnapshotSandbox(r.sandbox).catch(() => undefined);
+  };
+  if (
+    finalCls.guarded &&
+    !finalCls.configViolation &&
+    freshPublicAssessment?.packet &&
+    deps.publicEgress &&
+    finalCls.gatewayId &&
+    finalCls.upstreamModelId
+  ) {
+    const canonicalRepo =
+      deps.repoRoot ??
+      (deps.resolveRepoRoot ? await deps.resolveRepoRoot(liveRow).catch(() => undefined) : undefined);
+    const baseShaForSnapshot =
+      attachContinueBase(store.get(row.id)?.attach ?? liveRow.attach) ??
+      (canonicalRepo
+        ? await runRemoteGitAsync(canonicalRepo, ["rev-parse", "--verify", "HEAD^{commit}"])
+            .then((r) => (r.exitCode === 0 && SHA40_RE.test(r.stdout.trim()) ? r.stdout.trim() : null))
+            .catch(() => null)
+        : null);
+    if (!canonicalRepo || !baseShaForSnapshot) {
+      return refuseDispatch(row, opts, deps, "sandbox-unavailable: cannot resolve repo or base commit for guarded snapshot", "sandbox-unavailable");
+    }
+    const snapshotHandle = await createSnapshotSandbox({
+      repoRoot: canonicalRepo,
+      baseSha: baseShaForSnapshot,
+      taskKey: row.task_key,
+      runId: String(row.id),
+      confidentialPaths: finalPolicy?.confidentialPaths ?? [],
+      dlp: freshPublicAssessment.dlp,
+      redactFiles: true,
+    });
+    // §64.7 п.1: if the task modified any file excluded during `redactFiles`, block as `closed-path`.
+    const excludedSet = new Set((snapshotHandle.redactedExcludedFiles ?? []).map((f) => f.path));
+    if (finalPrepared.diffs.paths.some((f: string) => excludedSet.has(f))) {
+      await destroySnapshotSandbox(snapshotHandle).catch(() => undefined);
+      const err = new OrchestratorError(
+        "public-egress-blocked",
+        "public-egress-blocked: closed-path (task modified file excluded from snapshot)",
+        undefined,
+        { route: row.route, reasons: ["closed-path"], zeroLeak: true, closesAllPublic: true },
+      );
+      return refuseDispatch(row, opts, deps, err);
+    }
+    const reg = deps.publicEgress.guard.registerSession({
+      gatewayId: finalCls.gatewayId,
+      modelId: finalCls.upstreamModelId,
+      dlp: freshPublicAssessment.dlp,
+      sandbox: snapshotHandle,
+      onContentDenied: async (info) => {
+        store.setAttach(row.id, withPublicEgressDenied(store.get(row.id)?.attach ?? row.attach));
+        deps.log?.warn?.(
+          formatPublicEgressLog({
+            action: "denied",
+            taskKey: row.task_key,
+            verdict: "blocked",
+            reasons: [info.reason],
+            counts: info.categories,
+          }),
+        );
+        const cur = store.get(row.id);
+        if (cur?.thread_id) {
+          await deps.threads.stop({ threadId: cur.thread_id }).catch(() => undefined);
+        }
+      },
+    });
+    const launchFilePath = await writePublicLaunchFile(snapshotHandle.sandboxDir, {
+      guardUrl: reg.guardUrl,
+      token: reg.token,
+    });
+    const targetHostId =
+      (environment.type === "host" ? environment.hostId : undefined) ??
+      (await deps.primaryHostId());
+    activePublicRound = {
+      delegationId: row.id,
+      taskKey: row.task_key,
+      round: row.round,
+      route: row.route,
+      gatewayId: finalCls.gatewayId,
+      modelId: finalCls.upstreamModelId,
+      repoRoot: canonicalRepo,
+      baseSha: baseShaForSnapshot,
+      dlp: freshPublicAssessment.dlp,
+      sandbox: snapshotHandle,
+      launchFilePath,
+      token: reg.token,
+      confidentialPaths: [...(finalPolicy?.confidentialPaths ?? [])],
+    };
+    deps.publicEgress.activeRounds.set(row.id, activePublicRound);
+    title = `public · ${row.round}`;
+    prompt = freshPublicAssessment.packet;
+    environment = {
+      type: "host",
+      hostId: targetHostId,
+      workspace: { type: "unmanaged", path: snapshotHandle.sandboxDir },
+    };
+  }
+
   // (в)+(д): spawn — the server stamps `originPluginId = "orchestrator"`;
   // `pluginMetadata.delegationId` is the §7 label; no
   // `lifecycleOwnerThreadId` (as under dispatch).
@@ -4715,6 +5036,7 @@ async function dispatchViaSpawn(
       pluginMetadata: spawnPluginMetadata,
     });
   } catch (e) {
+    await cleanupPublicRoundOnAbort();
     await cleanupRemoteOnAbort();
     if (isSpawnSchemaRefusal(e)) {
       throw new SpawnSchemaRefusal(message(e));

@@ -342,6 +342,20 @@ export const contractSchemas = {
       disowned: z.boolean(),
     }),
   },
+  guard: {
+    input: z.object({
+      id: z.string().min(1),
+      port: z.number().int().min(1024).max(65535).optional(),
+    }),
+    output: z.object({
+      guardId: z.string(),
+      sourceId: z.string(),
+      baseUrl: z.string(),
+      modelCount: z.number(),
+      modelsJsonPath: z.string(),
+      backupPath: z.string().optional(),
+    }),
+  },
 };
 
 /** The RPC surface the frontend sees: host methods wrapped with a host picker. */
@@ -400,6 +414,10 @@ export const rpcSchemas = {
     input: contractSchemas.deleteProvider.input.extend({ host: z.string().optional() }),
     output: contractSchemas.deleteProvider.output,
   },
+  guard: {
+    input: contractSchemas.guard.input.extend({ host: z.string().optional() }),
+    output: contractSchemas.guard.output,
+  },
   hosts: {
     input: z.null(),
     output: z.object({ hosts: z.array(z.object({ id: z.string(), name: z.string() })) }),
@@ -424,3 +442,5 @@ export type AdoptOutput = z.infer<typeof contractSchemas.adopt.output>;
 export type UpdateCustomInput = z.infer<typeof contractSchemas.updateCustom.input>;
 export type UpdateCustomOutput = z.infer<typeof contractSchemas.updateCustom.output>;
 export type DeleteProviderOutput = z.infer<typeof contractSchemas.deleteProvider.output>;
+export type GuardInput = z.infer<typeof contractSchemas.guard.input>;
+export type GuardOutput = z.infer<typeof contractSchemas.guard.output>;

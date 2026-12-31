@@ -18,6 +18,11 @@ import {
   type ZeroLeakExecutionMode,
   type ZeroLeakPrivacy,
 } from "./zero-leak-gate.js";
+import {
+  classifyGuardedRoute,
+  DEFAULT_PUBLIC_EGRESS_PORT,
+  MAX_PUBLIC_EGRESS_GATEWAYS,
+} from "./public-egress.js";
 
 /** §20.1 п.5: the queue wait when the route sets no
  * `routeBusyWaitSeconds`. */
@@ -152,9 +157,23 @@ export interface Policy {
   /** §33.0: confidential path globs; while the sandbox is absent any
    * non-empty list makes every project confidential for public routes. */
   confidentialPaths?: string[];
+  /** §64.2: global-only configuration for untrusted `public` gateways behind
+   * the local egress guard. */
+  publicEgress?: PolicyPublicEgress;
   /** Presets facts and base branches */
   presets?: Record<string, { baseBranch?: string | null; environmentKind?: string | null }>;
   presetDetails?: ReadonlyMap<string, { environmentKind?: string | null; baseBranch?: string | null }>;
+}
+
+/** §64.2 п.1: global-only configuration for untrusted `public` gateways
+ * behind the local egress guard. */
+export interface PolicyPublicEgress {
+  /** Up to 32 gateway ids enabled for guarded execution (e.g. `["a6api"]`). */
+  gateways: string[];
+  /** Private BB project ids whose redacted code the owner allows on guarded gateways. */
+  projects: string[];
+  /** Local loopback port for the egress guard (1024–65535, default 18791). */
+  port: number;
 }
 
 /** §31.7: Route boundaries configuration for fix and simple routes. */
@@ -1035,6 +1054,67 @@ export function parsePolicy(
   const publicProjects = stringArrayTop("publicProjects");
   const confidentialPaths = stringArrayTop("confidentialPaths");
 
+  // §64.2 п.1: `publicEgress` global policy section.
+  let publicEgress: PolicyPublicEgress | undefined;
+  if (raw.publicEgress !== undefined) {
+    if (!isRecord(raw.publicEgress)) {
+      err("publicEgress", t("pol.publicEgressObject"));
+    } else {
+      const pe = raw.publicEgress;
+      const allowedPeKeys = new Set(["gateways", "projects", "port"]);
+      for (const k of Object.keys(pe)) {
+        if (!allowedPeKeys.has(k)) {
+          err(`publicEgress.${k}`, t("pol.publicEgressUnknownKey", { key: k }));
+        }
+      }
+      const gateways: string[] = [];
+      if (pe.gateways !== undefined) {
+        if (!Array.isArray(pe.gateways)) {
+          err("publicEgress.gateways", t("pol.stringArrayTop"));
+        } else {
+          if (pe.gateways.length > MAX_PUBLIC_EGRESS_GATEWAYS) {
+            err("publicEgress.gateways", t("pol.publicEgressGatewaysMax"));
+          }
+          for (let i = 0; i < pe.gateways.length; i++) {
+            if (!isNonEmptyString(pe.gateways[i])) {
+              err(`publicEgress.gateways[${i}]`, t("pol.nonEmptyString"));
+              continue;
+            }
+            gateways.push((pe.gateways[i] as string).trim());
+          }
+        }
+      }
+      const projects: string[] = [];
+      if (pe.projects !== undefined) {
+        if (!Array.isArray(pe.projects)) {
+          err("publicEgress.projects", t("pol.stringArrayTop"));
+        } else {
+          for (let i = 0; i < pe.projects.length; i++) {
+            if (!isNonEmptyString(pe.projects[i])) {
+              err(`publicEgress.projects[${i}]`, t("pol.nonEmptyString"));
+              continue;
+            }
+            projects.push((pe.projects[i] as string).trim());
+          }
+        }
+      }
+      let port = DEFAULT_PUBLIC_EGRESS_PORT;
+      if (pe.port !== undefined) {
+        if (
+          typeof pe.port === "number" &&
+          Number.isInteger(pe.port) &&
+          pe.port >= 1024 &&
+          pe.port <= 65535
+        ) {
+          port = pe.port;
+        } else {
+          err("publicEgress.port", t("pol.publicEgressPort"));
+        }
+      }
+      publicEgress = { gateways, projects, port };
+    }
+  }
+
   let maxReviewRounds: number | undefined;
   if (raw.maxReviewRounds !== undefined) {
     const value = raw.maxReviewRounds;
@@ -1077,6 +1157,7 @@ export function parsePolicy(
       ...(maxReviewRounds !== undefined ? { maxReviewRounds } : {}),
       ...(publicProjects !== undefined ? { publicProjects } : {}),
       ...(confidentialPaths !== undefined ? { confidentialPaths } : {}),
+      ...(publicEgress !== undefined ? { publicEgress } : {}),
       ...(raw.presets && typeof raw.presets === "object" ? { presets: raw.presets as any } : {}),
       ...(presetDetails ? { presetDetails } : {}),
       levels,
@@ -1362,7 +1443,20 @@ export interface PickRouteZeroLeak {
   presetForRoute?: (
     routeName: string,
     route: PolicyRoute,
-  ) => { name: string; providerId?: string | null } | null | undefined;
+  ) => { name: string; providerId?: string | null; model?: string | null; modelId?: string | null } | null | undefined;
+  /** §64.2 п.7: whether the delegation is a no-code round (guarded routes forbid it). */
+  noCode?: boolean;
+  /** §64.2 п.7: whether the launch is a helper (guarded routes forbid it). */
+  isHelper?: boolean;
+  /** §64.3: packet assessment verdict for guarded routes (`clean` | `redacted` | `blocked`). */
+  egressVerdict?: {
+    verdict: "clean" | "redacted" | "blocked";
+    reasons?: readonly string[];
+  } | null;
+  /** §64.5 п.8: delegation chain carries `denied` — closes all `public` routes. */
+  publicEgressDenied?: boolean;
+  /** §64.4 row 7: local egress guard listening, gateway key readable, extension intact. */
+  egressGuardReady?: boolean | ((routeName: string, gatewayId: string) => boolean);
 }
 
 type RoutePickOptions = NonNullable<Parameters<typeof pickRoute>[2]>;
@@ -1376,31 +1470,72 @@ class PresetReadRequired extends Error {
   }
 }
 
+class EgressAssessmentRequired extends Error {
+  constructor() {
+    super("egress-assessment-required");
+  }
+}
+
 /** Read a preset when the ordered picker first visits its route. Held
- * candidates and candidates after the winner need no CLI read. */
-export async function pickVerifiedRoute<P extends { name: string; providerId?: string | null }>(
+ * candidates and candidates after the winner need no CLI read.
+ * §64.3 п.6: if `assessPublicPacket` is provided, it runs at most once when
+ * route selection first reaches a guarded candidate. */
+export async function pickVerifiedRoute<
+  P extends { name: string; providerId?: string | null; model?: string | null; modelId?: string | null },
+>(
   policy: Policy,
   level: string,
   opts: RoutePickOptions & { zeroLeak: PickRouteZeroLeak },
   readPreset: (name: string) => Promise<P | null>,
+  assessPublicPacket?: () => Promise<{
+    verdict: "clean" | "redacted" | "blocked";
+    reasons?: readonly string[];
+  }>,
 ) {
   const snapshots = new Map<string, P | null>();
+  let assessed = opts.zeroLeak.egressVerdict !== undefined;
+  let verdict = opts.zeroLeak.egressVerdict;
   while (true) {
     try {
       const picked = pickRoute(policy, level, {
         ...opts,
         zeroLeak: {
           ...opts.zeroLeak,
+          egressVerdict: verdict,
           presetForRoute: (_name, route) => {
             if (!snapshots.has(route.preset)) throw new PresetReadRequired(route.preset);
-            return snapshots.get(route.preset);
+            const snap = snapshots.get(route.preset);
+            if (snap && assessPublicPacket && !assessed) {
+              const cls = classifyGuardedRoute({
+                route,
+                preset: snap,
+                policy,
+                projectId: opts.zeroLeak.projectId,
+                levelName: level,
+                levelRole: policy.levels[level]?.role,
+                noCode: opts.zeroLeak.noCode,
+                isHelper: opts.zeroLeak.isHelper,
+              });
+              if (cls.guarded && !cls.configViolation) {
+                throw new EgressAssessmentRequired();
+              }
+            }
+            return snap;
           },
         },
       });
       return { ...picked, snapshot: snapshots.get(picked.route.preset)! };
     } catch (e) {
-      if (!(e instanceof PresetReadRequired)) throw e;
-      snapshots.set(e.preset, await readPreset(e.preset));
+      if (e instanceof PresetReadRequired) {
+        snapshots.set(e.preset, await readPreset(e.preset));
+        continue;
+      }
+      if (e instanceof EgressAssessmentRequired && assessPublicPacket) {
+        verdict = await assessPublicPacket();
+        assessed = true;
+        continue;
+      }
+      throw e;
     }
   }
 }
@@ -1450,12 +1585,34 @@ export function pickRoute(
   const zeroLeakErrors = new Map<string, OrchestratorError>();
   const zeroLeakSkipped: string[] = [];
   const zeroLeakModes = new Map<string, ZeroLeakExecutionMode>();
-  const gateFor = (resolved: { name: string; route: PolicyRoute }) => {
+  /** §64.4 п.1: once a guarded check closes all public routes (rows 2, 5, 6),
+   * every subsequent `public` route in the chain is refused too. */
+  let allPublicClosedError: OrchestratorError | null = null;
+  const gateFor = (
+    resolved: { name: string; route: PolicyRoute },
+    preset?: { name: string; providerId?: string | null; model?: string | null; modelId?: string | null } | null,
+  ) => {
     const zl = opts.zeroLeak!;
+    const cls = classifyGuardedRoute({
+      route: resolved.route,
+      preset,
+      policy,
+      projectId: zl.projectId,
+      levelName,
+      levelRole: level.role,
+      noCode: zl.noCode,
+      isHelper: zl.isHelper,
+    });
     const sandboxAvailable = typeof zl.sandboxAvailable === "function"
       ? zl.sandboxAvailable(resolved.name)
       : zl.sandboxAvailable === true;
-    return zeroLeakGate({
+    const egressGuardReady =
+      typeof zl.egressGuardReady === "function"
+        ? cls.gatewayId
+          ? zl.egressGuardReady(resolved.name, cls.gatewayId)
+          : false
+        : zl.egressGuardReady;
+    const gate = zeroLeakGate({
       route: resolved.route,
       routeName: resolved.name,
       projectId: zl.projectId,
@@ -1466,14 +1623,24 @@ export function pickRoute(
       touchesConfidentialPaths: zl.touchesConfidentialPaths,
       sandboxAvailable,
       sandboxImplementedOverride: zl.sandboxImplementedOverride,
+      guarded: cls.guarded,
+      guardedConfigViolation: cls.configViolation ?? null,
+      egressVerdict: zl.egressVerdict,
+      publicEgressDenied: zl.publicEgressDenied || allPublicClosedError !== null,
+      egressGuardReady,
     });
+    return { gate, cls };
   };
   const zeroLeakErrorFor = (name: string): OrchestratorError | null => {
     if (!opts.zeroLeak) return null;
     const resolved = resolvePolicyRoute(policy, name);
     if (!resolved) return null;
+    let preset:
+      | { name: string; providerId?: string | null; model?: string | null; modelId?: string | null }
+      | null
+      | undefined;
     if (opts.zeroLeak.presetForRoute) {
-      const preset = opts.zeroLeak.presetForRoute(resolved.name, resolved.route);
+      preset = opts.zeroLeak.presetForRoute(resolved.name, resolved.route);
       if (!preset?.providerId) {
         throw new OrchestratorError(
           "needs-configuration",
@@ -1487,10 +1654,20 @@ export function pickRoute(
         );
       }
     }
-    const gate = gateFor(resolved);
+    const { gate, cls } = gateFor(resolved, preset);
     if (gate.allowed) {
       zeroLeakModes.set(resolved.name, gate.executionMode);
       return null;
+    }
+    // §64.2 пп. 4–5 (T2, T3): direct untrusted gateway or trust elevation is always a hard config error.
+    if (
+      cls.configViolation === "direct-untrusted-gateway" ||
+      cls.configViolation === "elevated-untrusted-gateway"
+    ) {
+      throw gate.error;
+    }
+    if (gate.details.closesAllPublic === true && !allPublicClosedError) {
+      allPublicClosedError = gate.error;
     }
     return gate.error;
   };
@@ -1500,7 +1677,7 @@ export function pickRoute(
     if (!opts.zeroLeak) return;
     const resolved = resolvePolicyRoute(policy, name);
     if (!resolved) return;
-    const gate = gateFor(resolved);
+    const { gate } = gateFor(resolved);
     if (gate.allowed || gate.error.code !== "sandbox-unavailable") return;
     zeroLeakErrors.set(resolved.name, gate.error);
     if (!zeroLeakSkipped.includes(resolved.name)) zeroLeakSkipped.push(resolved.name);

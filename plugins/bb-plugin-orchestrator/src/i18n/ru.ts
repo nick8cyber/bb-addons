@@ -955,6 +955,12 @@ export const RU: Record<string, string> = {
   "pol.projectUnknownKey": 'неизвестный ключ "{key}" в слое проекта',
   "pol.projectQuotaShared":
     "квоты провайдеров и глобальные маршруты общие на инстанс и не переопределяются по проекту",
+  "pol.projectPublicEgress":
+    "publicEgress задаётся только в глобальной политике, не в слое проекта (§64.2)",
+  "pol.publicEgressObject": "publicEgress должен быть объектом",
+  "pol.publicEgressGatewaysMax": "в publicEgress.gateways допускается не больше 32 шлюзов",
+  "pol.publicEgressPort": "publicEgress.port должен быть целым числом 1024–65535",
+  "pol.publicEgressUnknownKey": 'неизвестный ключ "{key}" в publicEgress',
   "pol.projectNullNotAllowed": "null допускается только для удаления маршрута в policy.routes",
   "pol.projectLimitAboveGlobal":
     "предел проекта ({value}) выше глобального ({global}); действует глобальный потолок",
@@ -1576,6 +1582,10 @@ export const RU: Record<string, string> = {
   "zl.untrustedHint": "аудит таких материалов проводится только на маршрутах trusted-cloud/trusted-local",
   "zl.unavailableMessage": "sandbox-unavailable: маршрут {route} (trust: {trust}) не допускается к проекту {projectId}: Snapshot Sandbox недоступна (preflight bwrap не прошёл или маршрут на удержании sandbox-unavailable); запуск public на голом worktree запрещён (§33.0)",
   "zl.unavailableHint": "проверьте bwrap и unprivileged userns на хосте; удержание снимется само при успешном preflight",
+  "zl.publicEgressBlockedMessage": "public-egress-blocked: маршрут {route} (trust: {trust}) заблокирован для проекта {projectId} ({reasons}); все public-маршруты этой раздачи закрыты (§64.4)",
+  "zl.publicEgressBlockedHint": "используйте маршрут trusted-cloud/trusted-local или уберите чувствительные данные и закрытые пути из пакета задачи",
+  "zl.guardedNeedsConfig": "needs-configuration: маршрут под привратником {route} нарушает §64.2 ({reasons})",
+  "zl.guardedNeedsConfigHint": "настройте запись <шлюз>-guard, сохраните trust: public, задайте confidentialPaths для приватного проекта и используйте маршрут только для executor-раздач с кодом",
   "zl.preflight": "zero-leak: проверка bwrap: {status} (диагностика; publicProjects не блокирует, пока песочница не включена)",
   "zl.visibilityActive": "zero-leak: Snapshot Sandbox активна; public-маршруты работают только в песочнице; preflight: {status} (§33.0)",
   "zl.skip": "zero-leak: пропущены public-маршруты {routes} (§33.0)",

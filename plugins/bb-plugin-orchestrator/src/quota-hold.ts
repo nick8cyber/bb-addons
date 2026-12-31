@@ -15,6 +15,7 @@ import {
   type UsageWindowCache,
 } from "./keepalive.js";
 import { findRoute, isProviderRefusalAnswer, type Policy } from "./policy.js";
+import { parsePiGatewayModel } from "./public-egress.js";
 import type { DelegationStore, RouteHoldKind, RouteHoldRow } from "./store.js";
 import type {
   WatchdogDeps,
@@ -61,6 +62,43 @@ export const BUILTIN_LONG_QUOTA_PATTERNS = [
   "monthly third-party usage limit reached",
 ] as const;
 
+/**
+ * §64.8 п.1 (r34.96, PLUG-648): empty-balance refusal phrases (case-insensitive).
+ * Unlike short quota exhaustion, an empty balance stays held for `longQuotaHoldMinutes`.
+ */
+export const EMPTY_BALANCE_PATTERNS = [
+  "insufficient_quota",
+  "insufficient_user_quota",
+  "insufficient quota",
+  "insufficient balance",
+  "insufficient_balance",
+  "balance exhausted",
+  "balance is exhausted",
+  "credit balance is too low",
+  "payment required",
+  "余额不足",
+  "额度不足",
+] as const;
+
+const HTTP_402_RE =
+  /(?:^\s*|\b(?:http|status(?:[\s_-]+code)?|error)(?:\s*[:=]\s*|\s+))402\b/i;
+
+/**
+ * §64.8 п.1: whether a provider refusal means empty balance (not a short window).
+ * Plain `"402"` inside text (ports, line numbers, token counts like `"read 1402 tokens"`)
+ * is rejected; only `status === 402`, leading `402`, `HTTP 402` / `status [code] 402` /
+ * `error: 402`, or an `EMPTY_BALANCE_PATTERNS` phrase matches.
+ */
+export function isEmptyBalance(
+  text: string | null | undefined,
+  status?: number | null,
+): boolean {
+  if (status === 402) return true;
+  if (!text) return false;
+  if (matchesPatterns(text, EMPTY_BALANCE_PATTERNS)) return true;
+  return HTTP_402_RE.test(text);
+}
+
 export const matchesPatterns = (text: string, patterns: readonly string[]): boolean => {
   const hay = text.toLowerCase();
   return patterns.some((p) => hay.includes(p.toLowerCase()));
@@ -70,6 +108,8 @@ export const matchesPatterns = (text: string, patterns: readonly string[]): bool
 export interface QuotaRefusal {
   text: string;
   at: number;
+  /** §64.8 п.2: optional HTTP status code from `errorInfo.httpStatusCode`. */
+  status?: number;
 }
 
 export interface QuotaHoldPlan {
@@ -160,7 +200,7 @@ function longHoldPlan(now: number, longMinutes: number, probeAllowed: boolean): 
     : { kind: "long", until: step, probeAt: null };
 }
 
-/** §52.1 п.1: the single place that decides how long a group is closed. */
+/** §52.1 п.1 / §64.8 п.3: the single place that decides how long a group is closed. */
 export function classifyQuotaHold(input: {
   text: string;
   /** When the provider refused (`createdAt` of the journal event). */
@@ -170,13 +210,15 @@ export function classifyQuotaHold(input: {
   shortMinutes: number;
   longMinutes: number;
   probeAllowed: boolean;
+  /** §64.8 п.1: optional HTTP status code from `errorInfo.httpStatusCode`. */
+  status?: number;
 }): QuotaHoldPlan {
   const { text, now, longMinutes, probeAllowed } = input;
   const resetAt = parseResetTime(text, input.at, now);
   if (resetAt !== null) {
     return resetHoldPlan({ resetAt, setAt: now, longMinutes, probeAllowed });
   }
-  if (matchesPatterns(text, input.longPatterns)) {
+  if (matchesPatterns(text, input.longPatterns) || isEmptyBalance(text, input.status)) {
     return longHoldPlan(now, longMinutes, probeAllowed);
   }
   return { kind: "short", until: now + input.shortMinutes * MINUTE_MS, probeAt: null };
@@ -215,20 +257,24 @@ export async function usageResetAt(
 const ONE_OFF_PREFIX = "preset:";
 
 /**
- * §52.4 п.3: whether the route behind a hold may be probed. The global
- * policy decides — the probe itself later reads nothing else. A one-off
- * is judged by its provider, never looked up in `policy.routes`.
+ * §52.4 п.3 / §64.8 п.4: whether the route behind a hold may be probed.
+ * Trusted routes are probed via hidden BB threads; a `public` route is probed
+ * ONLY when guarded (via the egress guard's direct probe, never a BB thread).
  */
 export function probeAllowedFor(
   policy: Policy | null | undefined,
   route: string,
   provider: string,
+  guarded?: boolean | { guarded?: boolean },
 ): boolean {
+  const isGuarded = typeof guarded === "boolean" ? guarded : guarded?.guarded === true;
   if (route.startsWith(ONE_OFF_PREFIX)) {
-    return effectiveRouteTrust({ provider }).trust !== "public";
+    const trust = effectiveRouteTrust({ provider }).trust;
+    return trust !== "public" || isGuarded;
   }
   const found = findRoute(policy, route);
-  return found !== undefined && effectiveRouteTrust(found).trust !== "public";
+  if (!found) return false;
+  return effectiveRouteTrust(found).trust !== "public" || isGuarded;
 }
 
 export const describeHold = (
@@ -248,6 +294,12 @@ export interface QuotaProbeDeps {
   turnTailVerdict: typeof turnTailVerdict;
   /** §5.2: the built-in short patterns; the long ones are added here. */
   quotaPatterns: readonly string[];
+  /** §64.8 п.4: direct HTTP balance probe via the local egress guard (no BB thread). */
+  probeGuardedGateway?: (
+    gatewayId: string,
+    modelId: string,
+    quotaPatterns: readonly string[],
+  ) => Promise<ProbeOutcome>;
   now(): number;
   log: { info?(m: string): void; warn?(m: string): void };
 }
@@ -261,7 +313,7 @@ interface ActiveProbe {
 
 type ProbeOutcome =
   | { kind: "ok" }
-  | { kind: "quota"; text: string; at: number }
+  | { kind: "quota"; text: string; at: number; status?: number }
   | { kind: "other"; why: string };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -369,7 +421,12 @@ export function createQuotaProbe(deps: QuotaProbeDeps) {
   /** The preset the probe may run with, or why it must not start. */
   const probePreset = async (
     route: string,
-  ): Promise<NonNullable<PresetShowResponse["preset"]> & { providerId: string }> => {
+  ): Promise<
+    NonNullable<PresetShowResponse["preset"]> & {
+      providerId: string;
+      guardedGateway?: { gatewayId: string; modelId: string };
+    }
+  > => {
     const { policy } = await deps.loadPolicy();
     const oneOff = route.startsWith(ONE_OFF_PREFIX);
     const found = oneOff ? undefined : findRoute(policy, route);
@@ -382,13 +439,52 @@ export function createQuotaProbe(deps: QuotaProbeDeps) {
     if (!preset || !providerId) throw new Error(`preset ${name} has no provider`);
     // The trust was granted to the route's provider, not to another one.
     if (found && found.provider !== providerId) throw new Error(`preset ${name} changed its provider`);
-    if (!probeAllowedFor(policy, route, providerId)) throw new Error("route is public");
-    return { ...preset, providerId };
+    const parsedModel = providerId === "pi" ? parsePiGatewayModel(preset.modelId ?? found?.model) : null;
+    const enabledGateways = new Set(policy?.publicEgress?.gateways ?? []);
+    const isGuarded = Boolean(
+      !oneOff &&
+      found &&
+      effectiveRouteTrust(found).trust === "public" &&
+      parsedModel?.isGuardEntry &&
+      enabledGateways.has(parsedModel.gatewayId),
+    );
+    if (!probeAllowedFor(policy, route, providerId, isGuarded)) {
+      throw new Error("route is public");
+    }
+    return {
+      ...preset,
+      providerId,
+      ...(isGuarded && parsedModel
+        ? { guardedGateway: { gatewayId: parsedModel.gatewayId, modelId: parsedModel.modelId } }
+        : {}),
+    };
   };
 
   const launch = async (probe: ActiveProbe): Promise<void> => {
     let threadId: string;
     try {
+      const preset = await probePreset(probe.route);
+      // §64.8 п.4: guarded `public` routes probe directly through the egress guard — no BB thread!
+      if (preset.guardedGateway) {
+        if (!deps.probeGuardedGateway) {
+          await finish(probe, { kind: "other", why: "egress guard probe is not configured" });
+          return;
+        }
+        const route = findRoute((await deps.loadPolicy()).policy, probe.route);
+        const patterns = [
+          ...deps.quotaPatterns,
+          ...BUILTIN_LONG_QUOTA_PATTERNS,
+          ...(route?.quotaPatterns ?? []),
+          ...(route?.longQuotaPatterns ?? []),
+        ];
+        const outcome = await deps.probeGuardedGateway(
+          preset.guardedGateway.gatewayId,
+          preset.guardedGateway.modelId,
+          patterns,
+        );
+        await finish(probe, outcome);
+        return;
+      }
       const projects = await runJson<{ id?: string; kind?: string }[]>(
         deps.bbCli, ["project", "list", "--include-personal", "--json"], { timeoutMs: 15_000 },
       );
@@ -396,7 +492,6 @@ export function createQuotaProbe(deps: QuotaProbeDeps) {
         ? projects.find((p) => p?.kind === "personal")?.id
         : undefined;
       if (!personal) throw new Error("personal project not found");
-      const preset = await probePreset(probe.route);
       const spawned = await runJson<{ id?: unknown }>(deps.bbCli, [
         "thread", "spawn",
         "--project", personal,
@@ -449,6 +544,7 @@ export function createQuotaProbe(deps: QuotaProbeDeps) {
       const route = findRoute((await deps.loadPolicy()).policy, probe.route);
       const quota =
         (failure.category !== undefined && QUOTA_CATEGORIES.has(failure.category)) ||
+        isEmptyBalance(failure.text, failure.status) ||
         matchesPatterns(failure.text, [
           ...deps.quotaPatterns,
           ...BUILTIN_LONG_QUOTA_PATTERNS,
@@ -456,7 +552,7 @@ export function createQuotaProbe(deps: QuotaProbeDeps) {
           ...(route?.longQuotaPatterns ?? []),
         ]);
       return quota
-        ? { kind: "quota", text: failure.text, at: failure.at }
+        ? { kind: "quota", text: failure.text, at: failure.at, ...(failure.status !== undefined ? { status: failure.status } : {}) }
         : { kind: "other", why: failure.text };
     }
     if (thread.status !== "idle" || !("clean" in verdict)) return null;

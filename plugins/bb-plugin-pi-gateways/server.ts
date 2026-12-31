@@ -73,6 +73,7 @@ export default async function plugin(bb: BbPluginApi) {
     disown: async ({ host, ...rest }) => call("disown", rest, host),
     updateCustom: async ({ host, ...rest }) => call("updateCustom", rest, host),
     deleteProvider: async ({ host, ...rest }) => call("deleteProvider", rest, host),
+    guard: async ({ host, ...rest }) => call("guard", rest, host),
     hosts: async () => {
       const list = await bb.sdk.hosts.list();
       return { hosts: list.map((h) => ({ id: h.id, name: h.name })) };
@@ -197,6 +198,8 @@ export default async function plugin(bb: BbPluginApi) {
     "        [--disown]         adopted blocks: forget them instead of deleting",
     "  refresh-endpoints   re-read catalogues of managed providers",
     "        [--only ID] [--accept-drift]",
+    "  guard <id>          create or update the <id>-guard entry for the local egress guard",
+    "        [--port N]         guard port (1024–65535, default 18791)",
     "",
     "  --host <id|name>    machine to act on (needed only with several enrolled)",
     "",
@@ -218,6 +221,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "edit", summary: "Edit a managed provider", usage: "bb pi-gateways edit <id> [--name N] [--models a,b]" },
       { name: "delete", summary: "Delete a provider from models.json", usage: "bb pi-gateways delete <id> [--force]" },
       { name: "refresh-endpoints", summary: "Refresh managed providers", usage: "bb pi-gateways refresh-endpoints [--only ID] [--accept-drift]" },
+      { name: "guard", summary: "Create or update <id>-guard entry for the egress guard", usage: "bb pi-gateways guard <id> [--port N]" },
     ],
     async run(argv) {
       const command = argv[0] ?? "status";
@@ -505,6 +509,27 @@ export default async function plugin(bb: BbPluginApi) {
           const lines = [`saved "${data.id}" with ${data.modelCount} models into ${data.modelsJsonPath}`];
           if (data.backupPath) lines.push(`previous file kept at ${data.backupPath}`);
           if (data.warning) lines.push(`warning: ${data.warning}`);
+          lines.push(...CATALOG_NOTICE);
+          return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+        }
+
+        if (command === "guard") {
+          const id = argv[1];
+          if (!id || id.startsWith("--")) throw new Error("usage: bb pi-gateways guard <id> [--port N]");
+          const portRaw = flag(argv, "port");
+          let port: number | undefined;
+          if (portRaw !== undefined) {
+            const parsed = Number(portRaw);
+            if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+              throw new Error(`--port must be an integer in 1024–65535, got ${portRaw}`);
+            }
+            port = parsed;
+          }
+          const data = await call("guard", { id, ...(port !== undefined ? { port } : {}) }, host);
+          const lines = [
+            `guard entry "${data.guardId}" updated (${data.modelCount} models) → ${data.baseUrl}`,
+          ];
+          if (data.backupPath) lines.push(`previous file kept at ${data.backupPath}`);
           lines.push(...CATALOG_NOTICE);
           return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
         }

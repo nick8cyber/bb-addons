@@ -5,6 +5,16 @@ import type { ApiKind, PricingPolicy } from "./contract.js";
  * OpenCode and Kilo remain built-ins; they are metadata here rather than
  * duplicate saved-provider presets.
  */
+/**
+ * Pricing table with per-model multipliers (e.g. New-API `/api/pricing`).
+ * Models whose ratio (including completion_ratio) exceeds `maxRatio`,
+ * is unknown, or uses per-call pricing are rejected on save (§64.9 п.2).
+ */
+export interface RatioCatalogueConfig {
+  readonly url: string;
+  readonly maxRatio: number;
+}
+
 export interface SavedProviderPreset {
   readonly id: string;
   readonly kind: "saved";
@@ -16,6 +26,7 @@ export interface SavedProviderPreset {
   readonly idStem: string;
   readonly pricing: Extract<PricingPolicy, "catalogue" | "unknown">;
   readonly requiresExplicitModels: boolean;
+  readonly ratioCatalogue?: RatioCatalogueConfig;
 }
 
 export interface BuiltinProviderMetadata {
@@ -87,6 +98,22 @@ export const PROVIDER_PRESETS = [
     idStem: "radeon",
     pricing: "unknown",
     requiresExplicitModels: true,
+  },
+  {
+    id: "a6api",
+    kind: "saved",
+    name: "a6api",
+    description: "OpenAI-compatible aggregator gateway (untrusted public route; explicit model selection and price ceiling required).",
+    baseUrl: "https://api.a6api.com/v1",
+    api: "openai-completions",
+    keyEnv: "A6API_API_KEY",
+    idStem: "a6api",
+    pricing: "unknown",
+    requiresExplicitModels: true,
+    ratioCatalogue: {
+      url: "https://api.a6api.com/api/pricing",
+      maxRatio: 1,
+    },
   },
   {
     id: "opencode-zen",

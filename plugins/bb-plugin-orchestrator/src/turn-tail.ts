@@ -14,7 +14,7 @@ export interface TurnTailEvent {
 
 export type RejectedStartVerdict =
   | { kind: "in-flight" }
-  | { kind: "error"; text: string; at: number; category?: string }
+  | { kind: "error"; text: string; at: number; category?: string; status?: number }
   | null;
 
 export function eventCategory(event: TurnTailEvent): string | undefined {
@@ -24,6 +24,28 @@ export function eventCategory(event: TurnTailEvent): string | undefined {
   } | null | undefined;
   const category = data?.errorInfo?.category ?? data?.error?.errorInfo?.category;
   return typeof category === "string" && category.length > 0 ? category : undefined;
+}
+
+export function eventHttpStatus(event: TurnTailEvent): number | undefined {
+  const data = event.data as {
+    errorInfo?: { httpStatusCode?: unknown };
+    error?: { errorInfo?: { httpStatusCode?: unknown }; httpStatusCode?: unknown; status?: unknown };
+    httpStatusCode?: unknown;
+    statusCode?: unknown;
+  } | null | undefined;
+  for (const candidate of [
+    data?.errorInfo?.httpStatusCode,
+    data?.error?.errorInfo?.httpStatusCode,
+    data?.httpStatusCode,
+    data?.error?.httpStatusCode,
+    data?.statusCode,
+    data?.error?.status,
+  ]) {
+    if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
 export const isThreadCommandFailed = (event: TurnTailEvent): boolean =>
@@ -79,14 +101,16 @@ export function rejectedStartVerdict(
       ? `${rejMsg}: ${sysDetail}`
       : rejMsg || sysDetail || "client/turn/rejected";
   let category: string | undefined;
+  let status: number | undefined;
   for (const ev of post) {
     if (ev.type !== "provider/error") continue;
     const evCategory = eventCategory(ev);
-    if (evCategory) {
-      category = evCategory;
-      break;
-    }
+    if (evCategory && !category) category = evCategory;
+    const evStatus = eventHttpStatus(ev);
+    if (evStatus !== undefined && status === undefined) status = evStatus;
+    if (category && status !== undefined) break;
   }
+  if (status === undefined) status = eventHttpStatus(rejected);
   if (
     !category &&
     (rejData.reason === "rate_limited" || rejData.reason === "rate-limit")
@@ -98,6 +122,7 @@ export function rejectedStartVerdict(
     text,
     at: rejected.createdAt,
     ...(category ? { category } : {}),
+    ...(status !== undefined ? { status } : {}),
   };
 }
 
@@ -105,18 +130,20 @@ export function rejectedStartVerdict(
  * skips it. */
 export function rejectedStart(
   events: readonly TurnTailEvent[],
-): { text: string; at: number; category?: string } | null {
+): { text: string; at: number; category?: string; status?: number } | null {
   for (const ev of events) {
     if (ev.type === "turn/started") return null;
     if (ev.type !== "client/turn/rejected") continue;
     const data = (ev.data ?? {}) as Record<string, unknown>;
     const category = (data.errorInfo as { category?: unknown } | undefined)?.category;
+    const status = eventHttpStatus(ev);
     return {
       text: [data.message, data.reason]
         .filter((s): s is string => typeof s === "string" && s.length > 0)
         .join(": ") || "client/turn/rejected",
       at: ev.createdAt,
       ...(typeof category === "string" ? { category } : {}),
+      ...(status !== undefined ? { status } : {}),
     };
   }
   return null;

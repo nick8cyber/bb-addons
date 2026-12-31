@@ -40,11 +40,13 @@ export function zeroLeakSandboxImplemented(): boolean {
  * owner-listed public project runs `standard`. */
 export type ZeroLeakExecutionMode = "standard" | "snapshot-sandbox";
 
-/** Fail-closed refusal codes of the gate (§33.0 п.4–5, Zero-Leak §5.2). */
+/** Fail-closed refusal codes of the gate (§33.0 п.4–5, Zero-Leak §5.2, §64.4). */
 export type ZeroLeakRefusalCode =
   | "sandbox-not-implemented"
   | "sandbox-unavailable"
-  | "route-unavailable";
+  | "route-unavailable"
+  | "public-egress-blocked"
+  | "needs-configuration";
 
 export type RouteTrustLevel = "trusted-local" | "trusted-cloud" | "public";
 export type RouteTrustSource = "explicit" | "provider-default";
@@ -88,7 +90,7 @@ export function effectiveRouteTrust(
 
 export type ZeroLeakPolicyLike = Pick<
   Policy,
-  "publicProjects" | "confidentialPaths"
+  "publicProjects" | "confidentialPaths" | "publicEgress"
 >;
 
 /** §33.0 п.3: the list of confidentiality reasons; empty means public.
@@ -142,6 +144,19 @@ export interface ZeroLeakGateInput {
    * Defaults to `zeroLeakSandboxImplemented()` (the constant outside
    * tests); no setting reaches it. */
   sandboxImplementedOverride?: boolean;
+  /** §64.4: route runs behind the local egress guard (`pi` `<gw>-guard/<model>`). */
+  guarded?: boolean;
+  /** §64.2 пп. 3–5, 7: config violation on a guarded route or direct untrusted gateway. */
+  guardedConfigViolation?: string | null;
+  /** §64.3: packet assessment verdict for a guarded route. */
+  egressVerdict?: {
+    verdict: "clean" | "redacted" | "blocked";
+    reasons?: readonly string[];
+  } | null;
+  /** §64.5 п.8: delegation chain carries `attach.public_egress.denied = true`. */
+  publicEgressDenied?: boolean;
+  /** §64.4 row 7: local guard listening, gateway key readable, extension intact. */
+  egressGuardReady?: boolean;
 }
 
 export interface ZeroLeakGateDetails extends Record<string, unknown> {
@@ -149,9 +164,11 @@ export interface ZeroLeakGateDetails extends Record<string, unknown> {
   trust: RouteTrustLevel;
   trustSource: RouteTrustSource;
   projectId: string;
-  reasons: ConfidentialReason[];
+  reasons: string[];
   /** Marks a gate refusal (a plain `route-unavailable` has no marker). */
   zeroLeak?: true;
+  /** §64.4 п.1: refusal closes ALL `public` routes for this delegation. */
+  closesAllPublic?: true;
   skippedRoutes?: string[];
 }
 
@@ -177,7 +194,13 @@ export type ZeroLeakGateResult =
 export function isZeroLeakRefusal(error: unknown): boolean {
   const e = error as { code?: unknown; details?: { zeroLeak?: unknown } } | null;
   if (!e || typeof e.code !== "string") return false;
-  if (e.code === "sandbox-not-implemented" || e.code === "sandbox-unavailable") return true;
+  if (
+    e.code === "sandbox-not-implemented" ||
+    e.code === "sandbox-unavailable" ||
+    e.code === "public-egress-blocked"
+  ) {
+    return true;
+  }
   return e.code === "route-unavailable" && e.details?.zeroLeak === true;
 }
 
@@ -217,14 +240,12 @@ export function zeroLeakGate(
     reasons.push("untrusted-operator-metadata");
   }
   const implemented = input.sandboxImplementedOverride ?? zeroLeakSandboxImplemented();
-  if (trust === "trusted-local" || trust === "trusted-cloud") {
-    return { allowed: true, trust, trustSource, reasons, executionMode: "standard" };
-  }
   const refuse = (
     code: ZeroLeakRefusalCode,
-    refusalReasons: ConfidentialReason[],
+    refusalReasons: string[],
     messageKey: string,
     hintKey: string,
+    closesAllPublic?: boolean,
   ): ZeroLeakGateResult => {
     const details: ZeroLeakGateDetails = {
       route: input.routeName,
@@ -233,6 +254,7 @@ export function zeroLeakGate(
       projectId,
       reasons: refusalReasons,
       zeroLeak: true,
+      ...(closesAllPublic ? { closesAllPublic: true } : {}),
     };
     const error = new OrchestratorError(
       code,
@@ -245,8 +267,108 @@ export function zeroLeakGate(
       t(hintKey),
       details,
     );
-    return { allowed: false, trust, trustSource, reasons: refusalReasons, details, error };
+    return {
+      allowed: false,
+      trust,
+      trustSource,
+      reasons: refusalReasons as ConfidentialReason[],
+      details,
+      error,
+    };
   };
+
+  // §64.4 row 1 / §64.2 пп. 3–5, 7: config violations apply even if trust was elevated.
+  if (input.guardedConfigViolation) {
+    return refuse(
+      "needs-configuration",
+      [input.guardedConfigViolation],
+      "zl.guardedNeedsConfig",
+      "zl.guardedNeedsConfigHint",
+    );
+  }
+
+  if (trust === "trusted-local" || trust === "trusted-cloud") {
+    return { allowed: true, trust, trustSource, reasons, executionMode: "standard" };
+  }
+
+  // §64.4 п.1: a delegation-level public-egress denial or blocked packet verdict
+  // closes ALL `public` routes (guarded or not, even on `publicProjects`).
+  if (input.guarded !== true) {
+    if (input.publicEgressDenied === true) {
+      return refuse(
+        "public-egress-blocked",
+        ["denied"],
+        "zl.publicEgressBlockedMessage",
+        "zl.publicEgressBlockedHint",
+        true,
+      );
+    }
+    if (input.egressVerdict?.verdict === "blocked") {
+      const blockedReasons = input.egressVerdict.reasons?.length
+        ? [...input.egressVerdict.reasons]
+        : ["blocked"];
+      return refuse(
+        "public-egress-blocked",
+        blockedReasons,
+        "zl.publicEgressBlockedMessage",
+        "zl.publicEgressBlockedHint",
+        true,
+      );
+    }
+  }
+
+  // §64.4: 8-row decision table for routes running behind the egress guard.
+  if (input.guarded === true) {
+    // Row 2: privacy === "strict" or touchesConfidentialPaths → route-unavailable (closes all public).
+    if (input.privacy === "strict" || input.touchesConfidentialPaths === true) {
+      const strictReasons: ConfidentialReason[] = [];
+      if (input.privacy === "strict") strictReasons.push("privacy-strict");
+      if (input.touchesConfidentialPaths === true) strictReasons.push("confidential-paths");
+      return refuse("route-unavailable", strictReasons, "zl.strictMessage", "zl.strictHint", true);
+    }
+    // Row 3: operator metadata, unconfirmed repository, or unknown project → sandbox-not-implemented.
+    if (input.hasUntrustedOperatorMetadata === true || unconfirmed) {
+      const untrusted: ConfidentialReason[] = [];
+      if (input.hasUntrustedOperatorMetadata === true) untrusted.push("untrusted-operator-metadata");
+      if (unconfirmed) untrusted.push("private-project");
+      return refuse("sandbox-not-implemented", untrusted, "zl.untrustedMessage", "zl.untrustedHint");
+    }
+    // Row 4: project in neither publicProjects nor publicEgress.projects → route-unavailable (private-project).
+    const inPublicProjects = (input.policy?.publicProjects ?? []).includes(projectId);
+    const inEgressProjects = (input.policy?.publicEgress?.projects ?? []).includes(projectId);
+    if (!inPublicProjects && !inEgressProjects) {
+      return refuse("route-unavailable", ["private-project"], "zl.strictMessage", "zl.strictHint");
+    }
+    // Row 5: delegation chain carries `denied` → public-egress-blocked (closes all public).
+    if (input.publicEgressDenied === true) {
+      return refuse(
+        "public-egress-blocked",
+        ["denied"],
+        "zl.publicEgressBlockedMessage",
+        "zl.publicEgressBlockedHint",
+        true,
+      );
+    }
+    // Row 6: verdict is `blocked` or absent → public-egress-blocked (closes all public).
+    if (!input.egressVerdict || input.egressVerdict.verdict === "blocked") {
+      const blockedReasons = input.egressVerdict?.reasons?.length
+        ? [...input.egressVerdict.reasons]
+        : ["assessment-missing"];
+      return refuse(
+        "public-egress-blocked",
+        blockedReasons,
+        "zl.publicEgressBlockedMessage",
+        "zl.publicEgressBlockedHint",
+        true,
+      );
+    }
+    // Row 7: bwrap probe failed, sandbox hold, guard not listening, key unreadable, or extension missing.
+    if (input.sandboxAvailable !== true || input.egressGuardReady === false) {
+      return refuse("sandbox-unavailable", reasons, "zl.unavailableMessage", "zl.unavailableHint");
+    }
+    // Row 8: admitted strictly in `snapshot-sandbox` mode (even while ZERO_LEAK_SANDBOX_AVAILABLE === false).
+    return { allowed: true, trust, trustSource, reasons, executionMode: "snapshot-sandbox" };
+  }
   if (!implemented) {
     // §33.0 п.4 (false): every confidentiality reason — a confidential
     // touch included — refuses; `standard` is the transitional mode of an

@@ -174,3 +174,20 @@ export const DOCS_EMAIL_TRAIL_DOT_YEAR_DISALLOWED = "qzpuser@zqxcorp.x-y.2026";
 export const DOCS_EMAIL_TRAIL_ELLIPSIS_DISALLOWED = "qzpuser@zqxcorp.x-y...next";
 export const DOCS_EMAIL_TRAIL_DOT_HYPHEN_DISALLOWED = "qzpuser@zqxcorp.x-y.-x";
 export const DOCS_EMAIL_PREFIX_SPOOF_TRAIL_HYPHEN = "qzpuser@example.com.zqx-";
+
+/** §64 (PLUG-648) synthetic samples for public-egress / egress-guard / public-round tests.
+ * Kept strictly inside this allow-listed fixture file so Zero-Leak stays at 0 findings. */
+export const PUBLIC_EGRESS_SAMPLES = {
+  apiKey: synthetic("sk-EXAMPLE", 16),
+  githubToken: synthetic("ghp_", 36),
+  unmaskedToken: synthetic("npm_EXAMPLE", 29),
+  personalEmail: syntheticEmail("gmail.com"),
+  getbbHost: "demo-stand.getbb.app",
+  serverUrl: "https://demo-stand.getbb.app",
+  hostPath: "/home/alice/work/demo-repo",
+  threadId: "thr_abc123def0",
+  projectId: "proj_abc123def0",
+  envId: "env_abc123def0",
+  hostId: "host_abc123def0",
+  fakeGatewayApiKey: synthetic("sk-EXAMPLE", 20),
+} as const;

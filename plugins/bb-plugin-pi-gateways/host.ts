@@ -48,11 +48,16 @@ import {
   DRIFT_ERROR_SUFFIX,
   UNSUPPORTED_API_ERROR,
   asApiKind,
+  buildGuardProviderBlock,
   buildKeyRef,
+  DEFAULT_GUARD_PORT,
   deriveOwnership,
   discoverReservedProviderIds,
   disownProvider,
   effectivePricingPolicy,
+  fetchRatioCatalogue,
+  guardBaseUrl,
+  guardEntryId,
   isBuiltinId,
   isCustomDef,
   isDrifted,
@@ -69,6 +74,7 @@ import {
   validateCustomId,
   type CustomEndpointDef,
   type OwnedEntry,
+  type RatioCatalogueEntry,
   type SelectionPolicy,
 } from "./src/custom.js";
 import { availableProviderId, findSavedProviderPreset } from "./src/presets.js";
@@ -144,6 +150,7 @@ function policyFor(entry: CustomEndpointDef, api: ApiKind): SelectionPolicy {
     selectedModelIds: entry.selectedModelIds,
     pricingPolicy: entry.pricingPolicy ?? preset?.pricing,
     requiresExplicitModels: entry.requiresExplicitModels ?? preset?.requiresExplicitModels,
+    ratioCatalogue: entry.ratioCatalogue ?? preset?.ratioCatalogue,
   };
 }
 
@@ -358,6 +365,19 @@ export default experimental_defineHostEntry({
 
       let backupPath: string | undefined;
       if (Object.keys(blocks).length > 0) {
+        const manifest = loadManifest(context.experimental_paths.dataDir);
+        const guards = manifest.guards ?? {};
+        for (const [id, block] of Object.entries(blocks)) {
+          const guardRec = guards[id];
+          if (guardRec) {
+            blocks[guardRec.guardId] = buildGuardProviderBlock({
+              sourceId: id,
+              sourceName: block.name,
+              models: block.models,
+              port: guardRec.port,
+            }) as ProviderBlock;
+          }
+        }
         ({ backupPath } = await writeModelsJson((file) => ({
           next: mergeProviders(file, blocks),
           changed: true,
@@ -488,6 +508,7 @@ export default experimental_defineHostEntry({
         selectedModelIds: input.selectedModelIds,
         pricingPolicy: preset?.pricing ?? (api === "google-generative-ai" ? "unknown" : "gateway-default"),
         requiresExplicitModels: preset?.requiresExplicitModels ?? api === "google-generative-ai",
+        ...(preset?.ratioCatalogue ? { ratioCatalogue: preset.ratioCatalogue } : {}),
         origin: "created",
       };
 
@@ -496,7 +517,21 @@ export default experimental_defineHostEntry({
         def.selectionMode = "explicit";
       }
 
-      const { models } = selectModelsForSave(catalogue.entries, policyFor(def, api));
+      const selPolicy = policyFor(def, api);
+      let ratioTable: Map<string, RatioCatalogueEntry> | undefined;
+      let ratioTableError: string | undefined;
+      if (selPolicy.ratioCatalogue) {
+        try {
+          ratioTable = await fetchRatioCatalogue(selPolicy.ratioCatalogue.url, context.signal);
+        } catch (error) {
+          ratioTableError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      const { models } = selectModelsForSave(catalogue.entries, selPolicy, {
+        ratioTable,
+        ratioTableError,
+      });
 
       let written: Record<string, unknown> | undefined;
       const { backupPath } = await writeModelsJson((file) => {
@@ -541,6 +576,8 @@ export default experimental_defineHostEntry({
         entry: CustomEndpointDef;
         api: ApiKind;
         entries: CatalogueEntry[];
+        ratioTable?: Map<string, RatioCatalogueEntry>;
+        ratioTableError?: string;
       }
       const prepared: Prepared[] = [];
       const results: Array<{
@@ -579,7 +616,17 @@ export default experimental_defineHostEntry({
             token: credentials.token,
             signal: context.signal,
           });
-          prepared.push({ id, entry, api, entries: catalogue.entries });
+          const selPolicy = policyFor(entry, api);
+          let ratioTable: Map<string, RatioCatalogueEntry> | undefined;
+          let ratioTableError: string | undefined;
+          if (selPolicy.ratioCatalogue) {
+            try {
+              ratioTable = await fetchRatioCatalogue(selPolicy.ratioCatalogue.url, context.signal);
+            } catch (error) {
+              ratioTableError = error instanceof Error ? error.message : String(error);
+            }
+          }
+          prepared.push({ id, entry, api, entries: catalogue.entries, ratioTable, ratioTableError });
         } catch (error) {
           results.push({ id, ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -605,18 +652,34 @@ export default experimental_defineHostEntry({
               const selection = selectModelsForSave(item.entries, policyFor(item.entry, item.api), {
                 mode: "refresh",
                 liveModels: modelsOf(live),
+                ratioTable: item.ratioTable,
+                ratioTableError: item.ratioTableError,
               });
               const block = blockForEntry(item.entry, live, selection.models);
               blocks[item.id] = block;
               written.set(item.id, block);
+              // §64.9 п.4: update the linked `<id>-guard` entry together with `<id>`.
+              const guardRec = manifest.guards?.[item.id];
+              if (guardRec) {
+                blocks[guardRec.guardId] = buildGuardProviderBlock({
+                  sourceId: item.id,
+                  sourceName: item.entry.name,
+                  models: selection.models,
+                  port: guardRec.port,
+                });
+              }
+              const warnParts = [
+                selection.warning,
+                selection.missing.length > 0
+                  ? `kept ${selection.missing.length} model(s) the catalogue no longer lists: ${selection.missing.slice(0, 5).join(", ")}`
+                  : undefined,
+              ].filter(Boolean);
               attempted.push({
                 id: item.id,
                 ok: true,
                 modelCount: selection.models.length,
                 missing: selection.missing.length > 0 ? selection.missing : undefined,
-                warning: selection.missing.length > 0
-                  ? `kept ${selection.missing.length} model(s) the catalogue no longer lists: ${selection.missing.slice(0, 5).join(", ")}`
-                  : undefined,
+                warning: warnParts.length > 0 ? warnParts.join("; ") : undefined,
                 drifted: isDrifted(item.entry, live) || undefined,
               });
             } catch (error) {
@@ -735,23 +798,47 @@ export default experimental_defineHostEntry({
         }
       }
 
+      const selPolicy = policyFor(next, api ?? "openai-completions");
+      let ratioTable: Map<string, RatioCatalogueEntry> | undefined;
+      let ratioTableError: string | undefined;
+      if (selPolicy.ratioCatalogue) {
+        try {
+          ratioTable = await fetchRatioCatalogue(selPolicy.ratioCatalogue.url, context.signal);
+        } catch (error) {
+          ratioTableError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
       let writtenBlock: Record<string, unknown> | undefined;
       let missing: string[] = [];
       let modelCount = 0;
+      const manifestBefore = loadManifest(dataDir);
       const { backupPath } = await writeModelsJson((file) => {
         const live = blockOf(file, input.id);
         if (isDrifted(entry, live) && !input.acceptDrift) {
           throw new Error(DRIFT_ERROR_SUFFIX);
         }
-        const selection = selectModelsForSave(entries, policyFor(next, api ?? "openai-completions"), {
+        const selection = selectModelsForSave(entries, selPolicy, {
           mode: "save",
           liveModels: modelsOf(live),
           allowUnverifiedModels: allowUnverified,
+          ratioTable,
+          ratioTableError,
         });
         missing = selection.missing;
         modelCount = selection.models.length;
         writtenBlock = blockForEntry(next, live, selection.models);
-        return { next: mergeProviders(file, { [input.id]: writtenBlock }), changed: true };
+        const toMerge: Record<string, Record<string, unknown>> = { [input.id]: writtenBlock };
+        const guardRec = manifestBefore.guards?.[input.id];
+        if (guardRec) {
+          toMerge[guardRec.guardId] = buildGuardProviderBlock({
+            sourceId: input.id,
+            sourceName: next.name,
+            models: selection.models,
+            port: guardRec.port,
+          });
+        }
+        return { next: mergeProviders(file, toMerge), changed: true };
       });
 
       const manifest = loadManifest(dataDir);
@@ -886,20 +973,77 @@ export default experimental_defineHostEntry({
         }
       }
 
+      const guardId = manifest.guards?.[input.id]?.guardId ?? guardEntryId(input.id);
+      const dropIds = [input.id];
+      if (manifest.guards?.[input.id] || blockOf(file, guardId)) {
+        dropIds.push(guardId);
+      }
+
       let removed: string[] = [];
       const { backupPath } = await writeModelsJson((current) => {
-        const result = dropProviders(current, [input.id]);
+        const result = dropProviders(current, dropIds);
         removed = result.removed;
         return { next: result.next, changed: result.removed.length > 0 };
       });
 
+      const nextManifest = loadManifest(dataDir);
+      let manifestChanged = false;
       if (isCustomDef(entry)) {
-        const nextManifest = loadManifest(dataDir);
         delete nextManifest.owned[input.id];
-        saveManifest(dataDir, nextManifest);
+        manifestChanged = true;
       }
+      if (nextManifest.guards?.[input.id]) {
+        delete nextManifest.guards[input.id];
+        manifestChanged = true;
+      }
+      if (manifestChanged) saveManifest(dataDir, nextManifest);
 
       return { removed, backupPath, disowned: false };
+    },
+
+    guard: async (input, context) => {
+      const dataDir = context.experimental_paths.dataDir;
+      const port = input.port ?? DEFAULT_GUARD_PORT;
+      const guardId = guardEntryId(input.id);
+      const url = guardBaseUrl(input.id, port);
+      const file = readModelsJson();
+      const sourceBlock = blockOf(file, input.id);
+      if (!sourceBlock) {
+        throw new Error(`"${input.id}" is not present in ${modelsJsonPath()}`);
+      }
+      const sourceModels = modelsOf(sourceBlock);
+      const sourceName = typeof sourceBlock.name === "string" ? sourceBlock.name : input.id;
+      const guardBlock = buildGuardProviderBlock({
+        sourceId: input.id,
+        sourceName,
+        models: sourceModels,
+        port,
+      });
+
+      const { backupPath } = await writeModelsJson((current) => ({
+        next: mergeProviders(current, { [guardId]: guardBlock }),
+        changed: true,
+      }));
+
+      const nextManifest = loadManifest(dataDir);
+      nextManifest.guards = nextManifest.guards ?? {};
+      nextManifest.guards[input.id] = {
+        sourceId: input.id,
+        guardId,
+        port,
+        fingerprint: fingerprintValue(guardBlock),
+        updatedAt: new Date().toISOString(),
+      };
+      saveManifest(dataDir, nextManifest);
+
+      return {
+        guardId,
+        sourceId: input.id,
+        baseUrl: url,
+        modelCount: Array.isArray(guardBlock.models) ? guardBlock.models.length : 0,
+        modelsJsonPath: modelsJsonPath(),
+        backupPath,
+      };
     },
 
     deleteCustom: async (input, context) => {
@@ -911,14 +1055,17 @@ export default experimental_defineHostEntry({
       if (!isCustomDef(entry)) {
         throw new Error("built-in gateways are managed by `bb pi-gateways remove`, not deleted here");
       }
+      const dropIds = [input.id];
+      if (manifest.guards?.[input.id]) dropIds.push(manifest.guards[input.id]!.guardId);
       let removed: string[] = [];
       const { backupPath } = await writeModelsJson((file) => {
-        const result = dropProviders(file, [input.id]);
+        const result = dropProviders(file, dropIds);
         removed = result.removed;
         return { next: result.next, changed: result.removed.length > 0 };
       });
       const nextManifest = loadManifest(dataDir);
       delete nextManifest.owned[input.id];
+      if (nextManifest.guards?.[input.id]) delete nextManifest.guards[input.id];
       saveManifest(dataDir, nextManifest);
       return { removed, backupPath };
     },

@@ -955,6 +955,12 @@ export const EN: Record<string, string> = {
   "pol.projectUnknownKey": 'unknown key "{key}" in project config layer',
   "pol.projectQuotaShared":
     "provider quotas and global route identity are instance-wide and cannot be overridden per project",
+  "pol.projectPublicEgress":
+    "publicEgress can only be configured in the global policy, not in a project layer (§64.2)",
+  "pol.publicEgressObject": "publicEgress must be an object",
+  "pol.publicEgressGatewaysMax": "publicEgress.gateways may contain at most 32 gateway ids",
+  "pol.publicEgressPort": "publicEgress.port must be an integer in 1024–65535",
+  "pol.publicEgressUnknownKey": 'unknown key "{key}" in publicEgress',
   "pol.projectNullNotAllowed": "null is only allowed to remove a route in policy.routes",
   "pol.projectLimitAboveGlobal":
     "project limit ({value}) exceeds the global limit ({global}); the global ceiling still applies",
@@ -1564,6 +1570,10 @@ export const EN: Record<string, string> = {
   "zl.untrustedHint": "such materials are audited only on trusted-cloud/trusted-local routes",
   "zl.unavailableMessage": "sandbox-unavailable: route {route} (trust: {trust}) is not admitted to project {projectId}: Snapshot Sandbox is unavailable (bwrap preflight failed or the route holds sandbox-unavailable); a public launch on a bare worktree is forbidden (§33.0)",
   "zl.unavailableHint": "check bwrap and unprivileged user namespaces on the host; the hold lifts itself after a successful preflight",
+  "zl.publicEgressBlockedMessage": "public-egress-blocked: route {route} (trust: {trust}) is blocked for project {projectId} ({reasons}); all public routes are closed for this delegation (§64.4)",
+  "zl.publicEgressBlockedHint": "dispatch to a trusted-cloud/trusted-local route or remove sensitive data and closed paths from the task packet",
+  "zl.guardedNeedsConfig": "needs-configuration: guarded route {route} violates §64.2 ({reasons})",
+  "zl.guardedNeedsConfigHint": "configure a <gateway>-guard entry, keep trust as public, declare confidentialPaths for private projects, and use guarded routes only for code-producing executor delegations",
   "zl.preflight": "zero-leak: bwrap preflight: {status} (diagnostics; does not block publicProjects until the sandbox is active)",
   "zl.visibilityActive": "zero-leak: Snapshot Sandbox active; public routes run only in the sandbox; preflight: {status} (§33.0)",
   "zl.skip": "zero-leak: пропущены public-маршруты {routes} (§33.0)",
