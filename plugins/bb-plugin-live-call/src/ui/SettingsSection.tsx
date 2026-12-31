@@ -1,6 +1,6 @@
 /**
  * Раздел «Live Call» в настройках (контракт §15.2, §15.8).
- * Поля ключей, голоса и лимитов bb рисует сам из bb.settings.define;
+ * Поля голоса и лимитов bb рисует сам из bb.settings.define;
  * здесь — статус, звонок одной кнопкой, реестр проектов звонков с подтверждением diff.
  */
 import { useCallback, useEffect, useState } from "react";
@@ -119,10 +119,10 @@ export function SettingsSection() {
             <span className="lc-sub">проверяю…</span>
           ) : status.configured ? (
             <span>
-              {status.keys} {status.keys === 1 ? "ключ" : "ключа: основной и запасной"}
+              Доступно в общем списке — {status.keys}
             </span>
           ) : (
-            <span className="lc-bad">не заданы — добавь в поле «Ключи Gemini» выше</span>
+            <span className="lc-bad">Проверьте Voice STT → Ключи API</span>
           )}
         </Row>
         <Row label="Звонок">

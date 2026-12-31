@@ -170,7 +170,7 @@ export interface ProjectBrainOptions {
   /** Точные значения секретов реестра: маскировка файла контекста. */
   secretValues?: string[];
   /** Движок и ключи Gemini; без них — агент по умолчанию без запасного движка. */
-  brain?: { config: BrainEngineConfig; keys: string[]; fetchImpl?: typeof fetch };
+  brain?: { keyEvent?: (key: string, event: string) => void; eligible?: (key: string) => boolean; config: BrainEngineConfig; keys: string[]; fetchImpl?: typeof fetch; };
   log?: { info(s: string): void; warn(s: string): void; error(s: string): void };
 }
 
@@ -194,6 +194,7 @@ export class ProjectBrain {
       sdk: opts.sdk,
       config: opts.brain?.config,
       keys: opts.brain?.keys,
+      keyEvent: opts.brain?.keyEvent, eligible: opts.brain?.eligible,
       fetchImpl: opts.brain?.fetchImpl,
       secretValues: opts.secretValues,
       log: opts.log,

@@ -88,11 +88,12 @@ test("synthesize posts the documented request", async () => {
       const url = new URL(calls[0]!.url);
       assert.equal(url.origin, "https://generativelanguage.googleapis.com");
       assert.equal(url.pathname, `/v1beta/models/${MODEL}:generateContent`);
-      assert.equal(url.searchParams.get("key"), KEY);
+      assert.equal(url.search, "");
 
       const init = calls[0]!.init!;
       assert.equal(init.method, "POST");
-      assert.deepEqual(init.headers, { "content-type": "application/json" });
+      assert.deepEqual(init.headers, { "content-type": "application/json", "x-goog-api-key": KEY });
+      assert.equal(init.redirect, "error");
       assert.deepEqual(JSON.parse(String(init.body)), {
         contents: [{ parts: [{ text: "Привет" }] }],
         generationConfig: {

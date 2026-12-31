@@ -92,11 +92,13 @@ bb plugin install ./plugins/bb-plugin-ru
 
 ### `live-call` 📞 — голосовой звонок с координатором (бета)
 
-Голосовой звонок реального времени с координатором bb через Gemini Live API: разговор, перебивание, чтение тредов и запуск агентов (только по слову «запускай»). Релей через сервер bb защищает IP клиента, а воспроизведение идёт через потоковый `AudioWorklet`-плеер 24 кГц ([ADR 0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md)). **Четыре режима звонка**: координатору, по треду, по проекту с MCP-коннекторами из утверждённого реестра и по конкретному сообщению ([ADR 0026](docs/adr/0026-live-call-message-call.md)). Настраиваемый движок «Второго мозга» по умолчанию работает на **Gemini Helium** (`agy` / `high`), позволяет выбрать любой провайдер, модель и reasoning хоста и автоматически переходит на резерв **Gemini 3.5 Flash Lite** по ключу плагина ([ADR 0089](docs/adr/0089-live-call-brain-engines.md)). Все записи и запуски проходят серверный шлюз подтверждения владельца (ADR-0012).
+Голосовой звонок реального времени с координатором bb через Gemini Live API: разговор, перебивание, чтение тредов и запуск агентов (только по слову «запускай»). Релей через сервер bb защищает IP клиента, а воспроизведение идёт через потоковый `AudioWorklet`-плеер 24 кГц ([ADR 0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md)). **Четыре режима звонка**: координатору, по треду, по проекту с MCP-коннекторами из утверждённого реестра и по конкретному сообщению ([ADR 0026](docs/adr/0026-live-call-message-call.md)). Настраиваемый движок «Второго мозга» по умолчанию работает на **Gemini Helium** (`agy` / `high`), позволяет выбрать любой провайдер, модель и reasoning хоста и автоматически переходит на резерв **Gemini 3.5 Flash Lite** с общим списком ключей Gemini ([ADR 0089](docs/adr/0089-live-call-brain-engines.md)). Все записи и запуски проходят серверный шлюз подтверждения владельца (ADR-0012).
 
 Подробности: [спека](docs/specs/live-call.md), [контракт](docs/specs/live-call-contract.md), [спека проектного мозга](docs/specs/live-call-project-brain.md), ADR [0005](docs/adr/0005-live-call-server-relay.md)–[0012](docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](docs/adr/0017-live-call-project-brain.md), [0020](docs/adr/0020-live-call-fast-confirmation.md), [0026](docs/adr/0026-live-call-message-call.md), [0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md), [0089](docs/adr/0089-live-call-brain-engines.md), [plugins/bb-plugin-live-call/README.md](plugins/bb-plugin-live-call/README.md).
 
 ### `voice-stt` 🎙️ — голосовой ввод Gemini STT Live Voice
+
+[Единый список ключей Gemini и Groq](docs/voice-keys.md) открывается в настройках Gemini STT Live Voice → Ключи API.
 
 Голосовой ввод текста для bb (`0.1.32`) в двух режимах:
 - **Нативный микрофон** в строке ввода (`ai.voice.transcribe`): цепочка `Gemini Live → Codex → Groq` с пейсингом `30 с` + `1,25×` и подавлением штампов тишины Whisper.
@@ -198,7 +200,7 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 
 ### `external-compact`
 
-Внешнее сжатие остывших тредов через AI Studio Gemini (настраиваемая `model`, по умолчанию `gemini-3.6-flash`, ротация 1–2 ключей, иерархическая нарезка историй >800k токенов, явный отказ `too_large` без молчаливой обрезки). Показывает бейдж `⏳ compact?` при истёкшем кэше, переносит `reasoningLevel` в новый тред и отклоняет запуск до экспорта на `acp-devin` без известных модели или reasoning.
+Внешнее сжатие остывших тредов через AI Studio Gemini (настраиваемая `model`, по умолчанию `gemini-3.6-flash`, ротация общих ключей Gemini, иерархическая нарезка историй >800k токенов, явный отказ `too_large` без молчаливой обрезки). Показывает бейдж `⏳ compact?` при истёкшем кэше, переносит `reasoningLevel` в новый тред и отклоняет запуск до экспорта на `acp-devin` без известных модели или reasoning.
 
 Подробности: [спека](docs/specs/external-compact.md), [plugins/bb-plugin-external-compact/README.md](plugins/bb-plugin-external-compact/README.md).
 

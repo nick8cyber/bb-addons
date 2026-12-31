@@ -31,8 +31,6 @@ const execFileAsync = promisify(execFile);
 export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 /** Безопасная граница одного запроса (спека «Поток» п. 3). */
 export const SAFE_SINGLE_PASS_TOKENS = 800_000;
-/** В настройке — до двух ключей: основной и фолбэк на 429. */
-export const GEMINI_MAX_KEYS = 2;
 export const EXPORT_TIMEOUT_MS = 120_000;
 export const SUMMARIZE_TIMEOUT_MS = 180_000;
 
@@ -58,20 +56,6 @@ export class ExternalCompactError extends Error {
 }
 
 const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-
-/**
- * Разбор настройки geminiApiKey: 1–2 ключа, по одному на строку; пустые строки
- * и дубли отбрасываются, сверх двух — игнорируются.
- */
-export function parseGeminiKeys(raw: string | undefined | null): string[] {
-  if (!raw) return [];
-  const seen = new Set<string>();
-  for (const line of raw.split(/\r?\n/)) {
-    const key = line.trim();
-    if (key) seen.add(key);
-  }
-  return [...seen].slice(0, GEMINI_MAX_KEYS);
-}
 
 /**
  * Гейт по размеру (спека «Поток» п. 3): до SAFE_SINGLE_PASS_TOKENS — один
@@ -331,6 +315,7 @@ function extractSummaryText(data: GeminiGenerateResponse): string | null {
 }
 
 export interface SummarizeOptions {
+  report?: (key: string, status: number) => void;
   signal?: AbortSignal;
   /** Подмена fetch в тестах. */
   fetchImpl?: typeof fetch;
@@ -351,7 +336,7 @@ export async function summarizeWithGemini(
   opts: SummarizeOptions = {},
 ): Promise<string> {
   if (keys.length === 0) {
-    throw new ExternalCompactError("no_keys", "geminiApiKey не настроен");
+    throw new ExternalCompactError("no_keys", "Нет доступных ключей Gemini");
   }
   const doFetch = opts.fetchImpl ?? fetch;
   const apiBase = opts.apiBase ?? GEMINI_API_BASE;
@@ -365,6 +350,7 @@ export async function summarizeWithGemini(
       try {
         res = await doFetch(`${apiBase}/models/${model}:generateContent`, {
           method: "POST",
+          redirect: "error",
           headers: { "content-type": "application/json", "x-goog-api-key": key },
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: `${prompt}\n\n---\n\n${history}` }] }],
@@ -373,7 +359,9 @@ export async function summarizeWithGemini(
           signal: opts.signal ?? AbortSignal.timeout(SUMMARIZE_TIMEOUT_MS),
         });
       } catch (e) {
-        lastError = new ExternalCompactError("rate_limited", `Gemini request failed: ${errMessage(e)}`);
+        res = null;
+        opts.report?.(key, 503);
+        lastError = new ExternalCompactError("rate_limited", "Gemini request failed");
         break;
       }
       if (res.ok) {
@@ -387,6 +375,7 @@ export async function summarizeWithGemini(
         if (text === null) {
           throw new ExternalCompactError("invalid_response", "Gemini вернул ответ без текста");
         }
+        opts.report?.(key, 200);
         return text;
       }
       if (res.status === 503 && attempt + 1 < maxAttempts) {
@@ -398,11 +387,12 @@ export async function summarizeWithGemini(
     if (!res) continue;
     const info = mapGeminiHttpError(res.status);
     const body = await res.text().catch(() => "");
+    opts.report?.(key, res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(body) ? 401 : res.status);
     lastError = new ExternalCompactError(
       info.code,
-      `Gemini HTTP ${res.status}: ${body.slice(0, 300)}`,
+      `Gemini HTTP ${res.status}: ${body.split(key).join("[redacted]").slice(0, 300)}`,
     );
-    if (!info.tryNextKey) throw lastError;
+    if (!info.tryNextKey && res.status !== 401 && !/API_KEY_INVALID|API key not valid/i.test(body)) throw lastError;
   }
   throw lastError ?? new ExternalCompactError("no_keys", "нет ключей Gemini");
 }
@@ -544,7 +534,7 @@ export async function compactThread(
     if (keys.length === 0) {
       throw new ExternalCompactError(
         "no_keys",
-        "Настройка geminiApiKey пуста — задайте 1–2 ключа AI Studio в настройках плагина",
+        "Нет доступных ключей Gemini. Проверьте Voice STT → Ключи API.",
       );
     }
     const thread = await deps.getThread(input.threadId);

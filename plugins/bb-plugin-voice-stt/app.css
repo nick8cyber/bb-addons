@@ -300,3 +300,61 @@
   font-size: 12px;
   color: var(--muted-foreground);
 }
+
+.vsl-manager {
+  --line:color-mix(in srgb,currentColor 14%,transparent);
+  --wash:color-mix(in srgb,currentColor 5%,transparent);
+  --quiet:color-mix(in srgb,currentColor 68%,transparent);
+  display:grid;grid-template-columns:minmax(0,1fr);gap:12px;width:100%;max-width:38rem;
+  min-width:0;font:14px/1.45 var(--font-sans,system-ui);overflow-wrap:anywhere;
+}
+.vsl-manager * {box-sizing:border-box;min-width:0}
+.vsl-manager h3 {font-size:20px;letter-spacing:-.4px;font-weight:650;margin:0}
+.vsl-manager p {margin:0;color:var(--quiet);font-size:13px}
+.vsl-manager :is(button,input:not([type=checkbox]),select,textarea){
+  border-radius:12px;border:1px solid var(--line);font:inherit;color:inherit;background:transparent;
+  padding:9px 12px;min-height:44px;
+}
+.vsl-manager button {display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;font-weight:550;line-height:1.2}
+.vsl-manager button:hover {background:var(--wash)}
+.vsl-manager button:disabled {opacity:.45;cursor:default}
+.vsl-manager button svg {flex:none}
+.vsl-manager button:focus-visible,.vsl-manager input:focus-visible {outline:2px solid #269980;outline-offset:2px}
+.vsl-manager :is(input:not([type=checkbox]),textarea,select){display:block;font-size:16px;width:100%;margin-top:5px}
+.vsl-manager select option {color:CanvasText;background:Canvas}
+.vsl-manager :is(.vk-line,.vk-tools,.vk-tabs,.vk-stats,.vk-edit form){display:flex;align-items:center;gap:8px}
+.vsl-manager .vk-line {justify-content:space-between}
+.vsl-manager .vk-tools {flex-wrap:wrap}
+.vsl-manager .vk-tools button {flex:1 1 auto;padding-inline:10px}
+.vsl-manager .vk-tabs {background:var(--wash);padding:4px;border-radius:15px;gap:4px}
+.vsl-manager .vk-tabs button {flex:1;border-color:transparent;color:var(--quiet);gap:9px}
+.vsl-manager button[aria-pressed=true] {background:var(--background,Canvas);color:inherit;border-color:var(--line);box-shadow:0 2px 6px #0001}
+.vsl-manager small {background:var(--wash);font-size:12px;border-radius:20px;min-width:22px;padding:3px 6px}
+.vsl-manager button.vk-primary {background:#146b55;color:#fff;border-color:transparent}
+.vsl-manager button.vk-icon {width:44px;flex:none;border:0}
+.vsl-manager button.vk-link {border:0;padding:0 4px;font-size:13px;text-decoration:underline;text-underline-offset:3px}
+.vsl-manager button.vk-danger {color:light-dark(#a11b31,#ff9999);background:#d5435012}
+.vsl-manager .vk-box {padding:14px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px;border:1px solid var(--line);border-radius:18px}
+.vsl-manager article.vk-box {padding-bottom:6px}
+.vsl-manager [data-state=active] {border-color:#35af905e;background:linear-gradient(130deg,#26b28a0f,transparent 70%)}
+.vsl-manager .vk-name {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.vsl-manager strong {font-size:16px;font-weight:600;letter-spacing:-.2px}
+.vsl-manager .vk-badge {font-size:12px;font-weight:550;border-radius:20px;padding:4px 9px;background:var(--wash);font-variant-numeric:tabular-nums}
+.vsl-manager .vk-badge::before {content:"";display:inline-block;height:7px;width:7px;border-radius:50%;margin-right:5px;background:#9098a4}
+.vsl-manager [data-state=active] .vk-badge {background:#27b58a22}
+.vsl-manager [data-state=active] .vk-badge::before {background:#1daa7a}
+.vsl-manager [data-state=wait] .vk-badge::before {background:#db9324}
+.vsl-manager .vk-stats {font-size:13px;gap:18px;border-bottom:1px solid var(--line);padding-bottom:12px;font-variant-numeric:tabular-nums}
+.vsl-manager .vk-stats b {font-weight:600;margin-left:4px}
+.vsl-manager .vk-empty {color:var(--quiet);padding:22px 10px;display:flex;align-items:center;justify-content:center;gap:8px}
+.vsl-manager .vk-edit {display:grid;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.vsl-manager .vk-edit form {align-items:end}
+.vsl-manager .vk-edit label {flex:1}
+.vsl-manager summary {cursor:pointer;padding:14px 0;font-weight:550;border-top:1px solid var(--line)}
+.vsl-manager details+details {margin-top:-12px}
+.vsl-manager details p {margin:0 0 10px}
+.vsl-manager [role=status]:not(:empty) {padding:10px 12px;border-radius:10px;background:var(--wash);font-weight:550}
+.vsl-manager article[tabindex="-1"] {outline:2px solid #269980;outline-offset:1px}
+.vsl-manager [role=status]:empty {display:none}
+/* Keep the floating control off the manager's buttons while the recorder is idle. */
+body:has(.vsl-manager) .vsl-fab:not(.vsl-fab--active,.vsl-fab--warming,.vsl-fab--busy) {display:none}

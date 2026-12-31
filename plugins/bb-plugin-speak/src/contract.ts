@@ -8,9 +8,7 @@
  * Text-to-Speech — a different API, a different key, and a markedly better
  * voice.
  *
- * Only the server ever sees the key: it lives in a `secret` plugin setting,
- * which the SDK keeps in a 0600 file and never sends to a frontend. All the UI
- * is allowed to know about it is the boolean `configured`.
+ * Shared credentials never appear in status responses.
  */
 import { z } from "zod";
 

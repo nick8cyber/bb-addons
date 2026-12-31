@@ -1,3 +1,4 @@
+import "./mock-voice-keys.js";
 import Database from "better-sqlite3";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync } from "node:fs";
 import { join } from "node:path";
@@ -640,7 +641,7 @@ describe("PLUG-120: исправления независимых аудитов
 
       const onDisposeCallbacks: Array<() => void> = [];
       const api: any = {
-        settings: { define: () => ({ get: async () => ({ geminiKeys: "fake" }), experimental_set: async () => {} }) },
+        settings: { define: () => ({ get: async () => ({}), experimental_set: async () => { } }) },
         storage: { database: () => db },
         server: { experimental_dataDir: testDir, loopbackBaseUrl: "http://127.0.0.1" },
         log: { info: () => {}, warn: () => {}, error: () => {} },

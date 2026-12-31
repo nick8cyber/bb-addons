@@ -14,7 +14,7 @@ bb external-compact status        # key configured? readiness?
 
 | Setting | What |
 |---|---|
-| `geminiApiKey` (secret) | 1–2 AI Studio keys, one per line — the second is a 429 fallback |
+| [Shared Gemini keys](../../docs/voice-keys.md) | Manage priority and cooldowns in Gemini STT Live Voice → API keys. |
 | `model` | External summarizer model (default `gemini-3.6-flash`) |
 | `autoArchiveSource` | Archive the source thread after a successful compact (default off; the source is never deleted) |
 
@@ -27,7 +27,7 @@ bb external-compact status        # key configured? readiness?
    (extra reduce rounds if the merge itself overflows). What still doesn't fit
    is refused explicitly (`too_large`), never silently truncated.
 3. REST `generateContent` call on the configured `model` (default
-   `gemini-3.6-flash`); on 429/403/5xx the next key is tried, on 400/404 the
+   `gemini-3.6-flash`); on invalid keys, 401/429/403/5xx the next key is tried, on 400/404 the
    request is not retried.
 4. A new thread spawns in the same project and environment, inheriting the
    source thread's provider, model, and `reasoningLevel`; its first message is

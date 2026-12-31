@@ -86,6 +86,9 @@ done <<EOF
 $(
   {
     printf '%s\n' "$CHANGED" | sed -n 's|^plugins/\([^/]*\)/.*$|plugins/\1|p'
+    if printf '%s\n' "$CHANGED" | grep -qx 'shared/voice-keys.ts'; then
+      printf '%s\n' plugins/bb-plugin-{voice-stt,live-call,speak,external-compact}
+    fi
     if [ "$SCRIPT_CHANGED" -eq 1 ] && [ -d "plugins/bb-plugin-orchestrator" ]; then
       printf '%s\n' "plugins/bb-plugin-orchestrator"
     fi

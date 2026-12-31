@@ -33,6 +33,7 @@ import { transcribeGroq, type TranscribeGroqOptions } from "./groq.js";
 export const GEMINI_FILE_MAX_AUDIO_MS = 90_000;
 
 export interface ChainContext {
+  attempt?: (event: import("./contract.js").Attempt) => void;
   signal: AbortSignal;
   tempDir: string;
   /** Лог host-воркера — факты стадий и коды, без ключей и транскрипта. */
@@ -180,6 +181,7 @@ export async function runTranscribeChain(
                   log,
                 })
               ).trim();
+              context.attempt?.({ provider: "gemini", index, code: "ok" });
               if (text !== "") {
                 log(`gemini-live: key ${index + 1} produced ${text.length} characters`);
                 return { ok: true, text, engine: "gemini-live" };
@@ -189,6 +191,7 @@ export async function runTranscribeChain(
               break;
             } catch (e) {
               const failure = toFailureResult(e);
+              context.attempt?.({ provider: "gemini", index, code: failure.code });
               // Страховка §6.1/§10: значение ключа не должно всплыть в причинах.
               keyFailure = {
                 code: failure.code,
@@ -242,33 +245,39 @@ export async function runTranscribeChain(
       reasons.push("groq: skipped (no API key)");
       log("groq: skipped, no API key configured");
     } else if (!skippedByCaller("groq") && !skippedByBudget("groq")) {
-      try {
-        const text = (
-          await groq({
-            apiKey: cfg.groqApiKey,
-            model: cfg.groqModel,
-            audio,
-            mimeType: input.mimeType,
-            filename: input.filename,
-            language: languageBaseCode(cfg.language),
-            hint: input.hint,
-            timeoutMs: budget(GROQ_TIMEOUT_MS),
-            signal: context.signal,
-          })
-        ).trim();
-        if (text !== "") {
-          log(`groq: produced ${text.length} characters`);
-          return { ok: true, text, engine: "groq" };
+      for (const [index, apiKey] of (cfg.groqKeys ?? [cfg.groqApiKey]).entries()) {
+        if (context.signal?.aborted || (index && skippedByBudget("groq"))) break;
+        try {
+          const text = (
+            await groq({
+              apiKey,
+              model: cfg.groqModel,
+              audio,
+              mimeType: input.mimeType,
+              filename: input.filename,
+              language: languageBaseCode(cfg.language),
+              hint: input.hint,
+              timeoutMs: budget(GROQ_TIMEOUT_MS),
+              signal: context.signal,
+            })
+          ).trim();
+          context.attempt?.({ provider: "groq", index, code: "ok" });
+          if (text !== "") {
+            log(`groq: produced ${text.length} characters`);
+            return { ok: true, text, engine: "groq" };
+          }
+          reasons.push("groq: empty transcript");
+          failures.push({ stage: "groq", code: "invalid_response" });
+          break;
+        } catch (e) {
+          const failure = toFailureResult(e);
+          // Ключ Groq из config не логируем и в причины не тащим.
+          context.attempt?.({ provider: "groq", index, code: failure.code });
+          const message = maskSecretValue(failure.message, apiKey);
+          log(`groq: failed ${failure.code}: ${message}`);
+          reasons.push(`groq: ${message}`);
+          failures.push({ stage: "groq", code: failure.code });
         }
-        reasons.push("groq: empty transcript");
-        failures.push({ stage: "groq", code: "invalid_response" });
-      } catch (e) {
-        const failure = toFailureResult(e);
-        // Ключ Groq из config не логируем и в причины не тащим.
-        const message = maskSecretValue(failure.message, cfg.groqApiKey);
-        log(`groq: failed ${failure.code}: ${message}`);
-        reasons.push(`groq: ${message}`);
-        failures.push({ stage: "groq", code: failure.code });
       }
     }
 

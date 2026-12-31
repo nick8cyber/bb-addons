@@ -57,8 +57,8 @@ const VOICE_LIST_TIMEOUT_MS = 1000;
 
 /** What the user can be told to do about each way synthesis can fail. */
 export const FAILURE_COPY: Record<SynthesisErrorCode, string> = {
-  not_configured: "Add a Gemini API key in Settings → Extensions → Speak.",
-  auth: "Google rejected that Gemini API key. Check it in Settings → Extensions → Speak.",
+  not_configured: "Add a Gemini API key in Gemini STT Live Voice → API keys.",
+  auth: "Google rejected that Gemini API key. Check it in Gemini STT Live Voice → API keys.",
   rate_limited: "Gemini is rate-limiting this key. Try again in a moment.",
   request_failed: "Gemini text-to-speech could not be reached.",
   empty: "There was nothing in this message to read aloud.",

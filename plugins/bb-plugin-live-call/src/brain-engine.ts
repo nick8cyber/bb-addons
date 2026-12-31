@@ -90,6 +90,8 @@ export interface BrainStartArgs {
 }
 
 export interface BrainRuntimeOptions {
+  keyEvent?: (key: string, event: string) => void;
+  eligible?: (key: string) => boolean;
   sdk: BbPluginApi["sdk"];
   config?: BrainEngineConfig;
   /** Ключи Gemini плагина; пусто — движка `gemini` нет. */
@@ -380,17 +382,21 @@ export class BrainRuntime {
     let overloaded = false;
     for (let attempt = 0; attempt < this.keys.length * (overloaded ? 4 : 2); attempt++) {
       if (this.closed) throw new Error("звонок завершён");
+      const key = this.keys[attempt % this.keys.length];
+      if (this.opts.eligible && !this.opts.eligible(key)) continue;
       const round = attempt / this.keys.length;
       if (round >= 1 && Number.isInteger(round)) await new Promise((r) => setTimeout(r, GEMINI_ROUND_PAUSE_MS[round - 1]));
       let res: Response;
       try {
         res = await (this.opts.fetchImpl ?? fetch)(`${GEMINI_URL}${this.config.geminiModel}:generateContent`, {
           method: "POST",
-          headers: { "content-type": "application/json", "x-goog-api-key": this.keys[attempt % this.keys.length] },
+          redirect: "error",
+          headers: { "content-type": "application/json", "x-goog-api-key": key },
           body,
           signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS)]),
         });
       } catch (e) {
+        if (!this.closed) this.opts.keyEvent?.(key, "network");
         lastError = `Gemini: ${(e as Error)?.name === "TimeoutError" ? "нет ответа за 60 с" : "сеть недоступна"}`;
         continue;
       }
@@ -399,7 +405,8 @@ export class BrainRuntime {
         error?: { message?: string };
       } | null;
       if (!res.ok) {
-        lastError = `Gemini ${res.status}: ${data?.error?.message ?? "ошибка"}`;
+        lastError = `Gemini ${res.status}: ${data?.error?.message ?? "ошибка"}`.split(key).join("[redacted]");
+        this.opts.keyEvent?.(key, res.status === 400 && /api key/i.test(lastError) ? "auth" : String(res.status));
         overloaded = res.status >= 500;
         // 400 и 404 — неверный запрос или модель: другой ключ не поможет. Неверный ключ тоже приходит как 400.
         if ((res.status === 400 && !/api key/i.test(lastError)) || res.status === 404) break;
@@ -411,6 +418,7 @@ export class BrainRuntime {
         .map((p) => p.text as string)
         .join("")
         .trim();
+      this.opts.keyEvent?.(key, text ? "ok" : "error");
       if (text) return { content: { role: "model", parts: candidate!.content!.parts }, text };
       lastError = `Gemini: пустой ответ (${candidate?.finishReason ?? "без причины"})`;
     }

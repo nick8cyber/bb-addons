@@ -1,3 +1,4 @@
+import "./mock-voice-keys.js";
 /**
  * Проверяемые критерии приёмки §14.9 (коммит b73fedb, Round-6):
  * Stderr: критерии 1–7.

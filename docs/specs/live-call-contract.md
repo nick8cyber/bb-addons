@@ -19,9 +19,7 @@ tags: [live-call, contract]
 
 | Ключ (`bb.settings.define`) | Тип | По умолчанию | Правила |
 |---|---|---|---|
-| `geminiKeys` | secret, строки | — | 1–2 ключа AI Studio, по одному на строку. Первый — основной, второй — запасной. Нет ключей → `needsConfiguration`. В extended нужны оба (VOICE=k1, ROUTER=k2): старт звонка в extended с одним ключом → фоллбэк в normal + `warning { code: "extended_unavailable" }` |
-| `defaultMode` | `"normal" \| "extended"` | `"extended"` (владелец 03.11; `normal` в интерфейсе — «Быстрый») | Режим нового звонка. После звонка сохраняется последний выбранный (`lastMode` в хранилище плагина) |
-| `extendedThinkingLevel` | `"LOW" \| "MEDIUM" \| "HIGH"` | `"LOW"` | Только для VOICE в режиме `extended` |
+| [Ключи API](../voice-keys.md) | общий список | — | Gemini STT Live Voice → Ключи API. При пустом списке звонок возвращает `no_keys`. |
 | `voice` | строка из 30 голосов | `"Algenib"` | `generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` (у 3.8-live speechConfig внутри generationConfig — проверено пробой 02.11, в корне setup отклоняется 1007) |
 | `languageCode` | строка | `"ru-RU"` | `generationConfig.speechConfig.languageCode` |
 | `echoMode` | `"auto" \| "headphones" \| "duck"` | `"auto"` | `duck` — микрофон приглушается, пока говорит агент |
@@ -65,7 +63,7 @@ bytes 5..   PCM16 LE, моно: 0x01 — 16 кГц, 20 мс = 640 байт; 0x02
 
 | `type` | Поля |
 |---|---|
-| `ready` | `callId`, `mode`, `voice`, `keys: { active: 1\|2, of: 1\|2 }` — число настроенных ключей. В extended VOICE и ROUTER всегда на k1 и k2, запаса нет |
+| `ready` | `callId`, `mode`, `voice`, `keys: { active: number, of: number }` — число настроенных ключей. В extended VOICE и ROUTER всегда на k1 и k2, запаса нет |
 | `thread` | `threadId` — тред звонка создан (первая законченная реплика владельца); до этого кадра треда нет |
 | `state` | `state: "connecting"\|"listening"\|"thinking"\|"speaking"\|"working"\|"reconnecting"\|"muted"\|"ended"`, `detail?` |
 | `transcript` | `role: "owner"\|"agent"`, `text`, `final: boolean`, `turnSeq?` |
@@ -84,7 +82,7 @@ bytes 5..   PCM16 LE, моно: 0x01 — 16 кГц, 20 мс = 640 байт; 0x02
 
 ## 3. Gemini Live (сервер → Google)
 
-- `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`. Ключ из `geminiKeys`. Клиентские заголовки не пересылаются (ADR-0005).
+- `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`. Ключ из общего списка Gemini. Клиентские заголовки не пересылаются (ADR-0005).
 - Общий `setup`: `generationConfig: { responseModalities: ["AUDIO"], speechConfig (§1) }`, `inputAudioTranscription: {}`, `outputAudioTranscription: {}`, `sessionResumption: { handle? }`, `contextWindowCompression: { triggerTokens: 20000, slidingWindow: { targetTokens: 10000 } }` (числа уточняет Ф0).
 
 | Сессия | `model` | Отличия `setup` |
@@ -98,8 +96,8 @@ bytes 5..   PCM16 LE, моно: 0x01 — 16 кГц, 20 мс = 640 байт; 0x02
 - Вставка текста в сессию, два кадра и правило выбора:
   - `clientContent { role: "user", turns: [text], turnComplete }` — всё, что инициирует сервер: `[СИСТЕМА]`-пакеты результатов, проактивные события, итог при смене ключа (`turnComplete: true` — модель отвечает голосом); сводка «что сейчас в BB» на старте и пересказ при handover (`turnComplete: false` — модель молчит, ждёт владельца). `clientContent`, а не `realtimeInput.text`, чтобы вставки не попадали во `inputTranscription` и не засоряли транскрипт звонка;
   - `realtimeInput { text }` — только реплика владельца в ROUTER (вариант А): транскрипт ROUTER никому не виден, его звук выбрасывается.
-- `goAway` → переподключение тем же ключом с последним `newHandle` до истечения `timeLeft`.
-- 429 / `RESOURCE_EXHAUSTED` / закрытие с кодом квоты → `KeyPool` переходит на запасной ключ: новая сессия + пересказ из `ContextLedger` (последние 10 реплик + сводка ≤800 токенов, `clientContent`, `turnComplete: false`). Запасного нет → `error { code: "quota_all_keys" }`.
+- `goAway` → перед переподключением сверяем ключ с общим списком. Если он доступен, используем последний `newHandle` до истечения `timeLeft`. При смене ключа начинаем сессию без старого handle.
+- Отказ доступа, 429 или `RESOURCE_EXHAUSTED` → `KeyPool` пропускает удалённые, отключённые и временно недоступные ключи и выбирает следующий из списка на момент начала звонка: новая сессия + пересказ из `ContextLedger` (последние 10 реплик + сводка ≤800 токенов, `clientContent`, `turnComplete: false`). Запасного нет → `error { code: "quota_all_keys" }`.
 - `usageMetadata` суммируется за скользящие 60 с. Больше 50 000 → `warning { code: "tpm_near_limit" }`. Ключ заранее не меняется.
 - Входящий аудиопоток от Google (`LiveClient`, [ADR-0054](../adr/0054-live-call-worklet-playback-and-bridge-hardening.md)): `ws.binaryType = "arraybuffer"`, резервное чтение `Blob` сериализуется в строгую FIFO-цепочку; принимаются только части без `mimeType` либо с `audio/pcm*` / `audio/l16*`; base64 декодируется через `Buffer.from(data, "base64")`; нечётный остаточный байт (`pcmResidual`) переносится в начало следующего чанка того же хода и сбрасывается на `interrupted` / `turnComplete`. По `turnComplete` для открытого аудио-хода сервер пересылает браузеру нулевой бинарный кадр `0x02` (`pcm.length === 0`), фиксирующий `eof` хода перед `playback_drained`.
 
@@ -241,7 +239,7 @@ type Verdict = "approved" | "hint" | "cancelled" | "expired" | "not_confirmed";
 ## 9. Хранилище и CLI
 
 - `bb.storage` — доступ плагина к своему SQLite: `bb.storage.database()` открывает `<dataDir>/plugins/live-call/data.db` (better-sqlite3, WAL, busy_timeout 5000, один хэндл на загрузку плагина); миграции — `bb.storage.migrate(db, statements)` (append-only). Схема: `calls(id, thread_id, started_at, ended_at, mode_history JSON, key_switches INT, end_reason)`, `call_events(call_id, seq, ts, kind, payload JSON)`. Хранится 90 дней: `CallStore.rotate()` вызывается при загрузке плагина и далее раз в 24 ч; таймер снимается в `bb.onDispose`. Удаляются `calls` со `started_at` старше 90 дней, их `call_events`, а также осиротевшие записи `call_events` с `ts` старше 90 дней (включая системные события `"browser"` и `"registry"` без строки в `calls`; подготовленные SQL-выражения и счётчик `seq` активных звонков кэшируются в памяти, ADR-0054). Файлы мозгового центра `<dataDir>/plugins/live-call/brain-files/brain-history-<callId>.txt` удаляет та же ротация — по `mtime` старше **90 дней** (срок — решение куратора 05.11 по аналогии со звонками, подтверждено владельцем 06.11). `voice_memory` и снимки реестра `project_registry_*` не ротируются. (PLUG-120 п. 10) Мелкие настройки (последний режим) — `bb.storage.kv` (значения ≤256 КБ).
-- RPC (`bb.rpc`): `status → { configured, keys: 0|1|2, activeCall: { callId, threadId, mode, startedAt } | null }`, `probe → { extendedNativeTools: boolean, checkedAt }`.
+- RPC (`bb.rpc`): `status → { configured, keys: number, activeCall: { callId, threadId, mode, startedAt } | null }`, `probe → { extendedNativeTools: boolean, checkedAt }`.
 - CLI `bb call`: `status`, `calls [--limit N]`, `transcript <callId>`, `probe [--json]` — проверка нативных вызовов Extended одной сессией, только отчёт, режимы не меняет.
 
 ## 10. Связь с приёмкой
@@ -454,7 +452,7 @@ CLI: `bb call tool <имя> [json]` — выполнить инструмент 
 
 | Настройка плагина | По умолчанию | Смысл |
 | --- | --- | --- |
-| `brainEngine` | `agent` | `agent` — скрытый тред BB; `gemini` — Gemini API на ключах `geminiKeys` |
+| `brainEngine` | `agent` | `agent` — скрытый тред BB; `gemini` — Gemini API на общих ключах Gemini |
 | `brainProvider`, `brainModel`, `brainReasoning` | `agy`, `gemini-helium`, `high` | что передаётся в `threads.spawn` |
 | `brainGeminiModel`, `brainGeminiThinking` | `gemini-3.5-flash-lite`, `high` | модель и `thinkingLevel` движка `gemini` |
 

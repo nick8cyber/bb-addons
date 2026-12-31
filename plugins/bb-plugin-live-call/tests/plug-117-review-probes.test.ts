@@ -1,3 +1,4 @@
+import { keys } from "./mock-voice-keys.js";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -622,7 +623,7 @@ describe("Round-7 independent review probes", () => {
   describe("R7-1 hello at server.ts:578 force-kills live call connectors", () => {
     it("concurrent thread-hello reaching line 578 after call A became active must not SIGKILL A's connector", async () => {
       const cfg = fixture("const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);");
-      const mock = await approvedMock(cfg, { geminiKeys: "fake_review_key" });
+      const mock = await approvedMock(cfg);
       let sessionA: CallSession | undefined;
       const realSessionStart = CallSession.prototype.start;
       vi.spyOn(CallSession.prototype, "start").mockImplementation(async function (
@@ -865,7 +866,7 @@ describe("Round-7 independent review probes", () => {
   describe("R7-7 stop-failed events", () => {
     it("one stop failure in end() writes one call event", async () => {
       const cfg = fixture("const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);");
-      const mock = await approvedMock(cfg, { geminiKeys: "fake_review_key" });
+      const mock = await approvedMock(cfg);
       const children = interceptSignals();
       let session: CallSession | undefined;
       const realSessionStart = CallSession.prototype.start;
@@ -1142,6 +1143,7 @@ describe("Round-5 adjusted review probes", () => {
         const after = await mock.getCli().run(["connectors", "--project", "project_empty"]);
         expect(after.exitCode).toBe(0);
         expect(after.stdout).not.toContain("идёт звонок");
+        keys.mockReturnValueOnce([]);
         const sock2 = { send: vi.fn(), close: vi.fn() };
         await mock
           .getWs()
@@ -1156,7 +1158,7 @@ describe("Round-5 adjusted review probes", () => {
 
     it("failed CALL cleanup must keep CLI busy until actual exit", async () => {
       const cfg = fixture("const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);");
-      const mock = await approvedMock(cfg, { geminiKeys: "fake_review_key" });
+      const mock = await approvedMock(cfg);
       const children = interceptSignals();
       let session: CallSession | undefined;
       const realSessionStart = CallSession.prototype.start;
@@ -1350,7 +1352,7 @@ describe("Round-8 Opus independent review probes", () => {
   describe("R8-A гонка двух hello по проекту (§14.8 п. 1а)", () => {
     it("одновременные hello A и B: ровно один ready, второй busy; коннектор первого не получает сигналов", async () => {
       mockVoice();
-      const mock = await approvedMock(fixture({ pre: "const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);" }), { geminiKeys: "fake_review_key" });
+      const mock = await approvedMock(fixture({ pre: "const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);" }));
       const sessions: CallSession[] = [];
       const realStart = CallSession.prototype.start;
       vi.spyOn(CallSession.prototype, "start").mockImplementation(async function (this: CallSession) {
@@ -1384,9 +1386,7 @@ describe("Round-8 Opus independent review probes", () => {
   describe("R8-B живой звонок + диагностика (§14.8 п. 1б, 1в)", () => {
     it("CLI во время старта и во время звонка — busy без сигналов коннектору звонка; после конца — exit 0", async () => {
       mockVoice();
-      const mock = await approvedMock(fixture({ pre: "const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);", tools: ["read_probe"], initDelayMs: 400 }), {
-        geminiKeys: "fake_review_key",
-      });
+      const mock = await approvedMock(fixture({ pre: "const __ownerPpid=process.ppid;setInterval(()=>{if(process.ppid!==__ownerPpid)process.exit(0);},1000);", tools: ["read_probe"], initDelayMs: 400 }));
       let session: CallSession | undefined;
       const realStart = CallSession.prototype.start;
       vi.spyOn(CallSession.prototype, "start").mockImplementation(async function (this: CallSession) {
@@ -1552,7 +1552,7 @@ describe("Round-8 Opus independent review probes", () => {
       mockVoice();
       const mock = await approvedMock(
         fixture({ initError: '"auth rejected for token "+process.env.FAKE_TOK', secrets: ["FAKE_TOK"] }),
-        { geminiKeys: "fake_review_key", projectSecrets: "FAKE_TOK=k9z" },
+        { projectSecrets: "FAKE_TOK=k9z" },
       );
       let session: CallSession | undefined;
       const realStart = CallSession.prototype.start;

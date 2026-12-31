@@ -14,14 +14,13 @@
 
 1. **Gemini Live STT** (основной) — WebSocket `BidiGenerateContent`, модель
    `gemini-3.5-transcribe-live`. Ключи — те же, что у плагина live-call
-   (настройка `geminiKeys`, 1–2 ключа).
+   ([общий список Gemini](../voice-keys.md)).
 2. **Codex** (фоллбэк №1) — повторяет транспорт встроенного `provider-codex`:
    `~/.codex/auth.json` → `chatgpt.com/backend-api/transcribe` (ChatGPT) или
    `api.openai.com/v1/audio/transcriptions` (API key), модель `gpt-transcribe`.
    Подписка ChatGPT, отдельного ключа не нужно.
 3. **Groq** (фоллбэк №2) — `api.groq.com/openai/v1/audio/transcriptions`,
-   модель `whisper-large-v3-turbo`, ключ — настройка `groqApiKey`
-   (на стенде пока пусто — стадия пропускается).
+   модель `whisper-large-v3-turbo`, ключи берутся из списка Groq. Без них этап пропускается.
 
 Выбор сервиса — `bb settings ai-services set voice <serviceId> --plugin voice-stt`
 или Settings → AI services → voice. Отдельный код «какой движок сработал»
@@ -81,15 +80,13 @@ devDependencies: `@get-bb/plugin-sdk` (та же линия, что у live-call
 
 | ключ | тип | secret | умолчание | назначение |
 |---|---|---|---|---|
-| `geminiKeys` | string | да | — | 1–2 ключа Gemini AI Studio построчно (как у live-call). |
-| `groqApiKey` | string | да | — | ключ Groq; пусто = стадия Groq пропускается. |
+| Ключи API | список | да | — | Общие ключи Gemini и резервные ключи Groq. |
 | `language` | string | нет | `""` | BCP-47 (`ru`, `ru-RU`); пусто = автодетект. Валидация `^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$`, невалидно → null. Gemini получает как есть (`languageCodes`), для Groq срезается регион (`ru-RU`→`ru`, ISO-639-1). |
 | `geminiLiveModel` | string | нет | `gemini-3.5-transcribe-live` | live-модель; `models/` добавляется в setup. |
 | `groqModel` | string | нет | `whisper-large-v3-turbo` | батч-модель Groq. |
 | `transcriptionMode` | select | нет | `smart` | `inputAudioTranscription.mode` Gemini Live: `smart` — чистка дисфлюэнсий/самокоррекций и форматирование; `verbatim` — дословный транскрипт без правки. На проводе uppercase (`SMART`/`VERBATIM`); на Groq/Codex не действует. Невалидное значение нормализуется в `smart`. |
 
-Чтение `geminiKeys`: `raw.split(/\r?\n/).map(trim).filter(Boolean).slice(0,2)` —
-ровно как `keysList` в live-call.
+Сервер передаёт доверенному хосту доступные ключи по приоритету. Хост возвращает индексы попыток и коды результатов.
 
 ### 4.2. Регистрация сервиса
 
@@ -173,6 +170,7 @@ const contract = {
         geminiKeys: z.array(z.string()),
         geminiLiveModel: z.string(),
         groqApiKey: z.string().nullable(),
+        groqKeys: z.array(z.string()).optional(),
         groqModel: z.string(),
         language: z.string().nullable(),   // сервер нормализует "" → null
       }).strict(),
@@ -219,7 +217,7 @@ const contract = {
    - сбой с `/Input stream rate exceeded/i` в тексте — второй ключ тем же
      буфером не пробуется (`break`), сразу codex → groq.
 4. **Стадия Codex** (§7): любой сбой → Groq.
-5. **Стадия Groq** (§8): нет ключа — пропуск; любой сбой → финальная ошибка.
+5. **Стадия Groq** (§8): нет ключа — пропуск; при сбое — следующий доступный ключ в пределах бюджета времени.
 6. Итог: первый непустой текст побеждает; `engine` = `"gemini-live" | "codex" |
    "groq"` (в лог/CLI; ядру уходит только text). Все стадии упали →
    `{ok:false, code, message}` — message собирает причины по стадиям
@@ -485,7 +483,7 @@ env honoured, иначе `~/.codex`.
 
 1. `npx vitest run`, `npx tsc --noEmit`, `bb plugin build .` — зелёные.
 2. `bb plugin install <path>` → `bb plugin list` — running.
-3. `bb plugin config voice-stt set geminiKeys '<те же ключи, что у live-call>'`.
+3. Добавить ключи в настройках Gemini STT Live Voice → Ключи API.
 4. `bb settings ai-services set voice gemini-live --plugin voice-stt` →
    `bb settings ai-services` показывает `voice → Gemini Live STT`.
 5. `bb voice transcribe <test.webm>` на реальном файле с речью — текст на выходе;

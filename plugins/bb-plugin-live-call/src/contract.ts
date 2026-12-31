@@ -102,7 +102,7 @@ export const serverFrame = z.discriminatedUnion("type", [
     callId: z.string(),
     mode: z.enum(["normal", "extended"]),
     voice: z.string(),
-    keys: z.object({ active: z.number().int().min(1).max(2), of: z.number().int().min(1).max(2) }),
+    keys: z.object({ active: z.number().int().min(1), of: z.number().int().min(1) }),
     targetThreadId: z.string().optional(),
     targetProjectId: z.string().optional(),
   }),
@@ -150,8 +150,8 @@ export const serverFrame = z.discriminatedUnion("type", [
   z.object({ type: z.literal("mode"), mode: z.enum(["normal", "extended"]), switching: z.boolean() }),
   z.object({
     type: z.literal("key"),
-    active: z.number().int().min(1).max(2),
-    of: z.number().int().min(1).max(2),
+    active: z.number().int().min(1),
+    of: z.number().int().min(1),
     reason: z.enum(["quota", "unavailable"]),
   }),
   z.object({

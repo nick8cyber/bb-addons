@@ -1,3 +1,4 @@
+import "./mock-voice-keys.js";
 /**
  * PLUG-120 Волна 2: Тесты по контракту §14.1, §14.6, §14.10
  * П. 4: Устранение утечек секретов с " и \ (JSON-экранированные формы E′)
@@ -603,7 +604,7 @@ describe("PLUG-120 волна 2: п. 8 (регрессия, закрыт PLUG-11
 
   it("одновременные hello A и B по треду: ровно один ready, второй busy (§14.8)", async () => {
     mockVoice();
-    const mock = createMockPluginApi({ geminiKeys: "fake_review_key" });
+    const mock = createMockPluginApi();
     await plugin(mock.api as never);
     const sessions: CallSession[] = [];
     const realStart = CallSession.prototype.start;
