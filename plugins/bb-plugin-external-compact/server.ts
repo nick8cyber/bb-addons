@@ -1,10 +1,5 @@
-/**
- * bb-plugin-external-compact (спека docs/specs/external-compact.md): настройки,
- * RPC compactThread/status, CLI `bb external-compact`.
- *
- * Ключи Gemini — secret-настройка; в логи, stdout и RPC-ответы идут только их
- * количество, никогда значения.
- */
+/** Shared Gemini credentials stay on the server. */
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import {
   cliCommand,
   defineCli,
@@ -17,20 +12,15 @@ import {
   continuationTargetFrom,
   ExternalCompactError,
   exportThreadHistory,
-  parseGeminiKeys,
   summarizeWithGemini,
   SUMMARIZER_MODEL,
   type CompactThreadDeps,
 } from "./src/external-compact.js";
 
 export default async function plugin(bb: BbPluginApi) {
+  const pool = poolFor(bb.server?.experimental_dataDir);
+  migrateFile(pool, bb.server?.experimental_dataDir, "external-compact", "geminiApiKey", "gemini");
   const settings = bb.settings.define({
-    geminiApiKey: {
-      type: "string",
-      secret: true,
-      label: "Ключи API провайдера (Gemini / AI Studio)",
-      description: "1–2 ключа, по одному на строку (второй — фолбэк на 429)",
-    },
     model: {
       type: "string",
       default: SUMMARIZER_MODEL,
@@ -46,7 +36,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const getKeys = async (): Promise<string[]> =>
-    parseGeminiKeys((await settings.get()).geminiApiKey);
+    pool.keys("gemini");
   const getAutoArchive = async (): Promise<boolean> =>
     (await settings.get()).autoArchiveSource ?? false;
   const getModel = async (): Promise<string> =>
@@ -61,7 +51,7 @@ export default async function plugin(bb: BbPluginApi) {
       model,
       autoArchiveSource: await getAutoArchive(),
       ...(keys.length === 0
-        ? { note: "geminiApiKey не настроен — задайте 1–2 ключа в настройках плагина" }
+        ? { note: "Нет доступных ключей Gemini. Проверьте Voice STT → Ключи API." }
         : {}),
     };
   };
@@ -113,7 +103,10 @@ export default async function plugin(bb: BbPluginApi) {
     },
     summarize: async (history, keys) => {
       const model = await getModel();
-      return summarizeWithGemini(history, keys, { model });
+      return summarizeWithGemini(history, await getKeys(), {
+        model,
+        report: (key, status) => pool.record(key, status === 200 ? "ok" : classify(status))
+      });
     },
     spawnContinuation: async (target, prompt) => {
       if (!target.projectId) {

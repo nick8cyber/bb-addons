@@ -12,7 +12,6 @@ import {
   isCompactionOffered,
   mapGeminiHttpError,
   MAX_CHUNKS,
-  parseGeminiKeys,
   pickChunkCuts,
   SAFE_SINGLE_PASS_TOKENS,
   sizeGate,
@@ -50,21 +49,6 @@ function makeDeps(overrides: Partial<CompactThreadDeps> = {}): CompactThreadDeps
     ...overrides,
   };
 }
-
-describe("parseGeminiKeys", () => {
-  it("разбирает 1–2 ключа по строкам, пропуская пустые", () => {
-    expect(parseGeminiKeys("  key-a \n\nkey-b\n")).toEqual(["key-a", "key-b"]);
-    expect(parseGeminiKeys("key-a")).toEqual(["key-a"]);
-  });
-  it("пусто/undefined → []", () => {
-    expect(parseGeminiKeys(undefined)).toEqual([]);
-    expect(parseGeminiKeys(null)).toEqual([]);
-    expect(parseGeminiKeys("  \n \n")).toEqual([]);
-  });
-  it("дедупликация и крышка в 2 ключа", () => {
-    expect(parseGeminiKeys("a\na\nb\nc")).toEqual(["a", "b"]);
-  });
-});
 
 describe("isCompactionOffered", () => {
   it("compactionOfferAt в прошлом → true", () => {
@@ -135,14 +119,25 @@ describe("summarizeWithGemini", () => {
     expect((init.headers as Record<string, string>)["x-goog-api-key"]).toBe("k1");
   });
 
+  it("rotates on a rejected credential even when Google returns HTTP 400", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("API_KEY_INVALID", { status: 400 }))
+      .mockResolvedValueOnce(okResponse("backup"));
+    const report = vi.fn();
+    await expect(summarizeWithGemini("hist", ["k1", "k2"], { fetchImpl, report })).resolves.toBe("backup");
+    expect(report.mock.calls).toEqual([["k1", 401], ["k2", 200]]);
+  });
+
   it("429 на первом ключе → фолбэк на второй", async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(new Response("quota", { status: 429 }))
       .mockResolvedValueOnce(okResponse("ok-by-second"));
+    const report = vi.fn();
     await expect(
-      summarizeWithGemini("hist", ["k1", "k2"], { fetchImpl }),
+      summarizeWithGemini("hist", ["k1", "k2"], { fetchImpl, report }),
     ).resolves.toBe("ok-by-second");
+    expect(report.mock.calls).toEqual([["k1", 429], ["k2", 200]]);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 

@@ -4,7 +4,10 @@
  * 1) RPC `liveFallback` через `callTranscribe`;
  * 2) замыкание `liveFallback` WS-финиша (`fallback` в `createLiveVoiceHandler`).
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin, {
   HOST_RETRY_DELAY_MS,
@@ -41,6 +44,8 @@ const speechPcm = (): Buffer => {
 
 interface MockServerHarness {
   rpcHandlers: {
+    saveKey: (args: object) => Promise<{ id: string; created: boolean; rows: { id: string; }[]; }>;
+    keyManager: (args: object) => Promise<{ id: string; }[]>;
     liveToken: () => Promise<{ token: string }>;
     clientLog: (input: { msg: string }) => Promise<Record<string, never>>;
     liveFallback: (input: {
@@ -60,7 +65,7 @@ interface MockServerHarness {
   ) => void;
 }
 
-async function setupServer(opts: { withOnDispose?: boolean } = {}): Promise<MockServerHarness> {
+async function setupServer(opts: { withOnDispose?: boolean; instance?: string; } = {}): Promise<MockServerHarness> {
   let primaryHostId: string | null = "host-1";
   const hostCalls: MockServerHarness["hostCalls"] = [];
   const logs: string[] = [];
@@ -79,12 +84,12 @@ async function setupServer(opts: { withOnDispose?: boolean } = {}): Promise<Mock
   let capturedRpc: MockServerHarness["rpcHandlers"] | null = null;
   let capturedWs: LiveVoiceWsHandler | null = null;
 
+  const instance = opts.instance ?? crypto.randomUUID();
+  if (!opts.instance) (await import("@bb-addons/voice-keys")).poolFor(instance).add("gemini", "synthetic-key-for-retry");
   const bb = {
     settings: {
       define: () => ({
         get: async () => ({
-          geminiKeys: "k-test-1",
-          groqApiKey: "",
           language: "",
           geminiLiveModel: "gemini-3.5-transcribe-live",
           groqModel: "whisper-large-v3-turbo",
@@ -95,6 +100,7 @@ async function setupServer(opts: { withOnDispose?: boolean } = {}): Promise<Mock
         }),
       }),
     },
+    server: { experimental_dataDir: instance },
     hosts: {
       experimental_client: () => {
         const clientName: "host" | "liveHost" = clientIndex++ === 0 ? "host" : "liveHost";
@@ -163,7 +169,14 @@ async function setupServer(opts: { withOnDispose?: boolean } = {}): Promise<Mock
   };
 }
 
+let testHome: string;
+beforeEach(() => {
+  testHome = mkdtempSync(join(tmpdir(), "voice-home-"));
+  vi.stubEnv("HOME", testHome);
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(testHome, { recursive: true, force: true });
   __setLiveSessionFactoryForTests(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -309,4 +322,28 @@ describe("server host retry (§4.3а, P8–P9)", () => {
     await h.disposeHooks[0]!();
     expect(h.logs).toContain("live-worker: disposed");
   });
+});
+
+it("manages shared keys via settings RPC, checks each key and returns metadata only", async () => {
+  const h = await setupServer({ instance: crypto.randomUUID(), withOnDispose: true });
+  const fake = vi.fn(async () => new Response("{}", { status: 200 }));
+  vi.stubGlobal("fetch", fake);
+  try {
+    const secret = "synthetic-key-for-demo-only";
+    const input = { provider: "gemini", secret, label: "Первый" };
+    const result = await h.rpcHandlers.saveKey(input);
+    expect(result.created).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    await h.rpcHandlers.keyManager({ action: "enable", id: result.id, enabled: false });
+    const duplicate = await h.rpcHandlers.saveKey({ ...input, label: "Другой" });
+    expect(duplicate).toMatchObject({ created: false, id: result.id, rows: [{ label: "Первый", enabled: 0 }] });
+    expect(fake).not.toHaveBeenCalled();
+    await h.rpcHandlers.keyManager({ action: "enable", id: result.id, enabled: true });
+    const rows = await h.rpcHandlers.keyManager({ action: "check", id: result.id });
+    expect(fake).toHaveBeenCalledTimes(1);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain(secret);
+    expect(JSON.stringify(h.logs)).not.toContain(secret);
+    expect(await h.rpcHandlers.keyManager({ action: "remove", id: rows[0].id })).toEqual([]);
+  } finally { vi.unstubAllGlobals(); for (const release of h.disposeHooks) await release(); }
 });

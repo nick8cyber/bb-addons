@@ -4,6 +4,7 @@
  * валидатор bb 0.48.1), мост к host-энтри как у provider-codex, CLI
  * `bb voice-stt`.
  */
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -116,7 +117,30 @@ interface EngineStatus {
 }
 
 /** RPC для фронтенда живого режима (спека §4.1, §4.3а). */
+const providerSchema = z.enum(["gemini", "groq"]);
+const poolRow = z.object({
+  label: z.string(), enabled: z.number(), priority: z.number(),
+  pauses: z.array(z.object({ model: z.string(), until: z.number() })),
+  id: z.string(), provider: providerSchema, added: z.number(), until: z.number(),
+  successes: z.number(), failures: z.number(), last: z.string(), checked: z.number(), probe: z.string()
+}).strict();
+const labelSchema = z.string().trim().max(40).refine(v => !/[\x00-\x1f]|AIza[\w-]{15}|gsk_[\w-]{10}/.test(v));
 const rpcContract = defineRpcContract({
+  saveKey: {
+    input: z.object({ provider: providerSchema, label: labelSchema, secret: z.string().min(1).max(512) }).strict(),
+    output: z.object({ id: z.string().uuid(), created: z.boolean(), rows: z.array(poolRow) }).strict()
+  },
+  keyManager: {
+    input: z.discriminatedUnion("action", [
+      z.object({ action: z.literal("list") }).strict(),
+      z.object({ action: z.literal("rename"), id: z.string().uuid(), label: labelSchema }).strict(),
+      z.object({ action: z.literal("enable"), id: z.string().uuid(), enabled: z.boolean() }).strict(),
+      z.object({ action: z.literal("move"), id: z.string().uuid(), move: z.union([z.literal(-1), z.literal(1)]) }).strict(),
+      z.object({ action: z.literal("remove"), id: z.string().uuid() }).strict(),
+      z.object({ action: z.literal("check"), id: z.string().uuid() }).strict()
+    ]),
+    output: z.array(poolRow)
+  },
   liveToken: {
     input: z.object({}).strict(),
     output: z.object({ token: z.string() }).strict(),
@@ -141,19 +165,10 @@ const rpcContract = defineRpcContract({
 });
 
 export default async function plugin(bb: BbPluginApi) {
+  const pool = poolFor(bb.server?.experimental_dataDir);
+  migrateFile(pool, bb.server?.experimental_dataDir, "voice-stt", "geminiKeys", "gemini");
+  migrateFile(pool, bb.server?.experimental_dataDir, "voice-stt", "groqApiKey", "groq");
   const settings = bb.settings.define({
-    geminiKeys: {
-      type: "string",
-      secret: true,
-      label: "Ключи Gemini (AI Studio)",
-      description: "1–2 ключа, по одному на строку — те же, что у live-call. Первый — основной.",
-    },
-    groqApiKey: {
-      type: "string",
-      secret: true,
-      label: "Ключ Groq",
-      description: "Фоллбэк №2 (whisper-large-v3-turbo). Пусто — стадия Groq пропускается.",
-    },
     language: {
       type: "string",
       label: "Язык",
@@ -212,14 +227,12 @@ export default async function plugin(bb: BbPluginApi) {
   /** Настройки → config host RPC; "" языка нормализуется в null (спека §5). */
   const readConfig = async (): Promise<TranscribeConfig> => {
     const s = await settings.get();
+    const groqKeys = pool.keys("groq");
     return {
-      geminiKeys: str(s.geminiKeys)
-        .split(/\r?\n/)
-        .map((k) => k.trim())
-        .filter(Boolean)
-        .slice(0, 2),
+      geminiKeys: pool.keys("gemini"),
       geminiLiveModel: str(s.geminiLiveModel, DEFAULT_GEMINI_MODEL),
-      groqApiKey: str(s.groqApiKey) || null,
+      groqApiKey: groqKeys[0] ?? null,
+      groqKeys,
       groqModel: str(s.groqModel, DEFAULT_GROQ_MODEL),
       language: normalizeLanguage(s.language),
       transcriptionMode: normalizeTranscriptionMode(s.transcriptionMode),
@@ -230,11 +243,7 @@ export default async function plugin(bb: BbPluginApi) {
   const readLiveConfig = async (): Promise<LiveVoiceConfig> => {
     const s = await settings.get();
     return {
-      geminiKeys: str(s.geminiKeys)
-        .split(/\r?\n/)
-        .map((k) => k.trim())
-        .filter(Boolean)
-        .slice(0, 2),
+      geminiKeys: pool.keys("gemini"),
       geminiLiveModel: str(s.geminiLiveModel, DEFAULT_GEMINI_MODEL),
       language: normalizeLanguage(s.language),
       transcriptionMode: normalizeTranscriptionMode(s.transcriptionMode),
@@ -253,6 +262,14 @@ export default async function plugin(bb: BbPluginApi) {
     return hostId;
   };
 
+  function account(config: TranscribeConfig, result: TranscribeOutput) {
+    for (const a of result.attempts ?? []) {
+      const key = (a.provider === "gemini" ? config.geminiKeys : config.groqKeys)?.[a.index];
+      if (key) pool.record(key, a.code === "ok" ? "ok" : classify(a.code));
+    }
+    const { attempts, ...response } = result;
+    return response;
+  }
   const callTranscribe = async (
     audio: { bytes: Buffer; mimeType: string; filename: string },
     hint: string | null,
@@ -262,7 +279,7 @@ export default async function plugin(bb: BbPluginApi) {
       async () => {
         const config = await readConfig();
         const hostId = await requirePrimaryHostId();
-        return await host.call(
+        return account(config, await host.call(
           "voice-stt.transcribe",
           {
             audioBase64: audio.bytes.toString("base64"),
@@ -273,7 +290,7 @@ export default async function plugin(bb: BbPluginApi) {
             timeoutMs: CHAIN_TIMEOUT_MS,
           },
           { hostId, signal, timeoutMs: HOST_CALL_TIMEOUT_MS },
-        );
+        ));
       },
       { signal },
     );
@@ -431,7 +448,7 @@ export default async function plugin(bb: BbPluginApi) {
     withHostRetry(async () => {
       const config = await readConfig();
       const hostId = await requirePrimaryHostId();
-      return await liveHost.call(
+      return account(config, await liveHost.call(
         "voice-stt.transcribe",
         {
           audioBase64: Buffer.from(wav).toString("base64"),
@@ -443,7 +460,7 @@ export default async function plugin(bb: BbPluginApi) {
           skipStages: ["gemini-live"],
         },
         { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
-      );
+      ));
     });
 
   bb.http.experimental_websocket(
@@ -451,6 +468,7 @@ export default async function plugin(bb: BbPluginApi) {
     createLiveVoiceHandler({
       tokens: liveTokens,
       readConfig: readLiveConfig,
+      keyEvent: (key, code) => pool.record(key, code === "ok" ? "ok" : classify(code)),
       createSession: (options) =>
         testLiveSessionFactory !== null
           ? testLiveSessionFactory({ ...options, log: liveLog })
@@ -462,6 +480,18 @@ export default async function plugin(bb: BbPluginApi) {
   );
 
   bb.rpc.register(rpcContract, {
+    saveKey: async ({ provider, secret, label }) => {
+      const result = pool.save(provider, secret, label);
+      return { ...result, rows: z.array(poolRow).parse(pool.list()) };
+    },
+    keyManager: async input => {
+      if (input.action === "remove") pool.remove(input.id);
+      if (input.action === "check") await pool.check(input.id);
+      if (input.action === "rename") pool.update(input.id, { label: input.label });
+      if (input.action === "enable") pool.update(input.id, { enabled: input.enabled });
+      if (input.action === "move") pool.update(input.id, { move: input.move });
+      return z.array(poolRow).parse(pool.list());
+    },
     liveToken: async () => {
       if (!(await liveInputEnabled())) {
         throw new Error("живой ввод выключен в настройках плагина");

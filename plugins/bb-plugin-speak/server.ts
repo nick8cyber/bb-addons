@@ -1,16 +1,12 @@
 /**
  * bb-plugin-speak — server entry.
  *
- * The browser never talks to Google. It cannot: the API key lives in a
- * `secret` plugin setting, which the SDK keeps in a 0600 file outside the
- * database and never includes in any payload sent to a frontend. So the app
- * posts text here, and this file is the only place that holds a key, builds a
- * Gemini URL, or sees an error body that might quote one back.
- *
+ * Gemini keys stay in the shared server pool. Custom proxies use a separate credential.
  * One call synthesizes one chunk. The split is a pure function of the text, so
  * the client sends nothing but an index and this file re-derives the very same
  * boundaries — see `src/chunk.ts`.
  */
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 
 import {
@@ -35,7 +31,7 @@ import { synthesizeChunk } from "./src/gemini-tts.js";
 const PREFS_KEY = "prefs";
 
 /** Where a human is told to go when there is no key. */
-const WHERE_TO_PUT_THE_KEY = "Settings → Extensions → Speak";
+const WHERE_TO_PUT_THE_KEY = "Gemini STT Live Voice → API keys";
 
 /** Short enough to audition a voice in a second or two, long enough to judge it. */
 const PROBE_TEXT = "Проверка голоса: так это будет звучать вслух.";
@@ -43,28 +39,24 @@ const PROBE_TEXT = "Проверка голоса: так это будет зв
 export const rpcContract = defineRpcContract(contract);
 
 export default async function plugin(bb: BbPluginApi) {
+  const pool = poolFor(bb.server?.experimental_dataDir);
   const settings = bb.settings.define({
-    geminiApiKey: {
+    proxyKey: {
       type: "string",
-      // `secret: true` is the whole reason this plugin has a server half: the
-      // value stays in a 0600 file, out of bb.db and out of every frontend
-      // payload, so synthesis has to happen here rather than in the browser.
       secret: true,
-      label: "Gemini API key",
-      description:
-        "A Gemini API key from Google AI Studio — https://aistudio.google.com/app/apikey. This is not a Google Cloud console key: a Cloud Text-to-Speech key pasted here is rejected, because the engine is Gemini's TTS on generativelanguage.googleapis.com, a different API on a different key.",
+      label: "Custom proxy key",
+      description: "Leave blank for Google. Manage Google credentials in Gemini STT Live Voice.",
     },
     baseUrl: {
       type: "string",
-      label: "Gemini endpoint",
-      description:
-        "Leave empty for Google's own https://generativelanguage.googleapis.com/v1beta. Point it at a CLIProxyAPI instead — e.g. http://127.0.0.1:8318/v1beta — to spread the reading across a pool of AI Studio keys rather than one; the proxy speaks the same v1beta shape, so the key above becomes the proxy's gateway key.",
+      label: "Proxy URL",
+      description: "Leave blank to connect directly to Google.",
     },
   });
 
   /** The key, or undefined when it is absent or blank. Never logged. */
-  const apiKey = async (): Promise<string | undefined> => {
-    const value = (await settings.get()).geminiApiKey;
+  const proxyKey = async (): Promise<string | undefined> => {
+    const value = (await settings.get()).proxyKey;
     const trimmed = typeof value === "string" ? value.trim() : "";
     return trimmed.length > 0 ? trimmed : undefined;
   };
@@ -75,6 +67,35 @@ export default async function plugin(bb: BbPluginApi) {
     const value = (await settings.get()).baseUrl;
     const trimmed = typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
     return trimmed.length > 0 ? trimmed : GEMINI_BASE_URL;
+  };
+
+  if (await baseUrl() === GEMINI_BASE_URL)
+    migrateFile(pool, bb.server?.experimental_dataDir, "speak", "geminiApiKey", "gemini");
+
+  else pool.migrate("speak/geminiApiKey", "gemini", () => "");
+
+  // A custom proxy must never receive shared Google credentials.
+  const candidates = async (endpoint: string, model?: string) => {
+    const key = await proxyKey();
+    const legacy = key ? [key] : [];
+    return endpoint === GEMINI_BASE_URL ? pool.keys("gemini", model) : legacy;
+  };
+  const apiKey = async () => (await candidates(await baseUrl()))[0];
+  const pooledSynthesis = async (input: Parameters<typeof synthesizeChunk>[0]) => {
+    const endpoint = input.baseUrl ?? GEMINI_BASE_URL;
+    const keys = await candidates(endpoint, input.model);
+    let response: Awaited<ReturnType<typeof synthesizeChunk>> | undefined;
+    for (const key of keys) {
+      response = await synthesizeChunk({ ...input, apiKey: key });
+      if (!response.ok && response.code === "aborted") return response;
+      const outcome = response.ok ? "ok" : classify(response.code + " " + response.message);
+      if (endpoint === GEMINI_BASE_URL)
+        pool.record(key, outcome, response.ok ? 0 : response.retryAfterMs, undefined, input.model);
+      if (response.ok || outcome === "error") break;
+    }
+    if (!response && (await candidates(endpoint)).length)
+      return { ok: false as const, code: "rate_limited" as const, quotaScope: "burst" as const, message: "All keys are cooling down for this model" };
+    return response ?? { ok: false as const, code: "request_failed" as const, message: "No keys available" };
   };
 
   /**
@@ -197,7 +218,7 @@ export default async function plugin(bb: BbPluginApi) {
     let result = undefined as Awaited<ReturnType<typeof synthesizeChunk>> | undefined;
     let spokenBy = prefs.model;
     for (const model of chain) {
-      result = await synthesizeChunk({
+      result = await pooledSynthesis({
         baseUrl: endpoint,
         apiKey: key,
         text: piece,
@@ -298,7 +319,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!key) return notConfigured();
       // Deliberately the arguments and not the saved preferences: the point of
       // Test is to hear a voice before committing to it.
-      const result = await synthesizeChunk({
+      const result = await pooledSynthesis({
         apiKey: key,
         text: PROBE_TEXT,
         voice,

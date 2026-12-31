@@ -492,7 +492,7 @@ test("the browser voice picks a Russian voice for Russian text, at browserRate",
     assert.equal(utterance.lang, "ru-RU");
     assert.equal(utterance.voice?.name, "Milena");
     assert.equal(utterance.rate, 1.4, "the rate reaches the browser voice, and only it");
-    assert.match(harness.toasts[0]!.message, /Settings → Extensions → Speak/);
+    assert.match(harness.toasts[0]!.message, /Gemini STT Live Voice → API keys/);
   } finally {
     player.stop();
     harness.restore();

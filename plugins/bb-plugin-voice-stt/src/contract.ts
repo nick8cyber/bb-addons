@@ -74,6 +74,7 @@ export const transcribeConfigSchema = z
     geminiKeys: z.array(z.string()),
     geminiLiveModel: z.string(),
     groqApiKey: z.string().nullable(),
+    groqKeys: z.array(z.string()).optional(),
     groqModel: z.string(),
     language: z.string().nullable(),
     transcriptionMode: z.enum(["smart", "verbatim"]),
@@ -98,9 +99,12 @@ const transcribeInput = z
   })
   .strict();
 
+const attemptSchema = z.object({ provider: z.enum(["gemini", "groq"]), index: z.number().int().nonnegative(), code: z.string().max(80) }).strict();
+export type Attempt = z.infer<typeof attemptSchema>;
 export const transcribeOutputSchema = z.union([
   z
     .object({
+      attempts: z.array(attemptSchema).optional(),
       ok: z.literal(true),
       text: z.string(),
       engine: z.enum(ENGINE_IDS),
@@ -108,6 +112,7 @@ export const transcribeOutputSchema = z.union([
     .strict(),
   z
     .object({
+      attempts: z.array(attemptSchema).optional(),
       ok: z.literal(false),
       code: z.enum(FAILURE_CODES),
       message: z.string(),

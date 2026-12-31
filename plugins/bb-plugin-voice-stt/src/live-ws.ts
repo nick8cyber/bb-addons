@@ -70,6 +70,7 @@ export interface LiveVoiceSessionCallbacks {
 }
 
 export interface LiveVoiceDeps {
+  keyEvent?: (key: string, code: string) => void;
   tokens: Pick<LiveTokenStore, "consume">;
   readConfig(): Promise<LiveVoiceConfig>;
   createSession(options: {
@@ -220,6 +221,8 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
       if (config === null) return;
       const apiKey = config.geminiKeys[state.keyIndex];
       if (apiKey === undefined) return;
+      const currentIndex = state.keyIndex;
+      let failed = false;
       const session = deps.createSession({
         apiKey,
         model: config.geminiLiveModel,
@@ -227,34 +230,39 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
         transcriptionMode: config.transcriptionMode,
         vocabulary: config.vocabulary,
         onInterim: (text) => {
+          if (failed || state.keyIndex !== currentIndex || state.torn) return;
           // Активность Gemini (интерим/финал/VAD) — вердикт «тишина» по RMS
           // запрещён §4.4 расширение: тихие микрофоны ниже порога, но речь шла.
           state.hadSessionActivity = true;
           send({ type: "interim", text });
         },
         onSetupComplete: () => {
+          if (failed || state.torn || state.keyIndex !== currentIndex) return;
+          deps.keyEvent?.(apiKey, "ok");
           state.ready = true;
           send({ type: "ready" });
         },
         onFailure: (failure) => {
-          if (state.torn || state.finishing) return;
+          if (state.torn || failed || state.keyIndex !== currentIndex) return;
+          failed = true;
+          deps.keyEvent?.(apiKey, failure.code + " " + failure.detailCode);
+          if (state.finishing) return;
           const keys = state.config?.geminiKeys ?? [];
-          if (!state.ready && state.keyIndex + 1 < keys.length) {
-            // Ключ не поднялся — ротация до ready (§4.5/§6.4): буфер PCM
+          if (state.keyIndex + 1 < keys.length) {
+            // Повторяем запись на следующем ключе. Буфер PCM
             // переливаем в новую сессию, клиент ничего не замечает.
             state.keyIndex += 1;
+            state.ready = false;
             log(`live-voice: key ${state.keyIndex} failed (${failure.detailCode}), trying key ${state.keyIndex + 1}`);
             openSession();
             for (const chunk of state.pcm) state.session?.push(chunk);
             return;
           }
-          log(`live-voice: session failed ${failure.detailCode}: ${failure.message}`);
-          sendError(failure.code, failure.message);
-          try {
-            state.sock.close(CLOSE_INTERNAL, "session failed");
-          } catch {
-            // уже закрыт
-          }
+          log(`live-voice: session failed ${failure.detailCode}`);
+          // Keep the buffered PCM for the host fallback once all keys are exhausted.
+          state.session = null;
+          if (!state.ready) send({ type: "ready" });
+          state.ready = true;
         },
       });
       state.session = session;
@@ -374,8 +382,8 @@ export function createLiveVoiceHandler(deps: LiveVoiceDeps): LiveVoiceWsHandler 
       // Сокет мог умереть за время await — сессию на трупе не поднимать.
       if (state.torn) return;
       if (state.config.geminiKeys.length === 0) {
-        sendError("no_keys", "no Gemini keys configured");
-        state.sock.close(CLOSE_INTERNAL, "no keys");
+        state.ready = true;
+        send({ type: "ready" });
         return;
       }
       openSession();

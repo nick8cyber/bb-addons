@@ -1,16 +1,4 @@
-/**
- * The plugin's settings section: which voice, which model, how fast the
- * fallback speaks, and what happens when Gemini will not answer.
- *
- * bb renders the API key field itself, from the plugin's `secret` setting,
- * directly above this component — so there is no key input here, and the only
- * thing this section can know about the key is the `configured` boolean the
- * server hands back. What it adds is everything the host form cannot: which
- * voices there are, what one of them sounds like before it is saved, and the
- * two facts a user should have before wiring a billing-backed API into a
- * button they will press by reflex.
- */
-
+/** Voice preferences. Google credentials are managed in Voice STT. */
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
@@ -144,32 +132,7 @@ export function SpeakSection() {
         <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2">
           <AlertGlyph className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-500" />
           <div className="min-w-0 flex-1 space-y-1.5 text-foreground">
-            <p>
-              <span className="font-medium">No Gemini API key yet.</span> It goes in the field bb
-              renders directly above this section — the key stays on the server and is never sent
-              back to this page, which is why all it can tell you is whether one is there.
-            </p>
-            <p className="text-muted-foreground">
-              It has to be an <span className="font-medium">AI Studio</span> key, from{" "}
-              <a
-                className="underline underline-offset-2"
-                href="https://aistudio.google.com/app/apikey"
-                target="_blank"
-                rel="noreferrer"
-              >
-                aistudio.google.com/app/apikey
-              </a>
-              . A Google Cloud console key for the{" "}
-              <span className="font-mono text-[11px]">Cloud Text-to-Speech API</span> is a
-              different key for a different API, and this plugin no longer uses it — paste one
-              here and Gemini will simply reject it.
-            </p>
-            <p className="text-muted-foreground">
-              Gemini TTS is billed per token, with a free tier on the flash model and none on pro.
-              Check the current pricing before you point a billing-backed key at a button you will
-              press without thinking. Until a key is here, the browser&rsquo;s own voice does the
-              reading, if the fallback below is on.
-            </p>
+            <p>Check Gemini STT Live Voice → API keys. If you use a custom proxy, check its URL and separate credential.</p>
           </div>
         </div>
       )}
@@ -243,11 +206,7 @@ export function SpeakSection() {
         </div>
 
         <p className="text-[11px] text-muted-foreground">
-          Each model has its own daily free-tier allowance, so one running out
-          says nothing about the other. The proxy tries every account in the
-          pool before it reports a quota as spent, so when that happens the
-          reading moves to the second model and stays there until the
-          allowance rolls over at midnight Pacific.
+          If the primary model runs out of quota, Speak tries the fallback model. Each model has its own quota.
         </p>
 
         <p className="text-[11px] text-muted-foreground">

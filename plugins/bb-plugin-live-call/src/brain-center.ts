@@ -30,7 +30,7 @@ export interface BrainCenterOptions {
   allMessages: ThreadMessage[];
   storageDir: string;
   /** Движок и ключи Gemini; без них — агент по умолчанию без запасного движка. */
-  brain?: { config: BrainEngineConfig; keys: string[]; fetchImpl?: typeof fetch };
+  brain?: { keyEvent?: (key: string, event: string) => void; eligible?: (key: string) => boolean; config: BrainEngineConfig; keys: string[]; fetchImpl?: typeof fetch; };
   /** Точные значения секретов: маскировка текста, уходящего в Gemini. */
   secretValues?: string[];
   log?: { info(s: string): void; warn(s: string): void; error(s: string): void };
@@ -70,6 +70,7 @@ export class BrainCenter {
       sdk: opts.sdk,
       config: opts.brain?.config,
       keys: opts.brain?.keys,
+      keyEvent: opts.brain?.keyEvent, eligible: opts.brain?.eligible,
       fetchImpl: opts.brain?.fetchImpl,
       secretValues: opts.secretValues,
       log: opts.log,

@@ -1,10 +1,5 @@
-/**
- * bb-plugin-live-call — серверная точка входа.
- *
- * Ключи живут только здесь (secret-настройка, файл 0600), WebSocket к Google
- * открывает сервер: Google видит только IP хоста BB, не владельца (ADR-0005).
- * Браузер ходит только в BB через Connect.
- */
+/** Shared Gemini credentials stay on the server. */
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
@@ -54,7 +49,7 @@ const rpcContract = defineRpcContract({
     input: z.object({}).strict(),
     output: z.object({
       configured: z.boolean(),
-      keys: z.number().int().min(0).max(2),
+      keys: z.number().int().min(0),
       activeCall: z
         .object({ callId: z.string(), threadId: z.string().nullable(), mode: z.string(), startedAt: z.number() })
         .nullable(),
@@ -124,22 +119,12 @@ const rpcContract = defineRpcContract({
 type Sock = { send(data: string | Uint8Array): void; close(code?: number, reason?: string): void };
 
 export default async function plugin(bb: BbPluginApi) {
+  const pool = poolFor(bb.server?.experimental_dataDir);
+  migrateFile(pool, bb.server?.experimental_dataDir, "live-call", "geminiKeys", "gemini");
   const callToken = randomUUID();
   const bridgeToken = randomUUID();
   const settings = bb.settings.define({
-    geminiKeys: {
-      type: "string",
-      secret: true,
-      label: "Ключи Gemini (AI Studio)",
-      description: "1–2 ключа, по одному на строку. Первый — основной, второй — запасной. Live WebSocket шлюз CLIProxy не проксирует, поэтому ключи нужны прямые.",
-    },
-    defaultMode: {
-      type: "string",
-      label: "Режим (не используется — Extended отключён)",
-      description: "Extended отключён (ADR-0006, пересмотр 2): любой звонок — одна сессия gemini-4-live.",
-    },
-    extendedThinkingLevel: { type: "string", label: "Уровень мышления Extended (не используется)", description: "Extended отключён (ADR-0006, пересмотр 2)." },
-    voice: { type: "string", label: "Голос", description: "По умолчанию Algenib — выбор владельца 02.11." },
+    voice: { type: "string", label: "Голос", description: "По умолчанию Algenib." },
     languageCode: { type: "string", label: "Язык", description: "ru-RU по умолчанию." },
     maxCallMinutes: { type: "number", label: "Максимум минут", description: "За 2 мин до конца агент предупреждает." },
     routerInput: {
@@ -247,11 +232,7 @@ export default async function plugin(bb: BbPluginApi) {
   setTimeout(writeServerJson, 500).unref?.();
 
   const settings_get = async () => settings.get();
-  const keysList = async (): Promise<string[]> => {
-    const raw = (await settings_get()).geminiKeys;
-    if (typeof raw !== "string") return [];
-    return raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 2);
-  };
+  const keysList = async () => pool.keys("gemini");
 
   const getProjectSecrets = async (): Promise<Record<string, string>> => {
     const raw = str((await settings_get()).projectSecrets, "");
@@ -381,7 +362,7 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<CallSession> => {
     const keys = await keysList();
     if (keys.length === 0) {
-      const frame: ServerFrame = { type: "error", code: "no_keys", message: "нет ключей Gemini в настройках плагина", retryable: false };
+      const frame: ServerFrame = { type: "error", code: "no_keys", message: "Нет доступных ключей Gemini. Проверьте раздел «Ключи API» в Voice STT.", retryable: false };
       sock.send(JSON.stringify(frame));
       sock.close(BUSY_CLOSE_CODE, "no keys");
       throw new Error("no keys");
@@ -412,14 +393,20 @@ export default async function plugin(bb: BbPluginApi) {
     const session = new CallSession({
       callId,
       keys,
+      availableKeys: () => pool.keys("gemini"),
+      keyEvent: (key, event) => pool.record(key, event === "ok" ? "ok" : classify(event)),
       voice: str(cfg.voice, "Algenib"),
       languageCode: str(cfg.languageCode, "ru-RU"),
-      thinkingLevel: ((str(cfg.extendedThinkingLevel, "LOW").toUpperCase() || "LOW") as "LOW" | "MEDIUM" | "HIGH"),
+      thinkingLevel: "LOW",
       mode,
       routerInput: str(cfg.routerInput, "text") === "audio" ? "audio" : "text",
       maxCallMinutes: Math.min(120, Math.max(5, num(cfg.maxCallMinutes, 60))),
       callsProjectId: await ensureCallsProject().catch(() => undefined),
-      brain: { config: resolveBrainConfig(cfg), keys },
+      brain: {
+        config: resolveBrainConfig(cfg), keys,
+        keyEvent: (key, event) => pool.record(key, event === "ok" ? "ok" : classify(event)),
+        eligible: key => pool.keys("gemini").includes(key)
+      },
       ownGitAccounts: str(cfg.ownGitAccounts, "").split(/[\s,]+/).filter(Boolean),
       store,
       sdk: bb.sdk,

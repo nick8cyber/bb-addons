@@ -1,3 +1,4 @@
+import "./mock-voice-keys.js";
 /**
  * Тесты CLI-команды `bb call connectors` (§14.8, review PLUG-117).
  */
@@ -415,7 +416,6 @@ rl.on("line", (line) => {
   describe("4. Взаимное исключение со звонком (уточнение 3)", () => {
     it("если звонок активен, в состоянии starting или reattach — вывод «идёт звонок, повторите позже» (exitCode 1)", async () => {
       const mock = createMockPluginApi({
-        geminiKeys: "fake_key_1\nfake_key_2",
         projectCalls: JSON.stringify({
           proj_1: {
             title: "Proj 1",
@@ -1247,7 +1247,6 @@ process.stdin.resume();`,
         };
         const empty: ProjectConfig = { title: "Empty", connectors: [] };
         const mock = createMockPluginApi({
-          geminiKeys: "fake_review_key",
           projectCalls: JSON.stringify({ project_example: cfg, project_empty: empty }),
         });
         await plugin(mock.api as never);

@@ -21,7 +21,7 @@ over playback speed, pause/resume, and chunk progress.
 ## Setup
 
 1. **Configure Gemini API Key / CLIProxy**:
-   Go to **Settings → Extensions → Speak** and paste your Gemini API key (or point to your local CLIProxy endpoint).
+   Add [shared Gemini keys](../../docs/voice-keys.md) in **Gemini STT Live Voice → API keys**. For a custom endpoint, set the proxy URL and its separate key in Speak.
 2. **Pick a Voice**:
    Choose your favorite voice (`Kore`, `Aoede`, `Fenrir`, `Puck`, `Charon`) in settings.
 
@@ -89,7 +89,7 @@ quota cooldown on them, and the rest of the current preferences — never the ke
 itself.
 
 The model is a preference rather than a plugin setting, so it is not reachable
-through `bb plugin config` (which owns only `geminiApiKey` and `baseUrl`).
+through `bb plugin config` (which owns only `proxyKey` and `baseUrl`).
 Change it in the settings section, or post a complete preferences object —
 `prefsSchema` validates all five fields together and rejects a partial one:
 

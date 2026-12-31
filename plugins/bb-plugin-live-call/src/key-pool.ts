@@ -1,18 +1,19 @@
 /**
- * KeyPool: основной и запасной ключ (контракт §3). Ключ закреплён за сессией.
+ * KeyPool: основной ключ и резервные ключи (контракт §3). Ключ закреплён за сессией.
  * TPM учитывается по usageMetadata за скользящие 60 с — только чтобы предупредить
  * владельца. Смена ключа — по 429/RESOURCE_EXHAUSTED, заранее не меняем.
  */
 import { TPM_WARN_THRESHOLD, TPM_WINDOW_MS } from "./contract.js";
 
 export interface KeyPoolOptions {
+  availableKeys?: () => readonly string[];
   onWarning?: (message: string) => void;
   onKeySwitch?: (active: number, of: number, reason: "quota" | "unavailable") => void;
 }
 
 export class QuotaExhaustedError extends Error {
   readonly code = "quota_all_keys";
-  constructor(message = "оба ключа исчерпаны по квоте") {
+  constructor(message = "нет доступных ключей") {
     super(message);
   }
 }
@@ -77,14 +78,15 @@ export class KeyPool {
    * Переход на запасной ключ. Возврат: индекс нового активного ключа.
    * Бросает QuotaExhaustedError, если запасного нет или он тоже исчерпан.
    */
-  switchOnQuota(): number {
+  switchOnQuota(reason: "quota" | "unavailable" = "quota"): number {
     this.exhausted.add(this.activeIndex);
-    const next = this.keys.findIndex((_, i) => !this.exhausted.has(i));
+    const available = this.opts.availableKeys?.() ?? this.keys;
+    const next = available.map(key => this.keys.indexOf(key)).find(i => i >= 0 && !this.exhausted.has(i)) ?? -1;
     if (next === -1) throw new QuotaExhaustedError();
     this.activeIndex = next;
     this.usage = [];
     this.warned = false;
-    this.opts.onKeySwitch?.(this.active, this.of, "quota");
+    this.opts.onKeySwitch?.(this.active, this.of, reason);
     return this.activeIndex;
   }
 

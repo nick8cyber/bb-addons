@@ -34,7 +34,7 @@ plugins/bb-plugin-live-call/
     ├── secret-filter.ts    # maskSecrets, isValidSecretValue, E′ (§14.6)
     ├── project-registry.ts # реестр проектов, хеш, безопасное чтение .bb/live-call (§15)
     ├── live-client.ts      # WebSocket к Gemini Live
-    ├── key-pool.ts         # 2 ключа, переход по квоте
+    ├── key-pool.ts         # ротация доступных ключей при исчерпании квоты
     ├── call-store.ts       # SQLite плагина: calls, call_events, ротация 90 дней
     ├── brain-engine.ts     # движок мозга: агент BB или Gemini по ключу, переход при отказе (ADR-0089)
     ├── brain-center.ts     # мозговой центр звонка по треду (ADR-0009)

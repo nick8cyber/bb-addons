@@ -1,3 +1,4 @@
+import { text } from "./locale.js";
 /**
  * Настройка «Микрофон на этом устройстве» (спека voice-stt-live §7.1).
  * Выбор хранится в localStorage — у мака и телефона свой. «Авто» — умный
@@ -74,7 +75,7 @@ export function MicSettings() {
         audio: picked.deviceId !== null ? { deviceId: { exact: picked.deviceId } } : true,
       });
       const track = stream.getAudioTracks()[0];
-      setTestInfo(`${track?.label || "микрофон"} · ${picked.why === "manual" ? "выбран вручную" : "авто"}`);
+      setTestInfo(`${track?.label || text("микрофон", "microphone")} · ${picked.why === "manual" ? text("выбран вручную", "manual") : text("авто", "auto")}`);
       const Ctor =
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -108,7 +109,7 @@ export function MicSettings() {
       await refresh(); // после разрешения появятся названия
     } catch (e) {
       setTesting(false);
-      setTestInfo(`не удалось открыть микрофон: ${e instanceof Error ? e.message : String(e)}`);
+      setTestInfo(`${text("Не удалось открыть микрофон", "Cannot open microphone")} · ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -118,30 +119,29 @@ export function MicSettings() {
   return (
     <div className="vsl-set">
       <label className="vsl-set-row">
-        <span className="vsl-set-label">Микрофон на этом устройстве</span>
+        <span className="vsl-set-label">{text("Микрофон на этом устройстве", "Microphone on this device")}</span>
         <select className="vsl-set-select" value={current} onChange={(e) => select(e.target.value)}>
-          <option value="auto">Авто (рекомендуется)</option>
+          <option value="auto">{text("Авто (рекомендуется)", "Auto (recommended)")}</option>
           {inputs.map((d, i) => (
             <option key={d.deviceId} value={d.deviceId}>
-              {d.label || `Микрофон ${i + 1}`}
+              {d.label || `${text("Микрофон", "Microphone")} ${i + 1}`}
             </option>
           ))}
-          {missing && choice !== null && <option value={choice.deviceId}>{choice.label || "выбранный"} (не подключён)</option>}
+          {missing && choice !== null && <option value={choice.deviceId}>{choice.label || text("выбранный", "selected")} {text("(не подключён)", "(disconnected)")}</option>}
         </select>
       </label>
       <p className="vsl-set-hint">
-        Авто: на маке пропускает микрофон iPhone (Continuity) и виртуальные входы, запоминает вход, с которого
-        шёл звук. Выбор хранится отдельно на каждом устройстве.
-        {missing ? " Выбранный микрофон не подключён — пока используется авто." : ""}
+        {text("На Mac автовыбор пропускает iPhone и виртуальные входы. Выбор сохраняется на этом устройстве.", "On Mac, Auto skips iPhone and virtual inputs. Your choice is saved on this device.")}
+        {missing ? text(" Выбранный микрофон не подключён — пока используется авто.", " Selected microphone disconnected. Using Auto.") : ""}
       </p>
       <div className="vsl-set-row">
         {needsPermission && (
           <button type="button" className="vsl-set-btn" onClick={() => void grant()}>
-            Показать названия микрофонов
+            {text("Показать названия микрофонов", "Show microphone names")}
           </button>
         )}
         <button type="button" className="vsl-set-btn" disabled={testing} onClick={() => void test()}>
-          {testing ? "Говорите…" : "Проверить"}
+          {testing ? text("Говорите…", "Speak now…") : text("Проверить", "Test")}
         </button>
         <span className="vsl-level vsl-set-level" aria-hidden="true">
           <span className="vsl-level-fill" style={{ width: `${Math.round(level * 100)}%` }} />

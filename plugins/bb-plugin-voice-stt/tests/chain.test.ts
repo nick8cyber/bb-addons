@@ -430,3 +430,19 @@ describe("runTranscribeChain (§5)", () => {
     expect(res2).toEqual({ ok: true, text: "second key ok", engine: "gemini-live" });
   });
 });
+
+it("reports attempts by index and uses a third Groq key after Gemini and Codex fail", async () => {
+  const input = baseInput();
+  input.config.groqKeys = ["first", "second", "third"];
+  input.config.groqApiKey = "first";
+  const events: unknown[] = [];
+  const result = await runTranscribeChain(input, { ...ctx, attempt: e => events.push(e) }, okDeps({
+    gemini: () => fail("rate_limited", "quota"),
+    codex: () => fail("timeout", "timeout"),
+    groq: async o => o.apiKey === "third" ? "speech" : fail("auth_required", "denied")
+  }));
+  expect(result).toEqual({ ok: true, text: "speech", engine: "groq" });
+  expect(events).toHaveLength(5);
+  expect(events[0]).toEqual({ provider: "gemini", index: 0, code: "rate_limited" });
+  expect(events[4]).toEqual({ provider: "groq", index: 2, code: "ok" });
+});

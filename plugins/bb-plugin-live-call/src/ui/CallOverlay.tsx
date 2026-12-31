@@ -605,11 +605,11 @@ function Summary({ view }: { view: CallView }) {
 }
 
 const ERROR_HINT: Record<string, string> = {
-  no_keys: "Добавь ключи AI Studio: Настройки → Live Call → Ключи Gemini.",
+  no_keys: "Проверьте ключи Gemini в настройках Voice STT → Ключи API.",
   busy: "Звонок уже идёт — в другой вкладке или на другом устройстве.",
-  quota_all_keys: "Оба ключа упёрлись в лимит. Подожди минуту и перезвони.",
+  quota_all_keys: "Доступные ключи закончились. Время до повтора указано в разделе «Ключи API».",
   google_unreachable: "Сервер BB не достучался до Google. Повтори через минуту.",
-  extended_unavailable: "Для Extended нужны два ключа. Звони в обычном режиме или добавь второй ключ.",
+  extended_unavailable: "Режим недоступен. Повторите звонок в обычном режиме.",
   project_not_configured: "Звонок для этого проекта не настроен в реестре плагина.",
   unauthorized: "Ошибка авторизации: не удалось подтвердить токен звонка.",
 };

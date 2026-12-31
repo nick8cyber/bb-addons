@@ -1,11 +1,8 @@
 /**
  * The Gemini TTS REST client — `fetch` and nothing else.
  *
- * The API key belongs to the server alone. It goes into the query string
- * because that is where `generativelanguage.googleapis.com` takes it, which
- * means every string that leaves this module (a message, a log line) has to be
- * run through `redact` first: Google's own error bodies quote the request URL
- * back at you, key included.
+ * Google credentials are sent in a header. A custom proxy keeps the query
+ * parameter convention and receives only its own credential.
  *
  * What comes back is `audio/L16;codec=pcm;rate=24000` — raw 24 kHz mono 16-bit
  * little-endian samples with no container at all. `wrapPcmAsWav` puts the
@@ -174,7 +171,7 @@ export function readQuotaScope(
 
 function endpoint(baseUrl: string, model: string, apiKey: string): string {
   const url = new URL(`${baseUrl}/models/${model}:generateContent`);
-  url.search = new URLSearchParams({ key: apiKey }).toString();
+  if (baseUrl !== GEMINI_BASE_URL) url.search = new URLSearchParams({ key: apiKey }).toString();
   return url.toString();
 }
 
@@ -298,7 +295,10 @@ export async function synthesizeChunk(args: {
   try {
     response = await fetch(endpoint(baseUrl, model, apiKey), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      redirect: "error",
+      headers: baseUrl === GEMINI_BASE_URL
+        ? { "content-type": "application/json", "x-goog-api-key": apiKey }
+        : { "content-type": "application/json" },
       body: JSON.stringify({
         contents: [{ parts: [{ text }] }],
         generationConfig: {

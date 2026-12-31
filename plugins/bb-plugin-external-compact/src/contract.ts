@@ -1,6 +1,6 @@
 /**
  * RPC-контракт bb-plugin-external-compact (спека docs/specs/external-compact.md).
- * Секретные значения (geminiApiKey) по RPC не ходят: status отдаёт только их
+ * Секретные значения по RPC не ходят: status отдаёт только их
  * количество.
  */
 import { defineRpcContract } from "@get-bb/plugin-sdk";
@@ -24,7 +24,7 @@ export const statusOutputSchema = z
   .object({
     /** Готовность к сжатию: настроен хотя бы один ключ Gemini. */
     ready: z.boolean(),
-    /** Сколько ключей разобрано из настройки (никогда сами ключи). */
+    /** Сколько ключей доступно в общем списке (никогда сами ключи). */
     geminiKeys: z.number().int().nonnegative(),
     /** Модель-суммаризатор. */
     model: z.string(),

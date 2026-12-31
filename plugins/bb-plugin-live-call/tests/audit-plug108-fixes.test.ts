@@ -1,3 +1,4 @@
+import "./mock-voice-keys.js";
 import { describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { join } from "node:path";
@@ -155,7 +156,7 @@ describe("§16.2 Соединение звонка: токен, RPC, CLI, защ
     const api = {
       settings: {
         define: vi.fn(() => ({
-          get: vi.fn(async () => ({ geminiKeys: "key1\nkey2" })),
+          get: vi.fn(async () => ({})),
           experimental_set: vi.fn(async () => {}),
         })),
       },

@@ -288,14 +288,14 @@ describe("live-ws (§4, §9)", () => {
     await handler.onClose?.(sock, { code: 1000, reason: "" });
   });
 
-  it("post-ready failure → error frame + close (no rotation)", async () => {
+  it("post-ready failure rotates even without a telemetry callback", async () => {
     const { tokens, sessions, deps } = makeDeps();
     const { handler, sock } = connect(deps);
     await hello(deps, handler, sock, tokens.issue());
     sessions[0].callbacks.onSetupComplete();
     sessions[0].callbacks.onFailure(new AiServiceFailure("service_unavailable", "dead", "socket died"));
-    expect(sessions).toHaveLength(1);
-    expect(sock.frames().at(-1)).toMatchObject({ type: "error" });
+    expect(sessions).toHaveLength(2);
+    expect(sock.closed).toBe(false);
     await handler.onClose?.(sock, { code: 1000, reason: "" });
   });
 
@@ -347,14 +347,16 @@ describe("live-ws (§4, §9)", () => {
     await second.handler.onClose?.(second.sock, { code: 1000, reason: "" });
   });
 
-  it("no Gemini keys → error + close", async () => {
+  it("no Gemini keys → host fallback", async () => {
     const { tokens, deps } = makeDeps({
       readConfig: async () => ({ geminiKeys: [], geminiLiveModel: "m", language: null, transcriptionMode: "smart" as const, vocabulary: [] }),
     });
     const { handler, sock } = connect(deps);
     await hello(deps, handler, sock, tokens.issue());
-    expect(sock.frames().at(-1)).toMatchObject({ type: "error", code: "no_keys" });
-    expect(sock.closed).toBe(true);
+    expect(sock.frames().at(-1)).toMatchObject({ type: "ready" });
+    await handler.onMessage?.(sock, speechPcm());
+    await handler.onMessage?.(sock, JSON.stringify({ type: "end" }));
+    expect(sock.frames().at(-1)).toMatchObject({ engine: "codex", degraded: true });
   });
 
   it("BLOCKER: dead active socket allows takeover, old session is cancelled", async () => {
@@ -525,4 +527,19 @@ describe("pcmRms", () => {
     expect(pcmRms(pcm(0))).toBe(0);
     expect(pcmRms(speechPcm())).toBeCloseTo(1000, 0);
   });
+});
+
+it("replays live audio on quota after setup and keeps PCM for fallback", async () => {
+  const { tokens, sessions, deps, fallbackCalls } = makeDeps({ keyEvent: vi.fn() });
+  const { handler, sock } = connect(deps);
+  await hello(deps, handler, sock, tokens.issue());
+  sessions[0].callbacks.onSetupComplete();
+  await handler.onMessage?.(sock, speechPcm());
+  const fault = new AiServiceFailure("rate_limited", "quota", "limit");
+  sessions[0].callbacks.onFailure(fault);
+  expect(sessions[1].pushed).toEqual([speechPcm()]);
+  sessions[1].callbacks.onFailure(fault);
+  await handler.onMessage?.(sock, JSON.stringify({ type: "end" }));
+  expect(fallbackCalls).toHaveLength(1);
+  expect(sock.frames().at(-1)).toMatchObject({ engine: "codex" });
 });

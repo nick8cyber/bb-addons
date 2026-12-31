@@ -41,6 +41,8 @@ export type CallState =
   | "connecting" | "listening" | "thinking" | "speaking" | "working" | "reconnecting" | "muted" | "ended";
 
 export interface CallSessionDeps {
+  availableKeys?: () => readonly string[];
+  keyEvent?: (key: string, event: string) => void;
   callId: string;
   keys: string[];
   voice: string;
@@ -77,7 +79,7 @@ export interface CallSessionDeps {
   /** Проект «Звонки» — сюда идёт мозговой центр для не-git треда (служебная папка плагина). */
   callsProjectId?: string;
   /** Движок мозгового центра и ключи запасного Gemini (§12.11.2). */
-  brain?: { config: BrainEngineConfig; keys: string[] };
+  brain?: { keyEvent?: (key: string, event: string) => void; eligible?: (key: string) => boolean; config: BrainEngineConfig; keys: string[]; };
   /** Аккаунты GitHub владельца: репозиторий с origin другого аккаунта — мозговой центр только читает. */
   ownGitAccounts?: string[];
   watchThread?: (threadId: string) => void;
@@ -197,6 +199,7 @@ export class CallSession extends EventEmitter {
     this.mode = this.targetThreadId || this.targetProjectId || (deps.mode === "extended" && !deps.allowExtended) ? "normal" : deps.mode;
     this.modeHistory = [this.mode];
     this.pool = new KeyPool(deps.keys, {
+      availableKeys: deps.availableKeys,
       onWarning: (m) => this.frame({ type: "warning", code: "tpm_near_limit", message: m }),
       onKeySwitch: (active, of, reason) => {
         this.frame({ type: "key", active, of, reason });
@@ -949,6 +952,11 @@ export class CallSession extends EventEmitter {
   }
 
   private makeVoiceSession(handle?: string): LiveClient {
+    // A user can disable a key while the reconnect timer is pending.
+    if (this.deps.availableKeys && !this.deps.availableKeys().includes(this.pool.activeKey)) {
+      this.pool.switchOnQuota("unavailable");
+      handle = undefined;
+    }
     this.voiceTalking = false;
     const systemInstruction = this.targetProjectId
       ? projectVoiceInstruction({
@@ -1149,7 +1157,12 @@ export class CallSession extends EventEmitter {
 
   private wireVoice(client: LiveClient) {
     const ctx = this.toolContext();
+    const selectedKey = this.pool.activeKey;
+    let connected = false;
     client.on("setupComplete", () => {
+      if (this.voice !== client || this.ended) return;
+      connected = true;
+      this.deps.keyEvent?.(selectedKey, "ok");
       this.flushReaskQuestion();
       if (this.greeted) return; // после переподключений приветствие не повторяем
       this.greeted = true;
@@ -1354,10 +1367,18 @@ export class CallSession extends EventEmitter {
     client.on("close", (code: number, reason: string) => {
       // Сессию закрыли мы сами (смена режима или ключа) — её закрытие не повод переподключаться.
       if (this.ended || this.voice !== client) return;
-      const text = reason ?? "";
+      const text = (reason ?? "").split(selectedKey).join("[redacted]");
       // Gemini отдаёт квоту по-разному: 429, RESOURCE_EXHAUSTED, 1011 "Resource has been exhausted".
       if (code === 1011 || String(code) === "429" || /exhausted|quota/i.test(text)) {
         this.switchKeyOnQuota("quota");
+        return;
+      }
+      if (/invalid.*key|key.*invalid|unauthorized|permission.denied/i.test(text)) {
+        this.switchKeyOnQuota("auth");
+        return;
+      }
+      if (!connected && code === 1006) {
+        this.switchKeyOnQuota("unavailable");
         return;
       }
       if (code === 1007) {
@@ -2075,16 +2096,18 @@ export class CallSession extends EventEmitter {
         // Переподключается только голос; помощник Extended жив и не дублируется.
         this.voice = this.makeVoiceSession(useHandle);
         this.voice?.sendClientContent(`[СИСТЕМА] Переподключение. Пересказ:\n${this.sanitizeTokens(this.ledger.handoverSummary())}`, false);
-      } catch {
+      } catch (error) {
+        if (error instanceof QuotaExhaustedError) return this.endWithoutKey();
         this.frame({ type: "error", code: "google_unreachable", message: "не удалось переподключиться", retryable: true });
       }
       this.setState("listening");
     }, waitMs);
   }
 
-  private switchKeyOnQuota(reason: "quota" | "unavailable") {
+  private switchKeyOnQuota(reason: "quota" | "unavailable" | "auth") {
     try {
-      this.pool.switchOnQuota();
+      this.deps.keyEvent?.(this.pool.activeKey, reason);
+      this.pool.switchOnQuota(reason === "quota" ? "quota" : "unavailable");
       // Новый ключ — новый handle: старая сессия не возобновляется, нужен пересказ.
       this.voice?.close();
       void this.openSessions(undefined).then(() => {
@@ -2094,13 +2117,15 @@ export class CallSession extends EventEmitter {
         }
         this.voice?.sendClientContent(`[СИСТЕМА] Смена ключа. Пересказ:\n${this.sanitizeTokens(this.ledger.handoverSummary())}`, false);
         this.setState("listening");
-      });
-    } catch (e) {
-      if (e instanceof QuotaExhaustedError) {
-        this.frame({ type: "error", code: "quota_all_keys", message: "квота обоих ключей исчерпана", retryable: false });
-        void this.end("error");
-      }
+      }).catch(() => this.endWithoutKey());
+    } catch {
+      this.endWithoutKey();
     }
+  }
+
+  private endWithoutKey() {
+    this.frame({ type: "error", code: "quota_all_keys", message: "нет доступных ключей Gemini", retryable: false });
+    void this.end("error");
   }
 
   /** Кнопки оверлея: явное действие владельца (спека §7.1 п. 7). */

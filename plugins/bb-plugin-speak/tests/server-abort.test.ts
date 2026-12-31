@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -19,13 +21,22 @@ registerHooks({
   },
 });
 
+const originalHome = process.env.HOME;
+const testHome = mkdtempSync(join(tmpdir(), "speak-home-"));
+process.env.HOME = testHome;
+test.after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(testHome, { recursive: true, force: true });
+});
+
 const { default: plugin } = await import("../server.js");
 
 test("aborting server synthesis aborts Google without fallback, cooldown, or warning", async () => {
   const { bb, harness } = createFakePluginHost({
     pluginId: "speak",
     settings: {
-      geminiApiKey: "test-key-never-sent-to-google",
+      proxyKey: "test-key-never-sent-to-google",
       baseUrl: "https://google.test/v1beta",
     },
   });
@@ -82,4 +93,66 @@ test("aborting server synthesis aborts Google without fallback, cooldown, or war
     globalThis.fetch = originalFetch;
     await harness.lifecycle.dispose();
   }
+});
+
+test("TTS rotates after a 429, and does not send shared keys to a proxy", async () => {
+  const { poolFor } = await import("@bb-addons/voice-keys");
+  const { randomUUID } = await import("node:crypto");
+  const dataDir = randomUUID();
+  const pool = poolFor(dataDir);
+  const a = "test-google-key-aaaaaaaa", b = "test-google-key-bbbbbbbb";
+  pool.add("gemini", a); pool.add("gemini", b);
+  const saved = globalThis.fetch;
+  try {
+    for (const baseUrl of ["", "https://proxy.test/v1beta"]) {
+      const { bb, harness } = createFakePluginHost({ pluginId: "speak", dataDir, settings: { proxyKey: "proxy-test", baseUrl } });
+      await plugin(bb);
+      const used: string[] = [];
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        const header = new Headers(init?.headers).get("x-goog-api-key");
+        if (baseUrl) assert.equal(header, null);
+        used.push(header ?? url.searchParams.get("key") ?? "");
+        if (used.at(-1) === a) return new Response("quota", { status: 429 });
+        return Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: "AAAAAA==", mimeType: "audio/L16" } }] } }] });
+      };
+      const response = await harness.behavior.fetchHttp("POST", "/synthesize", {
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Test", chunkIndex: 0 })
+      });
+      assert.deepEqual(used, baseUrl ? ["proxy-test"] : [a, b]);
+      assert.equal(response.status, 200);
+      assert.deepEqual(pool.keys("gemini", "gemini-3.1-flash-tts-preview"), [b]);
+      await harness.lifecycle.dispose();
+    }
+  } finally { globalThis.fetch = saved; }
+});
+
+test("all primary TTS keys at quota still allow the fallback model", async () => {
+  const { poolFor } = await import("@bb-addons/voice-keys");
+  const { randomUUID } = await import("node:crypto");
+  const dataDir = randomUUID(), pool = poolFor(dataDir);
+  const a = "test-google-key-aaaaaaaa", b = "test-google-key-bbbbbbbb";
+  pool.add("gemini", a); pool.add("gemini", b);
+  const { bb, harness } = createFakePluginHost({ pluginId: "speak", dataDir });
+  await plugin(bb);
+  const saved = globalThis.fetch;
+  try {
+    const models: string[] = [];
+    globalThis.fetch = async input => {
+      const url = new URL(String(input));
+      models.push(url.pathname);
+      return url.pathname.includes("gemini-3.1")
+        ? new Response("quota", { status: 429 })
+        : Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: "AAAAAA==", mimeType: "audio/L16" } }] } }] });
+    };
+    const response = await harness.behavior.fetchHttp("POST", "/synthesize", {
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Test", chunkIndex: 0 })
+    });
+    assert.equal(response.status, 200);
+    assert.equal(models.length, 3);
+    assert.match(models[2], /gemini-2\.5/);
+    assert.deepEqual(pool.keys("gemini", "gemini-3.1-flash-tts-preview"), []);
+    assert.deepEqual(pool.keys("gemini"), [a, b]);
+    assert.equal(pool.list()[0].pauses.length, 1);
+  } finally { globalThis.fetch = saved; await harness.lifecycle.dispose(); }
 });

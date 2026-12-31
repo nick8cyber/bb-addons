@@ -8,7 +8,7 @@ import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { ffmpegAvailable } from "./src/audio.js";
 import { runTranscribeChain } from "./src/chain.js";
 import { mapCodexAuthState, readCodexAuthFile } from "./src/codex.js";
-import { contract, toFailureResult } from "./src/contract.js";
+import { type Attempt, contract, toFailureResult } from "./src/contract.js";
 
 const log = (message: string): void => {
   console.error(`[voice-stt] ${message}`);
@@ -19,16 +19,19 @@ export default experimental_defineHostEntry({
 
   handlers: {
     "voice-stt.transcribe": async (input, context) => {
+      const attempts: Attempt[] = [];
       try {
-        return await runTranscribeChain(input, {
+        const result = await runTranscribeChain(input, {
+          attempt: event => attempts.push(event),
           signal: context.signal,
           tempDir: context.experimental_paths.tempDir,
           log,
         });
+        return { ...result, attempts };
       } catch (e) {
         const failure = toFailureResult(e);
         log(`voice-stt.transcribe failed ${failure.code}: ${failure.message}`);
-        return failure;
+        return { ...failure, attempts };
       }
     },
 
