@@ -21,6 +21,7 @@ import {
   validRelativePatchPath,
 } from "./zero-leak-diff.js";
 import { isBareEgressUri, neutralizeEgressInStderr } from "./zero-leak-egress.js";
+import { trustedGitEnv } from "./trusted-git.js";
 import { decodeHtmlEntitiesDeep, projectHtmlValue } from "./zero-leak-egress-canon.js";
 
 export type DlpMaskKind = "host" | "ipv4" | "thread" | "task" | "secret";
@@ -1095,13 +1096,7 @@ export const MAX_PATCH_BYTES = 10 * 1024 * 1024;
 const execFileAsync = promisify(execFile);
 
 function safeGitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("GIT_")) delete env[key];
-  }
-  env.GIT_CONFIG_NOSYSTEM = "1";
-  env.GIT_CONFIG_GLOBAL = "/dev/null";
-  return env;
+  return trustedGitEnv();
 }
 
 export function extractSafeGitDiffArgs(opts: {

@@ -6,14 +6,30 @@
  * Fail-closed: no raw secret values, paths, or fragments ever reach attach,
  * logs, events, or refusal messages.
  */
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { hostname as osHostname } from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
-import { scanAddedLinesCore, type AddedLine } from "../hooks/leak-scan.js";
+import { checkRolePackEntry, parseRawDiffZ, scanAddedLinesCore, type AddedLine } from "../hooks/leak-scan.js";
 import type { Policy, PolicyPublicEgress, PolicyRoute } from "./policy.js";
+import {
+  checkPublicReviewText,
+  collectPublicReviewView,
+  installProjectAttributes,
+  PublicDlpViolationError,
+  PublicScopeViolationError,
+  scanPublicTree,
+} from "./public-review-range.js";
+import { loadStaticReviewProjectRules } from "./public-review-rules.js";
+import {
+  identityEnv,
+  openPrivateGitCopy,
+  projectConfigValue,
+  projectGit,
+  PublicGitUnsafeError,
+  trustedGitEnv,
+  type PrivateGitCopy,
+} from "./trusted-git.js";
 import {
   createDlpEngine,
   extractSecretCandidates,
@@ -33,7 +49,14 @@ import {
   type SandboxHandle,
 } from "./zero-leak-sandbox.js";
 
-const execFileAsync = promisify(execFile);
+export {
+  hasInvisibleReviewChars,
+  maskStaticReviewText,
+  reviewTaskKeysPreserved,
+  STATIC_REVIEW_HIDDEN_PATHS,
+  STATIC_REVIEW_MASK_RULES,
+  STATIC_REVIEW_MAX_DIFF_BYTES,
+} from "./public-review-rules.js";
 
 /** §64.2 п.4: gateways that must NEVER be dispatched directly (even on `publicProjects`). */
 export const ALWAYS_GUARDED_GATEWAYS = ["a6api"] as const;
@@ -82,6 +105,28 @@ export interface PublicEgressAttach {
   counts: Record<string, number>;
   sha256: string;
   denied?: boolean;
+  /** §64.7 п.3: every commit this round ever produced, written before its
+   * ref exists and only ever appended to. Provenance (п.6) reads it at any
+   * status of the round. */
+  shas?: string[];
+}
+
+const PUBLIC_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** Commits of a public round recorded in its attach (§64.7 п.3). Read apart
+ * from the verdict: a damaged verdict must not hide where a commit is from. */
+export function attachPublicShas(attach: string | null | undefined): string[] {
+  const raw = parseDelegateAttach(attach).public_egress as { shas?: unknown } | null | undefined;
+  return Array.isArray(raw?.shas)
+    ? raw.shas.filter((sha): sha is string => typeof sha === "string" && PUBLIC_SHA_RE.test(sha))
+    : [];
+}
+
+export function withPublicSha(attach: string | null | undefined, sha: string): string | null {
+  const obj = parseDelegateAttach(attach);
+  const prev = obj.public_egress && typeof obj.public_egress === "object" ? obj.public_egress : {};
+  obj.public_egress = { ...prev, shas: [...new Set([...attachPublicShas(attach), sha])] };
+  return serializeDelegateAttach(obj);
 }
 
 export function attachPublicEgress(
@@ -108,8 +153,15 @@ export function attachPublicEgress(
     counts,
     sha256: typeof r.sha256 === "string" ? r.sha256 : "",
     ...(r.denied === true ? { denied: true } : {}),
+    ...(attachPublicShas(attach).length ? { shas: attachPublicShas(attach) } : {}),
   };
 }
+
+/** A new verdict never erases where earlier commits came from. */
+const keptShas = (attach: string | null | undefined): { shas?: string[] } => {
+  const shas = attachPublicShas(attach);
+  return shas.length ? { shas } : {};
+};
 
 export function withPublicEgress(
   attach: string | null | undefined,
@@ -123,6 +175,7 @@ export function withPublicEgress(
     counts: { ...record.counts },
     sha256: record.sha256,
     ...(record.denied === true || prev?.denied === true ? { denied: true } : {}),
+    ...keptShas(attach),
   };
   return serializeDelegateAttach(obj);
 }
@@ -138,6 +191,7 @@ export function withPublicEgressDenied(
     counts: prev?.counts ?? {},
     sha256: prev?.sha256 ?? "",
     denied: true,
+    ...keptShas(attach),
   };
   return serializeDelegateAttach(obj);
 }
@@ -899,17 +953,39 @@ export interface FinishPublicRoundOptions {
   handle: SandboxHandle;
   repoRoot: string;
   baseSha: string;
+  /** §64.7 п.6: the last admitted base; the review will read `reviewBaseSha..result`. */
+  reviewBaseSha?: string;
   taskKey: string;
   round: number;
   route: string;
   dlp: DlpRedactionEngine;
+  /** Project whose `context.maskPatterns` the review provider applies. */
+  projectId?: string | null;
   reportText?: string;
   comments?: readonly string[];
   confidentialPaths?: readonly string[];
   allowedDomains?: readonly string[];
+  /** Paths and file types the delegation may touch (a pinned role pack). */
+  scope?: { gitMode: string; allowedPaths: readonly string[] } | null;
   /** Launch metadata file `<sandboxDir>.launch.json` to remove on finish. */
   launchFilePath?: string;
+  /** Writes the full SHA into `attach.public_egress` before the commit is
+   * carried into the project. A throw means: no ref. */
+  recordSha: (sha: string) => void | Promise<void>;
+  /** Fault injection for tests. */
+  seams?: {
+    tempRoot?: string;
+    scan?: typeof scanAddedLinesCore;
+    onStep?: (step: "sha-recorded" | "ref-created") => void | Promise<void>;
+  };
 }
+
+export type PublicReturnFailureCode =
+  | CollectPatchFailureCode
+  | "public-branch-exists"
+  | "public-scope-violation"
+  | "public-git-unsafe"
+  | "public-round-commit-failed";
 
 export type FinishPublicRoundResult =
   | {
@@ -932,7 +1008,8 @@ export type FinishPublicRoundResult =
     }
   | {
       ok: false;
-      code: CollectPatchFailureCode | "public-round-commit-failed";
+      code: PublicReturnFailureCode;
+      /** The code alone: no path, line or text of the refused tree. */
       message: string;
       denied: true;
     };
@@ -971,137 +1048,124 @@ export function preparePublicReportText(text: string | undefined): string {
   return text.replace(SECRET_MASK_RE, "[redacted]");
 }
 
-/** §64.7 п.3–4: apply the sandbox patch in a temporary worktree from `baseSha`,
- * commit under the repository author with normal hooks to `bb/<key>-public-<round>`,
- * delete the temporary worktree and snapshot, and return sanitized report text. */
+class PublicReturnError extends Error {
+  readonly code: PublicReturnFailureCode;
+  constructor(code: PublicReturnFailureCode) {
+    super(code);
+    this.code = code;
+    this.name = "PublicReturnError";
+  }
+}
+
+const branchExists = async (repoRoot: string, ref: string): Promise<boolean> =>
+  (await projectGit(repoRoot, ["show-ref", "--verify", "--quiet", ref], { allow: [1] })).exitCode === 0;
+
+/** §64.7 п.3–4: bring the patch of a public round back as data. Everything
+ * happens in a private repository; the project gets checked objects and one
+ * new ref, and none of its hooks, filters or drivers runs. */
 export async function finishPublicRound(
   opts: FinishPublicRoundOptions,
 ): Promise<FinishPublicRoundResult> {
   const branch = `bb/${safeBranchSlug(opts.taskKey)}-public-${opts.round}`;
-  const launchFile = opts.launchFilePath ?? `${opts.handle.sandboxDir}.launch.json`;
-  let tempWorktree: string | null = null;
-  let branchCreated = false;
-
-  const cleanupWorktree = async () => {
-    if (!tempWorktree) return;
-    try {
-      await execFileAsync("git", ["-C", opts.repoRoot, "worktree", "remove", "--force", tempWorktree]);
-    } catch {
-      await rm(tempWorktree, { recursive: true, force: true }).catch(() => undefined);
-    }
-    tempWorktree = null;
-  };
-
-  const dropBranch = async () => {
-    if (!branchCreated) return;
-    await execFileAsync("git", ["-C", opts.repoRoot, "branch", "-D", branch]).catch(() => undefined);
-    branchCreated = false;
-  };
-
-  const cleanupSandbox = async () => {
-    await rm(launchFile, { force: true }).catch(() => undefined);
-    await destroySnapshotSandbox(opts.handle).catch(() => undefined);
-  };
-
+  const ref = `refs/heads/${branch}`;
+  let copy: PrivateGitCopy | null = null;
   try {
-    tempWorktree = await mkdtemp(path.join("/tmp", `bb-public-wt-${safeBranchSlug(opts.taskKey)}-`));
-    await rm(tempWorktree, { recursive: true, force: true });
-    await execFileAsync("git", [
-      "-C",
-      opts.repoRoot,
-      "worktree",
-      "add",
-      "--detach",
-      tempWorktree,
-      opts.baseSha,
-    ]);
-
-    const allClosedPaths = [
-      ...(opts.confidentialPaths ?? []),
-      ...BUILTIN_CLOSED_NON_EXAMPLE_GLOBS,
+    copy = await openPrivateGitCopy(opts.repoRoot, opts.seams?.tempRoot);
+    const attributes = await installProjectAttributes(copy);
+    const [name, email] = [
+      await projectConfigValue(opts.repoRoot, "user.name"),
+      await projectConfigValue(opts.repoRoot, "user.email"),
     ];
-    const safeReportInput = preparePublicReportText(opts.reportText);
-    const safeCommentsInput = (opts.comments ?? []).map((c) => preparePublicReportText(c));
+    const base = await copy.line(["rev-parse", "--verify", "--quiet", "--end-of-options", `${opts.baseSha}^{commit}`]);
+    await copy.git(["checkout", "-q", "-b", branch, base, "--"]);
+
     const collect = await collectAndApplySandboxPatch({
       handle: opts.handle,
-      targetRepoRoot: tempWorktree,
+      targetRepoRoot: copy.workTree,
       dlp: opts.dlp,
       taskKey: opts.taskKey,
       route: opts.route,
       trust: "public",
-      reportText: safeReportInput,
-      comments: safeCommentsInput,
-      confidentialPaths: allClosedPaths,
+      reportText: preparePublicReportText(opts.reportText),
+      comments: (opts.comments ?? []).map((c) => preparePublicReportText(c)),
+      confidentialPaths: [...(opts.confidentialPaths ?? []), ...BUILTIN_CLOSED_NON_EXAMPLE_GLOBS],
       allowedDomains: opts.allowedDomains,
     });
-
-    if (!collect.ok) {
-      await cleanupWorktree();
-      await cleanupSandbox();
-      return {
-        ok: false,
-        code: collect.code,
-        message: collect.message,
-        denied: true,
-      };
-    }
-
-    // Extra check for any `.env.*` variant (excluding `.env.example`) not in the static list.
+    if (!collect.ok) throw new PublicReturnError(collect.code);
+    // Any `.env.*` variant (except `.env.example`) not in the static list.
     if (collect.touchedPaths.some((p) => matchesAnyClosedPath(p, opts.confidentialPaths))) {
-      await cleanupWorktree();
-      await cleanupSandbox();
-      return {
-        ok: false,
-        code: "confidential-path-violation",
-        message: "confidential-path-violation: patch touches a closed path",
-        denied: true,
-      };
+      throw new PublicReturnError("confidential-path-violation");
     }
-
+    const { sanitizedReport, sanitizedComments } = collect;
     if (!collect.applied) {
-      await cleanupWorktree();
-      await cleanupSandbox();
       return {
-        ok: true,
-        applied: false,
-        branch: null,
-        resultSha: null,
-        touchedPaths: [],
-        sanitizedReport: collect.sanitizedReport,
-        sanitizedComments: collect.sanitizedComments,
+        ok: true, applied: false, branch: null, resultSha: null, touchedPaths: [], sanitizedReport, sanitizedComments,
       };
     }
+    if (!name || !email) throw new Error("the project has no author");
+    if (await branchExists(opts.repoRoot, ref)) throw new PublicReturnError("public-branch-exists");
 
-    // Create the output branch and commit with the repository's configured author and normal hooks.
-    await execFileAsync("git", ["-C", tempWorktree, "checkout", "-B", branch]);
-    branchCreated = true;
-    await execFileAsync("git", ["-C", tempWorktree, "add", "-A"]);
-    const commitMsg = `${opts.taskKey}: public round ${opts.round}`;
-    await execFileAsync("git", ["-C", tempWorktree, "commit", "-m", commitMsg]);
-    const { stdout: shaOut } = await execFileAsync("git", ["-C", tempWorktree, "rev-parse", "HEAD"]);
-    const resultSha = shaOut.trim();
+    // Exactly the accepted paths, ignored ones included; no `add -A`.
+    await copy.git(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"], {
+      input: `${collect.touchedPaths.join("\0")}\0`,
+    });
+    const tree = await copy.line(["write-tree"]);
+    const staged = parseRawDiffZ((await copy.git(
+      ["diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", base, tree],
+    )).stdout);
+    const accepted = new Set(collect.touchedPaths);
+    if (
+      staged.length !== accepted.size ||
+      staged.some((entry) =>
+        !accepted.has(entry.path) ||
+        (opts.scope && checkRolePackEntry(entry, opts.scope.gitMode, opts.scope.allowedPaths) !== null))
+    ) {
+      throw new PublicReturnError("public-scope-violation");
+    }
 
-    await cleanupWorktree();
-    await cleanupSandbox();
+    const view = await collectPublicReviewView(copy, attributes, opts.reviewBaseSha ?? base, tree);
+    await scanPublicTree(copy, attributes, view, opts.seams?.scan);
+    const rules = await loadStaticReviewProjectRules(opts.projectId ?? null).catch(() => {
+      throw new PublicReturnError("public-scope-violation");
+    });
+    checkPublicReviewText(view, rules);
+
+    const author = { name, email };
+    const resultSha = await copy.line(["commit-tree", tree, "-p", base, "-F", "-"], {
+      input: `${opts.taskKey}: public round ${opts.round}\n`,
+      env: trustedGitEnv(identityEnv(author)),
+    });
+    const [header] = (await copy.line(["cat-file", "commit", resultSha])).split("\n\n");
+    const links = header!.split("\n").filter((line) => /^(?:tree|parent) /.test(line));
+    if (links.join("\n") !== `tree ${tree}\nparent ${base}`) throw new Error("unexpected commit");
+
+    // The SHA is on record before the project can resolve it.
+    await opts.recordSha(resultSha);
+    await opts.seams?.onStep?.("sha-recorded");
+    const pack = await copy.git(["pack-objects", "--revs", "--stdout", "-q"], { input: `${resultSha}\n^${base}\n` });
+    await projectGit(opts.repoRoot, ["unpack-objects", "-q"], { input: pack.stdout });
+    try {
+      await projectGit(opts.repoRoot, ["update-ref", "--stdin"], {
+        input: `create ${ref} ${resultSha}\n`,
+        identity: author,
+      });
+    } catch (error) {
+      throw await branchExists(opts.repoRoot, ref) ? new PublicReturnError("public-branch-exists") : error;
+    }
+    await opts.seams?.onStep?.("ref-created");
     return {
-      ok: true,
-      applied: true,
-      branch,
-      resultSha,
-      touchedPaths: collect.touchedPaths,
-      sanitizedReport: collect.sanitizedReport,
-      sanitizedComments: collect.sanitizedComments,
+      ok: true, applied: true, branch, resultSha, touchedPaths: collect.touchedPaths, sanitizedReport, sanitizedComments,
     };
   } catch (error) {
-    await cleanupWorktree();
-    await dropBranch();
-    await cleanupSandbox();
-    return {
-      ok: false,
-      code: "public-round-commit-failed",
-      message: error instanceof Error ? error.message : String(error),
-      denied: true,
-    };
+    const code = error instanceof PublicReturnError || error instanceof PublicScopeViolationError ||
+      error instanceof PublicDlpViolationError || error instanceof PublicGitUnsafeError
+      ? error.code
+      : "public-round-commit-failed";
+    return { ok: false, code, message: code, denied: true };
+  } finally {
+    await copy?.close().catch(() => undefined);
+    await rm(opts.launchFilePath ?? `${opts.handle.sandboxDir}.launch.json`, { force: true }).catch(() => undefined);
+    await destroySnapshotSandbox(opts.handle).catch(() => undefined);
   }
 }
 

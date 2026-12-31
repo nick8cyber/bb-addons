@@ -191,3 +191,8 @@ export const PUBLIC_EGRESS_SAMPLES = {
   hostId: "host_abc123def0",
   fakeGatewayApiKey: synthetic("sk-EXAMPLE", 20),
 } as const;
+
+/** §64.7 п.3 (PLUG-648): executable text that the static review masks as a
+ * key, so the reviewer would see a mark instead of the call. */
+export const REVIEW_MASKED_NAME = "PrivateKey";
+export const REVIEW_MASKED_CALL = `${REVIEW_MASKED_NAME}=runAnything(process.argv);`;

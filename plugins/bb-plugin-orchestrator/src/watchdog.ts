@@ -62,12 +62,15 @@ import {
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import {
+  attachPublicShas,
   finishPublicRound,
   formatPublicEgressLog,
   isPublicEgressDenied,
   parsePiGatewayModel,
   withPublicEgressDenied,
+  withPublicSha,
 } from "./public-egress.js";
+import { parseJsonStringArray } from "./role-packs.js";
 import { cleanupActivePublicRound, type PublicEgressRuntime } from "./egress-guard.js";
 import { guardedGateInputs, isGuardedRound, lazyRowVerdict } from "./public-packet.js";
 import { collectTaskDiffs } from "./zero-leak-touch.js";
@@ -6294,6 +6297,7 @@ ${specNextStep}` : "");
           return;
         }
         deps.publicEgress.activeRounds.delete(row.id);
+        const rolePack = rolePackRevOf(row);
         const publicRes = await finishPublicRound({
           handle: activePublic.sandbox,
           repoRoot: activePublic.repoRoot,
@@ -6305,6 +6309,17 @@ ${specNextStep}` : "");
           reportText: rawReport ?? "",
           confidentialPaths: activePublic.confidentialPaths,
           launchFilePath: activePublic.launchFilePath,
+          projectId: rowEffectiveProjectId(row),
+          // A pinned pack that cannot be read allows no path at all.
+          scope: row.role_pack_rev == null
+            ? null
+            : { gitMode: rolePack?.git_mode ?? "paths", allowedPaths: parseJsonStringArray(rolePack?.allowed_paths_json) },
+          recordSha: (sha) => {
+            store.setAttach(row.id, withPublicSha(store.get(row.id)?.attach ?? row.attach, sha));
+            if (!attachPublicShas(store.get(row.id)?.attach).includes(sha)) {
+              throw new Error("the commit of a public round is not on record");
+            }
+          },
         });
         if (!publicRes.ok) {
           store.setAttach(row.id, withPublicEgressDenied(store.get(row.id)?.attach ?? row.attach));

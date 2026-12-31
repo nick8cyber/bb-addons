@@ -27,6 +27,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import type { Policy } from "./policy.js";
+import { trustedGitEnv } from "./trusted-git.js";
 import type { RouteHoldScope } from "./migrations.js";
 import { effectiveRouteTrust, zeroLeakSandboxImplemented } from "./zero-leak-gate.js";
 import {
@@ -212,13 +213,7 @@ function runCmd(
 
 /** Git env with no inherited GIT_* overrides and no system/global config. */
 function safeEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (!key.startsWith("GIT_")) env[key] = value;
-  }
-  env.GIT_CONFIG_NOSYSTEM = "1";
-  env.GIT_CONFIG_GLOBAL = "/dev/null";
-  return env;
+  return trustedGitEnv();
 }
 
 const SAFE_GIT_CONFIG = [
@@ -2266,16 +2261,18 @@ export async function collectAndApplySandboxPatch(
 
   const checkStructure = async (patch: string): Promise<CollectPatchResult | ParsedDiffFile[]> => {
     if (!patch) return [];
+    // A binary or malformed patch is unreadable content, not a symlink
+    // (orchestrator §64.7 п.3): it gets its own code before §4.3 looks.
+    const parsed = parseUnifiedDiff(patch);
+    if (!parsed.ok) {
+      return fail("dlp-violation", `dlp-violation: ${parsed.message}`, "confidential");
+    }
     // 2. Symlink traversal (§4.3).
     const symlinks = await validatePatchSymlinks(patch, targetRepoRoot);
     if (!symlinks.ok) {
       return fail("symlink-violation", symlinks.message, "symlinks", {
         ...(symlinks.path === undefined ? {} : { path: symlinks.path }),
       });
-    }
-    const parsed = parseUnifiedDiff(patch);
-    if (!parsed.ok) {
-      return fail("dlp-violation", `dlp-violation: ${parsed.message}`, "confidential");
     }
     // 3. Confidential paths must never be touched.
     const hits = confidentialPatchPaths(parsed.diff.files, patterns);
