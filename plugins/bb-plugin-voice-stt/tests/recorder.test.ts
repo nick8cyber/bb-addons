@@ -2214,3 +2214,287 @@ describe("voiceRecorder 0.1.31 (PLUG-642, R1–R14)", () => {
     expect(composer.inserted).toEqual([{ text: "фоллбэк", at: "end" }]);
   });
 });
+
+interface ScopedFakeComposer extends ComposerTarget {
+  inserted: Array<{ text: string; at?: string }>;
+  focused: number;
+}
+
+function makeScopedComposer(opts: {
+  key: string;
+  scope: NonNullable<ComposerTarget["scope"]>;
+  text?: string;
+  onInsert?: (text: string, options?: { at?: "cursor" | "end" }) => void;
+}): ScopedFakeComposer {
+  const composer: ScopedFakeComposer = {
+    key: opts.key,
+    scope: opts.scope,
+    text: opts.text,
+    inserted: [],
+    focused: 0,
+    insert(text: string, options?: { at?: "cursor" | "end" }) {
+      if (opts.onInsert) {
+        opts.onInsert(text, options);
+        return;
+      }
+      this.inserted.push({ text, at: options?.at });
+    },
+    focus() {
+      this.focused += 1;
+    },
+  };
+  return composer;
+}
+
+describe("queued-message dictation v0.1.32 (§3.3, PLUG-645 Q6–Q8)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const stubDesktopNavigator = () => {
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)", maxTouchPoints: 0 });
+  };
+
+  it("Q6: inserts with leading space into bound queued-message without touching thread composer", async () => {
+    vi.useFakeTimers();
+    stubDesktopNavigator();
+    const r = makeRecorder();
+    const thread1 = makeScopedComposer({
+      key: "thread:thr_1",
+      scope: { kind: "thread", threadId: "thr_1" },
+      text: "черновик нового",
+    });
+    const queued1 = makeScopedComposer({
+      key: "queued:thr_1:qm_1",
+      scope: { kind: "queued-message", threadId: "thr_1", queuedMessageId: "qm_1" },
+      text: "Проверь логи",
+    });
+    r.recorder.setTargetResolver(() => queued1);
+
+    r.recorder.pressStart(queued1);
+    const sock = r.socks[0];
+    sock.open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    r.recorder.stop();
+    sock.simulateMessage({ type: "final", text: "и перезапусти", engine: "gemini-live" });
+
+    expect(queued1.inserted).toEqual([{ text: " и перезапусти", at: "end" }]);
+    expect(queued1.focused).toBe(1);
+    expect(thread1.inserted).toEqual([]);
+    expect(thread1.focused).toBe(0);
+    expect(r.recorder.getSnapshot().inserted).toBe(true);
+  });
+
+  it("Q7a: picks up queued-message opened in the same thread during recording and focuses it on desktop", async () => {
+    vi.useFakeTimers();
+    stubDesktopNavigator();
+    const r = makeRecorder();
+    const thread1 = makeScopedComposer({
+      key: "thread:thr_1",
+      scope: { kind: "thread", threadId: "thr_1" },
+      text: "старый текст",
+    });
+    const queued1 = makeScopedComposer({
+      key: "queued:thr_1:qm_1",
+      scope: { kind: "queued-message", threadId: "thr_1", queuedMessageId: "qm_1" },
+      text: "Проверь логи",
+    });
+
+    // На старте редактор ещё не открыт — резолвер отдаёт thread(thr_1).
+    let liveComposer: ComposerTarget = thread1;
+    r.recorder.setTargetResolver(() => liveComposer);
+
+    r.recorder.pressStart(thread1);
+    const sock = r.socks[0];
+    sock.open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+
+    // Во время записи пользователь открыл редактирование отложенного сообщения в том же треде.
+    liveComposer = queued1;
+
+    r.recorder.stop();
+    sock.simulateMessage({ type: "final", text: "и перезапусти", engine: "gemini-live" });
+
+    expect(queued1.inserted).toEqual([{ text: " и перезапусти", at: "end" }]);
+    expect(queued1.focused).toBe(1);
+    expect(thread1.inserted).toEqual([]);
+    expect(thread1.focused).toBe(0);
+  });
+
+  it("Q7b: keeps original thread composer when resolver switches to another thread or foreign queued-message", async () => {
+    vi.useFakeTimers();
+    stubDesktopNavigator();
+    const r = makeRecorder();
+    const thread1 = makeScopedComposer({
+      key: "thread:thr_1",
+      scope: { kind: "thread", threadId: "thr_1" },
+      text: "",
+    });
+    const thread2 = makeScopedComposer({
+      key: "thread:thr_2",
+      scope: { kind: "thread", threadId: "thr_2" },
+      text: "чужой тред",
+    });
+    const queued2 = makeScopedComposer({
+      key: "queued:thr_2:qm_9",
+      scope: { kind: "queued-message", threadId: "thr_2", queuedMessageId: "qm_9" },
+      text: "чужая правка",
+    });
+
+    let liveComposer: ComposerTarget = thread1;
+    r.recorder.setTargetResolver(() => liveComposer);
+
+    // Вариант 1: перешли на thread(thr_2).
+    r.recorder.pressStart(thread1);
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    liveComposer = thread2;
+    r.recorder.stop();
+    r.socks[0].simulateMessage({ type: "final", text: "в первый тред", engine: "gemini-live" });
+
+    expect(thread1.inserted).toEqual([{ text: "в первый тред", at: "end" }]);
+    expect(thread2.inserted).toEqual([]);
+    expect(thread2.focused).toBe(0);
+
+    // Вариант 2: перешли на queued(thr_2, qm_9).
+    liveComposer = thread1;
+    r.recorder.pressStart(thread1);
+    r.socks[1].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    liveComposer = queued2;
+    r.recorder.stop();
+    r.socks[1].simulateMessage({ type: "final", text: "снова в первый", engine: "gemini-live" });
+
+    expect(thread1.inserted).toEqual([
+      { text: "в первый тред", at: "end" },
+      { text: "снова в первый", at: "end" },
+    ]);
+    expect(queued2.inserted).toEqual([]);
+    expect(queued2.focused).toBe(0);
+  });
+
+  it("Q7c: ignores queued-message already open at start, but picks up a different queued-message or reopened edit session", async () => {
+    vi.useFakeTimers();
+    stubDesktopNavigator();
+    const r = makeRecorder();
+    const thread1 = makeScopedComposer({
+      key: "thread:thr_1",
+      scope: { kind: "thread", threadId: "thr_1" },
+      text: "",
+    });
+    const queued1 = makeScopedComposer({
+      key: "queued:thr_1:qm_1:session-1",
+      scope: { kind: "queued-message", threadId: "thr_1", queuedMessageId: "qm_1" },
+      text: "старая правка",
+    });
+    const queued2 = makeScopedComposer({
+      key: "queued:thr_1:qm_2:session-1",
+      scope: { kind: "queued-message", threadId: "thr_1", queuedMessageId: "qm_2" },
+      text: "вторая правка",
+    });
+    const queued1Reopened = makeScopedComposer({
+      key: "queued:thr_1:qm_1:session-2",
+      scope: { kind: "queued-message", threadId: "thr_1", queuedMessageId: "qm_1" },
+      text: "переоткрытая правка",
+    });
+
+    // Сценарий 1: редактор queued(thr_1, qm_1) уже был открыт на старте, но курсор стоял в нижнем поле.
+    // К финалу фокус ушёл с нижнего поля → резолвер и без опции отдаёт тот же queued(thr_1, qm_1).
+    let focusedFollowUp = true;
+    let openQueued: ScopedFakeComposer = queued1;
+    r.recorder.setTargetResolver((opts) =>
+      opts?.ignoreFollowUpFocus === true || !focusedFollowUp ? openQueued : thread1,
+    );
+
+    r.recorder.pressStart(thread1, 1);
+    r.socks[0].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.recorder.pressEnd({ pointerId: 1 }); // короткий тап → toggle
+    r.capture.emit();
+    focusedFollowUp = false; // клик по плашке или свёрнутая клавиатура
+    r.recorder.pressStart(openQueued, 1); // повторное нажатие в toggle → stop() (initialQueuedKey не затирается)
+    r.socks[0].simulateMessage({ type: "final", text: "в нижнее поле", engine: "gemini-live" });
+
+    expect(thread1.inserted).toEqual([{ text: "в нижнее поле", at: "end" }]);
+    expect(queued1.inserted).toEqual([]);
+
+    // Сценарий 2: во время записи открыли другое отложенное сообщение queued(thr_1, qm_2).
+    focusedFollowUp = true;
+    openQueued = queued1;
+    r.recorder.pressStart(thread1);
+    r.socks[1].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    focusedFollowUp = false;
+    openQueued = queued2;
+    r.recorder.stop();
+    r.socks[1].simulateMessage({ type: "final", text: "дополнение", engine: "gemini-live" });
+
+    expect(queued2.inserted).toEqual([{ text: " дополнение", at: "end" }]);
+    expect(queued2.focused).toBe(1);
+    expect(thread1.inserted).toHaveLength(1);
+
+    // Сценарий 3: закрыли и снова открыли qm_1 (новый сеанс правки → другой key).
+    focusedFollowUp = true;
+    openQueued = queued1;
+    r.recorder.pressStart(thread1);
+    r.socks[2].open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+    focusedFollowUp = false;
+    openQueued = queued1Reopened;
+    r.recorder.stop();
+    r.socks[2].simulateMessage({ type: "final", text: "новая правка", engine: "gemini-live" });
+
+    expect(queued1Reopened.inserted).toEqual([{ text: " новая правка", at: "end" }]);
+    expect(queued1Reopened.focused).toBe(1);
+    expect(thread1.inserted).toHaveLength(1);
+  });
+
+  it("Q8: keeps finalText on overlay and does not insert into thread composer when queued-message closes before deliver", async () => {
+    vi.useFakeTimers();
+    stubDesktopNavigator();
+    const r = makeRecorder();
+    const thread1 = makeScopedComposer({
+      key: "thread:thr_1",
+      scope: { kind: "thread", threadId: "thr_1" },
+      text: "",
+    });
+    const closedQueued = makeScopedComposer({
+      key: "queued:thr_1:qm_1",
+      scope: { kind: "queued-message", threadId: "thr_1", queuedMessageId: "qm_1" },
+      text: "исходное",
+      onInsert: () => {
+        throw new Error("This composer is no longer available.");
+      },
+    });
+
+    let liveComposer: ComposerTarget = closedQueued;
+    r.recorder.setTargetResolver(() => liveComposer);
+
+    r.recorder.pressStart(closedQueued);
+    const sock = r.socks[0];
+    sock.open();
+    await vi.advanceTimersByTimeAsync(0);
+    r.capture.emit();
+
+    // Редактор закрылся до финала — резолвер теперь отдаёт thread(thr_1).
+    liveComposer = thread1;
+
+    r.recorder.stop();
+    sock.simulateMessage({ type: "final", text: "сохрани на плашке", engine: "gemini-live" });
+
+    const snap = r.recorder.getSnapshot();
+    expect(snap.phase).toBe("done");
+    expect(snap.inserted).toBe(false);
+    expect(snap.finalText).toBe("сохрани на плашке");
+    expect(thread1.inserted).toEqual([]);
+    expect(thread1.focused).toBe(0);
+    r.recorder.dismiss();
+  });
+});
