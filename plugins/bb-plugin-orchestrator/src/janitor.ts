@@ -111,7 +111,14 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { runJson, type BbCli, type BbCliResult } from "./bb-cli.js";
 import { T_RU, type T } from "./i18n/index.js";
-import type { CmdRunner } from "./cmd.js";
+import { isDefaultCmdRunner, type CmdRunner } from "./cmd.js";
+import { environmentShowVerdict } from "./coordinator-worktrees.js";
+import {
+  createGitLauncher,
+  isGitLauncherFailedError,
+  type GitLauncher,
+  type GitLauncherOptions,
+} from "./git-launcher.js";
 import { createGitPool, mapOrdered } from "./git-pool.js";
 import {
   buildPatchFormat,
@@ -144,29 +151,41 @@ const GIT_TIMEOUT_MS = 30_000;
 export const JANITOR_GIT_POOL = 5;
 /** §62.6 п.2 (PLUG-554): maximum concurrent `git fetch --prune origin` calls per pass. */
 export const JANITOR_FETCH_POOL = 4;
+/** §63.2 п.1 (PLUG-644): page size for `bb environment list --limit/--offset`. */
+export const ENVS_PAGE = 1000;
+/** §63.2 п.4 (PLUG-644): hard row ceiling per environment list pass. */
+export const ENVS_MAX_ROWS = 20_000;
+/** §63.4 (PLUG-644): max `bb environment show` gone-confirmations per pass. */
+export const ENV_GONE_CHECKS_MAX = 20;
+/** §63.5 (PLUG-644): max gap between checks before `afterMerge` restarts. */
+export const MERGED_STREAK_GAP_MS = 48 * 3_600_000;
 
 const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MERGED_PROOF_RETENTION_MS = 30 * DAY_MS;
 const CASCADE_GRAPH_REUSE_MS = 10_000;
 const LEDGER_BATCH_LIMIT = 100;
 
-/** §62.10 п.2 (PLUG-554): per-pass timing and work counters (no paths, branches, or SHAs). */
+/** §62.10 п.2 (PLUG-554) & §63.6 (PLUG-644): per-pass timing and work counters (no paths, branches, or SHAs). */
 export interface JanitorTimings {
   totalMs: number;
+  envsMs: number;
   fetchMs: number;
   threadsMs: number;
   propsMs: number;
   copiesMs: number;
+  fastMs: number;
   branchesMs: number;
   applyMs: number;
   ledgerMs: number;
   gitCommands: number;
   threadReads: number;
   cascades: number;
+  envs: number;
   copies: number;
   branches: number;
   propsHits: number;
   propsMisses: number;
+  launcherRestarts: number;
 }
 
 /**
@@ -501,8 +520,14 @@ export function createPathInsideChecker(
   const cacheEnabled = options.cache !== false;
   const cache = new Map<
     string,
-    { resolved: string; kind: "realpath" | "broken-symlink" }
+    { resolved: string; kind: "realpath" | "broken-symlink" } | { kind: "missing" }
   >();
+  type ChildResolution =
+    | { outcome: "resolved"; resolved: string }
+    | { outcome: "missing" }
+    | { outcome: "fail-closed" };
+  const inFlightParents = new Map<string, Promise<string | null>>();
+  const inFlightChildren = new Map<string, Promise<ChildResolution>>();
   const remember = (
     path: string,
     resolved: string,
@@ -510,61 +535,90 @@ export function createPathInsideChecker(
   ) => {
     if (cacheEnabled) cache.set(path, { resolved, kind });
   };
+  const rememberMissing = (path: string) => {
+    if (cacheEnabled) cache.set(path, { kind: "missing" });
+  };
   const resolveParent = async (parent: string): Promise<string | null> => {
     if (cacheEnabled) {
       const hit = cache.get(parent);
-      if (hit?.kind === "realpath") return hit.resolved;
+      if (hit && hit.kind === "realpath") return hit.resolved;
+      const pending = inFlightParents.get(parent);
+      if (pending) return pending;
     }
-    try {
-      const rp = await ops.realpath(parent);
-      remember(parent, rp, "realpath");
-      return rp;
-    } catch {
-      return null;
+    const p = (async (): Promise<string | null> => {
+      try {
+        const rp = await ops.realpath(parent);
+        remember(parent, rp, "realpath");
+        return rp;
+      } catch {
+        return null;
+      }
+    })();
+    if (cacheEnabled) {
+      inFlightParents.set(parent, p);
+      void p.finally(() => inFlightParents.delete(parent));
     }
+    return p;
   };
   const resolveChild = async (
     child: string,
     vanished?: Set<string>,
-  ): Promise<
-    | { outcome: "resolved"; resolved: string }
-    | { outcome: "missing" }
-    | { outcome: "fail-closed" }
-  > => {
+  ): Promise<ChildResolution> => {
     if (cacheEnabled) {
       const hit = cache.get(child);
-      if (hit) return { outcome: "resolved", resolved: hit.resolved };
-    }
-    let realpathError: unknown;
-    try {
-      const rc = await ops.realpath(child);
-      remember(child, rc, "realpath");
-      return { outcome: "resolved", resolved: rc };
-    } catch (e) {
-      realpathError = e;
-    }
-    let lst: unknown;
-    try {
-      lst = await ops.lstat(child);
-    } catch (e) {
-      if (isVanishedFsError(e)) {
-        vanished?.add(child);
-        return { outcome: "missing" };
+      if (hit) {
+        if (hit.kind === "missing") {
+          vanished?.add(child);
+          return { outcome: "missing" };
+        }
+        return { outcome: "resolved", resolved: hit.resolved };
       }
-      return { outcome: "fail-closed" };
+      const pending = inFlightChildren.get(child);
+      if (pending) {
+        const res = await pending;
+        if (res.outcome === "missing") vanished?.add(child);
+        return res;
+      }
     }
-    if (isSymbolicLinkStat(lst) && fsErrorCode(realpathError) === "ENOENT") {
-      let dirReal: string;
+    const p = (async (): Promise<ChildResolution> => {
+      let realpathError: unknown;
       try {
-        dirReal = await ops.realpath(dirname(child));
-      } catch {
+        const rc = await ops.realpath(child);
+        remember(child, rc, "realpath");
+        return { outcome: "resolved", resolved: rc };
+      } catch (e) {
+        realpathError = e;
+      }
+      let lst: unknown;
+      try {
+        lst = await ops.lstat(child);
+      } catch (e) {
+        if (isVanishedFsError(e)) {
+          rememberMissing(child);
+          return { outcome: "missing" };
+        }
         return { outcome: "fail-closed" };
       }
-      const link = join(dirReal, basename(child));
-      remember(child, link, "broken-symlink");
-      return { outcome: "resolved", resolved: link };
+      if (isSymbolicLinkStat(lst) && fsErrorCode(realpathError) === "ENOENT") {
+        let dirReal: string;
+        try {
+          dirReal = await ops.realpath(dirname(child));
+        } catch {
+          return { outcome: "fail-closed" };
+        }
+        const link = join(dirReal, basename(child));
+        remember(child, link, "broken-symlink");
+        return { outcome: "resolved", resolved: link };
+      }
+      return { outcome: "fail-closed" };
+    })();
+    if (cacheEnabled) {
+      inFlightChildren.set(child, p);
+      void p.finally(() => inFlightChildren.delete(child));
     }
-    return { outcome: "fail-closed" };
+    const res = await p;
+    if (res.outcome === "missing") vanished?.add(child);
+    return res;
   };
   const resolvedChildInside = async (
     rp: string,
@@ -652,6 +706,8 @@ export interface JanitorDeps {
   nestedReaddir?: (dir: string) => Promise<Dirent[]>;
   /** Internal test seam (T23) to compare pool concurrency (default `JANITOR_GIT_POOL`). */
   gitPoolLimit?: number;
+  /** Optional test seam (PLUG-644 T27–T29) to observe or wrap the per-pass git launcher. */
+  createLauncher?: (opts: GitLauncherOptions) => GitLauncher;
   /** Optional test hooks for deterministic branch-delete race verification (§15.2). */
   branchDeleteHooks?: {
     beforePrepare?: (ctx: {
@@ -752,7 +808,12 @@ export interface JanitorRemovedItem {
 export interface JanitorRunSummary {
   /** True when the run deleted (apply mode and not --dry-run). */
   applied: boolean;
-  skipped?: "disabled" | "invalid-config" | "unsupported-git";
+  skipped?:
+    | "disabled"
+    | "invalid-config"
+    | "unsupported-git"
+    | "environments-unproven"
+    | "git-launcher-failed";
   removedCopies: number;
   removedBranches: number;
   archivedThreads: number;
@@ -1619,7 +1680,10 @@ export function createJanitor(deps: JanitorDeps) {
   // пишутся». The merged-sighting streak and the daily-notify watermark
   // also work inside such runs — mirrored in memory per process so the
   // DB is not required for a coherent preview.
-  const firstSeenMem = new Map<string, number>();
+  const firstSeenMem = new Map<
+    string,
+    { firstSeenAt: number; lastCheckedAt: number }
+  >();
   const notifyMem = new Map<string, number>();
   // §16.3: «newly abandoned» tracking for report-mode runs — the DB is
   // not written, so the previous reported state lives in memory.
@@ -1628,10 +1692,143 @@ export function createJanitor(deps: JanitorDeps) {
   // env stays unannounced and is retried on a later run.
   const announcedMem = new Set<string>();
 
-  const listEnvironments = async (): Promise<EnvDto[]> =>
-    runJson<EnvDto[]>(deps.bbCli, ["environment", "list", "--json"], {
-      timeoutMs: 60_000,
-    });
+  /**
+   * §63.2 (PLUG-644): paged two-pass proven read of `bb environment list --json`.
+   * - Advances offset by actual received rows; only an empty page ends a pass.
+   * - Rejects a pass on CLI error/timeout/buffer overflow, non-JSON/non-array,
+   *   missing/non-string `id`, duplicate `id` within a pass, or > `ENVS_MAX_ROWS`.
+   * - Reads twice back-to-back and compares `id` sets (excusing rows with
+   *   `createdAt > firstStartedAt`); merges union taking pass-2 rows on overlap.
+   * - One full pair retry on failure/mismatch; otherwise logs one line and returns `null`.
+   */
+  const listEnvironments = async (): Promise<EnvDto[] | null> => {
+    type PassResult =
+      | { ok: true; byId: Map<string, EnvDto> }
+      | { ok: false; reason: string };
+
+    const pass = async (): Promise<PassResult> => {
+      const byId = new Map<string, EnvDto>();
+      let offset = 0;
+      let totalRows = 0;
+      for (;;) {
+        let res: BbCliResult;
+        try {
+          res = await deps.bbCli.run(
+            [
+              "environment",
+              "list",
+              "--json",
+              "--limit",
+              String(ENVS_PAGE),
+              "--offset",
+              String(offset),
+            ],
+            { timeoutMs: BB_CLI_TIMEOUT_MS },
+          );
+        } catch (e) {
+          return { ok: false, reason: `page call threw at offset ${offset}: ${message(e)}` };
+        }
+        if (res.timedOut) {
+          return { ok: false, reason: `page timed out at offset ${offset}` };
+        }
+        if (res.spawnError) {
+          return {
+            ok: false,
+            reason: `page spawn error at offset ${offset}: ${res.spawnError}`,
+          };
+        }
+        if (res.exitCode !== 0) {
+          return {
+            ok: false,
+            reason: `page failed at offset ${offset} (exit ${res.exitCode}): ${
+              res.stderr.trim() || res.stdout.trim() || "no output"
+            }`.slice(0, 240),
+          };
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(res.stdout.trim());
+        } catch {
+          return { ok: false, reason: `page at offset ${offset} was not valid JSON` };
+        }
+        if (!Array.isArray(parsed)) {
+          return { ok: false, reason: `page at offset ${offset} was not an array` };
+        }
+        if (parsed.length === 0) {
+          return { ok: true, byId };
+        }
+        totalRows += parsed.length;
+        if (totalRows > ENVS_MAX_ROWS) {
+          return {
+            ok: false,
+            reason: `environment list exceeded ${ENVS_MAX_ROWS} rows`,
+          };
+        }
+        for (const item of parsed) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            return {
+              ok: false,
+              reason: `invalid environment row at offset ${offset}`,
+            };
+          }
+          const id = (item as { id?: unknown }).id;
+          if (typeof id !== "string" || id.trim().length === 0) {
+            return {
+              ok: false,
+              reason: `environment row missing string id at offset ${offset}`,
+            };
+          }
+          if (byId.has(id)) {
+            return {
+              ok: false,
+              reason: `duplicate environment id ${id} within pass at offset ${offset}`,
+            };
+          }
+          byId.set(id, item as EnvDto);
+        }
+        offset += parsed.length;
+      }
+    };
+
+    const sample = (ids: string[]) =>
+      ids.slice(0, 10).join(",") +
+      (ids.length > 10 ? ` +${ids.length - 10} more` : "");
+
+    let lastIssue = "no pass completed";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const firstStartedAt = now();
+      const first = await pass();
+      if (!first.ok) {
+        lastIssue = first.reason;
+        continue;
+      }
+      const second = await pass();
+      if (!second.ok) {
+        lastIssue = second.reason;
+        continue;
+      }
+      const bornDuring = (e: EnvDto | undefined) =>
+        typeof e?.createdAt === "number" &&
+        Number.isFinite(e.createdAt) &&
+        e.createdAt > firstStartedAt;
+      const onlyFirst = [...first.byId.keys()].filter(
+        (id) => !second.byId.has(id) && !bornDuring(first.byId.get(id)),
+      );
+      const onlySecond = [...second.byId.keys()].filter(
+        (id) => !first.byId.has(id) && !bornDuring(second.byId.get(id)),
+      );
+      if (onlyFirst.length === 0 && onlySecond.length === 0) {
+        // Union with pass-2 rows winning on overlap (§63.2 п.6).
+        return [...new Map([...first.byId, ...second.byId]).values()];
+      }
+      lastIssue =
+        `pass sets differ (${first.byId.size} vs ${second.byId.size} ids; ` +
+        `only-in-first: ${sample(onlyFirst) || "none"}; ` +
+        `only-in-second: ${sample(onlySecond) || "none"})`;
+    }
+    log.warn?.(`orchestrator janitor: environment list unproven — ${lastIssue}`);
+    return null;
+  };
 
   /**
    * §16.3: one global list per run builds the cascade graph (children via
@@ -1830,12 +2027,12 @@ export function createJanitor(deps: JanitorDeps) {
    * in it → no own commits: undercounting only keeps a copy longer,
    * the «nothing lost» check below protects the commits themselves.
    */
-  const countOwnCommits = async (
+  const countOwnCommitsStrict = async (
     env: EnvDto,
     path: string,
     ownBranch: string | undefined,
     cmd: CmdRunner = deps.cmd,
-  ): Promise<number> => {
+  ): Promise<number | null> => {
     const ref = ownBranch?.trim() || env.branchName?.trim();
     if (!ref) return 0;
     const reflog = await gitOut(cmd, path, [
@@ -1844,6 +2041,7 @@ export function createJanitor(deps: JanitorDeps) {
       "--format=%H%x00%gs",
       `refs/heads/${ref}`,
     ]);
+    if (reflog === null) return null;
     if (!reflog) return 0;
     let base: string | undefined;
     for (const line of reflog.split("\n")) {
@@ -1859,15 +2057,21 @@ export function createJanitor(deps: JanitorDeps) {
       }
     }
     if (!base) return 0;
-    const n = (
-      await gitOut(cmd, path, [
-        "rev-list",
-        "--count",
-        `${base}..${ref}`,
-      ])
-    )?.trim();
-    return Number(n) || 0;
+    const nOut = await gitOut(cmd, path, [
+      "rev-list",
+      "--count",
+      `${base}..${ref}`,
+    ]);
+    if (nOut === null) return null;
+    return Number(nOut.trim()) || 0;
   };
+
+  const countOwnCommits = async (
+    env: EnvDto,
+    path: string,
+    ownBranch: string | undefined,
+    cmd: CmdRunner = deps.cmd,
+  ): Promise<number> => (await countOwnCommitsStrict(env, path, ownBranch, cmd)) ?? 0;
 
   const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -3523,20 +3727,24 @@ export function createJanitor(deps: JanitorDeps) {
     const at = now();
     const timings: JanitorTimings = {
       totalMs: 0,
+      envsMs: 0,
       fetchMs: 0,
       threadsMs: 0,
       propsMs: 0,
       copiesMs: 0,
+      fastMs: 0,
       branchesMs: 0,
       applyMs: 0,
       ledgerMs: 0,
       gitCommands: 0,
       threadReads: 0,
       cascades: 0,
+      envs: 0,
       copies: 0,
       branches: 0,
       propsHits: 0,
       propsMisses: 0,
+      launcherRestarts: 0,
     };
     const summary: JanitorRunSummary = {
       applied: false,
@@ -3624,17 +3832,19 @@ export function createJanitor(deps: JanitorDeps) {
           (keptText ? `; kept: ${keptText}` : "") +
           (error ? `; error: ${error}` : ""),
       );
-      // §62.10 п.2 (T33): one journal line with all timings fields; no paths, branches, or SHAs.
+      // §62.10 п.2 (T33) & §63.6 (T25): one journal line with all timings fields; no ids, paths, branches, or SHAs.
       log.info?.(
         `[orchestrator] janitor timings: ` +
-          `totalMs=${timings.totalMs} fetchMs=${timings.fetchMs} ` +
-          `threadsMs=${timings.threadsMs} propsMs=${timings.propsMs} ` +
-          `copiesMs=${timings.copiesMs} branchesMs=${timings.branchesMs} ` +
+          `totalMs=${timings.totalMs} envsMs=${timings.envsMs} ` +
+          `fetchMs=${timings.fetchMs} threadsMs=${timings.threadsMs} ` +
+          `propsMs=${timings.propsMs} copiesMs=${timings.copiesMs} ` +
+          `fastMs=${timings.fastMs} branchesMs=${timings.branchesMs} ` +
           `applyMs=${timings.applyMs} ledgerMs=${timings.ledgerMs} ` +
           `gitCommands=${timings.gitCommands} threadReads=${timings.threadReads} ` +
-          `cascades=${timings.cascades} copies=${timings.copies} ` +
-          `branches=${timings.branches} propsHits=${timings.propsHits} ` +
-          `propsMisses=${timings.propsMisses}`,
+          `cascades=${timings.cascades} envs=${timings.envs} ` +
+          `copies=${timings.copies} branches=${timings.branches} ` +
+          `propsHits=${timings.propsHits} propsMisses=${timings.propsMisses} ` +
+          `launcherRestarts=${timings.launcherRestarts}`,
       );
     };
 
@@ -3667,6 +3877,15 @@ export function createJanitor(deps: JanitorDeps) {
         timings,
         buildPatchFormat(gv?.raw ?? "unknown"),
       );
+      // §63.3 / §63.6 А п.5: unproven environment list or fatal launcher failure
+      // cancels the pass completely — no remote queue drain, no coordinator notify.
+      if (
+        summary.skipped === "environments-unproven" ||
+        summary.skipped === "git-launcher-failed"
+      ) {
+        finish(summary.skipped);
+        return summary;
+      }
       // §8.2 п.3 (PLUG-487, Б3): drain `remote_cleanup_queue` strictly when
       // `!opts.dryRun && apply` (never in `--dry-run`, `mode: "report"`, or `enabled: false`).
       if (!dry && apply && deps.workerPoolHealth) {
@@ -3685,6 +3904,12 @@ export function createJanitor(deps: JanitorDeps) {
       if (!dry) await notifyCoordinators(summary, ctx);
       finish();
     } catch (e) {
+      if (isGitLauncherFailedError(e)) {
+        summary.skipped = "git-launcher-failed";
+        summary.errors.push(e.message);
+        finish("git-launcher-failed");
+        return summary;
+      }
       const text = message(e);
       summary.errors.push(text);
       finish(text);
@@ -3727,29 +3952,45 @@ export function createJanitor(deps: JanitorDeps) {
     // §62.6: bounded pool for read-only git commands + pass-level counters.
     const gitPoolLimit = Math.max(1, deps.gitPoolLimit ?? JANITOR_GIT_POOL);
     const gitPool = createGitPool(gitPoolLimit);
+    let envsMsAccum = 0;
     let fetchMsAccum = 0;
     let threadsMsAccum = 0;
     let propsMsAccum = 0;
     let copiesMsAccum = 0;
+    let fastMsAccum = 0;
     let branchesMsAccum = 0;
     let applyMsAccum = 0;
     let ledgerMsAccum = 0;
+    let launcher: GitLauncher | null = null;
+
+    const assertLauncherAlive = (): void => {
+      if (launcher?.failed()) {
+        throw launcher.fatalError()!;
+      }
+    };
 
     const runCmd: CmdRunner = {
       run: (file, args, opts) => {
         if (basename(file) === "git") {
+          assertLauncherAlive();
           timings.gitCommands += 1;
-          return gitPool.run(() => deps.cmd.run(file, args, opts));
+          const target = launcher ?? deps.cmd;
+          return gitPool.run(() => target.run(file, args, opts));
         }
         return deps.cmd.run(file, args, opts);
       },
-      ...(typeof deps.cmd.pipe === "function"
+      ...(typeof deps.cmd.pipe === "function" || deps.createLauncher
         ? {
             pipe: (source, sinks, opts) => {
               if (basename(source.file) === "git") {
+                assertLauncherAlive();
                 timings.gitCommands += 1;
               }
-              return gitPool.run(() => deps.cmd.pipe!(source, sinks, opts));
+              const target = launcher ?? deps.cmd;
+              if (typeof target.pipe !== "function") {
+                throw new Error("cmd runner does not support pipe");
+              }
+              return gitPool.run(() => target.pipe!(source, sinks, opts));
             },
           }
         : {}),
@@ -3832,13 +4073,18 @@ export function createJanitor(deps: JanitorDeps) {
     };
 
     const syncTimings = () => {
+      timings.envsMs = Math.max(0, Math.round(envsMsAccum));
       timings.fetchMs = Math.max(0, Math.round(fetchMsAccum));
       timings.threadsMs = Math.max(0, Math.round(threadsMsAccum));
       timings.propsMs = Math.max(0, Math.round(propsMsAccum));
       timings.copiesMs = Math.max(0, Math.round(copiesMsAccum));
+      timings.fastMs = Math.max(0, Math.round(fastMsAccum));
       timings.branchesMs = Math.max(0, Math.round(branchesMsAccum));
       timings.applyMs = Math.max(0, Math.round(applyMsAccum));
       timings.ledgerMs = Math.max(0, Math.round(ledgerMsAccum));
+      if (launcher) {
+        timings.launcherRestarts = launcher.restarts();
+      }
     };
 
     try {
@@ -3846,11 +4092,34 @@ export function createJanitor(deps: JanitorDeps) {
     const localHost = deps.localHostId
       ? String((await deps.localHostId()) ?? "")
       : "";
+    const envsStart = performance.now();
     const allEnvs = await listEnvironments();
-    if (!Array.isArray(allEnvs)) {
-      throw new Error("environment list did not return an array");
+    envsMsAccum += performance.now() - envsStart;
+    if (allEnvs === null) {
+      // §63.3: unproven list aborts before any git command, DB write, or message.
+      summary.skipped = "environments-unproven";
+      summary.errors.push("environments-unproven");
+      return ctx;
     }
+    timings.envs = allEnvs.length;
     for (const e of allEnvs) ctx.allEnvIds.add(e.id);
+
+    // §63.6 А п.1: start out-of-process git launchers only after the env list is proven.
+    if (deps.createLauncher) {
+      launcher = deps.createLauncher({
+        log,
+        onRestart: (n) => {
+          timings.launcherRestarts = n;
+        },
+      });
+    } else if (isDefaultCmdRunner(deps.cmd)) {
+      launcher = createGitLauncher({
+        log,
+        onRestart: (n) => {
+          timings.launcherRestarts = n;
+        },
+      });
+    }
 
     // §15.2 п.5: durable registry of worktrees roots for empty shell cleanup.
     // Corrupt meta skips shell cleanup without overwriting the stored value.
@@ -3931,13 +4200,75 @@ export function createJanitor(deps: JanitorDeps) {
     );
     const envById = new Map(envs.map((e) => [e.id, e]));
 
-    // §16.9/§7 (r34.8, PLUG-392): coordinator bindings. An env BB no
-    // longer reports closes its binding `env-removed`; the branch
-    // record stays protected until the binding reaches `removed`.
+    // §63.4 (PLUG-644): absence from `environment list` does not prove an env
+    // is gone — confirm via `bb environment show <id> --json` parsed solely by
+    // `environmentShowVerdict`, capped at `ENV_GONE_CHECKS_MAX` per pass
+    // (coordinator bindings first, then `removing` ledger rows).
+    let envGoneChecks = 0;
+    const envGoneCache = new Map<string, "gone" | "alive" | "failed">();
+    const confirmEnvGone = async (envId: string): Promise<boolean> => {
+      const hit = envGoneCache.get(envId);
+      if (hit !== undefined) return hit === "gone";
+      if (envGoneChecks >= ENV_GONE_CHECKS_MAX) return false;
+      envGoneChecks += 1;
+      let res: BbCliResult;
+      try {
+        res = await deps.bbCli.run(
+          ["environment", "show", envId, "--json"],
+          { timeoutMs: BB_CLI_TIMEOUT_MS },
+        );
+      } catch {
+        envGoneCache.set(envId, "failed");
+        return false;
+      }
+      if (res.timedOut || res.spawnError) {
+        envGoneCache.set(envId, "failed");
+        return false;
+      }
+      const verdict = environmentShowVerdict(res);
+      if (verdict === "gone") {
+        envGoneCache.set(envId, "gone");
+        return true;
+      }
+      if (verdict === "failed") {
+        envGoneCache.set(envId, "failed");
+        return false;
+      }
+      let parsed: EnvDto;
+      try {
+        const raw = JSON.parse(res.stdout.trim()) as unknown;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          envGoneCache.set(envId, "failed");
+          return false;
+        }
+        parsed = raw as EnvDto;
+      } catch {
+        envGoneCache.set(envId, "failed");
+        return false;
+      }
+      if (parsed.status === "destroyed") {
+        envGoneCache.set(envId, "gone");
+        return true;
+      }
+      envGoneCache.set(envId, "alive");
+      log.warn?.(
+        `orchestrator janitor: список не показал живую среду ${envId}`,
+      );
+      return false;
+    };
+
+    // §16.9/§7 (r34.8, PLUG-392) & §63.4 (PLUG-644): coordinator bindings.
+    // An env absent from the list closes `env-removed` ONLY after `show`
+    // confirms `environment_not_found` or `status === "destroyed"`.
+    // `--dry-run` asks `show` but does not write.
     if (deps.worktrees) {
       for (const b of deps.worktrees.envBindings()) {
         if (!ctx.allEnvIds.has(b.env_id)) {
-          deps.worktrees.setState(b.id, "env-removed", null, at);
+          if (await confirmEnvGone(b.env_id)) {
+            if (!dry) {
+              deps.worktrees.setState(b.id, "env-removed", null, at);
+            }
+          }
         }
       }
     }
@@ -3990,24 +4321,41 @@ export function createJanitor(deps: JanitorDeps) {
     const supersededByTask = new Map(
       deps.store.completedReleases().map((r) => [r.taskKey, r]),
     );
-    const taskMergedCache = new Map<string, boolean>();
+    // §63.6 Б п.3: check task publication (`merge-base --is-ancestor published_sha
+    // origin/<target>`) at most once per pass per `(repo, publishedSha, targetBranch)`.
+    const releasePublishedCache = new Map<string, Promise<boolean>>();
+    const isReleasePublishedOn = (
+      repoRoot: string,
+      commonDir: string,
+      publishedSha: string,
+      targetBranch: string,
+    ): Promise<boolean> => {
+      const key = `${canonicalRepoDir(commonDir)}\0${publishedSha}\0${targetBranch}`;
+      let p = releasePublishedCache.get(key);
+      if (!p) {
+        p = gitOk(runCmd, repoRoot, [
+          "merge-base",
+          "--is-ancestor",
+          publishedSha,
+          `origin/${targetBranch}`,
+        ]);
+        releasePublishedCache.set(key, p);
+      }
+      return p;
+    };
     const taskMergedOn = async (
       taskKey: string,
       repoRoot: string,
+      commonDir?: string,
     ): Promise<boolean> => {
       const rel = publishedByTask.get(taskKey);
       if (!rel) return false;
-      const cacheKey = `${repoRoot}\n${taskKey}`;
-      const hit = taskMergedCache.get(cacheKey);
-      if (hit !== undefined) return hit;
-      const ok = await gitOk(runCmd, repoRoot, [
-        "merge-base",
-        "--is-ancestor",
+      return isReleasePublishedOn(
+        repoRoot,
+        commonDir ?? repoRoot,
         rel.publishedSha,
-        `origin/${rel.targetBranch}`,
-      ]);
-      taskMergedCache.set(cacheKey, ok);
-      return ok;
+        rel.targetBranch,
+      );
     };
     const taskKeyOfEnv = (env: EnvDto): string | null => {
       const direct = taskByEnv.get(env.id);
@@ -4081,7 +4429,247 @@ export function createJanitor(deps: JanitorDeps) {
       return fetchGraph();
     };
 
-    const graph = await fetchGraph();
+    // §63.6 Б п.5–6: launch `fetchGraph()` in parallel with repo discovery
+    // (1 combined `rev-parse` per copy, falling back to the 4 commands on
+    // unborn HEAD / non-4-line output) and `git fetch --prune origin`, waiting
+    // for both before scanning copies.
+    interface RepoInfo {
+      root: string;
+      /** Shared git dir (canonical `realpath`) — branch reflogs live here. */
+      commonDir: string;
+      fetched: boolean;
+      isShallow: boolean;
+      protectedTargets: string[];
+      localBranches: string[];
+      localBranchShas: Map<string, string>;
+      remoteTargetShas: Map<string, string>;
+      openBranches: Set<string>;
+      /** Live (non-prunable, existing) worktree paths of the repo. */
+      worktreePaths: string[];
+      worktreeBranches: Map<string, string | undefined>;
+      /** `git worktree list` failed — the sweep cannot prove openness. */
+      worktreeListFailed: boolean;
+    }
+    interface DiscoveredCopy {
+      env: EnvDto;
+      commonDir: string | null;
+      root: string | null;
+      head: string | null;
+      gitDir: string | null;
+      ownBranch: string | undefined;
+    }
+    const repos = new Map<string, { root: string; envs: EnvDto[] }>();
+    const repoByEnv = new Map<string, RepoInfo | null>();
+    const discoveredByEnv = new Map<string, DiscoveredCopy>();
+
+    const refreshRepoWorktrees = async (repo: RepoInfo): Promise<void> => {
+      const worktreeList = await gitOut(runCmd, repo.root, [
+        "worktree",
+        "list",
+        "--porcelain",
+      ]);
+      repo.worktreeListFailed = worktreeList === null;
+      const liveWorktrees = parseWorktreeList(worktreeList ?? "")
+        .worktrees.filter((w) => !w.prunable && existsSync(w.path));
+      repo.worktreePaths = liveWorktrees.map((w) => w.path);
+      repo.worktreeBranches = new Map(
+        liveWorktrees.map((w) => [w.path, w.branch ?? undefined]),
+      );
+      repo.openBranches = new Set(
+        liveWorktrees
+          .map((w) => w.branch)
+          .filter((b): b is string => !!b),
+      );
+    };
+
+    const graphPromise = fetchGraph();
+    const repoPhasePromise = (async () => {
+      const discoverStart = performance.now();
+      const discovered = await mapOrdered(
+        envs,
+        gitPoolLimit,
+        async (env): Promise<DiscoveredCopy> => {
+          const path = env.path!;
+          if (!existsSync(path)) {
+            return {
+              env,
+              commonDir: null,
+              root: null,
+              head: null,
+              gitDir: null,
+              ownBranch: undefined,
+            };
+          }
+          // §63.6 Б п.5: read all four basic git facts in one command.
+          const combined = await gitOut(runCmd, path, [
+            "rev-parse",
+            "--git-common-dir",
+            "--git-dir",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+          ]);
+          if (combined !== null) {
+            const lines = combined.replace(/\r?\n$/, "").split("\n");
+            if (lines.length === 4) {
+              const rawCommon = lines[0]!.trim();
+              const rawGitDir = lines[1]!.trim();
+              const headRaw = lines[2]!.trim();
+              const symRef = lines[3]!.trim();
+              if (rawCommon && rawGitDir && FULL_SHA_RE.test(headRaw)) {
+                const absCommon = isAbsolute(rawCommon)
+                  ? rawCommon
+                  : join(path, rawCommon);
+                const commonDir = canonicalRepoDir(absCommon);
+                const root =
+                  basename(commonDir) === ".git"
+                    ? dirname(commonDir)
+                    : commonDir;
+                const gitDir = isAbsolute(rawGitDir)
+                  ? rawGitDir
+                  : join(path, rawGitDir);
+                // Detached HEAD prints literal "HEAD"; only `refs/heads/<name>` is a branch.
+                const ownBranch = symRef.startsWith("refs/heads/")
+                  ? symRef.slice("refs/heads/".length)
+                  : "";
+                return { env, commonDir, root, head: headRaw, gitDir, ownBranch };
+              }
+            }
+          }
+          // Fallback: original four commands (e.g. unborn branch with no commits).
+          const common = await gitOut(runCmd, path, [
+            "rev-parse",
+            "--git-common-dir",
+          ]);
+          if (common === null) {
+            return {
+              env,
+              commonDir: null,
+              root: null,
+              head: null,
+              gitDir: null,
+              ownBranch: undefined,
+            };
+          }
+          const absCommon = isAbsolute(common.trim())
+            ? common.trim()
+            : join(path, common.trim());
+          const commonDir = canonicalRepoDir(absCommon);
+          const root =
+            basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+          const gitDirRaw = await gitOut(runCmd, path, ["rev-parse", "--git-dir"]);
+          const gitDir = gitDirRaw
+            ? isAbsolute(gitDirRaw.trim())
+              ? gitDirRaw.trim()
+              : join(path, gitDirRaw.trim())
+            : null;
+          const head =
+            (await gitOut(runCmd, path, ["rev-parse", "--verify", "HEAD"]))?.trim() ||
+            null;
+          const ownBranch = (
+            await gitOut(runCmd, path, ["branch", "--show-current"])
+          )?.trim();
+          return { env, commonDir, root, head, gitDir, ownBranch };
+        },
+      );
+      copiesMsAccum += performance.now() - discoverStart;
+
+      for (const d of discovered) {
+        discoveredByEnv.set(d.env.id, d);
+        if (!d.commonDir || !d.root) {
+          repoByEnv.set(d.env.id, null);
+          continue;
+        }
+        const slot = repos.get(d.commonDir) ?? { root: d.root, envs: [] };
+        slot.envs.push(d.env);
+        repos.set(d.commonDir, slot);
+      }
+
+      // §16.3: previously seen roots are kept in `janitor_meta` for branch sweep.
+      try {
+        const seen = JSON.parse(deps.janitor.meta("repoRoots") ?? "[]") as {
+          common: string;
+          root: string;
+        }[];
+        for (const r of seen) {
+          const canonCommon = canonicalRepoDir(r.common);
+          if (!repos.has(canonCommon) && existsSync(r.root)) {
+            repos.set(canonCommon, { root: r.root, envs: [] });
+          }
+        }
+      } catch {
+        // a corrupt meta value just means fewer sweep candidates
+      }
+
+      // §62.6 п.2: parallel `git fetch --prune origin` (up to JANITOR_FETCH_POOL = 4)
+      // inside the read pool; per-repo reads begin only after that repo's fetch.
+      const repoEntries = [...repos.entries()];
+      const fetchPhaseStart = performance.now();
+      const fetchedInfos = await mapOrdered(
+        repoEntries,
+        Math.min(JANITOR_FETCH_POOL, gitPoolLimit),
+        async ([commonDir, { root }]) => {
+          const info: RepoInfo = {
+            root,
+            commonDir,
+            fetched: await gitOk(runCmd, root, ["fetch", "--prune", "origin"]),
+            isShallow: false,
+            protectedTargets: [],
+            localBranches: [],
+            localBranchShas: new Map(),
+            remoteTargetShas: new Map(),
+            openBranches: new Set(),
+            worktreePaths: [],
+            worktreeBranches: new Map(),
+            worktreeListFailed: false,
+          };
+          if (info.fetched) {
+            // One `for-each-ref` reads all local branches + SHAs and all origin targets + SHAs.
+            const refsOut =
+              (await gitOut(runCmd, root, [
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                "refs/heads",
+                "refs/remotes/origin",
+              ])) ?? "";
+            for (const line of refsOut.split("\n")) {
+              const sep = line.indexOf("\0");
+              if (sep < 0) continue;
+              const ref = line.slice(0, sep).trim();
+              const sha = line.slice(sep + 1).trim();
+              if (!ref || !FULL_SHA_RE.test(sha)) continue;
+              if (ref.startsWith("refs/heads/")) {
+                const short = ref.slice("refs/heads/".length);
+                info.localBranches.push(short);
+                info.localBranchShas.set(short, sha);
+              } else if (ref.startsWith("refs/remotes/origin/")) {
+                info.remoteTargetShas.set(ref, sha);
+              }
+            }
+            for (const b of cfg.protectedBranches) {
+              const ref = `refs/remotes/origin/${b}`;
+              if (info.remoteTargetShas.has(ref)) {
+                info.protectedTargets.push(ref);
+              }
+            }
+            await refreshRepoWorktrees(info);
+            info.isShallow = await commitProps.isRepoShallow(
+              root,
+              commonDir,
+              runCmd,
+            );
+          }
+          return info;
+        },
+      );
+      fetchMsAccum += performance.now() - fetchPhaseStart;
+      return { repoEntries, fetchedInfos };
+    })();
+
+    const [graph, { repoEntries, fetchedInfos }] = await Promise.all([
+      graphPromise,
+      repoPhasePromise,
+    ]);
     // §62.8 п.2: pass-start graph is never eligible for cascade entry reuse.
     reusableClosingGraph = null;
     let latestGraph = graph;
@@ -4137,76 +4725,6 @@ export function createJanitor(deps: JanitorDeps) {
       );
     };
 
-    // Group copies by canonical `realpath(common_dir)`: one `git fetch --prune origin`
-    // per repo per run (§62.6 п.2: never two fetches into the same common_dir).
-    interface RepoInfo {
-      root: string;
-      /** Shared git dir (canonical `realpath`) — branch reflogs live here. */
-      commonDir: string;
-      fetched: boolean;
-      isShallow: boolean;
-      protectedTargets: string[];
-      localBranches: string[];
-      localBranchShas: Map<string, string>;
-      remoteTargetShas: Map<string, string>;
-      openBranches: Set<string>;
-      /** Live (non-prunable, existing) worktree paths of the repo. */
-      worktreePaths: string[];
-      worktreeBranches: Map<string, string | undefined>;
-      /** `git worktree list` failed — the sweep cannot prove openness. */
-      worktreeListFailed: boolean;
-    }
-    const repos = new Map<string, { root: string; envs: EnvDto[] }>();
-    const repoByEnv = new Map<string, RepoInfo | null>();
-
-    const discoverStart = performance.now();
-    const discovered = await mapOrdered(envs, gitPoolLimit, async (env) => {
-      if (!existsSync(env.path!)) {
-        return { env, commonDir: null as string | null, root: null as string | null };
-      }
-      const common = await gitOut(runCmd, env.path!, [
-        "rev-parse",
-        "--git-common-dir",
-      ]);
-      if (common === null) {
-        return { env, commonDir: null as string | null, root: null as string | null };
-      }
-      const rawCommon = isAbsolute(common.trim())
-        ? common.trim()
-        : join(env.path!, common.trim());
-      const commonDir = canonicalRepoDir(rawCommon);
-      const root =
-        basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
-      return { env, commonDir, root };
-    });
-    copiesMsAccum += performance.now() - discoverStart;
-
-    for (const d of discovered) {
-      if (!d.commonDir || !d.root) {
-        repoByEnv.set(d.env.id, null);
-        continue;
-      }
-      const slot = repos.get(d.commonDir) ?? { root: d.root, envs: [] };
-      slot.envs.push(d.env);
-      repos.set(d.commonDir, slot);
-    }
-
-    // §16.3: previously seen roots are kept in `janitor_meta` for branch sweep.
-    try {
-      const seen = JSON.parse(deps.janitor.meta("repoRoots") ?? "[]") as {
-        common: string;
-        root: string;
-      }[];
-      for (const r of seen) {
-        const canonCommon = canonicalRepoDir(r.common);
-        if (!repos.has(canonCommon) && existsSync(r.root)) {
-          repos.set(canonCommon, { root: r.root, envs: [] });
-        }
-      }
-    } catch {
-      // a corrupt meta value just means fewer sweep candidates
-    }
-
     const resetStreak = (env: EnvDto) => {
       if (persist) {
         const prev = ledgerCache.item(env.id);
@@ -4227,89 +4745,6 @@ export function createJanitor(deps: JanitorDeps) {
         firstSeenMem.delete(env.id);
       }
     };
-
-    const refreshRepoWorktrees = async (repo: RepoInfo): Promise<void> => {
-      const worktreeList = await gitOut(runCmd, repo.root, [
-        "worktree",
-        "list",
-        "--porcelain",
-      ]);
-      repo.worktreeListFailed = worktreeList === null;
-      const liveWorktrees = parseWorktreeList(worktreeList ?? "")
-        .worktrees.filter((w) => !w.prunable && existsSync(w.path));
-      repo.worktreePaths = liveWorktrees.map((w) => w.path);
-      repo.worktreeBranches = new Map(
-        liveWorktrees.map((w) => [w.path, w.branch ?? undefined]),
-      );
-      repo.openBranches = new Set(
-        liveWorktrees
-          .map((w) => w.branch)
-          .filter((b): b is string => !!b),
-      );
-    };
-
-    // §62.6 п.2: parallel `git fetch --prune origin` (up to JANITOR_FETCH_POOL = 4)
-    // inside the read pool; per-repo reads begin only after that repo's fetch.
-    const repoEntries = [...repos.entries()];
-    const fetchPhaseStart = performance.now();
-    const fetchedInfos = await mapOrdered(
-      repoEntries,
-      Math.min(JANITOR_FETCH_POOL, gitPoolLimit),
-      async ([commonDir, { root }]) => {
-        const info: RepoInfo = {
-          root,
-          commonDir,
-          fetched: await gitOk(runCmd, root, ["fetch", "--prune", "origin"]),
-          isShallow: false,
-          protectedTargets: [],
-          localBranches: [],
-          localBranchShas: new Map(),
-          remoteTargetShas: new Map(),
-          openBranches: new Set(),
-          worktreePaths: [],
-          worktreeBranches: new Map(),
-          worktreeListFailed: false,
-        };
-        if (info.fetched) {
-          // One `for-each-ref` reads all local branches + SHAs and all origin targets + SHAs.
-          const refsOut =
-            (await gitOut(runCmd, root, [
-              "for-each-ref",
-              "--format=%(refname)%00%(objectname)",
-              "refs/heads",
-              "refs/remotes/origin",
-            ])) ?? "";
-          for (const line of refsOut.split("\n")) {
-            const sep = line.indexOf("\0");
-            if (sep < 0) continue;
-            const ref = line.slice(0, sep).trim();
-            const sha = line.slice(sep + 1).trim();
-            if (!ref || !FULL_SHA_RE.test(sha)) continue;
-            if (ref.startsWith("refs/heads/")) {
-              const short = ref.slice("refs/heads/".length);
-              info.localBranches.push(short);
-              info.localBranchShas.set(short, sha);
-            } else if (ref.startsWith("refs/remotes/origin/")) {
-              info.remoteTargetShas.set(ref, sha);
-            }
-          }
-          for (const b of cfg.protectedBranches) {
-            const ref = `refs/remotes/origin/${b}`;
-            if (info.remoteTargetShas.has(ref)) {
-              info.protectedTargets.push(ref);
-            }
-          }
-          await refreshRepoWorktrees(info);
-          info.isShallow = await commitProps.isRepoShallow(
-            root,
-            commonDir,
-            runCmd,
-          );
-        }
-        return info;
-      },
-    );
-    fetchMsAccum += performance.now() - fetchPhaseStart;
 
     const repoInfos: RepoInfo[] = [];
     const seenRoots: { common: string; root: string }[] = [];
@@ -4352,6 +4787,7 @@ export function createJanitor(deps: JanitorDeps) {
       vanished: ReadonlySet<string>,
     ) => {
       if (vanished.size === 0) return;
+      repo.worktreePaths = repo.worktreePaths.filter((p) => !vanished.has(p));
       for (const path of vanished) primaryPathChecker.forget(path);
       // §62.9: re-read worktree list after vanished dir is detected.
       await refreshRepoWorktrees(repo);
@@ -4447,7 +4883,10 @@ export function createJanitor(deps: JanitorDeps) {
       coveredTips?: string[];
     }
     type CheckStage = "scan" | "pre-archive";
-    const nestedWalkMemo = new Map<string, boolean | null>();
+    // §63.6 Б п.1 (PLUG-644): per-copy scan-stage Promise caches shared across
+    // `computeFacts`, `evaluateZeroFast`, and `evaluateSupersededFast`. Stored
+    // as Promises so concurrent callers never duplicate work; NEVER used pre-archive.
+    const scanNestedWalkPromises = new Map<string, Promise<boolean | null>>();
     const nestedStorageInRun = async (
       path: string,
       opts: { fresh?: boolean } = { fresh: true },
@@ -4460,16 +4899,89 @@ export function createJanitor(deps: JanitorDeps) {
       } catch {
         return nestedStorageIn(path);
       }
-      if (nestedWalkMemo.has(key)) {
-        return nestedWalkMemo.get(key)!;
+      let p = scanNestedWalkPromises.get(key);
+      if (!p) {
+        p = nestedStorageIn(path);
+        scanNestedWalkPromises.set(key, p);
       }
-      const res = await nestedStorageIn(path);
-      nestedWalkMemo.set(key, res);
-      return res;
+      return p;
     };
 
-    // Scan-stage basic git facts per copy (read in parallel once, reused by
-    // scan-stage `computeFacts` and `evaluateFast`; never used pre-archive).
+    const scanOwnCommitsCache = new Map<string, Promise<number | null>>();
+    const scanOwnCommits = (
+      env: EnvDto,
+      path: string,
+      ownBranch: string | undefined,
+    ): Promise<number | null> => {
+      let p = scanOwnCommitsCache.get(env.id);
+      if (!p) {
+        p = countOwnCommitsStrict(env, path, ownBranch, runCmd);
+        scanOwnCommitsCache.set(env.id, p);
+      }
+      return p;
+    };
+
+    const scanUnfinishedCache = new Map<string, Promise<boolean | null>>();
+    const scanUnfinishedOp = (
+      envId: string,
+      path: string,
+      gitDir: string | null,
+    ): Promise<boolean | null> => {
+      let p = scanUnfinishedCache.get(envId);
+      if (!p) {
+        p = gitDir ? unfinishedOp(path, gitDir, runCmd) : Promise.resolve(null);
+        scanUnfinishedCache.set(envId, p);
+      }
+      return p;
+    };
+
+    const scanSubmodulesCache = new Map<string, Promise<boolean | null>>();
+    const scanSubmodules = (
+      envId: string,
+      path: string,
+      gitDir: string | null,
+    ): Promise<boolean | null> => {
+      let p = scanSubmodulesCache.get(envId);
+      if (!p) {
+        p = copyHasSubmodules(path, gitDir, runCmd);
+        scanSubmodulesCache.set(envId, p);
+      }
+      return p;
+    };
+
+    const scanHiddenCache = new Map<
+      string,
+      Promise<{ changed: string[]; deleted: string[] } | null>
+    >();
+    const scanHiddenChanged = (
+      envId: string,
+      path: string,
+    ): Promise<{ changed: string[]; deleted: string[] } | null> => {
+      let p = scanHiddenCache.get(envId);
+      if (!p) {
+        p = hiddenChangedFiles(path, runCmd);
+        scanHiddenCache.set(envId, p);
+      }
+      return p;
+    };
+
+    const scanReflogProofCache = new Map<string, Promise<ReflogProof>>();
+    const scanReflogProof = (
+      envId: string,
+      path: string,
+      branch: string | undefined,
+    ): Promise<ReflogProof> => {
+      const key = `${envId}\0${branch ?? ""}`;
+      let p = scanReflogProofCache.get(key);
+      if (!p) {
+        p = reflogProof(path, branch, runCmd);
+        scanReflogProofCache.set(key, p);
+      }
+      return p;
+    };
+
+    // Scan-stage basic git facts per copy (`head`, `gitDir`, `ownBranch` came from
+    // the combined `rev-parse` in discover; only `git status` is read here).
     interface ScanCopyBasics {
       head: string | null;
       statusText: string | null;
@@ -4483,15 +4995,14 @@ export function createJanitor(deps: JanitorDeps) {
       if (!existsSync(path)) return;
       const repo = repoByEnv.get(env.id);
       if (!repo || !repo.fetched || graph.all === null) return;
-      const head = (
-        await gitOut(runCmd, path, ["rev-parse", "--verify", "HEAD"])
-      )?.trim() || null;
+      const disc = discoveredByEnv.get(env.id);
+      const head = disc?.head ?? null;
       if (!head) {
         scanBasicsCache.set(env.id, {
           head: null,
           statusText: null,
-          gitDir: null,
-          ownBranch: undefined,
+          gitDir: disc?.gitDir ?? null,
+          ownBranch: disc?.ownBranch,
         });
         return;
       }
@@ -4501,16 +5012,12 @@ export function createJanitor(deps: JanitorDeps) {
         "--untracked-files=all",
         "--ignore-submodules=none",
       ]);
-      const gitDirRaw = await gitOut(runCmd, path, ["rev-parse", "--git-dir"]);
-      const gitDir = gitDirRaw
-        ? isAbsolute(gitDirRaw.trim())
-          ? gitDirRaw.trim()
-          : join(path, gitDirRaw.trim())
-        : null;
-      const ownBranch = (
-        await gitOut(runCmd, path, ["branch", "--show-current"])
-      )?.trim();
-      scanBasicsCache.set(env.id, { head, statusText, gitDir, ownBranch });
+      scanBasicsCache.set(env.id, {
+        head,
+        statusText,
+        gitDir: disc?.gitDir ?? null,
+        ownBranch: disc?.ownBranch,
+      });
     });
     copiesMsAccum += performance.now() - copyBasicsStart;
 
@@ -4710,7 +5217,7 @@ export function createJanitor(deps: JanitorDeps) {
                   : join(path, raw.trim())
                 : null;
             })();
-      const unfinished = gitDir ? await unfinishedOp(path, gitDir, runCmd) : null;
+      const unfinished = await scanUnfinishedOp(env.id, path, gitDir);
 
       const ownBranch =
         cachedBasics !== undefined
@@ -4768,7 +5275,7 @@ export function createJanitor(deps: JanitorDeps) {
       let taskMerged = false;
       if (!merged) {
         const taskKey = taskKeyOfEnv(env);
-        if (taskKey && (await taskMergedOn(taskKey, repo.root))) {
+        if (taskKey && (await taskMergedOn(taskKey, repo.root, repo.commonDir))) {
           merged = true;
           taskMerged = true;
         }
@@ -4811,10 +5318,28 @@ export function createJanitor(deps: JanitorDeps) {
         return bad(reason, reason.startsWith("abandoned"));
       }
 
+      // §63.5 (PLUG-644): trust `first_seen_at` only if checked recently
+      // (within max(48h, 3 * intervalMinutes)); otherwise restart the clock.
+      const maxStreakGapMs = Math.max(
+        MERGED_STREAK_GAP_MS,
+        3 * cfg.intervalMinutes * 60_000,
+      );
       const prev = ledgerCache.item(env.id);
-      const firstSeenAt =
-        prev?.first_seen_at ?? firstSeenMem.get(env.id) ?? at;
-      if (!persist) firstSeenMem.set(env.id, firstSeenAt);
+      const mem = firstSeenMem.get(env.id);
+      const prevFirstSeen =
+        prev?.first_seen_at != null &&
+        prev.last_checked_at != null &&
+        at - prev.last_checked_at <= maxStreakGapMs
+          ? prev.first_seen_at
+          : null;
+      const memFirstSeen =
+        mem && at - mem.lastCheckedAt <= maxStreakGapMs
+          ? mem.firstSeenAt
+          : null;
+      const firstSeenAt = prevFirstSeen ?? memFirstSeen ?? at;
+      if (!persist) {
+        firstSeenMem.set(env.id, { firstSeenAt, lastCheckedAt: at });
+      }
       const after = (reason: string, reported = false): EnvFacts => ({
         ready: false,
         reason,
@@ -4823,7 +5348,7 @@ export function createJanitor(deps: JanitorDeps) {
       });
       if (at - firstSeenAt < cfg.afterMergeMs) return after("merged-wait");
 
-      const ownWork = (await countOwnCommits(env, path, ownBranch, runCmd)) > 0;
+      const ownWork = ((await scanOwnCommits(env, path, ownBranch)) ?? 0) > 0;
       if (!ownWork && !abandoned) return after("no-commits-fresh");
       if (statusFailed) return after("status-failed");
       if (dirty)
@@ -4837,7 +5362,7 @@ export function createJanitor(deps: JanitorDeps) {
           abandoned,
         );
       }
-      const submodules = await copyHasSubmodules(path, gitDir, runCmd);
+      const submodules = await scanSubmodules(env.id, path, gitDir);
       if (submodules === null) return after("submodules-unknown");
       if (submodules) {
         return after(
@@ -4853,7 +5378,7 @@ export function createJanitor(deps: JanitorDeps) {
           abandoned,
         );
       }
-      const hidden = await hiddenChangedFiles(path, runCmd);
+      const hidden = await scanHiddenChanged(env.id, path);
       if (hidden === null) return after("hidden-unknown");
       if (hidden.changed.length || hidden.deleted.length) {
         return after(
@@ -5702,7 +6227,12 @@ export function createJanitor(deps: JanitorDeps) {
                   : join(path, raw.trim())
                 : null;
             })();
-      const unfinished = gitDir ? await unfinishedOp(path, gitDir, runCmd) : null;
+      const unfinished =
+        stage === "scan"
+          ? await scanUnfinishedOp(env.id, path, gitDir)
+          : gitDir
+            ? await unfinishedOp(path, gitDir, runCmd)
+            : null;
       if (unfinished !== false) {
         return {
           ok: false,
@@ -5710,13 +6240,17 @@ export function createJanitor(deps: JanitorDeps) {
         };
       }
       // §62.9 (T30): scan uses the shared repo worktree snapshot; pre-archive
-      // ALWAYS reads a fresh `git worktree list --porcelain`.
+      // prunes any copy dirs that vanished lazily since scan, then ALWAYS reads
+      // a fresh `git worktree list --porcelain`.
       if (stage === "scan") {
         if (repo.worktreeListFailed) return { ok: false, reason: "nested-unknown" };
         if (await nestedInRepoWorktrees(repo, path, checker)) {
           return { ok: false, reason: "nested-worktree" };
         }
       } else {
+        if (await nestedInRepoWorktrees(repo, path)) {
+          return { ok: false, reason: "nested-worktree" };
+        }
         const freshWtl = await gitOut(runCmd, repo.root, [
           "worktree",
           "list",
@@ -5730,7 +6264,10 @@ export function createJanitor(deps: JanitorDeps) {
           return { ok: false, reason: "nested-worktree" };
         }
       }
-      const submodules = await copyHasSubmodules(path, gitDir, runCmd);
+      const submodules =
+        stage === "scan"
+          ? await scanSubmodules(env.id, path, gitDir)
+          : await copyHasSubmodules(path, gitDir, runCmd);
       if (submodules !== false) {
         return {
           ok: false,
@@ -5743,7 +6280,10 @@ export function createJanitor(deps: JanitorDeps) {
       if (nested !== false) {
         return { ok: false, reason: nested === null ? "nested-unknown" : "nested-repo" };
       }
-      const hidden = await hiddenChangedFiles(path, runCmd);
+      const hidden =
+        stage === "scan"
+          ? await scanHiddenChanged(env.id, path)
+          : await hiddenChangedFiles(path, runCmd);
       if (hidden === null) return { ok: false, reason: "hidden-unknown" };
       const ownBranch =
         cached !== undefined
@@ -5781,7 +6321,9 @@ export function createJanitor(deps: JanitorDeps) {
       stage: CheckStage = "pre-archive",
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
-      if (!repo || !repo.fetched) return fastNo("fetch-failed");
+      if (!env.path || !existsSync(env.path) || !repo || !repo.fetched) {
+        return fastNo("fetch-failed");
+      }
       const del = delegationForEnv(env, g, rows);
       if (!del) return fastNo("not-fast-path");
       const cachedBasics = stage === "scan" ? scanBasicsCache.get(env.id) : undefined;
@@ -5789,7 +6331,11 @@ export function createJanitor(deps: JanitorDeps) {
         cachedBasics !== undefined
           ? cachedBasics.ownBranch
           : (await gitOut(runCmd, env.path!, ["branch", "--show-current"]))?.trim();
-      const own = await countOwnCommits(env, env.path!, curBranch, runCmd);
+      const own =
+        stage === "scan"
+          ? await scanOwnCommits(env, env.path!, curBranch)
+          : await countOwnCommitsStrict(env, env.path!, curBranch, runCmd);
+      if (own === null) return fastNo("reflog-unknown");
       if (own > 0) return fastNo("not-fast-path");
       const basics = await gitBasicsForFast(env, repo, checker, stage);
       if (!basics.ok) return fastNo(basics.reason);
@@ -5804,7 +6350,10 @@ export function createJanitor(deps: JanitorDeps) {
       if (!fin.ok) return fastNo(fin.reason);
       if (activeDelegationForEnv(env, g, rows)) return fastNo("delegation-active");
       const branch = env.branchName?.trim() || basics.ownBranch?.trim();
-      const proof = await reflogProof(env.path!, branch, runCmd);
+      const proof =
+        stage === "scan"
+          ? await scanReflogProof(env.id, env.path!, branch)
+          : await reflogProof(env.path!, branch, runCmd);
       if (proof !== "ok") return fastNo(proof);
       const targets =
         stage === "scan"
@@ -5840,19 +6389,25 @@ export function createJanitor(deps: JanitorDeps) {
       if (at - fin.t0 < cfg.afterZeroCommitFinishMs) {
         return { ...fastNo("zero-commit-wait"), delegation: fin.row };
       }
-      const fingerprint = await snapshotFingerprint(env.path!);
-      const headTree = fingerprint
-        ? await revParse(env.path!, `${fingerprint.head}^{tree}`)
-        : null;
-      if (
-        !fingerprint ||
-        fingerprint.head !== basics.head ||
-        !headTree ||
-        fingerprint.workTree !== headTree ||
-        fingerprint.indexTree !== headTree ||
-        fingerprint.untrackedTree !== null
-      ) {
-        return fastNo("hidden-unknown");
+      // §63.6 Б п.4: skip `snapshotFingerprint` on scan (cleanliness is already
+      // proven by `git status` + `hiddenChangedFiles`); pre-archive still takes
+      // and compares two fresh fingerprints before archiving.
+      let fingerprint: SnapshotFingerprint | null = null;
+      if (stage !== "scan") {
+        fingerprint = await snapshotFingerprint(env.path!);
+        const headTree = fingerprint
+          ? await revParse(env.path!, `${fingerprint.head}^{tree}`)
+          : null;
+        if (
+          !fingerprint ||
+          fingerprint.head !== basics.head ||
+          !headTree ||
+          fingerprint.workTree !== headTree ||
+          fingerprint.indexTree !== headTree ||
+          fingerprint.untrackedTree !== null
+        ) {
+          return fastNo("hidden-unknown");
+        }
       }
       return {
         ready: true,
@@ -5877,19 +6432,29 @@ export function createJanitor(deps: JanitorDeps) {
       stage: CheckStage = "pre-archive",
     ): Promise<FastEval> => {
       const repo = repoByEnv.get(env.id);
-      if (!repo || !repo.fetched) return fastNo("fetch-failed");
+      if (!env.path || !existsSync(env.path) || !repo || !repo.fetched) {
+        return fastNo("fetch-failed");
+      }
       const del = delegationForEnv(env, g, rows);
       if (!del) return fastNo("not-fast-path");
       const taskKey = del.task_key;
       const rel = supersededByTask.get(taskKey);
       if (!rel) return fastNo("not-fast-path");
       const target = `origin/${rel.targetBranch}`;
-      const confirmed = await gitOk(runCmd, repo.root, [
-        "merge-base",
-        "--is-ancestor",
-        rel.publishedSha,
-        target,
-      ]);
+      const confirmed =
+        stage === "scan"
+          ? await isReleasePublishedOn(
+              repo.root,
+              repo.commonDir,
+              rel.publishedSha,
+              rel.targetBranch,
+            )
+          : await gitOk(runCmd, repo.root, [
+              "merge-base",
+              "--is-ancestor",
+              rel.publishedSha,
+              target,
+            ]);
       if (!confirmed) return fastNo("not-fast-path");
       let completedAt = rel.completedAt;
       if (completedAt == null) {
@@ -5944,7 +6509,10 @@ export function createJanitor(deps: JanitorDeps) {
         return fastNo(proc === null ? "process-unknown" : "process-inside");
       }
       const branch = branchName || basics.ownBranch?.trim();
-      const proof = await reflogProof(env.path!, branch, runCmd);
+      const proof =
+        stage === "scan"
+          ? await scanReflogProof(env.id, env.path!, branch)
+          : await reflogProof(env.path!, branch, runCmd);
       if (proof !== "ok") return fastNo(proof);
       const coveredTips = [
         ...new Set([basics.head, basics.envBranchSha].filter((x): x is string => !!x)),
@@ -6379,6 +6947,70 @@ export function createJanitor(deps: JanitorDeps) {
     const fastCompleted = new Map<string, EnvFacts & { branchQueued?: boolean }>();
     const fastSeen = new Map<string, FastEval>();
 
+    // §63.6 Б п.2 & п.7: pre-filter fast-path cascades without git, then
+    // evaluate eligible copies in parallel (read-only: `pr_closed_at` backfill
+    // stays in the sequential loop below).
+    const precomputedFast = new Map<string, FastEval>();
+    const precheckedCond4 = new Map<string, boolean>();
+    if (graph.all !== null) {
+      const fastPhaseStart = performance.now();
+      const seenFastRoots = new Set<string>();
+      const fastCandidateEnvMap = new Map<string, EnvDto>();
+      for (const env of envs) {
+        for (const t of graph.byEnv.get(env.id) ?? []) {
+          if (!isCascadeRoot(t) || seenFastRoots.has(t.id)) continue;
+          seenFastRoots.add(t.id);
+          const members = cascadeOf(graph, t).filter((m) => !m.archivedAt);
+          const memberEnvs = new Map<string, EnvDto>();
+          let external = false;
+          for (const m of members) {
+            const eid = m.environmentId;
+            if (!eid) continue;
+            const e = envById.get(eid);
+            if (!e) {
+              external = true;
+              break;
+            }
+            memberEnvs.set(eid, e);
+          }
+          if (external || !memberEnvs.size) continue;
+          if (coordCascadeBlock(members, memberEnvs)) continue;
+          const cond = cond4Threads(members, memberEnvs, graph);
+          const condBlocked = (await checkCond4(cond, delegatedThreads)) !== null;
+          precheckedCond4.set(t.id, condBlocked);
+          if (condBlocked) continue;
+          for (const e of memberEnvs.values()) {
+            // §63.6 Б п.7: skip missing dirs, non-repos, and failed-fetch repos.
+            const repo = repoByEnv.get(e.id);
+            if (!e.path || !existsSync(e.path) || !repo || !repo.fetched) {
+              continue;
+            }
+            if (!fastCandidateEnvMap.has(e.id)) {
+              fastCandidateEnvMap.set(e.id, e);
+            }
+          }
+        }
+      }
+      const fastCandidates = [...fastCandidateEnvMap.values()];
+      const preResults = await mapOrdered(
+        fastCandidates,
+        gitPoolLimit,
+        (e) =>
+          evaluateFast(
+            e,
+            graph,
+            true,
+            allDelegationRows,
+            primaryPathChecker,
+            "scan",
+          ),
+      );
+      for (let i = 0; i < fastCandidates.length; i++) {
+        precomputedFast.set(fastCandidates[i]!.id, preResults[i]!);
+      }
+      fastMsAccum += performance.now() - fastPhaseStart;
+    }
+
     /** §15.2: evaluate and archive one cascade through a fast path. */
     const evalFastCascade = async (root: ThreadDto): Promise<boolean> => {
       const members = cascadeOf(graph, root).filter(
@@ -6398,20 +7030,43 @@ export function createJanitor(deps: JanitorDeps) {
       };
       if (coordCascadeBlock(members, memberEnvs)) return false;
       const cond = cond4Threads(members, memberEnvs, graph);
-      if (await checkCond4(cond, delegatedThreads)) {
+      const cachedCondBlocked = precheckedCond4.get(root.id);
+      if (
+        cachedCondBlocked !== undefined
+          ? cachedCondBlocked
+          : (await checkCond4(cond, delegatedThreads)) !== null
+      ) {
         return false;
       }
       const visBlocked = checkVisibilityGate(cond);
       const initial = new Map<string, FastEval>();
+      const readOnly = !apply || dry || !!visBlocked;
       for (const e of memberEnvs.values()) {
-        const fe = await evaluateFast(
-          e,
-          graph,
-          !apply || dry || !!visBlocked,
-          allDelegationRows,
-          primaryPathChecker,
-          "scan",
-        );
+        const repo = repoByEnv.get(e.id);
+        let fe: FastEval;
+        if (!e.path || !existsSync(e.path) || !repo || !repo.fetched) {
+          fe = fastNo("fetch-failed");
+        } else {
+          const cached = precomputedFast.get(e.id);
+          if (
+            cached &&
+            !(
+              !readOnly &&
+              cached.reason === "superseded-time-unknown"
+            )
+          ) {
+            fe = cached;
+          } else {
+            fe = await evaluateFast(
+              e,
+              graph,
+              readOnly,
+              allDelegationRows,
+              primaryPathChecker,
+              "scan",
+            );
+          }
+        }
         if (visBlocked) {
           if (fe.ready) fastSeen.set(e.id, fastNo(visBlocked.reason));
           continue;
@@ -6916,6 +7571,8 @@ export function createJanitor(deps: JanitorDeps) {
         !i.env_id.startsWith("branch:") &&
         !ctx.allEnvIds.has(i.env_id)
       ) {
+        // §63.4: confirm absence via `bb environment show` before closing.
+        if (!(await confirmEnvGone(i.env_id))) continue;
         ctx.definite.add(i.env_id);
         if (ledger) {
           ledgerCache.upsert(
@@ -7330,7 +7987,7 @@ export function createJanitor(deps: JanitorDeps) {
           let taskMergedBranch = false;
           if (!merged) {
             const tk = taskByBranch.get(branch);
-            if (tk && (await taskMergedOn(tk, root))) {
+            if (tk && (await taskMergedOn(tk, root, commonDir))) {
               merged = true;
               taskMergedBranch = true;
             }
@@ -7469,8 +8126,10 @@ export function createJanitor(deps: JanitorDeps) {
               at,
             );
           }
+          assertLauncherAlive();
+          // §63.6 А п.3: mutating ref updates run directly via `deps.cmd`, never the launcher.
           if (
-            await gitOk(runCmd, root, [
+            await gitOk(deps.cmd, root, [
               "update-ref",
               "-d",
               `refs/heads/${branch}`,
@@ -7645,7 +8304,9 @@ export function createJanitor(deps: JanitorDeps) {
               `orchestrator janitor: removing service worktree ${wtPath} (${evalRes.reason})`,
             );
             ledgerCache.flush();
-            const rmRes = await gitOut(runCmd, repo.root, [
+            assertLauncherAlive();
+            // §63.6 А п.3: mutating worktree removals run directly via `deps.cmd`, never the launcher.
+            const rmRes = await gitOut(deps.cmd, repo.root, [
               "worktree",
               "remove",
               "--force",
@@ -7814,6 +8475,15 @@ export function createJanitor(deps: JanitorDeps) {
       }
       return ctx;
     } finally {
+      if (launcher) {
+        try {
+          await launcher.close();
+        } catch (e) {
+          log.warn?.(
+            `orchestrator janitor: git launcher close failed: ${message(e)}`,
+          );
+        }
+      }
       flushCaches();
       try {
         ledgerCache.flush();

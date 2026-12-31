@@ -291,9 +291,14 @@ function makeWorld(opts: {
     run: async (args) => {
       const key = args.join(" ");
       if (key.startsWith("environment list")) {
-        return ok(
-          JSON.stringify(opts.envs.map((e) => envJson(e, clock.t))),
-        );
+        const all = opts.envs.map((e) => envJson(e, clock.t));
+        const limIdx = args.indexOf("--limit");
+        const offIdx = args.indexOf("--offset");
+        const offset =
+          offIdx >= 0 ? Math.max(0, Number(args[offIdx + 1]) || 0) : 0;
+        const limit =
+          limIdx >= 0 ? Math.max(0, Number(args[limIdx + 1]) || 0) : all.length;
+        return ok(JSON.stringify(all.slice(offset, offset + limit)));
       }
       if (key.startsWith("thread list")) {
         threadListCalls += 1;
@@ -311,7 +316,17 @@ function makeWorld(opts: {
         const env = opts.envs.find((e) => e.id === envId);
         return env
           ? ok(JSON.stringify(envJson(env, clock.t)))
-          : fail("no such environment");
+          : {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                error: {
+                  code: "environment_not_found",
+                  message: `no such environment: ${envId}`,
+                },
+              }),
+              stderr: "no such environment",
+            };
       }
       if (key.startsWith("thread interactions")) {
         const tid = args[args.indexOf("list") + 1]!;
@@ -7669,6 +7684,7 @@ test("§15.2 supersededAfterTaskDone: intermediate round insured silently, PR ti
       [eRev.id]: [idle({ t: clock.t }, eRev.id)],
     },
     clock: { t: clock.t + 48 * 3_600_000 + 1000 },
+    config: CFG({ intervalMinutes: 1440 }),
   });
   const jLate = createJanitor({
     ...wLate.deps,
