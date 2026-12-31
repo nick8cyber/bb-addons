@@ -1,6 +1,6 @@
 ---
 title: ADR-0098 — Пустой ответ AI Studio не теряет накопленный контекст
-status: proposed
+status: accepted
 date: 2026-12-26
 ---
 

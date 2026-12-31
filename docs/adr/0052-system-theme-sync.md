@@ -1,6 +1,6 @@
 ---
 title: ADR-0052 — восстановление системной темы BB Desktop через content script compact-ui
-status: proposed
+status: accepted
 date: 2026-12-04
 ---
 

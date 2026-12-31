@@ -1,7 +1,8 @@
 # bb-plugin-pi-gateways
 
-Use **Google AI Studio**, **TokenRouter**, **OpenRouter**, **NVIDIA Build**, free models from **OpenCode Zen**
-and the **Kilo Code gateway**, plus custom endpoints inside bb through pi.
+Use **Google AI Studio**, **TokenRouter**, **OpenRouter**, **NVIDIA Build**,
+**Radeon Cloud**, free models from **OpenCode Zen** and the **Kilo Code gateway**,
+plus custom endpoints inside bb through pi.
 OpenCode and Kilo are reached over HTTP by token, so neither CLI has to run.
 
 ## Why
@@ -34,8 +35,8 @@ This plugin does the pointing — from the command line and from a settings UI.
   every saved Google model must be selected explicitly.
   OpenRouter publishes catalogue prices, so only models with an explicit zero
   price are selected automatically; an unpriced OpenRouter model is not free.
-  NVIDIA Build does not guarantee catalogue pricing; its
-  preset requires explicit model selection and never classifies an unpriced
+  NVIDIA Build and Radeon Cloud do not guarantee catalogue pricing; their
+  presets require explicit model selection and never classify an unpriced
   model as free.
 - Merges: it replaces only provider ids it owns and leaves every other entry in
   `models.json` untouched, keeping a timestamped copy
@@ -51,7 +52,7 @@ This plugin does the pointing — from the command line and from a settings UI.
 ## Ready-to-use presets and custom endpoints
 
 The settings UI presents clear **Google AI Studio**, **TokenRouter**, **OpenRouter**,
-**NVIDIA Build**, and **Custom** choices. A preset fills the display name, service
+**NVIDIA Build**, **Radeon Cloud**, and **Custom** choices. A preset fills the display name, service
 URL, connection type, and environment-variable hint. The internal provider key
 is always allocated automatically; users never enter it. The host checks pi's
 reserved ids and every existing `models.json` provider before Save.
@@ -78,6 +79,11 @@ bb pi-gateways add --preset openrouter
 # --models selection is required (no model is assumed free).
 bb pi-gateways test --preset nvidia-build
 bb pi-gateways add --preset nvidia-build --models <id-from-test>
+
+# RADEON_API_KEY is the default key reference; prices are unknown so explicit
+# --models selection is required (no model is assumed free).
+bb pi-gateways test --preset radeon-cloud
+bb pi-gateways add --preset radeon-cloud --models <id-from-test>
 ```
 
 Pass one of `--key-file`, `--key-env`, or `--key-command` to override the
@@ -239,7 +245,7 @@ entries to 358, nearly all of them paid. Hence `opencode-zen`, which pi does
 not know, and the runtime reserved-id check with fail-closed discovery.
 
 This plugin's saved-provider presets use **collision-safe internal id stems**
-(`tokenrouter`, `openrouter`, `nvidia-build`). The host compares each stem with
+(`google-ai-studio`, `tokenrouter`, `openrouter`, `nvidia-build`, `radeon`). The host compares each stem with
 pi's built-in catalogue, existing `models.json` providers, and ids already
 owned by the plugin, then adds a numeric suffix when necessary. Users never
 enter ids manually.
@@ -252,7 +258,7 @@ embeddings) is excluded by kind.
 
 ## Limits
 
-- Google and NVIDIA Build catalogue prices are not guaranteed. An explicit
+- Google, NVIDIA Build, and Radeon Cloud catalogue prices are not guaranteed. An explicit
   selection is a choice of models, not a claim that they are free; consult the
   provider's billing terms.
 - Paid models are opt-in only (`--paid` / toggling off in the UI), and a save

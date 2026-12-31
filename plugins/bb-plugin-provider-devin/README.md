@@ -2,7 +2,7 @@
 
 Провайдер `acp-devin` подключает Devin к bb через ACP.
 
-Контракт миграции PLUG-438 задаёт для новых Devin-субагентов модель **SWE-2.1** с reasoning `max`. Для пресета укажите `modelId: swe-2-1-medium` и отдельное поле `reasoningLevel: max`. Суффикс в ID входит в имя семейства ACP. [Контракт запуска и приёмки](../../docs/specs/provider-devin.md#11-миграция-субагентов-на-swe-21-plug-438).
+Контракт миграции PLUG-438 задаёт для новых Devin-субагентов модель **SWE-2.1** с reasoning `max`. Для пресета укажите `modelId: swe-2-1-medium` и отдельное поле `reasoningLevel: max` (PLUG-524 также допускает `claude-opus-5-5-medium` с `high`/`xhigh`/`max`). Дополнительно [ADR-0088](../../docs/adr/0088-devin-swe-2-flash-simple-level.md) (PLUG-549) разрешает пару `swe-2-flash-medium` + `medium`, но **только для оркестратора на уровне `simple`** (у этой модели нет опции `thought_level`; ревьюер `advisor` и остальные уровни её не используют). Суффикс в ID входит в имя семейства ACP. [Контракт запуска и приёмки](../../docs/specs/provider-devin.md#11-миграция-субагентов-на-swe-21-plug-438).
 
 ## Что внутри
 

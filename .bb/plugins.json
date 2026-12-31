@@ -58,6 +58,46 @@
     {
       "name": "provider-icons",
       "source": "./plugins/bb-plugin-provider-icons"
+    },
+    {
+      "name": "compact-ui",
+      "source": "./plugins/bb-plugin-compact-ui"
+    },
+    {
+      "name": "dreaming",
+      "source": "./plugins/bb-plugin-dreaming"
+    },
+    {
+      "name": "execution-defaults",
+      "source": "./plugins/bb-plugin-execution-defaults"
+    },
+    {
+      "name": "external-compact",
+      "source": "./plugins/bb-plugin-external-compact"
+    },
+    {
+      "name": "file-download",
+      "source": "./plugins/bb-plugin-file-download"
+    },
+    {
+      "name": "hide-dispatched",
+      "source": "./plugins/bb-plugin-hide-dispatched"
+    },
+    {
+      "name": "live-call",
+      "source": "./plugins/bb-plugin-live-call"
+    },
+    {
+      "name": "provider-devin",
+      "source": "./plugins/bb-plugin-provider-devin"
+    },
+    {
+      "name": "provider-web-gemini",
+      "source": "./plugins/bb-plugin-provider-web-gemini"
+    },
+    {
+      "name": "voice-stt",
+      "source": "./plugins/bb-plugin-voice-stt"
     }
   ]
 }

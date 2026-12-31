@@ -1,6 +1,6 @@
 ---
 title: ADR-0099 — Видимость закреплённого аккаунта и переключений в provider-agy
-status: proposed
+status: accepted
 date: 2026-12-29
 updated: 2026-12-30
 ---
