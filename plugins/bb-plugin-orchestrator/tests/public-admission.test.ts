@@ -4,6 +4,7 @@
  * are real; launches, merges and graph runs go through their own entry points.
  */
 import assert from "node:assert/strict";
+import { chmodSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
@@ -128,6 +129,17 @@ test("T60: an unreadable ref is refused only where public rounds could be behind
   assert.equal((await publicAdmission({ store, repoRoot: undefined, ref: sha })).admitted, false);
 });
 
+test("T60: a known public commit stays refused when the rest of the history cannot be read", async () => {
+  const { repo, store, p1, p2 } = publicChain();
+  review(store, { base: repo.base, head: p2 });
+  // The commit under the OK is damaged; `p1` is asked for by a foreign project.
+  const file = path.join(repo.dir, ".git", "objects", p2.slice(0, 2), p2.slice(2));
+  chmodSync(file, 0o644);
+  writeFileSync(file, "damaged");
+  const state = await publicAdmission({ store, repoRoot: repo.dir, ref: p1, projectId: "proj-b" });
+  assert.equal(state.admitted, false);
+});
+
 test("T60: only an OK without blockers of a code review on the same SHA, task and project", async () => {
   const cases: [string, (range: PublicReviewRange, other: string) => Parameters<typeof review> extends [unknown, ...infer R] ? R : never, boolean][] = [
     ["OK", (range) => [range], true],
@@ -181,6 +193,13 @@ test("T61 b: CHANGES, a fix and an OK over the whole range admit both; a shorter
   review(short.store, { base: short.p1, head: short.p2 });
   assert.equal(await admitted(short.store, short.repo, short.p2), false);
   assert.equal(await admitted(short.store, short.repo, short.p1), false);
+
+  // A clean commit that the last admitted base does not descend from.
+  const aside = publicChain();
+  aside.repo.git("checkout", "-q", "-b", "side", aside.repo.base);
+  const side = commit(aside.repo, { "src/side.ts": "s\n" });
+  review(aside.store, { base: side, head: aside.p2 });
+  assert.equal(await admitted(aside.store, aside.repo, aside.p2), false);
 
   // An earlier base shows the reviewer more than necessary: it is enough.
   const repo = makeRepo({ "src/a.ts": "a\n" });

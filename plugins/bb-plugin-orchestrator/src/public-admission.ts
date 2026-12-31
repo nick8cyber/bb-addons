@@ -125,7 +125,13 @@ export async function publicAdmission(input: {
     sha = (await projectGit(repoRoot, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]))
       .stdout.toString("utf8").trim();
     await readHistory([sha]);
-    if (!order.some((commit) => origins.has(commit))) return { admitted: true, sha: ownRounds ? sha : null };
+  } catch {
+    return unknown();
+  }
+  if (!order.some((commit) => origins.has(commit))) return { admitted: true, sha: ownRounds ? sha : null };
+  // From here on a public commit is known to be behind the ref: whatever goes
+  // wrong below leaves it refused.
+  try {
     // The OK that opens a commit may stand on a later one, outside its
     // history: a fix reviewed over the whole range opens the first result.
     const heads = [...reviews].filter(([, review]) => review.ok).map(([head]) => head);
@@ -133,7 +139,7 @@ export async function publicAdmission(input: {
     const here = stdout.toString("utf8").split("\n").filter((line) => / commit \d+$/.test(line)).map((line) => line.split(" ")[0]!);
     if (here.length) await readHistory([sha, ...here]);
   } catch {
-    return unknown();
+    return { admitted: false, sha, base: null };
   }
   const pending = new Set(order.filter((commit) => origins.has(commit)));
 
