@@ -314,6 +314,11 @@ export function createCmd(): CmdRunner {
           if (aborted) return;
           aborted = true;
           pendingDrains.clear();
+          // Signal children before closing stdin pipes so a sink blocked on
+          // stdin cannot race on EOF and exit 0 during an abort.
+          for (const proc of allProcs) {
+            killChild(proc);
+          }
           try {
             src.stdout?.pause();
             src.stdout?.destroy();
@@ -331,9 +336,6 @@ export function createCmd(): CmdRunner {
             } catch {
               // ignore
             }
-          }
-          for (const proc of allProcs) {
-            killChild(proc);
           }
         };
 

@@ -179,6 +179,11 @@ function pipePrepared(spec) {
       if (aborted) return;
       aborted = true;
       pendingDrains.clear();
+      // Signal children before closing stdin pipes so a sink blocked on
+      // stdin cannot race on EOF and exit 0 during an abort.
+      for (const proc of allProcs) {
+        killChild(proc);
+      }
       try {
         src.stdout?.pause();
         src.stdout?.destroy();
@@ -196,9 +201,6 @@ function pipePrepared(spec) {
         } catch {
           // ignore
         }
-      }
-      for (const proc of allProcs) {
-        killChild(proc);
       }
     };
 

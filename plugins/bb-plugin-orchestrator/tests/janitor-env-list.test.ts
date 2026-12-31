@@ -2062,7 +2062,7 @@ test("T26: 20 identical commands direct vs createGitLauncher match field-for-fie
       ],
       [
         "19-pipe-sink-fail",
-        { file: "echo", args: ["data"] },
+        { file: "sleep", args: ["10"] },
         [{ file: "sh", args: ["-c", "echo bad >&2; exit 2"] }],
         undefined,
       ],
