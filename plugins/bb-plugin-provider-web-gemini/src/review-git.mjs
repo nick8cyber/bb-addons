@@ -69,8 +69,11 @@ export async function repoRoot(cwd, signal) {
   return (await git(cwd, ["rev-parse", "--show-toplevel"], { allow: [128], signal }))?.trimEnd() ?? null;
 }
 
-export async function pinReview(root, refs, environment, signal, { ranges = new Set(), onRangeFallback } = {}) {
-  if (!refs.length) return null;
+export async function pinReview(root, refs, environment, signal, { ranges = new Set(), strictRange = false, onRangeFallback } = {}) {
+  if (!refs.length) {
+    if (strictRange) throw new Error("code review range requires a review commit");
+    return null;
+  }
   if (!root) throw new Error("review commit requires a Git worktree");
   let sha;
   for (const ref of new Set(refs)) {
@@ -107,6 +110,8 @@ export async function pinReview(root, refs, environment, signal, { ranges = new 
         }
       }
     }
+    // §4.1 r30: диапазон кода — основание допуска, замены на merge-base нет.
+    if (strictRange) throw new Error("code review range rejected: " + reason);
     onRangeFallback?.(reason);
   }
   const base = environment.mergeBaseBranch || environment.baseBranch || "refs/remotes/origin/HEAD";

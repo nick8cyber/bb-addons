@@ -17,6 +17,11 @@ const DEFAULT_TOTAL = 25_000_000;
 const REVIEW_LINE = /^(?:Проверяемый итог: коммит|Result under review: commit)[ \t]+(\S+)(?:[ \t]+\([^)]*\))?[ \t]*$/;
 const REVIEW_PREFIX = /^(?:Проверяемый итог: коммит|Result under review: commit)(?:\s|$)/;
 const REVIEW_RANGE = /^Диапазон проверки спецификации:[ \t]+([^\s,]+?)\.\.([^\s,]+),[ \t]+документы:[ \t]+.+\.[ \t]*$/;
+const REVIEW_RANGE_PREFIX = /^\s*Диапазон проверки спецификации\s*:/i;
+// §4.1 r30: диапазон кода нетрастового шлюза. Обе границы — полные SHA, хвоста
+// нет; строка с таким началом, которая не разобралась, — отказ хода.
+const CODE_RANGE = /^Диапазон проверки кода:[ \t]+((?:[a-f0-9]{40}|[a-f0-9]{64})\.\.(?:[a-f0-9]{40}|[a-f0-9]{64}))[ \t]*$/;
+const CODE_RANGE_PREFIX = /^\s*Диапазон проверки кода\s*:/i;
 const ATTACHED_PATHS = /^(?:Приложенные файлы \(прочитай в репозитории\)|Attached files \(read them in the repo\)):[ \t]*(.+)$/;
 const AUDITOR = /(?:^|\n)[ \t]*(?:[-*][ \t]+)?(?:Заканчивай отчёт строкой JSON|End the report with the JSON line)[ \t]+\{"verdict":"OK"\|"CHANGES","blockers":<[^>\n]+>(?:[ \t]*\}|[ \t]*,[^{}\n]+\})/;
 // PLUG-492: оркестратор (PLUG-432, с 05.12) добавил к строке роли аудитора
@@ -192,7 +197,7 @@ export function extractAttachmentSearchText(additionalLines) {
     }
     if (/^\s*(?:Приложенные файлы \(прочитай в репозитории\)|Attached files \(read them in the repo\))/i.test(line)) continue;
     if (/^\s*(?:Проверяемый итог: коммит|Result under review: commit)/i.test(line)) continue;
-    if (/^\s*Диапазон проверки спецификации/i.test(line)) continue;
+    if (/^\s*Диапазон проверки (?:спецификации|кода)/i.test(line)) continue;
     result.push(line);
   }
   return result.join("\n");
@@ -316,6 +321,8 @@ export async function prepareTask({ text, system, session, thread, stateDir, sig
   const refs = [];
   const repoFiles = [];
   const ranges = new Set();
+  const codeRanges = new Set();
+  let specRangeSeen = false;
   for (const line of additional) {
     if (REVIEW_PREFIX.test(line)) {
       const ref = REVIEW_LINE.exec(line)?.[1];
@@ -324,11 +331,20 @@ export async function prepareTask({ text, system, session, thread, stateDir, sig
     }
     const range = REVIEW_RANGE.exec(line);
     if (range) ranges.add(range[1] + ".." + range[2]);
+    if (REVIEW_RANGE_PREFIX.test(line)) specRangeSeen = true;
+    if (CODE_RANGE_PREFIX.test(line)) {
+      const codeRange = CODE_RANGE.exec(line)?.[1];
+      if (!codeRange) throw new Error("malformed code review range instruction");
+      codeRanges.add(codeRange);
+    }
     const listed = ATTACHED_PATHS.exec(line)?.[1];
     if (listed) repoFiles.push(...listed.split(", ").map((item) => item.replace(/^\x60|\x60$/g, "")));
   }
+  if (codeRanges.size && specRangeSeen) throw new Error("code and specification review ranges cannot be combined");
   const root = await repoRoot(cwd, signal);
-  const pin = savedTurn ? savedTurn.pin : await pinReview(root, refs, thread.environment ?? {}, signal, { ranges, onRangeFallback });
+  const pin = savedTurn ? savedTurn.pin : await pinReview(root, refs, thread.environment ?? {}, signal, {
+    ranges: codeRanges.size ? codeRanges : ranges, strictRange: codeRanges.size > 0, onRangeFallback,
+  });
   const verdict = savedTurn ? deserializeVerdict(savedTurn.verdict) : parseVerdict(text, system, pin);
   const key = /^# ([A-Z][A-Z0-9]{1,9}-\d+) · /m.exec(text)?.[1];
   // PLUG-384: признак на первом ходу или сохранённый в записи сессии —
