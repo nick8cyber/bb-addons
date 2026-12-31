@@ -20,7 +20,7 @@ For a custom Speak endpoint set **Proxy URL** and **Custom proxy key** in Speak.
 
 ## Upgrading and backups
 
-Build from the repository root or keep the repository layout when building an individual plugin. Each server bundle includes the same module from [shared/voice-keys.ts](../shared/voice-keys.ts). Stop calls and dictation and upgrade all four consumers together. Older builds cannot read the encrypted database.
+Keep the repository layout when building an individual plugin. Run `npm ci` in the plugin directory before `bb plugin build .` so npm links the local `@bb-addons/voice-keys` package from [shared](../shared/voice-keys.ts). Stop calls and dictation and upgrade all four consumers together. Older builds cannot read the encrypted database.
 
 On first start each plugin imports its own previous bb secret fields once. Empty lines and repeated credentials are ignored. The importer leaves bb-owned files untouched. An existing pool is upgraded in a SQLite transaction, preserving disabled entries, order, cooldowns and counters. Protect previous backups and any original bb secret files separately.
 

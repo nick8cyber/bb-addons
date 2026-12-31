@@ -1,5 +1,5 @@
 /** Shared Gemini credentials stay on the server. */
-import { poolFor, migrateFile, classify } from "../../shared/voice-keys.js";
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import {
   cliCommand,
   defineCli,

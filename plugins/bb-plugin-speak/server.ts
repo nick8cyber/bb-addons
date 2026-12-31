@@ -6,7 +6,7 @@
  * the client sends nothing but an index and this file re-derives the very same
  * boundaries — see `src/chunk.ts`.
  */
-import { poolFor, migrateFile, classify } from "../../shared/voice-keys.js";
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 
 import {

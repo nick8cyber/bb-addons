@@ -96,7 +96,7 @@ test("aborting server synthesis aborts Google without fallback, cooldown, or war
 });
 
 test("TTS rotates after a 429, and does not send shared keys to a proxy", async () => {
-  const { poolFor } = await import("../../../shared/voice-keys.js");
+  const { poolFor } = await import("@bb-addons/voice-keys");
   const { randomUUID } = await import("node:crypto");
   const dataDir = randomUUID();
   const pool = poolFor(dataDir);
@@ -128,7 +128,7 @@ test("TTS rotates after a 429, and does not send shared keys to a proxy", async 
 });
 
 test("all primary TTS keys at quota still allow the fallback model", async () => {
-  const { poolFor } = await import("../../../shared/voice-keys.js");
+  const { poolFor } = await import("@bb-addons/voice-keys");
   const { randomUUID } = await import("node:crypto");
   const dataDir = randomUUID(), pool = poolFor(dataDir);
   const a = "test-google-key-aaaaaaaa", b = "test-google-key-bbbbbbbb";

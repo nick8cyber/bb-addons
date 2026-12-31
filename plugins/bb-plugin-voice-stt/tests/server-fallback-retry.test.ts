@@ -85,7 +85,7 @@ async function setupServer(opts: { withOnDispose?: boolean; instance?: string; }
   let capturedWs: LiveVoiceWsHandler | null = null;
 
   const instance = opts.instance ?? crypto.randomUUID();
-  if (!opts.instance) (await import("../../../shared/voice-keys.js")).poolFor(instance).add("gemini", "synthetic-key-for-retry");
+  if (!opts.instance) (await import("@bb-addons/voice-keys")).poolFor(instance).add("gemini", "synthetic-key-for-retry");
   const bb = {
     settings: {
       define: () => ({

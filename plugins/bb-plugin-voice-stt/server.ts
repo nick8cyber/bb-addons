@@ -4,7 +4,7 @@
  * валидатор bb 0.48.1), мост к host-энтри как у provider-codex, CLI
  * `bb voice-stt`.
  */
-import { poolFor, migrateFile, classify } from "../../shared/voice-keys.js";
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";

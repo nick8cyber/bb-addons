@@ -26,6 +26,7 @@
     "build": "bb plugin build ."
   },
   "dependencies": {
+    "@bb-addons/voice-keys": "file:../../shared",
     "zod": "^4.3.6"
   },
   "devDependencies": {

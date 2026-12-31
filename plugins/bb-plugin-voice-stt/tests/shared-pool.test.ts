@@ -2,7 +2,7 @@ import { it, expect, afterEach } from "vitest";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { Pool, classify } from "../../../shared/voice-keys.js";
+import { Pool, classify } from "@bb-addons/voice-keys";
 const a = "synthetic-key-for-unit-test-a", b = a + "b", groq = "gsk_" + a;
 const dirs: string[] = [];
 function setup() {
@@ -103,7 +103,7 @@ it("upgrades the previous database in place without dropping existing pauses", a
 it("migrates only private server files once, without returning the credentials", async () => {
   const { pool, dir } = setup();
   const { mkdirSync, writeFileSync } = await import("node:fs");
-  const { migrateFile } = await import("../../../shared/voice-keys.js");
+  const { migrateFile } = await import("@bb-addons/voice-keys");
   const secrets = join(dir, "plugins/voice-stt/secrets");
   mkdirSync(secrets, { recursive: true });
   writeFileSync(join(secrets, "geminiKeys"), a + "\n" + b);

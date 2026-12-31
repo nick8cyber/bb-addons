@@ -1,5 +1,5 @@
 /** Shared Gemini credentials stay on the server. */
-import { poolFor, migrateFile, classify } from "../../shared/voice-keys.js";
+import { poolFor, migrateFile, classify } from "@bb-addons/voice-keys";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
