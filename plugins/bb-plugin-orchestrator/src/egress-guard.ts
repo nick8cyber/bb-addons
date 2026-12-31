@@ -29,6 +29,7 @@ import {
 import type { Policy } from "./policy.js";
 import type { DlpRedactionEngine } from "./zero-leak-dlp.js";
 import {
+  destroySnapshotSandbox,
   runInSandbox,
   type SandboxHandle,
   type SandboxRunResult,
@@ -1128,10 +1129,28 @@ export interface ActivePublicRound {
 export interface PublicEgressRuntime {
   readonly guard: EgressGuard;
   readonly activeRounds: Map<number, ActivePublicRound>;
+  /** §64.3 п.3: this server's address for the DLP lists, when known. */
+  serverUrl?(): string | undefined;
   syncPolicy(policy: Policy | null | undefined): Promise<void>;
   checkRouteReady(gatewayId: string): Promise<{ ok: boolean; reason?: string }>;
   cleanupOrphanedSnapshots(baseDir?: string): Promise<number>;
   stop(): Promise<void>;
+}
+
+/** §64.5 п.1, §64.7 п.3: the round is over, whatever its outcome — revoke the
+ * token first, then drop the snapshot and the launch file. Idempotent. */
+export async function cleanupActivePublicRound(
+  runtime: Pick<PublicEgressRuntime, "guard" | "activeRounds"> | null | undefined,
+  delegationId: number,
+): Promise<boolean> {
+  const round = runtime?.activeRounds.get(delegationId);
+  if (!runtime || !round) return false;
+  runtime.guard.revokeSession(round.token);
+  runtime.activeRounds.delete(delegationId);
+  // The launch file goes last: the orphan sweep finds leftovers by it.
+  await destroySnapshotSandbox(round.sandbox).catch(() => undefined);
+  await rm(round.launchFilePath, { force: true }).catch(() => undefined);
+  return true;
 }
 
 /** Clean up `/tmp/bb-sandbox-*` directories (and companion `.launch.json`/`.git-ref`/etc.)
@@ -1139,6 +1158,9 @@ export interface PublicEgressRuntime {
 export async function cleanupOrphanedPublicSnapshots(
   activeSandboxDirs: ReadonlySet<string>,
   baseDir = "/tmp",
+  /** `/tmp` is shared with other BB servers and test runs: only snapshots
+   * launched through this guard port are ours to remove. */
+  guardPort?: number,
 ): Promise<number> {
   let removed = 0;
   let entries: string[];
@@ -1152,6 +1174,12 @@ export async function cleanupOrphanedPublicSnapshots(
     const baseName = lf.slice(0, -".launch.json".length);
     const fullDir = path.join(baseDir, baseName);
     if (activeSandboxDirs.has(fullDir)) continue;
+    if (guardPort !== undefined) {
+      const launch = await readFile(path.join(baseDir, lf), "utf8")
+        .then((raw) => JSON.parse(raw) as { guardUrl?: unknown })
+        .catch(() => null);
+      if (launch?.guardUrl !== `http://127.0.0.1:${guardPort}`) continue;
+    }
     for (const suffix of ["", ".launch.json", ".git-ref", ".empty", ".patch.diff", ".manifest.json"]) {
       await rm(path.join(baseDir, `${baseName}${suffix}`), { recursive: true, force: true }).catch(() => undefined);
     }
@@ -1164,6 +1192,7 @@ export function createPublicEgressRuntime(opts: {
   modelsJsonPath?: string | (() => string);
   extensionsDir?: string;
   extensionSourcePath?: string;
+  serverUrl?: () => string | undefined;
   log?: { info?(m: string): void; warn?(m: string): void };
 } = {}): PublicEgressRuntime {
   let configuredGateways: string[] = [];
@@ -1176,35 +1205,46 @@ export function createPublicEgressRuntime(opts: {
     log: opts.log,
   });
 
+  // The plugin syncs the policy more than once while it starts. Overlapping
+  // starts would meet their own listener as `port-busy`, so they run in turn,
+  // each against the latest configuration.
+  let queue: Promise<void> = Promise.resolve();
+  let stopped = false;
+  const inOrder = (step: () => Promise<void>): Promise<void> => {
+    const run = queue.then(step);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+  const applyListener = async (): Promise<void> => {
+    const port = stopped ? null : configuredPort;
+    const st = guard.getStatus();
+    if (st.status === "listening") {
+      if (st.port === port) return;
+      await guard.stop();
+    }
+    if (port === null) return;
+    const started = await guard.start(port);
+    if (!started.ok) {
+      opts.log?.warn?.(`orchestrator: public-egress guard failed to bind 127.0.0.1:${port} (${started.reason})`);
+    } else {
+      opts.log?.info?.(`orchestrator: public-egress guard listening on 127.0.0.1:${started.port}`);
+    }
+  };
+
   return {
     guard,
     activeRounds,
+    ...(opts.serverUrl ? { serverUrl: opts.serverUrl } : {}),
 
-    syncPolicy: async (policy) => {
+    syncPolicy: (policy) => {
       const pe = policy?.publicEgress;
-      const gateways = pe?.gateways ?? [];
-      configuredGateways = [...gateways];
-      if (gateways.length === 0) {
-        if (guard.getStatus().status === "listening") {
-          await guard.stop();
-        }
-        configuredPort = null;
-        return;
-      }
-      const targetPort = pe?.port ?? DEFAULT_PUBLIC_EGRESS_PORT;
-      const st = guard.getStatus();
-      if (st.status === "listening" && st.port === targetPort) return;
-      if (st.status === "listening") await guard.stop();
-      configuredPort = targetPort;
-      const started = await guard.start(targetPort);
-      if (!started.ok) {
-        opts.log?.warn?.(`orchestrator: public-egress guard failed to bind 127.0.0.1:${targetPort} (${started.reason})`);
-      } else {
-        opts.log?.info?.(`orchestrator: public-egress guard listening on 127.0.0.1:${started.port}`);
-      }
+      configuredGateways = [...(pe?.gateways ?? [])];
+      configuredPort = configuredGateways.length ? (pe?.port ?? DEFAULT_PUBLIC_EGRESS_PORT) : null;
+      return inOrder(applyListener);
     },
 
     checkRouteReady: async (gatewayId) => {
+      await queue; // a policy sync in flight decides whether the guard listens
       const st = guard.getStatus();
       if (st.status !== "listening") {
         return { ok: false, reason: st.status === "port-busy" ? "guard-port-busy" : "guard-not-listening" };
@@ -1224,15 +1264,17 @@ export function createPublicEgressRuntime(opts: {
     },
 
     cleanupOrphanedSnapshots: async (baseDir) => {
+      if (configuredPort === null) return 0;
       const liveDirs = new Set([...activeRounds.values()].map((r) => r.sandbox.sandboxDir));
-      return await cleanupOrphanedPublicSnapshots(liveDirs, baseDir);
+      return await cleanupOrphanedPublicSnapshots(liveDirs, baseDir, configuredPort);
     },
 
-    stop: async () => {
+    stop: () => {
       activeRounds.clear();
       configuredGateways = [];
       configuredPort = null;
-      await guard.stop();
+      stopped = true;
+      return inOrder(() => guard.stop());
     },
   };
 }

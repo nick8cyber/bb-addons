@@ -63,7 +63,10 @@ import {
   verifySpecReferences,
   type SpecReferenceCheckResult,
 } from "./spec-check.js";
-import { readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
+import { publicPacketDeps, readLinkedTaskProjectId, readPresetSnapshotForAdmission } from "./delegate.js";
+import type { PublicEgressRuntime } from "./egress-guard.js";
+import { isPublicEgressDenied } from "./public-egress.js";
+import { assessTaskPacket } from "./public-packet.js";
 import {
   applyTaskProjectOutcome,
   isTaskProjectMismatch,
@@ -79,7 +82,7 @@ import {
   type ZeroLeakPrivacy,
 } from "./zero-leak-gate.js";
 import { sandboxAdmission } from "./zero-leak-sandbox.js";
-import { resolveTouchesConfidentialPaths } from "./zero-leak-touch.js";
+import { collectTaskDiffs, resolveTouchesConfidentialPaths, type TaskDiffSource } from "./zero-leak-touch.js";
 import { normalizeMergeBaseBranchName } from "./delegate-base.js";
 import type { PluginCliContext } from "@get-bb/plugin-sdk";
 import { T_RU, type T } from "./i18n/index.js";
@@ -5272,6 +5275,8 @@ export interface RunQueueDeps {
     | null;
   cmd?: CmdRunner;
   bbCli?: BbCli;
+  /** §64 (PLUG-648): guard readiness for `public` routes behind the guard. */
+  publicEgress?: PublicEgressRuntime;
   t?: T;
   now?: () => number;
   policy?: Policy | null;
@@ -6695,30 +6700,42 @@ export async function workgraphLaunchInputs(
 ): Promise<{ privacy: ZeroLeakPrivacy; touchesConfidentialPaths: boolean }> {
   const stored = workgraphZeroLeakInputs(task, policy);
   if (stored.touchesConfidentialPaths || !(policy?.confidentialPaths ?? []).length) return stored;
-  let payload: Record<string, unknown> = {};
-  try {
-    const parsed = task.payload ? JSON.parse(task.payload) : {};
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed;
-  } catch {}
-  const head = (typeof payload.from === "string" && payload.from) ||
-    deps.store.latestResultByTask?.(task.task_key)?.result_sha || null;
-  if (!head) return stored;
-  const ctx = deps.resolveTaskRepoContext
-    ? await Promise.resolve(deps.resolveTaskRepoContext(task as TaskQueueRow)).catch(() => null)
-    : null;
+  const { diffs } = await workgraphTaskDiffs(task, deps);
+  if (!diffs.length) return stored;
   return {
     privacy: stored.privacy,
     touchesConfidentialPaths: await resolveTouchesConfidentialPaths({
       confidentialPaths: policy?.confidentialPaths,
-      diffs: [{
-        repoRoot: ctx?.repoRoot ?? deps.repoRoot ?? null,
-        head,
-        defaultBranch: ctx?.mergeBaseBranch ?? deps.mergeBaseBranch ?? null,
-      }],
+      diffs,
       cmd: deps.cmd,
     }),
   };
 }
+
+/** The task branch of a queue row as a diff source, and its repository. */
+async function workgraphTaskDiffs(
+  task: Pick<TaskQueueRow, "payload" | "task_key">,
+  deps: Pick<RunQueueDeps, "store" | "repoRoot" | "mergeBaseBranch" | "resolveTaskRepoContext">,
+): Promise<{ repoRoot: string | null; diffs: TaskDiffSource[] }> {
+  const payload = parsePayload(task.payload) ?? {};
+  const head = (typeof payload.from === "string" && payload.from) ||
+    deps.store.latestResultByTask?.(task.task_key)?.result_sha || null;
+  const ctx = deps.resolveTaskRepoContext
+    ? await Promise.resolve(deps.resolveTaskRepoContext(task as TaskQueueRow)).catch(() => null)
+    : null;
+  const repoRoot = ctx?.repoRoot ?? deps.repoRoot ?? null;
+  return {
+    repoRoot,
+    diffs: head
+      ? [{ repoRoot, head, defaultBranch: ctx?.mergeBaseBranch ?? deps.mergeBaseBranch ?? null }]
+      : [],
+  };
+}
+
+/** §64.2 п.7: nodes that produce no code never run behind the guard. */
+const NO_CODE_NODES: ReadonlySet<TaskNode> = new Set<TaskNode>([
+  "spec", "review", "spec_review", "design", "design_check", "research",
+]);
 
 type WorkgraphAdmission =
   | { refusal: OrchestratorError; launch?: undefined }
@@ -6746,7 +6763,36 @@ async function checkWorkgraphZeroLeakAdmission(
     // §58.5: the node's policy and materials are the row project's.
     const unconfirmedRepository = isTaskProjectMismatch(taskQueueProjectId(task), projectId);
     const bbCli = deps.bbCli;
-    const picked = await pickVerifiedRoute(load.policy, level, {
+    const policy = load.policy;
+    // §64.4: a guarded route is probed although the general mode is off.
+    const gateways = policy.publicEgress?.gateways ?? [];
+    const guardedSandbox = gateways.length
+      ? await sandboxAdmission(deps.store, policy, { implemented: true, now: deps.now })
+      : sandbox;
+    const guardReady = new Map<string, boolean>();
+    for (const gw of gateways) {
+      guardReady.set(gw, Boolean(deps.publicEgress && (await deps.publicEgress.checkRouteReady(gw)).ok));
+    }
+    const assessPacket = async () => {
+      const { repoRoot, diffs } = await workgraphTaskDiffs(task, deps);
+      const payload = parsePayload(task.payload) ?? {};
+      return assessTaskPacket(
+        {
+          taskKey: task.task_key,
+          savedPaths: Array.isArray(payload.attach_paths)
+            ? payload.attach_paths.filter((p): p is string => typeof p === "string")
+            : [],
+          diffs: await collectTaskDiffs(deps.cmd, diffs),
+          confidentialPaths: policy.confidentialPaths,
+          threadIds: [task.coordinator_thread_id],
+        },
+        publicPacketDeps(
+          { store: deps.store, bbCli, cmd: deps.cmd, log: deps.log, publicEgress: deps.publicEgress },
+          repoRoot,
+        ),
+      );
+    };
+    const picked = await pickVerifiedRoute(policy, level, {
       unavailableRoutes: new Set(load.unavailableRoutes),
       heldGroups: deps.store.heldGroups(deps.now?.() ?? Date.now(), sandbox.holdScope),
       zeroLeak: {
@@ -6754,9 +6800,15 @@ async function checkWorkgraphZeroLeakAdmission(
         unconfirmedRepository,
         privacy: inputs.privacy,
         touchesConfidentialPaths: inputs.touchesConfidentialPaths,
-        sandboxAvailable: sandbox.available,
+        sandboxAvailable: guardedSandbox.available,
+        noCode: NO_CODE_NODES.has(targetNode),
+        // §64.5 п.8: the mark of any earlier delegation of the task.
+        publicEgressDenied: deps.store
+          .delegationsByTask(task.task_key)
+          .some((row) => isPublicEgressDenied(row.attach)),
+        egressGuardReady: (_name, gw) => guardReady.get(gw) ?? false,
       },
-    }, (name) => readPresetSnapshotForAdmission(bbCli, name, deps.t ?? T_RU).catch(() => null));
+    }, (name) => readPresetSnapshotForAdmission(bbCli, name, deps.t ?? T_RU).catch(() => null), assessPacket);
     if (picked.warning) deps.log?.warn?.(`orchestrator: ${task.task_key}: ${picked.warning}`);
     return { refusal: null, launch: { ...inputs, executionMode: picked.executionMode } };
   } catch (e) {

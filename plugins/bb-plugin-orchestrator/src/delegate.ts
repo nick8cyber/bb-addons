@@ -152,18 +152,26 @@ import {
   type ZeroLeakReleaseRepoBinding,
 } from "./zero-leak-gate.js";
 import {
-  attachPublicEgress,
-  assessPublicPacket,
   classifyGuardedRoute,
   formatPublicEgressHeader,
   formatPublicEgressLog,
   isPublicEgressDenied,
-  readAttachmentFile,
   withPublicEgress,
   withPublicEgressDenied,
   type AssessPublicPacketResult,
 } from "./public-egress.js";
 import {
+  assessRowPacket,
+  assessTaskPacket,
+  designCheckPacketOf,
+  completeGuardedGate,
+  guardedGateInputs,
+  guardedRouteState,
+  lazyRowVerdict,
+  type PublicPacketDeps,
+} from "./public-packet.js";
+import {
+  cleanupActivePublicRound,
   writePublicLaunchFile,
   type ActivePublicRound,
   type PublicEgressRuntime,
@@ -171,9 +179,9 @@ import {
 import {
   createRemoteSandboxProber,
   createSnapshotSandbox,
-  destroySnapshotSandbox,
   probeSandboxForTarget,
   sandboxAdmission,
+  type SandboxHandle,
   type SandboxProbeResult,
   type SandboxProbeTarget,
   type SandboxAdmission,
@@ -370,7 +378,7 @@ export interface TaskShowResponse {
   };
   project?: { name?: string; linkedBbProjectId?: string | null };
   subtasks?: { key?: string; title?: string; status?: string }[];
-  attachments?: { fileName?: string; id?: string }[];
+  attachments?: { fileName?: string; id?: string; path?: string; mime?: string; mimeType?: string }[];
   comments?: {
     authorName?: string;
     kind?: string;
@@ -530,6 +538,9 @@ export interface DelegateDeps {
     | null;
   /** §64 (PLUG-648): local egress guard runtime for untrusted `public` gateways. */
   publicEgress?: PublicEgressRuntime;
+  /** §64.5 п.8: the guard refused the content of a running round — the
+   * watchdog fails it and reissues on a trusted route. */
+  onPublicEgressDenied?: (delegationId: number) => void;
   /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
   workerPoolHealth?: WorkerPoolHealth;
   /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
@@ -595,6 +606,9 @@ export interface DispatchStepsDeps {
     | null;
   /** §64 (PLUG-648): local egress guard runtime for untrusted `public` gateways. */
   publicEgress?: PublicEgressRuntime;
+  /** §64.5 п.8: the guard refused the content of a running round — the
+   * watchdog fails it and reissues on a trusted route. */
+  onPublicEgressDenied?: (delegationId: number) => void;
   /** §6.1 (PLUG-486): external worker pool health service for distributed `delegate`. */
   workerPoolHealth?: WorkerPoolHealth;
   /** Optional override for remote sandbox preflight probe (defaults to `createRemoteSandboxProber`). */
@@ -854,7 +868,7 @@ export async function launchZeroLeakInputs(
     DelegationAdmissionContext,
     "privacy" | "touchesConfidentialPaths" | "attachPaths" | "diffs"
   >,
-  policy: Pick<Policy, "confidentialPaths" | "routes"> | null | undefined,
+  policy: Pick<Policy, "confidentialPaths" | "routes" | "publicEgress"> | null | undefined,
   deps: { store: DelegationStore; cmd?: CmdRunner; now?: () => number },
   routeName: string,
   route?: Pick<PolicyRoute, "provider" | "trust"> | null,
@@ -1716,6 +1730,42 @@ export async function runDelegate(
     continueFrom = taskPayload.spec_amend_aborted_base_sha;
   }
 
+  // §5.4 (r34.75, PLUG-594): the call's instructions plus the optional
+  // `design_check_packet` (§34.6) — `attach.dispatch_instructions` for every
+  // reissue and retry, and the same parts of the public packet (§64.3 п.1).
+  const designCheckPacket = designCheckPacketOf(taskRow);
+  const dispatchInstructions =
+    [params.instructions, designCheckPacket]
+      .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+      .join("\n\n") || undefined;
+  const isNoCodeRun = Boolean(
+    params.noCode ||
+      role === "auditor" || role === "researcher" || role === "architect" ||
+      taskRow?.node === "design" || taskRow?.node === "design_check",
+  );
+  /** §64.3 п.6: once per delegation, when the choice reaches a guarded route. */
+  const runPublicPacketAssessment = async (): Promise<AssessPublicPacketResult> => {
+    if (assessedPublicPacket) return assessedPublicPacket;
+    const diffs = await collectTaskDiffs(deps.cmd, taskDiffSourcesFor({
+      repoRoot: deps.repoRoot ?? null,
+      base: params.baseSha ?? null,
+      head: params.headSha ?? null,
+      taskHead: continueFrom ?? store.latestResultByTask?.(taskKey)?.result_sha ?? null,
+    }));
+    assessedPublicPacket = await assessTaskPacket(
+      {
+        taskKey,
+        instructions: dispatchInstructions,
+        savedPaths: params.attach ?? [],
+        diffs,
+        confidentialPaths: policy.confidentialPaths,
+        threadIds: [params.caller.threadId],
+      },
+      publicPacketDeps(deps, deps.repoRoot),
+    );
+    return assessedPublicPacket;
+  };
+
   const taskProjectId = effectiveProjectId ?? undefined;
   let routeName: string;
   let route: PolicyRoute;
@@ -1776,8 +1826,11 @@ export async function runDelegate(
       projectId: linkedTaskProjectId,
       levelName: level,
       levelRole: role,
-      noCode: Boolean(params.noCode || role === "auditor" || role === "researcher" || role === "architect"),
+      noCode: isNoCodeRun,
     });
+    const oneOffVerdict = oneOffCls.guarded && !oneOffCls.configViolation && linkedTaskProjectId
+      ? await runPublicPacketAssessment()
+      : null;
     executionMode = throwIfZeroLeakDenied({
       routeName,
       route: { preset: params.preset, provider },
@@ -1789,10 +1842,19 @@ export async function runDelegate(
       sandboxAvailable: oneOffCls.guarded ? guardedSandbox.available(routeName) : sandbox.available(routeName),
       guarded: oneOffCls.guarded,
       guardedConfigViolation: oneOffCls.configViolation ?? null,
+      egressVerdict: oneOffVerdict,
       publicEgressDenied: taskChainPublicDenied,
       egressGuardReady: oneOffCls.gatewayId ? (guardedReadyByGateway.get(oneOffCls.gatewayId) ?? false) : undefined,
       t,
     });
+    if (oneOffVerdict) {
+      reviewerWarning = formatPublicEgressHeader({
+        verdict: oneOffVerdict.verdict,
+        replacements: oneOffVerdict.replacements,
+        reasons: oneOffVerdict.reasons,
+        chosenRoute: routeName,
+      });
+    }
     const presetModels = await presetModelMap(bbCli);
     const groups = quotaGroupsForOneOff(
       policy,
@@ -1858,54 +1920,6 @@ export async function runDelegate(
         }
       }
     }
-    const isNoCodeRun = Boolean(
-      params.noCode || role === "auditor" || role === "researcher" || role === "architect",
-    );
-    const runPublicPacketAssessment = async () => {
-      if (assessedPublicPacket) return assessedPublicPacket;
-      const diffSources = taskDiffSourcesFor({
-        repoRoot: deps.repoRoot ?? null,
-        base: params.baseSha ?? null,
-        head: params.headSha ?? null,
-        taskHead: continueFrom ?? store.latestResultByTask?.(taskKey)?.result_sha ?? null,
-      });
-      const collectedDiffs = await collectTaskDiffs(deps.cmd, diffSources, { skip: false });
-      const shownForAssess = await runJson<TaskShowResponse>(
-        bbCli,
-        ["tasks", "show", taskKey, "--json"],
-        { timeoutMs: 15_000 },
-      ).catch(() => null);
-      const rawAttachments = (shownForAssess?.attachments ?? [])
-        .filter((a) => Boolean(a.fileName || (a as { path?: string }).path))
-        .map((a) => {
-          const attPath = (a as { path?: string }).path;
-          return {
-            name: a.fileName ?? attPath ?? "attachment",
-            path: attPath ?? a.fileName,
-            read: attPath ? () => readAttachmentFile(attPath) : undefined,
-          };
-        });
-      assessedPublicPacket = await assessPublicPacket({
-        title: shownForAssess?.task?.title ?? "",
-        description: shownForAssess?.task?.description ?? "",
-        instructions: params.instructions ?? null,
-        attachments: rawAttachments,
-        savedPaths: params.attach ?? [],
-        changedFiles: collectedDiffs.paths,
-        diffFailed: collectedDiffs.unreadable,
-        confidentialPaths: policy.confidentialPaths,
-      });
-      deps.log?.info?.(
-        formatPublicEgressLog({
-          action: "assessed",
-          taskKey,
-          verdict: assessedPublicPacket.verdict,
-          reasons: assessedPublicPacket.reasons,
-          counts: assessedPublicPacket.counts,
-        }),
-      );
-      return assessedPublicPacket;
-    };
     const picked = await pickVerifiedRoute(policy, level, {
       requested: params.route,
       unavailableRoutes: new Set(load.unavailableRoutes),
@@ -2632,27 +2646,6 @@ export async function runDelegate(
         deps,
       )
     : null;
-  // §5.4 (r34.75, PLUG-594): assemble call instructions + optional
-  // `design_check_packet` BEFORE `store.insert` so the same row insert
-  // persists `attach.dispatch_instructions` for every reissue and retry.
-  let designCheckPacket: string | undefined;
-  // §34.6: Attach standardized design_check packet if present in task payload
-  if (taskRow?.node === "design_check" && taskRow?.payload) {
-    try {
-      const pl = JSON.parse(taskRow.payload);
-      if (typeof pl.design_check_packet === "string" && pl.design_check_packet.trim().length > 0) {
-        designCheckPacket = pl.design_check_packet;
-      }
-    } catch {}
-  }
-  const dispatchInstructionParts = [
-    params.instructions,
-    designCheckPacket,
-  ].filter((part): part is string => typeof part === "string" && part.trim().length > 0);
-  const dispatchInstructions = dispatchInstructionParts.length > 0
-    ? dispatchInstructionParts.join("\n\n")
-    : undefined;
-
   // §50.1 (PLUG-608): the base ref is resolved ONCE, before the insert — a
   // branch may move before the round ends, and the whole reissue chain is
   // checked against this SHA. Reviews have no result, hence no base.
@@ -3133,6 +3126,14 @@ export async function dispatchToRoute(
         ? context.taskProject
         : undefined);
     let sandboxError: OrchestratorError | undefined;
+    // §64.4 п.1: a refused packet closes every `public` route after it.
+    let allPublicClosed = false;
+    const verdict = lazyRowVerdict(
+      row,
+      { policy, diffs: () => collectTaskDiffs(deps.cmd, context.diffs ?? []) },
+      store,
+      async () => publicPacketDeps(deps, await packetRepoRoot(row, deps)),
+    );
     const deniedRoutes: string[] = [];
     const candidates =
       idx === -1 ? level.chain : level.chain.slice(idx + 1);
@@ -3162,29 +3163,22 @@ export async function dispatchToRoute(
         if (e instanceof OrchestratorError) return refuseDispatch(row, opts, deps, e);
         throw e;
       }
-      const candCls = classifyGuardedRoute({
-        route: targetRoute,
-        preset: snapshot,
-        policy,
+      const launch = await launchZeroLeakInputs(context, policy, deps, targetName, targetRoute);
+      const { gate: guarded } = await guardedGateInputs({
+        row, route: targetRoute, routeName: targetName, preset: snapshot, policy,
         projectId: context.projectId,
-        levelName: row.level,
+        unconfirmedRepository: context.unconfirmedRepository,
         levelRole: roleForLevel(row.level, policy),
-        noCode: row.no_code === 1,
-      });
-      const candGuardReady = candCls.guarded && candCls.gatewayId
-        ? (deps.publicEgress ? (await deps.publicEgress.checkRouteReady(candCls.gatewayId)).ok : false)
-        : undefined;
+        allPublicClosed,
+        verdict,
+      }, deps);
       const gate = zeroLeakGate({
-        route: targetRoute, routeName: targetName, policy, ...context,
-        ...(await launchZeroLeakInputs(context, policy, deps, targetName, targetRoute)),
-        guarded: candCls.guarded,
-        guardedConfigViolation: candCls.configViolation ?? null,
-        egressVerdict: attachPublicEgress(row.attach),
-        publicEgressDenied: isPublicEgressDenied(row.attach),
-        egressGuardReady: candGuardReady,
+        route: targetRoute, routeName: targetName, policy, ...context, ...launch, ...guarded,
       }, t);
       if (!gate.allowed) {
-        sandboxError = gate.error;
+        // The refusal that closed the public routes stays the reported one.
+        if (!allPublicClosed) sandboxError = gate.error;
+        if (gate.details.closesAllPublic === true) allPublicClosed = true;
         deniedRoutes.push(targetName);
         continue;
       }
@@ -3534,6 +3528,30 @@ export type DelegationAdmissionContext = {
 
 type TouchDeps = Pick<DispatchStepsDeps, "store"> &
   Partial<Pick<DispatchStepsDeps, "cmd" | "repoRoot" | "resolveRepoRoot">>;
+/** The task's repository for the packet and the snapshot of a stored row. */
+async function packetRepoRoot(
+  row: DelegationRow,
+  deps: Pick<DispatchStepsDeps, "repoRoot" | "resolveRepoRoot">,
+): Promise<string | undefined> {
+  return deps.repoRoot ?? (await deps.resolveRepoRoot?.(row).catch(() => undefined));
+}
+
+/** §64.3: what the shared packet assembly needs from the launch deps. */
+export function publicPacketDeps(
+  deps: Pick<PublicPacketDeps, "store" | "bbCli" | "cmd" | "log"> & { publicEgress?: PublicEgressRuntime },
+  repoRoot: string | null | undefined,
+): PublicPacketDeps {
+  const serverUrl = deps.publicEgress?.serverUrl?.();
+  return {
+    store: deps.store,
+    bbCli: deps.bbCli,
+    cmd: deps.cmd,
+    repoRoot,
+    log: deps.log,
+    ...(serverUrl ? { serverUrl } : {}),
+  };
+}
+
 type AdmissionDeps = TouchDeps &
   Pick<DispatchStepsDeps, "bbCli"> &
   Partial<Pick<DispatchStepsDeps, "log" | "now" | "sleep">>;
@@ -4343,9 +4361,31 @@ async function dispatchViaSpawn(
     if (!checked) return refusePresetChange();
     const { policy, route } = checked;
     knownPolicy = policy ?? knownPolicy;
+    const routeArgs = {
+      row, route, preset: current, policy,
+      projectId: context.projectId,
+      levelRole: roleForLevel(row.level, policy),
+    };
+    const state = guardedRouteState(routeArgs, store);
+    const guarded = state.needsAssessment
+      ? await completeGuardedGate(state.gate, {
+          ...routeArgs,
+          routeName: row.route,
+          gatewayId: state.cls.gatewayId,
+          unconfirmedRepository,
+          sandbox: prepared.sandbox,
+          verdict: lazyRowVerdict(
+            row,
+            { policy, diffs: () => collectTaskDiffs(deps.cmd, context.diffs ?? []) },
+            store,
+            async () => publicPacketDeps(deps, await packetRepoRoot(row, deps)),
+          ),
+        }, deps)
+      : state.gate;
     const gate = zeroLeakGate({
       ...context, unconfirmedRepository, policy, route, routeName: row.route,
       ...finishLaunchInputs(prepared, policy, row.route, route),
+      ...guarded,
     }, t);
     if (!gate.allowed) return refuseDispatch(row, opts, deps, gate.error);
     return gate.trust;
@@ -4550,68 +4590,39 @@ async function dispatchViaSpawn(
   const { route: finalRoute, policy: finalPolicy } = finalCheck;
   knownPolicy = finalPolicy ?? knownPolicy;
   const finalInputs = finishLaunchInputs(finalPrepared, finalPolicy, row.route, finalRoute);
-  const finalCls = classifyGuardedRoute({
-    route: finalRoute,
-    preset: finalPreset,
-    policy: finalPolicy,
+  // §64.3 п.6 (T13): the packet is assembled and assessed anew right before
+  // the spawn; a changed task gets a new SHA-256 and a new verdict.
+  const fresh: { packet: AssessPublicPacketResult | null } = { packet: null };
+  const finalRouteArgs = {
+    row: liveRow, route: finalRoute, preset: finalPreset, policy: finalPolicy,
     projectId: liveContext.projectId,
-    levelName: row.level,
     levelRole: roleForLevel(row.level, finalPolicy),
-    noCode: row.no_code === 1,
-  });
-  let freshPublicAssessment: AssessPublicPacketResult | null = null;
-  let finalEgressGuardReady: boolean | undefined;
-  const rowPublicDenied = isPublicEgressDenied(liveRow.attach);
-  if (finalCls.guarded && !finalCls.configViolation && !isReleaseAudit) {
-    // §64.3 п.6 (T13): re-assemble and re-assess packet right before spawn;
-    // any change to description/attachments produces a new SHA-256 and fresh verdict.
-    const rawAttachments = (shown?.attachments ?? [])
-      .filter((a) => Boolean(a.fileName || (a as { path?: string }).path))
-      .map((a) => {
-        const attPath = (a as { path?: string }).path;
-        return {
-          name: a.fileName ?? attPath ?? "attachment",
-          path: attPath ?? a.fileName,
-          read: attPath ? () => readAttachmentFile(attPath) : undefined,
-        };
-      });
-    freshPublicAssessment = await assessPublicPacket({
-      title: shown?.task?.title ?? "",
-      description: shown?.task?.description ?? "",
-      instructions: instructions ?? null,
-      attachments: rawAttachments,
-      savedPaths: finalPrepared.attachPaths,
-      changedFiles: finalPrepared.diffs.paths,
-      diffFailed: finalPrepared.diffs.unreadable,
-      confidentialPaths: finalPolicy?.confidentialPaths,
-    });
-    store.setAttach(
-      row.id,
-      withPublicEgress(store.get(row.id)?.attach ?? liveRow.attach, freshPublicAssessment.attachRecord),
-    );
-    deps.log?.info?.(
-      formatPublicEgressLog({
-        action: "assessed",
-        taskKey: row.task_key,
-        verdict: freshPublicAssessment.verdict,
-        reasons: freshPublicAssessment.reasons,
-        counts: freshPublicAssessment.counts,
-      }),
-    );
-    finalEgressGuardReady =
-      finalCls.gatewayId && deps.publicEgress
-        ? (await deps.publicEgress.checkRouteReady(finalCls.gatewayId)).ok
-        : false;
-  }
+  };
+  const finalState = guardedRouteState(finalRouteArgs, store);
+  const finalCls = finalState.cls;
+  const finalGuarded = finalState.needsAssessment
+    ? await completeGuardedGate(finalState.gate, {
+        ...finalRouteArgs,
+        routeName: row.route,
+        gatewayId: finalCls.gatewayId,
+        unconfirmedRepository: liveContext.unconfirmedRepository,
+        sandbox: finalPrepared.sandbox,
+        verdict: async () => {
+          fresh.packet = await assessRowPacket(
+            liveRow,
+            { policy: finalPolicy, diffs: finalPrepared.diffs, ...(shown ? { shown } : {}) },
+            publicPacketDeps(deps, await packetRepoRoot(liveRow, deps)),
+          );
+          return fresh.packet.attachRecord;
+        },
+      }, deps)
+    : finalState.gate;
   const finalGate = zeroLeakGate({
     ...liveContext, route: finalRoute, routeName: row.route, policy: finalPolicy,
     ...finalInputs,
-    sandboxAvailable: finalInputs.sandboxAvailable && !launchTarget.unresolved,
-    guarded: finalCls.guarded,
-    guardedConfigViolation: finalCls.configViolation ?? null,
-    egressVerdict: freshPublicAssessment ?? attachPublicEgress(liveRow.attach),
-    publicEgressDenied: rowPublicDenied,
-    egressGuardReady: finalEgressGuardReady,
+    ...finalGuarded,
+    sandboxAvailable:
+      (finalGuarded.sandboxAvailable ?? finalInputs.sandboxAvailable) && !launchTarget.unresolved,
   }, t);
   if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
   if (finalGate.executionMode === "snapshot-sandbox" && projectDefaultBinding) {
@@ -4719,12 +4730,20 @@ async function dispatchViaSpawn(
     const preSpawnContext = releaseAuditAdmissionContext(store, preSpawnRow, rootId);
     const bindingChanged = preSpawnContext.projectId !== spawnProjectId ||
       JSON.stringify(preSpawnContext.binding) !== JSON.stringify(context.binding);
+    // §64.2 п.7: a release audit never runs behind the guard — the route is a
+    // configuration refusal, decided in this same turn without live inputs.
+    const { gate: preSpawnGuarded } = guardedRouteState({
+      row: preSpawnRow, route: preSpawnRoute, preset: finalPreset, policy: preSpawnPolicy,
+      projectId: preSpawnContext.projectId,
+      levelRole: roleForLevel(preSpawnRow.level, preSpawnPolicy),
+    }, store);
     const preSpawnGate = zeroLeakGate({
       ...preSpawnContext,
       ...finishLaunchInputs(
         { ...preSpawnPrepared, storedTouch: preSpawnPrepared.storedTouch || preSpawnContext.touchesConfidentialPaths === true },
         preSpawnPolicy, preSpawnRow.route, preSpawnRoute,
       ),
+      ...preSpawnGuarded,
       unconfirmedRepository: preSpawnContext.unconfirmedRepository || !preSpawnConfirmed || bindingChanged,
       route: preSpawnRoute,
       routeName: preSpawnRow.route,
@@ -4761,7 +4780,8 @@ async function dispatchViaSpawn(
   // Excludes `release-audit` (bound to local release worktree/audit package).
   let remotePreparedRepoKey: string | null = null;
   let remotePrepared: Extract<PrepareRemoteDelegationResult, { mode: "remote" }> | null = null;
-  if (!isReleaseAudit && deps.workerPoolHealth) {
+  // §64.13: a guarded round never goes to a remote worker.
+  if (!isReleaseAudit && !finalCls.guarded && deps.workerPoolHealth) {
     const canonicalRepo =
       deps.repoRoot ??
       (deps.resolveRepoRoot ? await deps.resolveRepoRoot(liveRow).catch(() => undefined) : undefined);
@@ -4896,110 +4916,108 @@ async function dispatchViaSpawn(
   // §64.7: guarded public round setup — redacted snapshot, guard session token,
   // `<sandboxDir>.launch.json` (0600 outside snapshot), neutral title `public · <round>`,
   // assessed public packet prompt, and unmanaged existing-folder workspace.
-  let activePublicRound: ActivePublicRound | null = null;
-  const cleanupPublicRoundOnAbort = async () => {
-    if (!activePublicRound) return;
-    const r = activePublicRound;
-    activePublicRound = null;
-    deps.publicEgress?.guard.revokeSession(r.token);
-    deps.publicEgress?.activeRounds.delete(row.id);
-    const { rm } = await import("node:fs/promises");
-    await rm(r.launchFilePath, { force: true }).catch(() => undefined);
-    await destroySnapshotSandbox(r.sandbox).catch(() => undefined);
-  };
-  if (
-    finalCls.guarded &&
-    !finalCls.configViolation &&
-    freshPublicAssessment?.packet &&
-    deps.publicEgress &&
-    finalCls.gatewayId &&
-    finalCls.upstreamModelId
-  ) {
-    const canonicalRepo =
-      deps.repoRoot ??
-      (deps.resolveRepoRoot ? await deps.resolveRepoRoot(liveRow).catch(() => undefined) : undefined);
-    const baseShaForSnapshot =
+  if (finalCls.guarded) {
+    const runtime = deps.publicEgress;
+    const assessed = fresh.packet;
+    const { gatewayId, upstreamModelId: modelId } = finalCls;
+    const canonicalRepo = await packetRepoRoot(liveRow, deps);
+    const headSha = async (repo: string) => {
+      const res = await runRemoteGitAsync(repo, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => null);
+      const sha = res?.exitCode === 0 ? res.stdout.trim() : "";
+      return SHA40_RE.test(sha) ? sha : null;
+    };
+    // §64.7 п.1: the snapshot starts from the base of the delegation.
+    const baseSha =
       attachContinueBase(store.get(row.id)?.attach ?? liveRow.attach) ??
-      (canonicalRepo
-        ? await runRemoteGitAsync(canonicalRepo, ["rev-parse", "--verify", "HEAD^{commit}"])
-            .then((r) => (r.exitCode === 0 && SHA40_RE.test(r.stdout.trim()) ? r.stdout.trim() : null))
-            .catch(() => null)
-        : null);
-    if (!canonicalRepo || !baseShaForSnapshot) {
+      (opts.immutableBaseSha && SHA40_RE.test(opts.immutableBaseSha) ? opts.immutableBaseSha : null) ??
+      (canonicalRepo ? await headSha(canonicalRepo) : null);
+    if (!runtime || !assessed?.packet || !gatewayId || !modelId || !canonicalRepo || !baseSha) {
       return refuseDispatch(row, opts, deps, "sandbox-unavailable: cannot resolve repo or base commit for guarded snapshot", "sandbox-unavailable");
     }
-    const snapshotHandle = await createSnapshotSandbox({
-      repoRoot: canonicalRepo,
-      baseSha: baseShaForSnapshot,
-      taskKey: row.task_key,
-      runId: String(row.id),
-      confidentialPaths: finalPolicy?.confidentialPaths ?? [],
-      dlp: freshPublicAssessment.dlp,
-      redactFiles: true,
-    });
-    // §64.7 п.1: if the task modified any file excluded during `redactFiles`, block as `closed-path`.
-    const excludedSet = new Set((snapshotHandle.redactedExcludedFiles ?? []).map((f) => f.path));
-    if (finalPrepared.diffs.paths.some((f: string) => excludedSet.has(f))) {
-      await destroySnapshotSandbox(snapshotHandle).catch(() => undefined);
-      const err = new OrchestratorError(
-        "public-egress-blocked",
-        "public-egress-blocked: closed-path (task modified file excluded from snapshot)",
-        undefined,
-        { route: row.route, reasons: ["closed-path"], zeroLeak: true, closesAllPublic: true },
-      );
-      return refuseDispatch(row, opts, deps, err);
-    }
-    const reg = deps.publicEgress.guard.registerSession({
-      gatewayId: finalCls.gatewayId,
-      modelId: finalCls.upstreamModelId,
-      dlp: freshPublicAssessment.dlp,
-      sandbox: snapshotHandle,
-      onContentDenied: async (info) => {
-        store.setAttach(row.id, withPublicEgressDenied(store.get(row.id)?.attach ?? row.attach));
-        deps.log?.warn?.(
-          formatPublicEgressLog({
-            action: "denied",
-            taskKey: row.task_key,
-            verdict: "blocked",
-            reasons: [info.reason],
-            counts: info.categories,
-          }),
-        );
-        const cur = store.get(row.id);
-        if (cur?.thread_id) {
-          await deps.threads.stop({ threadId: cur.thread_id }).catch(() => undefined);
-        }
-      },
-    });
-    const launchFilePath = await writePublicLaunchFile(snapshotHandle.sandboxDir, {
-      guardUrl: reg.guardUrl,
-      token: reg.token,
-    });
     const targetHostId =
       (environment.type === "host" ? environment.hostId : undefined) ??
       (await deps.primaryHostId());
-    activePublicRound = {
+    let snapshot: SandboxHandle;
+    try {
+      snapshot = await createSnapshotSandbox({
+        repoRoot: canonicalRepo,
+        baseSha,
+        taskKey: row.task_key,
+        runId: String(row.id),
+        confidentialPaths: finalPolicy?.confidentialPaths ?? [],
+        dlp: assessed.dlp,
+        redactFiles: true,
+      });
+    } catch (e) {
+      return refuseDispatch(row, opts, deps, `sandbox-unavailable: ${message(e)}`, "sandbox-unavailable");
+    }
+    const round: ActivePublicRound = {
       delegationId: row.id,
       taskKey: row.task_key,
       round: row.round,
       route: row.route,
-      gatewayId: finalCls.gatewayId,
-      modelId: finalCls.upstreamModelId,
+      gatewayId,
+      modelId,
       repoRoot: canonicalRepo,
-      baseSha: baseShaForSnapshot,
-      dlp: freshPublicAssessment.dlp,
-      sandbox: snapshotHandle,
-      launchFilePath,
-      token: reg.token,
+      baseSha,
+      dlp: assessed.dlp,
+      sandbox: snapshot,
+      launchFilePath: `${snapshot.sandboxDir}.launch.json`,
+      token: "",
       confidentialPaths: [...(finalPolicy?.confidentialPaths ?? [])],
     };
-    deps.publicEgress.activeRounds.set(row.id, activePublicRound);
+    // Registered before the launch file exists: the orphan sweep keeps it.
+    runtime.activeRounds.set(row.id, round);
+    // §64.7 п.1: if the task modified any file excluded during `redactFiles`, block as `closed-path`.
+    const excludedSet = new Set((snapshot.redactedExcludedFiles ?? []).map((f) => f.path));
+    if (finalPrepared.diffs.paths.some((f) => excludedSet.has(f))) {
+      await cleanupActivePublicRound(runtime, row.id);
+      return refuseDispatch(row, opts, deps, new OrchestratorError(
+        "public-egress-blocked",
+        "public-egress-blocked: closed-path (task modified file excluded from snapshot)",
+        undefined,
+        { route: row.route, reasons: ["closed-path"], zeroLeak: true, closesAllPublic: true },
+      ));
+    }
+    try {
+      const reg = runtime.guard.registerSession({
+        gatewayId,
+        modelId,
+        dlp: assessed.dlp,
+        sandbox: snapshot,
+        onContentDenied: async (info) => {
+          store.setAttach(row.id, withPublicEgressDenied(store.get(row.id)?.attach ?? row.attach));
+          deps.log?.warn?.(
+            formatPublicEgressLog({
+              action: "denied",
+              taskKey: row.task_key,
+              verdict: "blocked",
+              reasons: [info.reason],
+              counts: info.categories,
+            }),
+          );
+          // §64.5 п.8: status first, then the stop — the watchdog does both,
+          // and the guard's 403 does not wait for it.
+          if (deps.onPublicEgressDenied) {
+            deps.onPublicEgressDenied(row.id);
+            return;
+          }
+          const threadId = store.get(row.id)?.thread_id;
+          if (threadId) await deps.threads.stop({ threadId }).catch(() => undefined);
+        },
+      });
+      round.token = reg.token;
+      await writePublicLaunchFile(snapshot.sandboxDir, { guardUrl: reg.guardUrl, token: reg.token });
+    } catch (e) {
+      await cleanupActivePublicRound(runtime, row.id);
+      return refuseDispatch(row, opts, deps, `sandbox-unavailable: ${message(e)}`, "sandbox-unavailable");
+    }
     title = `public · ${row.round}`;
-    prompt = freshPublicAssessment.packet;
+    prompt = assessed.packet;
     environment = {
       type: "host",
       hostId: targetHostId,
-      workspace: { type: "unmanaged", path: snapshotHandle.sandboxDir },
+      workspace: { type: "unmanaged", path: snapshot.sandboxDir },
     };
   }
 
@@ -5036,7 +5054,7 @@ async function dispatchViaSpawn(
       pluginMetadata: spawnPluginMetadata,
     });
   } catch (e) {
-    await cleanupPublicRoundOnAbort();
+    await cleanupActivePublicRound(deps.publicEgress, row.id);
     await cleanupRemoteOnAbort();
     if (isSpawnSchemaRefusal(e)) {
       throw new SpawnSchemaRefusal(message(e));
@@ -5084,6 +5102,7 @@ async function dispatchViaSpawn(
   const threadId =
     typeof spawned?.id === "string" && spawned.id ? spawned.id : null;
   if (!threadId) {
+    await cleanupActivePublicRound(deps.publicEgress, row.id);
     await cleanupRemoteOnAbort();
     if (row.level === "release-audit") {
       store.addSetupError(row.id, "dispatch-unknown", "spawn returned no thread id");
@@ -5108,9 +5127,14 @@ async function dispatchViaSpawn(
       role: roleForLevel(row.level, finalPolicy),
     });
     if (done.status === "cancelled") {
+      await cleanupActivePublicRound(deps.publicEgress, row.id);
       await cleanupRemoteOnAbort();
     } else if (done.status === "running" && remotePrepared) {
       deps.onRemoteDelegationStarted?.(store.get(row.id) ?? linked);
+    }
+    // The guard may refuse the first request before the row is `running`.
+    if (finalCls.guarded && done.status === "running" && isPublicEgressDenied(store.get(row.id)?.attach)) {
+      deps.onPublicEgressDenied?.(row.id);
     }
     return {
       threadId,
@@ -5124,6 +5148,7 @@ async function dispatchViaSpawn(
     } catch {
       // best effort — the record is failed/removed below anyway
     }
+    await cleanupActivePublicRound(deps.publicEgress, row.id);
     await cleanupRemoteOnAbort();
     if (store.get(row.id)?.status === "cancelled") {
       // A cancel that landed meanwhile already owns the outcome.

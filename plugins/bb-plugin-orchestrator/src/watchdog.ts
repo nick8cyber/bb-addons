@@ -13,7 +13,7 @@
  * through the shared `enqueue` chain with `delegate`, so the watchdog,
  * `delegate` and `cancel` cannot interleave.
  */
-import { delegationAdmissionContext, launchZeroLeakInputs, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
+import { delegationAdmissionContext, launchZeroLeakInputs, publicPacketDeps, readPresetSnapshotForAdmission, assertVerifiedPresetForRoute } from "./delegate.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { unlink } from "node:fs/promises";
@@ -62,17 +62,17 @@ import {
 import { createDlpEngine, extractSecretCandidates } from "./zero-leak-dlp.js";
 import { readReleaseAuditInput } from "./release-audit-input.js";
 import {
-  attachPublicEgress,
-  classifyGuardedRoute,
   finishPublicRound,
   formatPublicEgressLog,
   isPublicEgressDenied,
   parsePiGatewayModel,
   withPublicEgressDenied,
 } from "./public-egress.js";
-import type { PublicEgressRuntime } from "./egress-guard.js";
+import { cleanupActivePublicRound, type PublicEgressRuntime } from "./egress-guard.js";
+import { guardedGateInputs, isGuardedRound, lazyRowVerdict } from "./public-packet.js";
+import { collectTaskDiffs } from "./zero-leak-touch.js";
 import {
-  attachZeroLeakLaunch,
+  attachContinueBase,
   effectiveRouteTrust,
   isZeroLeakRefusal,
   zeroLeakGate,
@@ -1785,7 +1785,11 @@ export function createWatchdog(deps: WatchdogDeps) {
     try {
       const parsed = JSON.parse(row.setup_errors) as { step?: string; message?: string }[];
       return Array.isArray(parsed) && parsed.some((e) => {
-        if (e?.step === "sandbox-not-implemented" || e?.step === "sandbox-unavailable") return true;
+        if (
+          e?.step === "sandbox-not-implemented" ||
+          e?.step === "sandbox-unavailable" ||
+          e?.step === "public-egress-blocked"
+        ) return true;
         if (e?.step !== "route-unavailable" || typeof e.message !== "string") return false;
         try {
           return isZeroLeakRefusal({ code: e.step, ...(JSON.parse(e.message) as object) });
@@ -2269,6 +2273,18 @@ export function createWatchdog(deps: WatchdogDeps) {
         namesOf(name).some((n) => used.has(n));
       const isUnavailable = (name: string) =>
         namesOf(name).some((n) => unavailable.has(n));
+      // §64.3 п.6: one assessment per delegation, only when the choice reaches
+      // a guarded route; §64.4 п.1: a refused packet closes every `public`.
+      let allPublicClosed = false;
+      const verdict = lazyRowVerdict(
+        row,
+        { policy, diffs: () => collectTaskDiffs(deps.cmd, context?.diffs ?? []) },
+        store,
+        async () => publicPacketDeps(
+          { store, bbCli: deps.bbCli, cmd: deps.cmd, log, publicEgress: deps.publicEgress },
+          await deps.resolveRepoRoot?.(row).catch(() => undefined),
+        ),
+      );
       for (const name of candidates) {
         const r = findRoute(policy, name);
         if (!r || isUsed(name) || isUnavailable(name)) continue;
@@ -2287,28 +2303,19 @@ export function createWatchdog(deps: WatchdogDeps) {
         try {
           const snapshot = await readPresetSnapshotForAdmission(deps.bbCli, target.route.preset, t);
           assertVerifiedPresetForRoute(target.name, target.route, snapshot, t);
-          const candCls = classifyGuardedRoute({
-            route: target.route,
-            preset: snapshot,
-            policy,
+          const launch = await launchZeroLeakInputs(
+            context, policy, { store, cmd: deps.cmd, now }, target.name, target.route,
+          );
+          const { gate: guarded } = await guardedGateInputs({
+            row, route: target.route, routeName: target.name, preset: snapshot, policy,
             projectId: context.projectId,
-            levelName: row.level,
+            unconfirmedRepository: context.unconfirmedRepository,
             levelRole: levelRole(policy, row.level),
-            noCode: row.no_code === 1,
-          });
-          const candGuardReady = candCls.guarded && candCls.gatewayId
-            ? (deps.publicEgress ? (await deps.publicEgress.checkRouteReady(candCls.gatewayId)).ok : false)
-            : undefined;
+            allPublicClosed,
+            verdict,
+          }, { store, publicEgress: deps.publicEgress, now });
           const gate = zeroLeakGate({
-            ...context, route: target.route, routeName: target.name, policy,
-            ...(await launchZeroLeakInputs(
-              context, policy, { store, cmd: deps.cmd, now }, target.name, target.route,
-            )),
-            guarded: candCls.guarded,
-            guardedConfigViolation: candCls.configViolation ?? null,
-            egressVerdict: attachPublicEgress(row.attach),
-            publicEgressDenied: isPublicEgressDenied(row.attach),
-            egressGuardReady: candGuardReady,
+            ...context, route: target.route, routeName: target.name, policy, ...launch, ...guarded,
           }, t);
           if (!gate.allowed) {
             if (
@@ -2316,9 +2323,11 @@ export function createWatchdog(deps: WatchdogDeps) {
               effectiveRouteTrust(target.route).trust === "public"
             ) {
               skippedPublicUnavailable = true;
-            } else {
+            } else if (!allPublicClosed) {
               admissionError = gate.error;
             }
+            // The refusal that closed the public routes stays the reported one.
+            if (gate.details.closesAllPublic === true) allPublicClosed = true;
             continue;
           }
           nextName = target.name;
@@ -2641,6 +2650,8 @@ export function createWatchdog(deps: WatchdogDeps) {
     outcome: "stalled" | "quota" | "failed",
     detail: string,
   ) => {
+    // §64.5 п.1: the token ends with the round, before the stop is confirmed.
+    await cleanupActivePublicRound(deps.publicEgress, row.id);
     // §7: the outcome reason outlives the stop retry — the reissue report
     // needs it after `watchdog-stop` is already cleared.
     if (detail) store.addSetupError(row.id, "outcome-detail", detail);
@@ -2693,6 +2704,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     reason: string,
     at: number,
   ): Promise<boolean> => {
+    if (await failIfPublicDenied(row.id)) return true;
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return true;
     if (hasSetupError(fresh, "interrupted-resume-sent")) {
@@ -2722,7 +2734,23 @@ export function createWatchdog(deps: WatchdogDeps) {
     return false;
   };
 
+  /** §64.5 п.8: the guard refused the content of a running guarded round —
+   * `failed` whatever ended the turn (the stop itself reads as a manual
+   * interrupt, the 403 as an errored turn). Status first, then the stop; the
+   * `denied` mark leaves only trusted routes to the reissue. */
+  const failIfPublicDenied = async (id: number): Promise<boolean> => {
+    const row = store.get(id);
+    if (
+      !row || row.status !== "running" ||
+      !isGuardedRound(row.attach) || !isPublicEgressDenied(row.attach) ||
+      hasSetupError(row, "coordinator-cancel-pending")
+    ) return false;
+    await toFailed(row, "public-egress-denied");
+    return true;
+  };
+
   const toStalled = async (row: DelegationRow, detail: string) => {
+    if (await failIfPublicDenied(row.id)) return;
     await stopRemoteCheckpointLoop(row.id);
     const fresh0 = store.get(row.id);
     if (!fresh0 || fresh0.status !== "running") return;
@@ -2838,6 +2866,7 @@ export function createWatchdog(deps: WatchdogDeps) {
   /** `refusal` is the provider's FULL text (§52.2 п.1); `detail` is what
    * people read. Without it the turn's journal tail is asked. */
   const toQuota = async (row: DelegationRow, detail: string, refusal?: QuotaRefusal) => {
+    if (await failIfPublicDenied(row.id)) return;
     await stopRemoteCheckpointLoop(row.id);
     const fresh0 = store.get(row.id);
     if (!fresh0 || !(isActive(fresh0.status) || fresh0.status === "failed")) {
@@ -2940,6 +2969,7 @@ export function createWatchdog(deps: WatchdogDeps) {
    * hold for 15 minutes.
    */
   const toUnavailable = async (row: DelegationRow, detail: string) => {
+    if (await failIfPublicDenied(row.id)) return;
     await stopRemoteCheckpointLoop(row.id);
     const fresh0 = store.get(row.id);
     if (!fresh0 || !(isActive(fresh0.status) || fresh0.status === "failed")) {
@@ -3828,6 +3858,12 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (!store.markFailedFinal(cur.id, finalReason, now())) return;
     clearMarks(cur.id);
     const updated = store.get(cur.id) ?? cur;
+    await cleanupActivePublicRound(deps.publicEgress, cur.id);
+    // §64.5 п.8: a refused round is stopped even without a reissue; a stop
+    // that is not confirmed goes to the §7 watchdog-stop loop.
+    if (isGuardedRound(updated.attach) && isPublicEgressDenied(updated.attach)) {
+      await confirmStop(updated);
+    }
     // §16.1/PLUG-184: a final `failed` without autoFallback still owns a
     // stop — the queued BB auto-retry is cancelled first so the dead
     // executor cannot lift back; a failed cancel retries through the
@@ -3936,11 +3972,13 @@ export function createWatchdog(deps: WatchdogDeps) {
   };
 
   const toCancelled = async (row: DelegationRow, reason: string) => {
+    if (await failIfPublicDenied(row.id)) return;
     await stopRemoteLeaseLoop(row.id);
     await stopRemoteCheckpointLoop(row.id);
     const fresh = store.get(row.id);
     if (!fresh || !isActive(fresh.status) || hasSetupError(fresh, "coordinator-cancel-pending")) return;
     store.setStatus(fresh.id, "cancelled");
+    await cleanupActivePublicRound(deps.publicEgress, fresh.id);
     deps.workerPoolHealth?.releaseDelegateSlot(fresh.id);
     if (isRemoteDelegationRow(fresh)) {
       store.closeRemoteEpoch(fresh.task_key);
@@ -4201,6 +4239,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     at: number,
   ) => {
     const { text, category } = refusal;
+    if (await failIfPublicDenied(row.id)) return;
     const fresh = store.get(row.id);
     if (!fresh || fresh.status !== "running") return;
     // §16.1: a queued BB auto-retry is not an `errored` — checked first.
@@ -5952,6 +5991,9 @@ ${specNextStep}` : "");
       );
       return;
     }
+    // §64.5 п.8: decided by the guard, not by the journal — before our own
+    // stop is read as a cancellation.
+    if (await failIfPublicDenied(row.id)) return;
     // §5.1 rev 18: done/cancelled/stalled all stand on the journal —
     // an unread one is not silence; the next check re-reads it.
     if (!streamRead) return;
@@ -6237,19 +6279,21 @@ ${specNextStep}` : "");
       }
       // §64.7 п.3–5: guarded public round finish — revoke guard token, apply patch
       // via `finishPublicRound`, commit to `bb/<key>-public-<round>`, deliver sanitized report.
-      if (
-        attachPublicEgress(row.attach) !== null &&
-        attachZeroLeakLaunch(row.attach).executionMode === "snapshot-sandbox" &&
-        deps.publicEgress
-      ) {
+      if (isGuardedRound(row.attach) && deps.publicEgress) {
         const activePublic = deps.publicEgress.activeRounds.get(row.id);
         if (!activePublic) {
           await toFailed(row, "public-egress-restart");
           return;
         }
         deps.publicEgress.guard.revokeSession(activePublic.token);
-        deps.publicEgress.activeRounds.delete(row.id);
         const rawReport = await readExecutorAnswer(row);
+        // A refusal or a cancellation that landed during the awaits above.
+        if (await failIfPublicDenied(row.id)) return;
+        if (isCancelledOrInactive(row.id)) {
+          await cleanupActivePublicRound(deps.publicEgress, row.id);
+          return;
+        }
+        deps.publicEgress.activeRounds.delete(row.id);
         const publicRes = await finishPublicRound({
           handle: activePublic.sandbox,
           repoRoot: activePublic.repoRoot,
@@ -6282,9 +6326,31 @@ ${specNextStep}` : "");
             verdict: "clean",
           }),
         );
+        // §50.2: the snapshot must start from the base of the delegation (or
+        // from its descendant) — for a round without a patch as well.
+        const continueBase = attachContinueBase(row.attach);
+        let baseUnknown = false;
+        if (continueBase && deps.round) {
+          const tip = publicRes.applied ? publicRes.resultSha : activePublic.baseSha;
+          const base = await checkRoundBase(
+            (args) => deps.round!.gitResult(activePublic.repoRoot, args), continueBase, tip,
+          );
+          if (base.state === "missing") {
+            await rejectResultWithoutBase(
+              row,
+              { baseSha: continueBase, headSha: tip, branch: publicRes.branch, dirty: false },
+              publicRes.sanitizedReport,
+            );
+            return;
+          }
+          baseUnknown = base.state === "unknown";
+          if (baseUnknown) {
+            store.addSetupError(row.id, "round-result", t("wd.resultBaseUnknown", { base: continueBase }));
+          }
+        }
         if (!store.setStatusIf(row.id, "running", "done")) return;
         clearMarks(row.id);
-        if (publicRes.applied) {
+        if (publicRes.applied && !baseUnknown) {
           store.setRoundResult(row.id, {
             envId: null,
             branch: publicRes.branch,
@@ -6293,8 +6359,12 @@ ${specNextStep}` : "");
             dirty: false,
           });
         }
+        // T37: a round without a patch is an ordinary round without commits.
+        const doubt = publicRes.applied ? null : t("wd.noCommits");
+        if (doubt) store.addSetupError(row.id, "round-problems", doubt);
+        else store.clearSetupError(row.id, "round-problems");
         const finished = store.get(row.id) ?? row;
-        const summary = publicRes.sanitizedReport.trim();
+        const summary = [doubt, publicRes.sanitizedReport.trim()].filter(Boolean).join("\n");
         await report(
           finished,
           publicRes.applied
@@ -9771,9 +9841,12 @@ ${specNextStep}` : "");
     }
     // §64.7 п.5 (T39): plugin restarted mid-round — in-memory guard token & DLP map
     // are gone, so fail with `public-egress-restart` and reissue.
+    if (await failIfPublicDenied(row.id)) {
+      s.finalized++;
+      return;
+    }
     if (
-      attachPublicEgress(row.attach) !== null &&
-      attachZeroLeakLaunch(row.attach).executionMode === "snapshot-sandbox" &&
+      isGuardedRound(row.attach) &&
       deps.publicEgress &&
       !deps.publicEgress.activeRounds.has(row.id)
     ) {
@@ -10479,6 +10552,9 @@ ${specNextStep}` : "");
       deps.enqueue(() => onThreadFailed(thread, error)),
     onTurnFailed: (event: TurnFailedInfo) =>
       deps.enqueue(() => onTurnFailed(event)),
+    /** §64.5 п.8: the guard refused the content of this delegation's round. */
+    onPublicEgressDenied: (delegationId: number) =>
+      deps.enqueue(() => failIfPublicDenied(delegationId)),
     onInteractionPending: (thread: WatchdogThreadDto, interaction: unknown) =>
       deps.enqueue(() => onInteractionPending(thread, interaction)),
     onThreadGone: (

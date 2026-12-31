@@ -21,7 +21,7 @@ import {
   ROUTE_HOLDS_SCOPE_MIGRATION,
   type RouteHoldScope,
 } from "./migrations.js";
-import { attachReleaseRepoBinding, withoutPresetSnapshot, withPresetSnapshot, type PresetSnapshot } from "./zero-leak-gate.js";
+import { attachReleaseRepoBinding, attachZeroLeakLaunch, parseDelegateAttach, withoutPresetSnapshot, withPresetSnapshot, type PresetSnapshot } from "./zero-leak-gate.js";
 
 export const MIGRATIONS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS delegations (
@@ -2970,6 +2970,14 @@ export class DelegationStore {
       // provider retry or tracker wake must never revive them — neither a
       // reissued ancestor nor any terminal or in-flight audit delegation.
       if (row.level === "release-audit") {
+        return false;
+      }
+      // §64.5 п.1: a round behind the egress guard is one-shot as well — its
+      // token, mask table and snapshot ended with it.
+      if (
+        parseDelegateAttach(row.attach).public_egress !== undefined &&
+        attachZeroLeakLaunch(row.attach).executionMode === "snapshot-sandbox"
+      ) {
         return false;
       }
       const other = this.db

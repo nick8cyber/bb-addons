@@ -58,6 +58,7 @@ import {
   filterOutboundResponse,
 } from "./zero-leak-egress.js";
 import {
+  matchesBuiltinClosedPath,
   redactPublicText,
   scanPublicText,
 } from "./public-egress.js";
@@ -916,7 +917,7 @@ export interface SandboxManifestExclude {
 
 export interface RedactedExcludedFile {
   path: string;
-  reason: "filename-finding" | "file-too-large" | "binary-or-invalid-utf8" | "residual-finding";
+  reason: "filename-finding" | "file-too-large" | "binary-or-invalid-utf8" | "residual-finding" | "closed-path";
 }
 
 export interface SandboxManifest {
@@ -928,7 +929,7 @@ export interface SandboxManifest {
   files: { path: string; shortHash: string; mtime: string }[];
   excludes: SandboxManifestExclude[];
   noMountCaches: string[];
-  /** §64.7 п.1: files excluded during `redactFiles` pass (binary, >2 MiB, unmasked finding, finding in filename). */
+  /** §64.7 п.1: files excluded during `redactFiles` pass (built-in closed path, binary, >2 MiB, unmasked finding, finding in filename). */
   redactedExcludedFiles?: RedactedExcludedFile[];
 }
 
@@ -1190,8 +1191,9 @@ async function redactPackageManagerConfigs(
 const SANDBOX_REDACT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 /** §64.7 п.1: redact and re-scan every regular file in the snapshot before
- * `git init`. Files that are binary, invalid UTF-8, > 2 MiB, have a finding
- * in their filename, or retain any residual finding after redaction are
+ * `git init`. Files under `BUILTIN_CLOSED_PATHS` (§64.3 п.2, whatever they
+ * contain), binary, invalid UTF-8, > 2 MiB, with a finding
+ * in their filename, or retaining any residual finding after redaction are
  * deleted from the snapshot and recorded in the manifest. */
 async function redactSnapshotFiles(
   sandboxDir: string,
@@ -1200,12 +1202,19 @@ async function redactSnapshotFiles(
 ): Promise<RedactedExcludedFile[]> {
   const maxBytes = opts.maxFileBytes ?? SANDBOX_REDACT_MAX_FILE_BYTES;
   const targets: string[] = [];
+  const excluded: RedactedExcludedFile[] = [];
   await walk(sandboxDir, async (relPath, kind) => {
-    if (kind === "dir" && relPath === ".git") return "skip";
+    if (kind === "dir") return relPath === ".git" ? "skip" : undefined;
+    // Same matcher as the packet assessment: nested keys and certificates
+    // are covered, `.env.example` stays.
+    if (matchesBuiltinClosedPath(relPath)) {
+      await rm(path.join(sandboxDir, relPath), { force: true });
+      excluded.push({ path: relPath, reason: "closed-path" });
+      return;
+    }
     if (kind === "file") targets.push(relPath);
   });
 
-  const excluded: RedactedExcludedFile[] = [];
   const decoder = new TextDecoder("utf-8", { fatal: true });
 
   for (const relPath of targets) {
@@ -1476,7 +1485,7 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
               {
                 category: "redactFiles" as const,
                 reason: "snapshot-redaction-excluded" as const,
-                patterns: ["binary", "invalid-utf8", ">2MiB", "residual-finding", "filename-finding"],
+                patterns: ["closed-path", "binary", "invalid-utf8", ">2MiB", "residual-finding", "filename-finding"],
                 matchedPaths: redactedExcludedFiles.map((e) => e.path),
               },
             ]

@@ -71,6 +71,7 @@ import {
   ZERO_LEAK_SANDBOX_AVAILABLE,
 } from "./src/zero-leak-gate.js";
 import {
+  cleanupActivePublicRound,
   createPublicEgressRuntime,
 } from "./src/egress-guard.js";
 import {
@@ -6180,10 +6181,34 @@ export async function createPlugin(
       }
     },
   });
+  // §64 (PLUG-648): local egress guard runtime (listens ONLY when `policy.publicEgress.gateways` is non-empty).
+  const publicEgressRuntime = createPublicEgressRuntime({
+    log: bb.log,
+    serverUrl: () => {
+      try {
+        return bb.server.loopbackBaseUrl;
+      } catch {
+        return process.env.BB_SERVER_URL; // bind-gated until the server listens
+      }
+    },
+  });
+  // §64.5 п.8: status first, then the stop and the reissue on a trusted route.
+  const onPublicEgressDenied = (delegationId: number) => {
+    void watchdog.onPublicEgressDenied(delegationId).catch((e) => {
+      if (isPluginDisposedError(e)) return;
+      bb.log.warn(`orchestrator: public-egress denied #${delegationId}: ${describeError(e)}`);
+    });
+  };
+  void publicEgressRuntime.syncPolicy(policyLoad.policy).catch(() => undefined);
+  void publicEgressRuntime.cleanupOrphanedSnapshots().catch(() => undefined);
+
   // §19.1 cascade & §6.1 п.1 (PLUG-486): a delegation leaving the active statuses
   // releases its remote delegate slot idempotently and cancels its helpers.
   store.onDelegationFinished = (id) => {
     workerPoolHealth.releaseDelegateSlot(id);
+    // §64.5 п.1: every terminal transition ends the guarded round, whoever
+    // made it (cancel, `markFailedFinal`, a removed row).
+    void cleanupActivePublicRound(publicEgressRuntime, id).catch(() => undefined);
     void helperWatchdog
       .cancelHelpersOfDelegation(id)
       .catch((e) => {
@@ -6219,6 +6244,8 @@ export async function createPlugin(
     approvalMode: getApprovalMode,
     repoRoot: wtCtx?.repoRoot,
     resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+    publicEgress: publicEgressRuntime,
+    onPublicEgressDenied,
     workerPoolHealth,
     onRemoteDelegationStarted: (row: DelegationRow) => {
       watchdog.startRemoteLease(row);
@@ -7907,14 +7934,8 @@ export async function createPlugin(
       version,
     };
   };
-  // §64 (PLUG-648): local egress guard runtime (listens ONLY when `policy.publicEgress.gateways` is non-empty).
-  const publicEgressRuntime = createPublicEgressRuntime({ log: bb.log });
-  void publicEgressRuntime.syncPolicy(policyLoad.policy).catch(() => undefined);
-  void publicEgressRuntime.cleanupOrphanedSnapshots().catch(() => undefined);
-
   const stepsDeps = {
     store,
-    publicEgress: publicEgressRuntime,
     serverCapabilities,
     bbCli,
     threads: bb.sdk.threads as unknown as DelegateThreads,
@@ -7941,6 +7962,8 @@ export async function createPlugin(
       return wt?.repoRoot;
     },
     resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
+    publicEgress: publicEgressRuntime,
+    onPublicEgressDenied,
     workerPoolHealth,
     onRemoteDelegationStarted: (row: DelegationRow) => {
       watchdog.startRemoteLease(row);
@@ -8560,6 +8583,7 @@ export async function createPlugin(
       repoRoot,
       cmd,
       bbCli,
+      publicEgress: publicEgressRuntime,
       getTrackerStatus,
       getTrackerStatuses,
       trackerSyncMinIntervalMs: 60_000,
@@ -11028,6 +11052,10 @@ export async function createPlugin(
         store.setStatus(row.id, "running");
       }
     }
+
+    // §64.5 п.1: the guard serves a cancelled round no more, even when the
+    // stop below is not confirmed.
+    await cleanupActivePublicRound(publicEgressRuntime, row.id);
 
     let stopFailure: string | null = null;
     const noteFailure = (why: string) => {
@@ -15014,6 +15042,7 @@ abandoned: ${res.reported
             now,
             cmd: cmdRunner,
             bbCli,
+            publicEgress: publicEgressRuntime,
             t,
             resolveProject: (pid: string) => releaseConfig.config ? resolveProject(releaseConfig.config, pid) : null,
             resolveProjectForRepo,
