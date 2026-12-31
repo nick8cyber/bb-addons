@@ -18,6 +18,9 @@ import { constants as fsConstants } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir, hostname as osHostname } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { PROBE_PROMPT, isEmptyBalance, matchesPatterns } from "./quota-hold.js";
@@ -69,20 +72,88 @@ export const PUBLIC_SYSTEM_PROMPT = [
   "Apply the requested changes cleanly and provide a concise final summary in your last message.",
 ].join("\n");
 
-/** §64.5 п.3: allowed top-level keys of `/chat/completions` requests. */
-export const ALLOWED_REQUEST_FIELDS: ReadonlySet<string> = new Set([
-  "model",
-  "messages",
-  "tools",
-  "tool_choice",
-  "stream",
-  "stream_options",
-  "max_tokens",
-  "max_completion_tokens",
-  "temperature",
-  "reasoning_effort",
-  "parallel_tool_calls",
+const REASONING_EFFORTS: ReadonlySet<string> = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
 ]);
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const hasOnlyKeys = (v: Record<string, unknown>, allowed: readonly string[]): boolean =>
+  Object.keys(v).every((key) => allowed.includes(key));
+
+/** §64.5 п.3: rebuild every optional field but `tools` from checked values.
+ * An unknown top-level field is dropped; a known one with a wrong type,
+ * value or combination refuses the whole request. Nothing is coerced.
+ * `sentTools` — the canonical set this very request will carry. */
+export function buildRequestParams(
+  body: Readonly<Record<string, unknown>>,
+  sentTools: ReadonlySet<string>,
+): { ok: true; params: Record<string, unknown> } | { ok: false; field: string } {
+  const params: Record<string, unknown> = {};
+  const refuse = (field: string) => ({ ok: false as const, field });
+
+  for (const field of ["stream", "parallel_tool_calls"] as const) {
+    if (body[field] === undefined) continue;
+    if (typeof body[field] !== "boolean") return refuse(field);
+    params[field] = body[field];
+  }
+  if (body.stream_options !== undefined) {
+    const raw = body.stream_options;
+    if (
+      body.stream !== true ||
+      !isPlainObject(raw) ||
+      !hasOnlyKeys(raw, ["include_usage"]) ||
+      (raw.include_usage !== undefined && typeof raw.include_usage !== "boolean")
+    ) {
+      return refuse("stream_options");
+    }
+    params.stream_options = raw.include_usage === undefined ? {} : { include_usage: raw.include_usage };
+  }
+  for (const field of ["max_tokens", "max_completion_tokens"] as const) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (!Number.isSafeInteger(raw) || (raw as number) <= 0) return refuse(field);
+    params[field] = raw;
+  }
+  if (body.temperature !== undefined) {
+    const raw = body.temperature;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 2) return refuse("temperature");
+    params.temperature = raw;
+  }
+  if (body.reasoning_effort !== undefined) {
+    const raw = body.reasoning_effort;
+    if (typeof raw !== "string" || !REASONING_EFFORTS.has(raw)) return refuse("reasoning_effort");
+    params.reasoning_effort = raw;
+  }
+  if (body.tool_choice !== undefined) {
+    const raw = body.tool_choice;
+    if (raw === "auto" || raw === "none" || raw === "required") {
+      params.tool_choice = raw;
+    } else {
+      const fn = isPlainObject(raw) ? raw.function : undefined;
+      if (
+        !isPlainObject(raw) ||
+        !hasOnlyKeys(raw, ["type", "function"]) ||
+        raw.type !== "function" ||
+        !isPlainObject(fn) ||
+        !hasOnlyKeys(fn, ["name"]) ||
+        typeof fn.name !== "string" ||
+        !ALLOWED_TOOL_SET.has(fn.name) ||
+        !sentTools.has(fn.name)
+      ) {
+        return refuse("tool_choice");
+      }
+      params.tool_choice = { type: "function", function: { name: fn.name } };
+    }
+  }
+  return { ok: true, params };
+}
 
 /** §64.5 п.5: plugin-owned canonical tool schemas replacing whatever `pi` sent. */
 export const CANONICAL_SANDBOX_TOOLS: Readonly<Record<SandboxToolName, Record<string, unknown>>> = {
@@ -297,6 +368,8 @@ interface ActiveSession {
   extraScanner?: (text: string) => readonly string[];
   verifiedCache: Map<string, string>;
   denied: boolean;
+  /** §64.5 п.10: one controller per request being forwarded. */
+  inflight: Set<AbortController>;
   onContentDenied?: (info: { reason: string; categories: Record<string, number> }) => void | Promise<void>;
 }
 
@@ -317,6 +390,8 @@ export interface EgressGuard {
   checkGatewayReady(gatewayId: string): Promise<{ ok: true; baseUrl: string } | { ok: false; code: string; message: string }>;
   probeGateway(gatewayId: string, modelId: string, quotaPatterns?: readonly string[]): Promise<DirectProbeResult>;
   clearKeyCache(): void;
+  /** Model requests being forwarded right now, over all sessions. */
+  activeRequestCount(): number;
 }
 
 function sendJson(
@@ -349,26 +424,46 @@ function sendDenied(res: ServerResponse, reason: string, opts: { close?: boolean
   );
 }
 
+/** Resolve `task` unless `signal` fires first; a late outcome of `task` is
+ * swallowed, so an abandoned key reader never becomes an unhandled rejection. */
+async function orAborted<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([task, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort!);
+    task.catch(() => undefined);
+  }
+}
+
+/** The client's body broke off (400), as opposed to our own failure (500). */
+class RequestBodyBrokenError extends Error {}
+
 async function readBodyLimited(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
-  return await new Promise<Buffer | null>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let exceeded = false;
-    req.on("data", (chunk: Buffer | string) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let exceeded = false;
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
       total += buf.length;
       if (total > maxBytes) {
         exceeded = true;
         chunks.length = 0;
-        return;
+      } else {
+        chunks.push(buf);
       }
-      if (!exceeded) chunks.push(buf);
-    });
-    req.on("end", () => {
-      resolve(exceeded ? null : Buffer.concat(chunks));
-    });
-    req.on("error", (err) => reject(err));
-  });
+    }
+  } catch {
+    throw new RequestBodyBrokenError();
+  }
+  if (!req.complete) throw new RequestBodyBrokenError();
+  return exceeded ? null : Buffer.concat(chunks);
 }
 
 /** Default bundled path to `pi-extension/bb-egress.ts`. */
@@ -481,6 +576,7 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
   let status: "stopped" | "listening" | "port-busy" = "stopped";
   let listeningPort: number | null = null;
   const sessions = new Map<string, ActiveSession>();
+  let forwarding = 0;
   const keyCache = new Map<string, CachedKey>();
 
   const modelsPath = (): string =>
@@ -555,6 +651,15 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
     return { ok: true, token, baseUrl };
   };
 
+  /** §64.5 п.10: end the admission and every request running under it. */
+  const closeSession = (session: ActiveSession): void => {
+    sessions.delete(session.token);
+    for (const controller of session.inflight) controller.abort();
+  };
+
+  const isAdmitted = (session: ActiveSession): boolean =>
+    !session.denied && sessions.get(session.token) === session;
+
   const authenticate = (req: IncomingMessage): ActiveSession | null => {
     const raw = req.headers[EGRESS_HEADER_NAME];
     const header = Array.isArray(raw) ? raw[0] : raw;
@@ -605,7 +710,7 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
   ):
     | { ok: true; messages: Record<string, unknown>[] }
     | { ok: false; reason: "invalid-messages" | "non-text-part" | "residual-finding"; categories?: Record<string, number> } => {
-    if (!Array.isArray(rawMessages)) {
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
       return { ok: false, reason: "invalid-messages" };
     }
     const out: Record<string, unknown>[] = [
@@ -688,16 +793,18 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
 
       out.push(cleanMsg);
     }
+    // §64.5 п.3: only the plugin's own system message is left — nothing to ask.
+    if (out.length === 1) return { ok: false, reason: "invalid-messages" };
     return { ok: true, messages: out };
   };
 
-  const sanitizeTools = (rawTools: unknown): Record<string, unknown>[] | undefined => {
-    if (!Array.isArray(rawTools)) return undefined;
+  /** `null` — not an array of objects (§64.5 п.3). */
+  const sanitizeTools = (rawTools: unknown): Record<string, unknown>[] | null => {
+    if (rawTools === undefined) return [];
+    if (!Array.isArray(rawTools) || !rawTools.every(isPlainObject)) return null;
     const seen = new Set<SandboxToolName>();
     const out: Record<string, unknown>[] = [];
-    for (const item of rawTools) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const t = item as Record<string, unknown>;
+    for (const t of rawTools) {
       const fn = t.function as Record<string, unknown> | undefined;
       const name = typeof fn?.name === "string" ? fn.name : typeof t.name === "string" ? t.name : "";
       if (!ALLOWED_TOOL_SET.has(name)) continue;
@@ -723,7 +830,41 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       sendDenied(res, "gateway mismatch");
       return;
     }
-    const rawBody = await readBodyLimited(req, EGRESS_MAX_BODY_BYTES);
+    // §64.5 п.10: tie the forwarding to the admission and to this client
+    // before the first wait. `res` closes early only when the connection is
+    // gone; the end of the request body does not touch it.
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableFinished) controller.abort();
+    };
+    session.inflight.add(controller);
+    forwarding += 1;
+    res.once("close", onClose);
+    try {
+      await forwardChat(req, res, session, gatewayId, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+      // §64.5 п.11: the connection broke inside the body — a failed request,
+      // whichever of the two noticed it first.
+      if (res.destroyed && !req.complete) throw new RequestBodyBrokenError();
+      // The client is gone, or the admission was withdrawn while it waited.
+      if (res.headersSent) res.destroy();
+      else if (!res.destroyed) sendDenied(res, "egress session is closed", { close: true });
+    } finally {
+      res.off("close", onClose);
+      session.inflight.delete(controller);
+      forwarding -= 1;
+    }
+  };
+
+  const forwardChat = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    session: ActiveSession,
+    gatewayId: string,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const rawBody = await orAborted(readBodyLimited(req, EGRESS_MAX_BODY_BYTES), signal);
     if (rawBody === null) {
       sendDenied(res, "request body exceeds 8 MiB limit", { close: true });
       return;
@@ -752,6 +893,8 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
     if (!msgs.ok) {
       if (msgs.reason === "residual-finding") {
         session.denied = true;
+        // The refusal answers this very request, so its own controller stays.
+        for (const other of session.inflight) if (other.signal !== signal) other.abort();
         sessions.delete(session.token);
         await session.onContentDenied?.({
           reason: "residual-finding",
@@ -762,24 +905,29 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       return;
     }
 
-    // §64.5 п.3 + п.5: whitelist top-level fields and replace tools with canonical definitions.
-    const outbound: Record<string, unknown> = {};
-    for (const key of ALLOWED_REQUEST_FIELDS) {
-      if (!(key in body) || body[key] === undefined) continue;
-      if (key === "messages") {
-        outbound.messages = msgs.messages;
-      } else if (key === "tools") {
-        const cleanTools = sanitizeTools(body.tools);
-        if (cleanTools && cleanTools.length > 0) outbound.tools = cleanTools;
-      } else {
-        outbound[key] = body[key];
-      }
+    // §64.5 п.3 + п.5: a new body from checked fields and canonical tools only.
+    const tools = sanitizeTools(body.tools);
+    if (!tools) {
+      sendDenied(res, "invalid request field: tools");
+      return;
     }
-    outbound.model = session.modelId;
-    outbound.messages = msgs.messages;
+    const checked = buildRequestParams(
+      body,
+      new Set(tools.map((tool) => (tool.function as { name: string }).name)),
+    );
+    if (!checked.ok) {
+      sendDenied(res, `invalid request field: ${checked.field}`);
+      return;
+    }
+    const outbound: Record<string, unknown> = {
+      model: session.modelId,
+      messages: msgs.messages,
+      ...(tools.length > 0 ? { tools } : {}),
+      ...checked.params,
+    };
 
     // §64.5 п.7: resolve key & upstream URL.
-    const keyRes = await resolveGatewayKey(gatewayId);
+    const keyRes = await orAborted(resolveGatewayKey(gatewayId), signal);
     if (!keyRes.ok) {
       sendDenied(res, keyRes.code);
       return;
@@ -792,20 +940,29 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       return;
     }
 
+    // §64.5 п.10: the last look at the admission before anything leaves.
+    signal.throwIfAborted();
+    if (!isAdmitted(session)) {
+      sendDenied(res, "egress session is closed");
+      return;
+    }
+
     let upstreamRes: Response;
     try {
       upstreamRes = await fetchFn(upstreamUrl, {
         method: "POST",
         redirect: "manual",
+        signal,
         headers: {
           authorization: `Bearer ${keyRes.token}`,
           "content-type": "application/json",
           "user-agent": "bb-egress-client/1.0",
-          accept: body.stream === true ? "text/event-stream, application/json" : "application/json",
+          accept: outbound.stream === true ? "text/event-stream, application/json" : "application/json",
         },
         body: JSON.stringify(outbound),
       });
     } catch {
+      signal.throwIfAborted();
       sendJson(res, 502, {
         error: { code: "upstream-unreachable", message: "upstream gateway request failed" },
       });
@@ -829,6 +986,7 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       try {
         errText = await upstreamRes.text();
       } catch {
+        signal.throwIfAborted();
         errText = `HTTP ${upstreamRes.status}`;
       }
       const sanitizedErr = stripKeyFromError(errText, keyRes.token);
@@ -852,17 +1010,12 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       res.end();
       return;
     }
-    const reader = upstreamRes.body.getReader();
+    // A failed read (the gateway broke off, or the request was aborted) is
+    // passed on as a broken stream, never as a normally finished answer.
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) res.write(Buffer.from(value));
-      }
+      await pipeline(Readable.fromWeb(upstreamRes.body as WebReadableStream), res, { signal });
     } catch {
-      /* stream interrupted */
-    } finally {
-      res.end();
+      res.destroy();
     }
   };
 
@@ -914,6 +1067,11 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       : EGRESS_EXEC_DEFAULT_TIMEOUT_MS;
     const timeoutMs = Math.max(100, Math.min(EGRESS_EXEC_MAX_TIMEOUT_MS, rawTimeout));
 
+    // The round may have ended while the body was on its way.
+    if (!isAdmitted(session)) {
+      sendDenied(res, "egress session is closed");
+      return;
+    }
     const result = await runSandbox(session.sandbox, argv, {
       timeoutMs,
       ...(input !== undefined ? { input } : {}),
@@ -932,16 +1090,46 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
     });
   };
 
+  /** §64.5 п.11: one failed request ends here, whatever its handler left open. */
+  const guarded = (res: ServerResponse, work: Promise<void>): void => {
+    work.catch((error: unknown) => {
+      const broken = error instanceof RequestBodyBrokenError;
+      opts.log?.warn?.(
+        `orchestrator: public-egress request failed: ${broken ? "request-body-broken" : "internal-error"}`,
+      );
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      sendJson(
+        res,
+        broken ? 400 : 500,
+        {
+          error: broken
+            ? { code: "invalid-request-body", message: "request body was not received completely" }
+            : { code: "internal-error", message: "egress guard failed to process the request" },
+        },
+        { close: true },
+      );
+    }).catch(() => {
+      res.destroy();
+    });
+  };
+
   const onRequest = (req: IncomingMessage, res: ServerResponse): void => {
+    // A socket error outside a pending read or write must not reach the process.
+    req.on("error", () => undefined);
+    res.on("error", () => undefined);
     const method = req.method ?? "GET";
     const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
     if (method === "POST" && urlPath === "/exec") {
-      void handleExec(req, res);
+      guarded(res, handleExec(req, res));
       return;
     }
     const gwMatch = /^\/gw\/([A-Za-z0-9][A-Za-z0-9._-]{0,62})\/v1\/chat\/completions$/.exec(urlPath);
     if (method === "POST" && gwMatch) {
-      void handleChatCompletions(req, res, gwMatch[1]!);
+      guarded(res, handleChatCompletions(req, res, gwMatch[1]!));
       return;
     }
     sendDenied(res, "endpoint not allowed");
@@ -977,7 +1165,7 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
     },
 
     stop: async () => {
-      sessions.clear();
+      for (const session of [...sessions.values()]) closeSession(session);
       keyCache.clear();
       const srv = server;
       server = null;
@@ -1009,6 +1197,7 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
         extraScanner: input.extraScanner,
         verifiedCache: new Map(),
         denied: false,
+        inflight: new Set(),
         onContentDenied: input.onContentDenied,
       };
       sessions.set(token, active);
@@ -1021,7 +1210,8 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
     },
 
     revokeSession: (token) => {
-      sessions.delete(token);
+      const session = sessions.get(token);
+      if (session) closeSession(session);
     },
 
     hasActiveSession: (token) => {
@@ -1105,6 +1295,8 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
     clearKeyCache: () => {
       keyCache.clear();
     },
+
+    activeRequestCount: () => forwarding,
   };
 }
 
