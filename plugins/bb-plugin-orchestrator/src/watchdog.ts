@@ -44,6 +44,7 @@ import {
   policyLoadRefusalError,
   type ProjectPolicyLoad,
 } from "./project-config.js";
+import { DeliveryHeldError } from "./coordinator-hold.js";
 import { OrchestratorError, isThreadGoneError } from "./errors.js";
 import {
   checkRoundBase,
@@ -661,6 +662,8 @@ export interface WatchdogDeps {
   /** §47.7 п.1 (PLUG-558): a coordinator thread confirmed gone (§46.1 or
    * `deletedAt`) — the rebinder detaches it (never executors/helpers). */
   markCoordinatorGone?(threadId: string): boolean | void;
+  /** §60.9 п.2 (PLUG-565): the thread is being taken over right now. */
+  deliveriesHeld?(threadId: string): boolean;
   /** §5.7: data directory for coordinator handoff files. */
   experimentalDataDir?: string;
   /** §6.2–§6.4 (PLUG-486): external worker pool health service for remote quarantine pulls and checkpoints. */
@@ -1572,6 +1575,10 @@ export function createWatchdog(deps: WatchdogDeps) {
       ],
     };
   };
+
+  /** §60.9 п.2: checked next to `isRoleDetached`, before any claim, counter or
+   * state write — the mark stays open for whoever keeps the work. */
+  const deliveriesHeld = (threadId: string): boolean => deps.deliveriesHeld?.(threadId) === true;
 
   const notifyCoordinator = async (row: DelegationRow, text: string, opts: { handoffReminder?: boolean } = {}) => {
     if (store.isRoleDetached(row.coordinator_thread_id)) return;
@@ -5104,6 +5111,7 @@ export function createWatchdog(deps: WatchdogDeps) {
     if (store.isRoleDetached(fresh.coordinator_thread_id)) return;
     // §59.3 п.3: a failover in progress — the result goes to whoever keeps the work.
     if (store.isFailoverHandingOff(fresh.coordinator_thread_id)) return;
+    if (deliveriesHeld(fresh.coordinator_thread_id)) return;
     // §16.5: the `result-window` marker opens BB's grace window at the
     // finished row's first sight (it survives restarts; a revive clears
     // it in store.revive). A `-1` claim skips the window — that row
@@ -5230,7 +5238,8 @@ export function createWatchdog(deps: WatchdogDeps) {
       report.length > 0
         ? report.slice(0, RESULT_OUTPUT_CAP)
         : t("wd.noReport");
-    if (store.isRoleDetached(coord.id) || store.isFailoverHandingOff(coord.id)) {
+    if (store.isRoleDetached(coord.id) || store.isFailoverHandingOff(coord.id) ||
+        deliveriesHeld(coord.id)) {
       store.releaseResultClaim(fresh.id);
       return;
     }
@@ -5270,6 +5279,7 @@ ${specNextStep}` : "");
       decoratedResult.accepted();
     } catch (e) {
       store.releaseResultClaim(fresh.id);
+      if (e instanceof DeliveryHeldError) return; // §60.9: not a failed attempt
       // §47.7 п.1 (PLUG-558): confirmed absence on send — detach the
       // coordinator; the result waits for the successor (no retry count).
       if (isThreadGoneError(e) && deps.markCoordinatorGone) {
@@ -6628,6 +6638,8 @@ ${specNextStep}` : "");
   const coordFailoverInFlight = new Set<string>();
   const coordFailoverSignals = new Map<string, CoordinatorSignal>();
   const coordFailoverProjects = new Set<string>();
+  /** §60.10 (PLUG-565): the ids of `coordFailoverInFlight` taken by `takeover`. */
+  const coordFailoverHeld = new Set<string>();
   /** §59.2 п.2: the successor changed while its source's pass was running. */
   const coordFailoverRerun = new Set<string>();
   let coordFailoverReconcileInFlight = false;
@@ -7484,6 +7496,30 @@ ${specNextStep}` : "");
     void runCoordinatorFailover(id);
   };
 
+  /** §60.10 п.1: take the mutex for the time of a takeover; `false` — a pass is
+   * running. Neither events, nor the reconcile, nor the recovery touch the
+   * record while it is held. */
+  const holdFailover = (id: string): boolean => {
+    if (coordFailoverInFlight.has(id)) return false;
+    coordFailoverInFlight.add(id);
+    coordFailoverHeld.add(id);
+    return true;
+  };
+
+  /** Drops the own hold only; a signal that came meanwhile gets its pass. */
+  const releaseFailoverHold = (id: string): void => {
+    if (!coordFailoverHeld.delete(id)) return;
+    coordFailoverInFlight.delete(id);
+    const woken = coordFailoverRerun.delete(id) || coordFailoverSignals.has(id);
+    if (!woken) return;
+    const state = readFailover(id)?.state.state;
+    if (state === undefined || state === "detected" || state === "handing-off") {
+      startCoordinatorFailover(id);
+    } else {
+      coordFailoverSignals.delete(id);
+    }
+  };
+
   /** §59.2 п.2 / §59.3 п.2: an event of an unconfirmed successor runs its
    * source's pass; the signal waits there under the successor's id. */
   const wakeFailoverSource = (target: string, signal?: CoordinatorSignal): boolean => {
@@ -7524,6 +7560,7 @@ ${specNextStep}` : "");
           const dto = await getFailoverThread(id);
           if (coordFailoverInFlight.has(id) || store.metaGet(key) !== lock.raw) continue;
           const lockPolicy = await failoverPolicy(dto?.projectId ?? lock.state.projectId);
+          if (coordFailoverHeld.has(id)) continue;
           if (!dto || (lock.state.state === "detected" &&
               (!localRoot(dto) || !canKeepDetected(id, lock.state, lockPolicy)))) {
             clearFailover(id);
@@ -8625,7 +8662,8 @@ ${specNextStep}` : "");
     let backScans = 0;
 
     for (const threadId of store.orchestratorThreadIds()) {
-      if (store.isRoleDetached(threadId) || store.isFailoverHandingOff(threadId)) continue;
+      if (store.isRoleDetached(threadId) || store.isFailoverHandingOff(threadId) ||
+          deliveriesHeld(threadId)) continue;
       try {
         let w = store.coordinatorWatchdogGet(threadId);
         // Cheap filter first: pending deals minus tracker-closed tasks;
@@ -8803,7 +8841,8 @@ ${specNextStep}` : "");
         const tasksText =
           taskList.slice(0, 10).join(", ") +
           (taskList.length > 10 ? ` +${taskList.length - 10}` : "");
-        if (store.isRoleDetached(threadId) || store.isFailoverHandingOff(threadId)) continue;
+        if (store.isRoleDetached(threadId) || store.isFailoverHandingOff(threadId) ||
+            deliveriesHeld(threadId)) continue;
         if (nextIdx <= maxNudges) {
           await deps.threads.send({
             threadId,
@@ -8838,7 +8877,8 @@ ${specNextStep}` : "");
           taskList: tasksText,
         });
         if (thread.parentThreadId) {
-          if (store.isRoleDetached(thread.parentThreadId)) continue;
+          if (store.isRoleDetached(thread.parentThreadId) ||
+              deliveriesHeld(thread.parentThreadId)) continue;
           try {
             await deps.threads.send({
               threadId: thread.parentThreadId,
@@ -9655,7 +9695,7 @@ ${specNextStep}` : "");
     // polled — a dormant coordinator needs no §3 reminder, and scanning
     // the whole history of coordinators every minute was pure waste.
     for (const coordId of store.activeCoordinatorThreadIds()) {
-      if (store.isRoleDetached(coordId)) continue;
+      if (store.isRoleDetached(coordId) || deliveriesHeld(coordId)) continue;
       const key = `compact-seq:${coordId}`;
       const stored = store.metaGet(key);
       if (stored === undefined) {
@@ -9764,7 +9804,7 @@ ${specNextStep}` : "");
         store.listActive().find((r) => r.coordinator_thread_id === coordId)?.project_id ??
         coord.projectId ??
         null;
-      if (store.isRoleDetached(coordId)) continue;
+      if (store.isRoleDetached(coordId) || deliveriesHeld(coordId)) continue;
       try {
         await deps.threads.send({
           threadId: coordId,
@@ -10183,6 +10223,8 @@ ${specNextStep}` : "");
     checkTimers: () => deps.enqueue(() => checkTimers()),
     reconcile: () => deps.enqueue(() => reconcile()),
     reconcileCoordinatorFailovers,
+    holdFailover,
+    releaseFailoverHold,
     /** §5.6 (r34.1): the 60 s tracker/git fact-check — OFF `enqueue`
      * on purpose: it runs network + git I/O and must not serialise
      * against dispatch/finalize. Single-flight internally. */

@@ -128,6 +128,7 @@ import {
   runJson,
   type BbCli,
 } from "./src/bb-cli.js";
+import { createCoordinatorHold, holdBbCli, type CoordinatorHold } from "./src/coordinator-hold.js";
 import {
   buildAgentConfiguration,
   buildDelegateToolSelection,
@@ -195,9 +196,12 @@ import {
   getKeepAliveStatus,
   formatWarmRolesLine,
   isClassARole,
+  isOwnerTurnRequest,
   isVisibleRootDto,
   resolveLocalRootRole,
   runTurnFailedChain,
+  turnRequestNamesThread,
+  type KeepAliveJournalEvent,
   type KeepAliveThreadDto,
 } from "./src/keepalive.js";
 import { JUDGE_DEFAULT_URL } from "./src/keepalive-judge.js";
@@ -851,6 +855,7 @@ function effectiveThreadRoleView(
  * custom-roles §7.2, §9 (PLUG-539): pack tokens, the coordinator
  * condition on write and read, and no pack on a delegated thread. */
 export type RebindTrigger =
+  | "takeover"
   | "role-removed"
   | "role-assigned"
   | "startup"
@@ -866,7 +871,14 @@ export type RebindOutcomeKind =
   | "deferred"
   | "nothing";
 
-export type RebindReason = "home-unknown" | "candidate-unproven" | "tracker-unknown";
+export type RebindReason =
+  | "home-unknown"
+  | "candidate-unproven"
+  | "tracker-unknown"
+  | "not-coordinator";
+
+/** §47.8 / §60.8: the rule that named the target. */
+export type RebindVia = "takeover" | "takeover-marker" | "handoff-pair" | "home-single";
 
 export interface RebindOutcome {
   outcome: RebindOutcomeKind;
@@ -875,7 +887,7 @@ export interface RebindOutcome {
   rebound: { delegations: number; releases: number; helpers: number; tasks: number };
   skippedNoProject: number;
   /** §47.8: the rule that picked the target (`rebound` only). */
-  via?: "handoff-pair" | "home-single";
+  via?: RebindVia;
   reason?: RebindReason;
   candidates?: number;
   skippedClosed?: number;
@@ -889,7 +901,9 @@ export interface AfterRoleWriteInput {
   previous: string | null;
   role: string;
   /** §47.7 п.1 (PLUG-558): `gone` — `markCoordinatorGone`. */
-  actor: "ui" | "cli" | "failover" | "gone";
+  actor: "ui" | "cli" | "failover" | "gone" | "takeover";
+  /** §60.3 шаг 10: `false` — the work has already moved with the role. */
+  rebind?: boolean;
 }
 
 interface PendingHelperRebindMark {
@@ -926,37 +940,75 @@ const ORPHAN_ROLE_WINDOW_MS = 24 * 60 * 60_000;
 
 const ZERO_REBOUND = { delegations: 0, releases: 0, helpers: 0, tasks: 0 };
 
-export function parseOrphanMark(raw: string | undefined): OrphanMark | null {
+/** What `orphan_since:` and `archived_work:` marks have in common. */
+function parseWorkMark(raw: string | undefined): (ArchivedWorkMark & Record<string, unknown>) | null {
   if (!raw) return null;
   try {
-    const v = JSON.parse(raw) as Partial<OrphanMark>;
-    if (typeof v.since !== "number" || typeof v.outcome !== "string") return null;
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof v.since !== "number") return null;
     return {
+      ...v,
       since: v.since,
-      outcome: v.outcome,
-      ...(v.reason ? { reason: v.reason } : {}),
-      candidates: typeof v.candidates === "number" ? v.candidates : 0,
       taskKeys: Array.isArray(v.taskKeys) ? v.taskKeys.filter((k) => typeof k === "string") : [],
-      counts: { ...ZERO_REBOUND, ...(v.counts ?? {}) },
+      counts: { ...ZERO_REBOUND, ...((v.counts as object | null) ?? {}) },
       freshAt: typeof v.freshAt === "number" ? v.freshAt : 0,
       title: typeof v.title === "string" ? v.title : null,
-      deleted: v.deleted === true,
-      archived: v.archived === true ? true : v.archived === false ? false : null,
     };
   } catch {
     return null;
   }
 }
 
+export function parseOrphanMark(raw: string | undefined): OrphanMark | null {
+  const v = parseWorkMark(raw);
+  if (!v || typeof v.outcome !== "string") return null;
+  return {
+    since: v.since,
+    outcome: v.outcome as OrphanMark["outcome"],
+    ...(v.reason ? { reason: v.reason as RebindReason } : {}),
+    candidates: typeof v.candidates === "number" ? v.candidates : 0,
+    taskKeys: v.taskKeys,
+    counts: v.counts,
+    freshAt: v.freshAt,
+    title: v.title,
+    deleted: v.deleted === true,
+    archived: v.archived === true ? true : v.archived === false ? false : null,
+  };
+}
+
+/** §60.7 п.1 (PLUG-565): the `archived_work:<C>` mark of an archived
+ * coordinator with work. Apart from `orphan_since:`, which the minute pass
+ * drops for every thread that is not an orphan. */
+export interface ArchivedWorkMark {
+  since: number;
+  title: string | null;
+  taskKeys: string[];
+  counts: OrphanMark["counts"];
+  freshAt: number;
+}
+
+const orphanWho = (mark: Pick<OrphanMark, "title" | "deleted">, t: T): string =>
+  mark.deleted
+    ? t("orphan.deletedThread")
+    : mark.title?.trim() || t("orphan.untitledThread");
+
+/** §60.7 п.2: the phrase that names the thread for `takeover`, and the
+ * command itself. For the owner only: `status` without a thread and push. */
+export function orphanOwnerHint(
+  threadId: string,
+  mark: Pick<OrphanMark, "title" | "deleted">,
+  t: T,
+): string {
+  return t("status.orphanOwnerHint", { threadId, title: orphanWho(mark, t) });
+}
+
 /** §47.6 п.3 / п.5: the one line for the owner — what waits, whose and how
  * much. No command, no thread id, no advice. */
-export function orphanLine(mark: OrphanMark, t: T): string {
-  const title = mark.title?.trim();
-  const who = mark.deleted
-    ? t("orphan.deletedThread")
-    : title
-      ? title
-      : t("orphan.untitledThread");
+export function orphanLine(
+  mark: Pick<OrphanMark, "title" | "deleted" | "archived" | "taskKeys" | "counts">,
+  t: T,
+): string {
+  const who = orphanWho(mark, t);
   const extra = mark.taskKeys.length - 10;
   const keys =
     mark.taskKeys.slice(0, 10).join(", ") +
@@ -995,21 +1047,39 @@ export interface OrphanStatusEntry {
   taskKeys: string[];
   counts: OrphanMark["counts"];
   since: number;
-  outcome: OrphanMark["outcome"];
+  /** §60.7 п.2: `archived` — an archived coordinator, not an orphan. */
+  outcome: OrphanMark["outcome"] | "archived";
   reason: RebindReason | null;
   fresh: boolean;
   line: string;
+  /** §60.7 п.2: the second line — the owner's phrase or the agent's note. */
+  note: string;
+  /** For the owner only. */
+  threadId?: string;
+  command?: string;
 }
 
-/** §47.6 п.3 (PLUG-558): the «Работа ждёт нового координатора» block —
- * marks older than 10 minutes, one entry per orphan, built from the mark
- * and SQLite only. No thread id and no command field. */
+/** §60.7 п.2: who reads the block. An agent gets neither id nor command. */
+export type OrphanStatusViewer = "owner" | "agent";
+
+/** §47.6 п.3 (PLUG-558) / §60.7 п.2 (PLUG-565): the «Работа ждёт нового
+ * координатора» block — orphan marks older than 10 minutes and archived
+ * coordinators, one entry per thread, built from the marks and SQLite only. */
 export function orphanStatusEntries(
   store: DelegationStore,
   nowMs: number,
   t: T,
+  viewer: OrphanStatusViewer = "agent",
 ): OrphanStatusEntry[] {
   const out: Array<OrphanStatusEntry> = [];
+  const viewerFields = (threadId: string, mark: Pick<OrphanMark, "title" | "deleted">) =>
+    viewer === "owner"
+      ? {
+          note: orphanOwnerHint(threadId, mark, t),
+          threadId,
+          command: `bb orchestrator takeover ${threadId}`,
+        }
+      : { note: t("status.orphanAgentNote") };
   for (const entry of store.metaListByPrefix("orphan_since:")) {
     const mark = parseOrphanMark(entry.value);
     if (!mark || nowMs - mark.since < ORPHAN_WAIT_MS) continue;
@@ -1025,6 +1095,25 @@ export function orphanStatusEntries(
       reason: mark.reason ?? null,
       fresh: nowMs - orphanFreshAt(store, threadId, mark) <= ORPHAN_FRESH_MS,
       line: orphanLine(mark, t),
+      ...viewerFields(threadId, mark),
+    });
+  }
+  for (const entry of store.metaListByPrefix("archived_work:")) {
+    const work = parseWorkMark(entry.value);
+    const threadId = entry.key.slice("archived_work:".length);
+    // Detached since the audit wrote the mark — an ordinary orphan by now.
+    if (!work || store.isRoleDetached(threadId)) continue;
+    const mark = { title: work.title, deleted: false, archived: true, taskKeys: work.taskKeys,
+      counts: work.counts, freshAt: work.freshAt };
+    const { freshAt: _freshAt, ...shown } = mark;
+    out.push({
+      ...shown,
+      since: work.since,
+      outcome: "archived",
+      reason: null,
+      fresh: nowMs - orphanFreshAt(store, threadId, mark) <= ORPHAN_FRESH_MS,
+      line: orphanLine(mark, t),
+      ...viewerFields(threadId, mark),
     });
   }
   return out.sort((a, b) => a.since - b.since);
@@ -1038,13 +1127,232 @@ type ThreadRead =
 type ThreadReadCache = Map<string, ThreadRead>;
 
 type TargetChoice =
-  | { kind: "target"; id: string; via: "handoff-pair" | "home-single"; candidates: number }
+  | { kind: "target"; id: string; via: RebindVia; candidates: number }
   | {
       kind: "none";
       outcome: OrphanMark["outcome"];
       reason?: RebindReason;
       candidates: number;
     };
+
+/** §60.5 п.1 (PLUG-565): where the `takeover:` marks of a thread lead. */
+export type TakeoverChain =
+  | { kind: "none" | "broken" | "transient" }
+  | { kind: "live"; id: string };
+
+/** §60.12 п.1: one working copy of the old coordinator, read after the
+ * transfer. `null` — not checked. */
+export interface TakeoverCopy {
+  branch: string | null;
+  target: string | null;
+  commits: number | null;
+  dirty: boolean | null;
+}
+
+export interface TakeoverProjectCounts {
+  /** `null` — rows without a project. */
+  projectId: string | null;
+  counts: RebindOutcome["rebound"];
+  taskKeys: string[];
+}
+
+export interface TakeoverInput {
+  oldThreadId: string;
+  callerThreadId: string | null | undefined;
+  stopOld?: boolean;
+  dryRun?: boolean;
+}
+
+export interface TakeoverResult {
+  /** `nothing` — the old thread is detached and has no work left. */
+  outcome: "taken" | "nothing";
+  dryRun: boolean;
+  /** The caller already holds this thread's work. */
+  repeat: boolean;
+  fromThreadId: string;
+  fromTitle: string;
+  toThreadId: string;
+  roleRemoved: boolean;
+  rebound: RebindOutcome["rebound"];
+  projects: TakeoverProjectCounts[];
+  skippedClosed: number;
+  trackerUnknown: number;
+  retryCancelled: boolean;
+  stoppedOld: boolean;
+  queuedDeleted: number;
+  copies: TakeoverCopy[];
+  waits: Array<{ taskKey: string; reason: string }>;
+  /** `nothing` only: who got the work earlier; `null` — not recorded. */
+  handedTo: { threadId: string; title: string; via: string } | null;
+}
+
+/** §60.3: what `takeover` needs besides the rebinder's own seams. */
+export interface TakeoverDeps {
+  hold: CoordinatorHold;
+  holdFailover(threadId: string): boolean;
+  releaseFailoverHold(threadId: string): void;
+  providerRetry: {
+    pending(threadId: string): Promise<unknown[]>;
+    cancel(threadId: string): Promise<void>;
+  };
+  queuedMessages: {
+    list(args: { threadId: string }): Promise<unknown[]>;
+    delete(args: { threadId: string; queuedMessageId: string }): Promise<unknown>;
+  };
+  stop(args: { threadId: string }): Promise<unknown>;
+  /** One `threads.events.list` page of `client/turn/requested`, newest first. */
+  turnRequests(args: {
+    threadId: string;
+    limit: string;
+    beforeSeq?: string;
+  }): Promise<KeepAliveJournalEvent[]>;
+  removeRoleMetadata(threadId: string): Promise<unknown>;
+  copies(threadId: string): Promise<TakeoverCopy[]>;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const OWNER_WORD_TTL_MS = 24 * 60 * 60_000;
+const OWNER_WORD_PAGE = 50;
+const OWNER_WORD_MAX_PAGES = 100;
+const TAKEOVER_WAIT_MS = 30_000;
+const TAKEOVER_STOP_POLL_MS = 3_000;
+const TAKEOVER_CHAIN_MAX = 10;
+/** §60.3 шаг 5: a turn is running or about to. */
+const RUNNING_THREAD_STATUSES: ReadonlySet<string> = new Set([
+  "active", "pending", "starting", "stopping",
+]);
+
+/** The refusals of §60.4 worth calling again without any other action. */
+const TAKEOVER_RETRYABLE: ReadonlySet<string> = new Set([
+  "failover-busy", "send-inflight", "retry-cancel-failed", "stop-failed", "read-failed",
+]);
+
+/** `{ toThreadId, at, via? }` of `takeover:` and `rebound_to:`. */
+function parseHolderMark(
+  raw: string | undefined,
+): { toThreadId: string; at: number; via: string } | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as { toThreadId?: unknown; at?: unknown; via?: unknown };
+    if (typeof v.toThreadId !== "string" || !v.toThreadId) return null;
+    return {
+      toThreadId: v.toThreadId,
+      at: typeof v.at === "number" ? v.at : 0,
+      via: typeof v.via === "string" ? v.via : "takeover",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** §60.2 п.5: the command's answer for the successor. */
+export function renderTakeover(res: TakeoverResult, t: T): string {
+  const amounts = (c: RebindOutcome["rebound"]) => t("takeover.counts", { ...c });
+  const tails = res.skippedClosed ? [t("takeover.skippedClosed", { n: res.skippedClosed })] : [];
+  if (res.outcome === "nothing") {
+    const handed = res.handedTo;
+    return [
+      handed && handed.threadId === res.toThreadId
+        ? t("takeover.nothingYours", { title: res.fromTitle })
+        : t("takeover.nothing", { title: res.fromTitle }) + " " +
+          (handed
+            ? t(handed.via === "failover" ? "takeover.handedByFailover" : "takeover.handedTo", {
+                title: handed.title,
+              })
+            : t("takeover.handedUnknown")),
+      ...tails,
+    ].join("\n");
+  }
+  const header = res.dryRun
+    ? "takeover.summaryDryRun"
+    : res.repeat ? "takeover.summaryAgain" : "takeover.summary";
+  const lines = [t(header, { title: res.fromTitle, counts: amounts(res.rebound), n: totalWork(res.rebound) })];
+  for (const p of res.projects) {
+    const more = p.taskKeys.length - 10;
+    lines.push(t("takeover.projectLine", {
+      project: p.projectId ?? t("takeover.noProject"),
+      counts: amounts(p.counts),
+      keys: (p.taskKeys.slice(0, 10).join(", ") || "—") +
+        (more > 0 ? t("orphan.moreKeys", { n: more }) : ""),
+    }));
+  }
+  lines.push(...tails);
+  if (res.trackerUnknown) lines.push(t("takeover.trackerUnknown", { n: res.trackerUnknown }));
+  if (res.dryRun) return lines.join("\n");
+  if (res.retryCancelled) lines.push(t("takeover.retryCancelled"));
+  if (res.stoppedOld) lines.push(t("takeover.stoppedNote"));
+  if (res.queuedDeleted) lines.push(t("takeover.queuedDeletedNote", { n: res.queuedDeleted }));
+  for (const copy of res.copies) {
+    if (copy.commits === 0 && copy.dirty === false) continue;
+    const unread = t("takeover.notChecked");
+    lines.push(t("takeover.copyLine", {
+      branch: copy.branch ?? "—",
+      target: copy.target ?? "HEAD",
+      commits: copy.commits ?? unread,
+      dirty: copy.dirty === null ? unread : t(copy.dirty ? "takeover.dirty" : "takeover.clean"),
+    }));
+  }
+  for (const wait of res.waits) lines.push(t("takeover.waitLine", { task: wait.taskKey, reason: wait.reason }));
+  lines.push(t("takeover.heldResults"));
+  return lines.join("\n");
+}
+
+/** Another successor got the work while this call was waiting for the lock. */
+class TakenMeanwhile extends Error {
+  readonly holder: string;
+  constructor(holder: string) {
+    super(`already taken by ${holder}`);
+    this.holder = holder;
+  }
+}
+
+const unrefTimeout = (ms: number): Promise<void> =>
+  new Promise((resolve) => void setTimeout(resolve, ms).unref?.());
+
+function countWork(rows: readonly OrphanWorkRow[]) {
+  const counts = { ...ZERO_REBOUND };
+  const keys = new Set<string>();
+  let freshAt = 0;
+  for (const r of rows) {
+    if (r.kind === "delegation") counts.delegations++;
+    else if (r.kind === "release") counts.releases++;
+    else if (r.kind === "helper") counts.helpers++;
+    else counts.tasks++;
+    if (r.taskKey) keys.add(r.taskKey);
+    if (r.freshAt > freshAt) freshAt = r.freshAt;
+  }
+  return { counts, taskKeys: [...keys].sort(), freshAt };
+}
+
+const totalWork = (c: RebindOutcome["rebound"]): number =>
+  c.delegations + c.releases + c.helpers + c.tasks;
+
+/** §47.3: keys with no live row and no undelivered result — only these are
+ * looked up in the tracker. */
+function quietTaskKeys(rows: readonly OrphanWorkRow[]): string[] {
+  const live = new Set<string>();
+  const all = new Set<string>();
+  for (const r of rows) {
+    if (!r.taskKey) continue;
+    all.add(r.taskKey);
+    if (r.live) live.add(r.taskKey);
+  }
+  return [...all].filter((k) => !live.has(k)).sort();
+}
+
+/** §47.3: closed-task tails, quiet keys the tracker did not answer for, and
+ * the rows that are work (`waiting`) or can move now (`movable`). */
+function splitOrphanWork(
+  rows: readonly OrphanWorkRow[],
+  statuses: ReadonlyMap<string, "closed" | "open" | "unknown">,
+) {
+  const quiet = quietTaskKeys(rows);
+  const tails = new Set(quiet.filter((k) => statuses.get(k) === "closed"));
+  const unknown = new Set(quiet.filter((k) => (statuses.get(k) ?? "unknown") === "unknown"));
+  const waiting = rows.filter((r) => !r.taskKey || !tails.has(r.taskKey));
+  const movable = waiting.filter((r) => !r.taskKey || !unknown.has(r.taskKey));
+  return { tails, unknown, waiting, movable, excluded: [...tails, ...unknown] };
+}
 
 /** §43.4–§43.6 (PLUG-553) and §47 (PLUG-558): orphan work transfer by
  * thread, the 60 s pass over all orphans, the owner-facing orphan marks,
@@ -1065,6 +1373,8 @@ export function createCoordinatorRebinder(deps: {
   trackerTaskStatuses?: (
     keys: readonly string[],
   ) => Promise<Map<string, "closed" | "open" | "unknown">>;
+  /** §60.3 (PLUG-565): absent — `runTakeover` is not available. */
+  takeover?: TakeoverDeps;
   /** §47.6 п.5: the owner's thread the push opens (nothing is printed there). */
   resolveAlertThreadId?: () => Promise<string | undefined>;
   t?: () => T;
@@ -1192,10 +1502,12 @@ export function createCoordinatorRebinder(deps: {
       toThreadId?: string | null;
       rebound?: RebindOutcome["rebound"];
       candidates: number;
-      via?: "handoff-pair" | "home-single";
+      via?: RebindVia;
       reason?: RebindReason;
       skippedClosed: number;
       trackerUnknown: number;
+      /** §60.8: `actorThreadId` and what was done to the old thread. */
+      takeover?: Record<string, unknown>;
     },
   ): void => {
     if (outcome === "rebound") {
@@ -1223,6 +1535,7 @@ export function createCoordinatorRebinder(deps: {
         ...(fields.reason ? { reason: fields.reason } : {}),
         skippedClosed: fields.skippedClosed,
         trackerUnknown: fields.trackerUnknown,
+        ...fields.takeover,
       },
       now(),
     );
@@ -1338,6 +1651,102 @@ export function createCoordinatorRebinder(deps: {
     });
   };
 
+  /** One log line per broken chain, not one a minute. */
+  const loggedBrokenChains = new Set<string>();
+
+  /** §60.5 п.1: follow `takeover:` from the old thread to whoever holds its
+   * work now. A transient read is «unknown», never a broken chain. */
+  const resolveTakeoverChain = async (
+    threadId: string,
+    cache: ThreadReadCache,
+  ): Promise<TakeoverChain> => {
+    const seen = new Set([threadId]);
+    const broken = (why: string): TakeoverChain => {
+      const signature = [...seen, why].join(">");
+      if (!loggedBrokenChains.has(signature)) {
+        loggedBrokenChains.add(signature);
+        deps.log?.warn?.(`orchestrator: takeover chain of ${threadId} is broken: ${why}`);
+      }
+      return { kind: "broken" };
+    };
+    let current = threadId;
+    for (;;) {
+      const mark = parseHolderMark(store.metaGet(`takeover:${current}`));
+      if (!mark) return current === threadId ? { kind: "none" } : broken(`${current} has no mark`);
+      const next = mark.toThreadId;
+      if (seen.has(next)) return broken(`${next} repeats`);
+      if (seen.size > TAKEOVER_CHAIN_MAX) return broken(`longer than ${TAKEOVER_CHAIN_MAX}`);
+      seen.add(next);
+      const live = await liveOrchestrator(next, cache);
+      if (live === "transient") return { kind: "transient" };
+      // §59.3 п.4: an unconfirmed failover successor holds nothing yet.
+      if (live) {
+        return store.pendingFailoverSource(next) != null
+          ? { kind: "transient" }
+          : { kind: "live", id: next };
+      }
+      const withdrawn =
+        store.isRoleDetached(next) || (await readThread(next, cache)).state === "gone";
+      if (!withdrawn) return broken(`${next} is not an orchestrator`);
+      current = next;
+    }
+  };
+
+  /** §60.6 п.1: did the orphan ever coordinate? If not, its helpers do not go
+   * to the project's only orchestrator, who never asked for them. */
+  const wasCoordinator = (threadId: string): boolean =>
+    store.metaGet(`role_before_none:${threadId}`) === "orchestrator" ||
+    store.hasCoordinatorRows(threadId);
+
+  /** §47.5 / §60.3 шаг 9, inside the caller's transaction: move the work,
+   * note the helpers whose child threads need a new parent, and record who
+   * got it (§60.5 п.4). */
+  const moveWork = (
+    from: string,
+    to: string,
+    via: RebindVia,
+    excludeTaskKeys: string[],
+    home: string | null,
+  ) => {
+    const part = store.rebindCoordinatorDetailed(from, to, {
+      allProjects: true,
+      worktrees: false,
+      excludeTaskKeys,
+    });
+    for (const h of part.movedHelpers) {
+      if (!h.thread_id || h.caller_thread_id !== from) continue;
+      const metaKey = `rebind_helper_pending:${h.id}`;
+      let fromThreadId = from;
+      const existingRaw = store.metaGet(metaKey);
+      if (existingRaw) {
+        try {
+          const existing = JSON.parse(existingRaw) as Partial<PendingHelperRebindMark>;
+          if (typeof existing.fromThreadId === "string" && existing.toThreadId === from) {
+            fromThreadId = existing.fromThreadId;
+          }
+        } catch {}
+      }
+      const mark: PendingHelperRebindMark = {
+        helperId: h.id,
+        threadId: h.thread_id,
+        fromThreadId,
+        toThreadId: to,
+        projectId: store.helper(h.id)?.project_id || home,
+      };
+      store.metaSet(metaKey, JSON.stringify(mark));
+    }
+    const rebound = {
+      delegations: part.delegations,
+      releases: part.releases,
+      helpers: part.helpers,
+      tasks: part.tasks,
+    };
+    if (totalWork(rebound) > 0) {
+      store.metaSet(`rebound_to:${from}`, JSON.stringify({ toThreadId: to, via, at: now() }));
+    }
+    return { rebound, taskKeys: part.taskKeys };
+  };
+
   /** §47.4 п.2 б (решение В2): the single home candidate qualifies only when
    * it got the role no earlier than a day before the old one lost it, or it
    * already works in one of the orphan's work projects. SQLite only. */
@@ -1365,8 +1774,9 @@ export function createCoordinatorRebinder(deps: {
     );
   };
 
-  /** §47.4: the target — the `bb handoff` pair first, then «home project
-   * unknown», then the home-project rule with the owner's condition. */
+  /** §47.4: the target — the holder of the last takeover (§60.5 п.3), the
+   * `bb handoff` pair, then «home project unknown», then the home-project
+   * rule with the owner's condition. */
   const chooseTarget = async (
     orphanThreadId: string,
     home: string | null,
@@ -1374,6 +1784,11 @@ export function createCoordinatorRebinder(deps: {
     waiting: OrphanWorkRow[],
     cache: ThreadReadCache,
   ): Promise<TargetChoice> => {
+    const chain = await resolveTakeoverChain(orphanThreadId, cache);
+    if (chain.kind === "live") {
+      return { kind: "target", id: chain.id, via: "takeover-marker", candidates: 1 };
+    }
+    if (chain.kind === "transient") return { kind: "none", outcome: "deferred", candidates: 0 };
     const successors: string[] = [];
     let pairTransient = false;
     for (const entry of store.metaListByPrefix("handoff_role:")) {
@@ -1409,6 +1824,10 @@ export function createCoordinatorRebinder(deps: {
         reason: "home-unknown",
         candidates: 0,
       };
+    }
+    // §60.6 п.3: in place of the home-project rule.
+    if (!wasCoordinator(orphanThreadId)) {
+      return { kind: "none", outcome: "needs-owner", reason: "not-coordinator", candidates: 0 };
     }
     const { candidates, deferred } = await projectCoordinatorCandidates(
       home,
@@ -1447,25 +1866,12 @@ export function createCoordinatorRebinder(deps: {
   ): void => {
     const key = `orphan_since:${orphanThreadId}`;
     const prev = parseOrphanMark(store.metaGet(key));
-    const counts = { ...ZERO_REBOUND };
-    const keys = new Set<string>();
-    let freshAt = 0;
-    for (const r of fields.waiting) {
-      if (r.kind === "delegation") counts.delegations++;
-      else if (r.kind === "release") counts.releases++;
-      else if (r.kind === "helper") counts.helpers++;
-      else counts.tasks++;
-      if (r.taskKey) keys.add(r.taskKey);
-      if (r.freshAt > freshAt) freshAt = r.freshAt;
-    }
     const mark: OrphanMark = {
       since: prev?.since ?? now(),
       outcome: fields.outcome,
       ...(fields.reason ? { reason: fields.reason } : {}),
       candidates: fields.candidates,
-      taskKeys: [...keys].sort(),
-      counts,
-      freshAt,
+      ...countWork(fields.waiting),
       title: fields.title === undefined ? (prev?.title ?? null) : fields.title,
       deleted: fields.deleted === undefined ? (prev?.deleted ?? false) : fields.deleted,
       archived: fields.archived,
@@ -1527,21 +1933,10 @@ export function createCoordinatorRebinder(deps: {
       const rows = store.orphanWorkRows(orphan);
       // Step 1 (§47.3): closed-task tails — a key only when no row of it is
       // live or holds an undelivered result; such keys are never read.
-      const liveKeys = new Set<string>();
-      const quietCandidates = new Set<string>();
-      for (const r of rows) {
-        if (!r.taskKey) continue;
-        if (r.live) liveKeys.add(r.taskKey);
-        else quietCandidates.add(r.taskKey);
-      }
-      const quiet = [...quietCandidates].filter((k) => !liveKeys.has(k)).sort();
-      const statuses = await readTrackerStatuses(quiet);
-      const tails = new Set(quiet.filter((k) => statuses.get(k) === "closed"));
-      const unknown = new Set(
-        quiet.filter((k) => (statuses.get(k) ?? "unknown") === "unknown"),
+      const { tails, unknown, waiting, movable, excluded } = splitOrphanWork(
+        rows,
+        await readTrackerStatuses(quietTaskKeys(rows)),
       );
-      const waiting = rows.filter((r) => !r.taskKey || !tails.has(r.taskKey));
-      const movable = waiting.filter((r) => !r.taskKey || !unknown.has(r.taskKey));
       const counters = { skippedClosed: tails.size, trackerUnknown: unknown.size };
       markWaiting = waiting;
       if (!waiting.length) {
@@ -1609,7 +2004,6 @@ export function createCoordinatorRebinder(deps: {
         };
       }
       const target = choice.id;
-      const excluded = [...tails, ...unknown];
       // §47.5: one transaction — re-check, count, move everything but the
       // excluded keys in every project.
       const tx = store.inTransaction(() => {
@@ -1625,43 +2019,9 @@ export function createCoordinatorRebinder(deps: {
         const noProject = store
           .orphanWorkRows(orphan)
           .filter((r) => (!r.taskKey || !excludedSet.has(r.taskKey)) && !r.projectId).length;
-        const part = store.rebindCoordinatorDetailed(orphan, target, {
-          allProjects: true,
-          worktrees: false,
-          excludeTaskKeys: excluded,
-        });
-        for (const h of part.movedHelpers) {
-          if (!h.thread_id || h.caller_thread_id !== orphan) continue;
-          const metaKey = `rebind_helper_pending:${h.id}`;
-          let fromThreadId = orphan;
-          const existingRaw = store.metaGet(metaKey);
-          if (existingRaw) {
-            try {
-              const existing = JSON.parse(existingRaw) as Partial<PendingHelperRebindMark>;
-              if (typeof existing.fromThreadId === "string" && existing.toThreadId === orphan) {
-                fromThreadId = existing.fromThreadId;
-              }
-            } catch {}
-          }
-          const helperProject = store.helper(h.id)?.project_id || home;
-          const mark: PendingHelperRebindMark = {
-            helperId: h.id,
-            threadId: h.thread_id,
-            fromThreadId,
-            toThreadId: target,
-            projectId: helperProject ?? null,
-          };
-          store.metaSet(metaKey, JSON.stringify(mark));
-        }
         return {
           deferred: false as const,
-          rebound: {
-            delegations: part.delegations,
-            releases: part.releases,
-            helpers: part.helpers,
-            tasks: part.tasks,
-          },
-          taskKeys: part.taskKeys,
+          ...moveWork(orphan, target, choice.via, excluded, home),
           noProject,
         };
       });
@@ -1676,8 +2036,7 @@ export function createCoordinatorRebinder(deps: {
       transferred = true;
       // §47.5 п.4: helper child threads, one summary line, event, marks.
       await reparentPendingHelpers(listPendingHelperRebinds({ toThreadId: target }));
-      const totalMoved =
-        tx.rebound.delegations + tx.rebound.releases + tx.rebound.helpers + tx.rebound.tasks;
+      const totalMoved = totalWork(tx.rebound);
       if (totalMoved > 0 && !store.isRoleDetached(target)) {
         const fromLabel =
           (read.state === "ok" || read.state === "gone" ? read.dto?.title?.trim() : "") ||
@@ -1771,6 +2130,522 @@ export function createCoordinatorRebinder(deps: {
     return run;
   };
 
+  /** §60.4: a refusal with its own code; the text comes from the catalog. */
+  const refuse = (reason: string, params?: Record<string, string | number>): OrchestratorError =>
+    new OrchestratorError(
+      `takeover-${reason}`,
+      t()(`takeover.refuse.${reason}`, params),
+      TAKEOVER_RETRYABLE.has(reason) ? t()("takeover.retryHint") : undefined,
+    );
+
+  /** §60.3 «Слово владельца»: when the owner last named `oldThreadId` to the
+   * successor, or null. Reads the successor's journal, newest first. */
+  const findOwnerWord = async (
+    seams: TakeoverDeps,
+    callerThreadId: string,
+    oldThreadId: string,
+  ): Promise<number | null> => {
+    const since = now() - OWNER_WORD_TTL_MS;
+    const roleAt = store.threadRole(oldThreadId)?.decided_at ?? 0;
+    let beforeSeq: string | undefined;
+    for (let page = 0; page < OWNER_WORD_MAX_PAGES; page++) {
+      let events: KeepAliveJournalEvent[];
+      try {
+        events = await seams.turnRequests({
+          threadId: callerThreadId,
+          limit: String(OWNER_WORD_PAGE),
+          ...(beforeSeq ? { beforeSeq } : {}),
+        });
+      } catch (e) {
+        deps.log?.warn?.(`orchestrator: takeover journal ${callerThreadId}: ${describeError(e)}`);
+        throw refuse("read-failed");
+      }
+      for (const ev of events) {
+        if (ev.createdAt < since) return null;
+        if (
+          ev.createdAt > roleAt &&
+          isOwnerTurnRequest(ev, { requireInitiator: true }) &&
+          turnRequestNamesThread(ev, oldThreadId)
+        ) {
+          return ev.createdAt;
+        }
+      }
+      if (events.length < OWNER_WORD_PAGE) return null;
+      beforeSeq = String(Math.min(...events.map((ev) => ev.seq)));
+    }
+    return null;
+  };
+
+  /** §47.2 п.4 / §60.3 шаг 6: the orphan's lock for a takeover. A running pass
+   * is waited for; `rebindOrphan` called meanwhile runs once afterwards. */
+  const lockOrphan = async (threadId: string): Promise<() => void> => {
+    for (let running; (running = orphanInFlight.get(threadId)); ) await running.catch(() => {});
+    let finish!: (outcome: RebindOutcome | Promise<RebindOutcome>) => void;
+    orphanInFlight.set(threadId, new Promise((resolve) => (finish = resolve)));
+    return () => {
+      orphanInFlight.delete(threadId);
+      const again = orphanPendingAgain.get(threadId);
+      orphanPendingAgain.delete(threadId);
+      finish(
+        again
+          ? rebindOrphan({ orphanThreadId: threadId, ...again })
+          : {
+              outcome: "nothing",
+              toThreadId: null,
+              fromThreadIds: [],
+              rebound: { ...ZERO_REBOUND },
+              skippedNoProject: 0,
+            },
+      );
+    };
+  };
+
+  const takeOver = async (
+    input: TakeoverInput,
+    facts: {
+      projectId: string | null;
+      retryCancelled: boolean;
+      stoppedOld: boolean;
+      queuedDeleted: number;
+    },
+  ): Promise<TakeoverResult> => {
+    const seams = deps.takeover;
+    if (!seams) throw new Error("takeover is not configured");
+    const { hold } = seams;
+    const old = input.oldThreadId;
+    const stopOld = input.stopOld === true;
+    const cache: ThreadReadCache = new Map();
+    const threadLabel = (read: ThreadRead, id: string): string =>
+      (read.state === "transient" ? null : read.dto?.title?.trim()) || id;
+
+    // Step 1: the successor, SQLite only.
+    const caller = input.callerThreadId;
+    if (!caller) throw refuse("no-caller");
+    facts.projectId = store.threadFacts(caller)?.projectId?.trim() || null;
+    if (caller === old) throw refuse("self");
+    const assertCallerRole = (): void => {
+      if (store.byThreadId(caller) != null) throw refuse("caller-executor");
+      if (store.helperByThreadId(caller) != null) throw refuse("caller-helper");
+      if (
+        store.threadRole(caller)?.role !== "orchestrator" ||
+        store.pendingFailoverSource(caller) != null // §59.3 п.4: not a coordinator yet
+      ) {
+        throw refuse("caller-not-orchestrator");
+      }
+    };
+    assertCallerRole();
+
+    // Step 2: the successor's thread.
+    const callerRead = await readThread(caller, cache);
+    if (callerRead.state === "transient") throw refuse("read-failed");
+    facts.projectId = callerRead.dto?.projectId?.trim() || facts.projectId;
+    if (callerRead.state === "gone" || callerRead.dto.archivedAt != null) {
+      throw refuse("caller-inactive");
+    }
+    if (callerRead.dto.visibility === "hidden") throw refuse("caller-hidden");
+    const callerIsRoot = await liveOrchestrator(caller, cache);
+    if (callerIsRoot !== true) throw refuse("caller-not-root");
+
+    // Step 3: the old thread, SQLite only (and the holder of its last takeover).
+    const assertOldKind = (): void => {
+      if (store.byThreadId(old) != null) throw refuse("old-executor");
+      if (store.helperByThreadId(old) != null) throw refuse("old-helper");
+    };
+    assertOldKind();
+    const markKey = `takeover:${old}`;
+    const seenMark = store.metaGet(markKey);
+    const chain = await resolveTakeoverChain(old, cache);
+    if (chain.kind === "transient") throw refuse("read-failed");
+    const alreadyTaken = async (holder: string): Promise<OrchestratorError> =>
+      refuse("already-taken", { holder: threadLabel(await readThread(holder, cache), holder) });
+    if (chain.kind === "live" && chain.id !== caller) throw await alreadyTaken(chain.id);
+    const repeat = chain.kind === "live";
+
+    let deleted = false;
+    let oldDto: ThreadDto | undefined;
+    const isDetached = (): boolean => store.isRoleDetached(old);
+    const oldTitle = (): string =>
+      oldDto?.title?.trim() ||
+      t()(deleted ? "orphan.deletedThread" : "orphan.untitledThread");
+    const result = (fields: Partial<TakeoverResult> = {}): TakeoverResult => ({
+      outcome: "taken",
+      dryRun: input.dryRun === true,
+      repeat,
+      fromThreadId: old,
+      fromTitle: oldTitle(),
+      toThreadId: caller,
+      roleRemoved: false,
+      rebound: { ...ZERO_REBOUND },
+      projects: [],
+      skippedClosed: 0,
+      trackerUnknown: 0,
+      retryCancelled: facts.retryCancelled,
+      stoppedOld: facts.stoppedOld,
+      queuedDeleted: facts.queuedDeleted,
+      copies: [],
+      waits: [],
+      handedTo: null,
+      ...fields,
+    });
+    /** §60.2 п.6: success without a single write. */
+    const nothing = async (skippedClosed = 0): Promise<TakeoverResult> => {
+      const marks = [parseHolderMark(store.metaGet(`rebound_to:${old}`))];
+      try {
+        const failover = JSON.parse(store.metaGet(`coord_failover:${old}`) ?? "null") as {
+          state?: string; targetThreadId?: string; at?: number;
+        } | null;
+        if (failover?.state === "done" && failover.targetThreadId) {
+          marks.push({ toThreadId: failover.targetThreadId, at: failover.at ?? 0, via: "failover" });
+        }
+      } catch {}
+      const last = marks.filter((m) => m !== null).sort((a, b) => b.at - a.at)[0];
+      return result({
+        outcome: "nothing",
+        skippedClosed,
+        handedTo: last
+          ? {
+              threadId: last.toThreadId,
+              title: threadLabel(await readThread(last.toThreadId, cache), last.toThreadId),
+              via: last.via,
+            }
+          : null,
+      });
+    };
+
+    if (!store.orphanWorkRows(old).length) {
+      if (isDetached()) {
+        const read = await readThread(old, cache);
+        oldDto = read.state === "transient" ? undefined : read.dto;
+        deleted = read.state === "gone";
+        return nothing();
+      }
+      if (store.threadRole(old)?.role !== "orchestrator") throw refuse("not-coordinator");
+    }
+
+    // Step 4: the old thread and the owner's word.
+    const oldRead = await readThread(old, cache);
+    if (oldRead.state === "transient") throw refuse("read-failed");
+    deleted = oldRead.state === "gone";
+    oldDto = oldRead.dto;
+    const home =
+      oldDto?.projectId?.trim() || store.threadFacts(old)?.projectId?.trim() || null;
+    let wordAt: number | null = null;
+    if (!deleted && !isDetached()) {
+      if (
+        store.threadRole(old)?.role !== "orchestrator" &&
+        !store.orphanWorkRows(old).some((r) => r.kind !== "helper")
+      ) {
+        throw refuse("not-coordinator");
+      }
+      wordAt = await findOwnerWord(seams, caller, old);
+      if (wordAt === null) throw refuse("owner-word-missing");
+    }
+
+    // Step 5: may the work be taken right now?
+    const isWorking = (): boolean => !deleted && !isDetached();
+    const assertFailoverAllows = (): void => {
+      if (store.isFailoverHandingOff(old) || store.pendingFailoverSource(old) != null) {
+        throw refuse("failover-handing-off");
+      }
+      if (!stopOld && failoverDetected()) throw refuse("failover-detected");
+    };
+    const failoverDetected = (): boolean => {
+      try {
+        const raw = store.metaGet(`coord_failover:${old}`);
+        return raw !== undefined && (JSON.parse(raw) as { state?: string }).state === "detected";
+      } catch {
+        return false;
+      }
+    };
+    /** Fresh facts of a working old thread; a gone one turns into `deleted`. */
+    const readOldWork = async (withRetries: boolean) => {
+      try {
+        // The turn last: a queued message or a retry that fires meanwhile
+        // shows up as one.
+        const [queue, retries] = await Promise.all([
+          seams.queuedMessages.list({ threadId: old }),
+          withRetries ? seams.providerRetry.pending(old) : [],
+        ]);
+        const dto = await threads.get({ threadId: old });
+        if (dto?.deletedAt != null) {
+          deleted = true;
+          return { busy: false, queue: [], retries: [] };
+        }
+        oldDto = dto;
+        const running = dto.archivedAt == null && RUNNING_THREAD_STATUSES.has(dto.status);
+        return { busy: running || queue.length > 0, queue, retries };
+      } catch (e) {
+        if (isThreadGoneError(e)) {
+          deleted = true;
+          return { busy: false, queue: [], retries: [] };
+        }
+        deps.log?.warn?.(`orchestrator: takeover read ${old}: ${describeError(e)}`);
+        throw refuse("read-failed");
+      }
+    };
+    assertFailoverAllows();
+    if (isWorking() && (await readOldWork(false)).busy && !stopOld) throw refuse("old-running");
+    const statuses = await readTrackerStatuses(quietTaskKeys(store.orphanWorkRows(old)));
+    /** The work as the base has it at this moment. */
+    const plan = () => {
+      const split = splitOrphanWork(store.orphanWorkRows(old), statuses);
+      const byProject = new Map<string | null, OrphanWorkRow[]>();
+      for (const row of split.movable) {
+        byProject.set(row.projectId, [...(byProject.get(row.projectId) ?? []), row]);
+      }
+      const projects = [...byProject].map(([projectId, rows]) => {
+        const { counts, taskKeys } = countWork(rows);
+        return { projectId, counts, taskKeys };
+      }).sort((a, b) => (a.projectId ?? "\uffff").localeCompare(b.projectId ?? "\uffff"));
+      return {
+        ...split,
+        fields: {
+          projects,
+          rebound: countWork(split.movable).counts,
+          skippedClosed: split.tails.size,
+          trackerUnknown: split.unknown.size,
+          roleRemoved: !isDetached(),
+        },
+      };
+    };
+    const ahead = plan();
+    if (isDetached() && !ahead.waiting.length) return nothing(ahead.tails.size);
+    if (input.dryRun) return result(ahead.fields);
+
+    /** §60.3 шаг 7 with the flag, §16.1 п.2: retry (already cancelled) → queue
+     * → stop, then confirm all three every 3 s for at most 30 s. */
+    const stopOldThread = async (): Promise<void> => {
+      const dropQueue = async (rows: unknown[]): Promise<void> => {
+        for (const row of rows) {
+          const id = (row as { id?: unknown } | null)?.id;
+          if (typeof id !== "string" || !id) continue;
+          try {
+            await seams.queuedMessages.delete({ threadId: old, queuedMessageId: id });
+            facts.queuedDeleted++;
+          } catch (e) {
+            deps.log?.warn?.(`orchestrator: takeover queue of ${old}: ${describeError(e)}`);
+          }
+        }
+      };
+      await dropQueue((await readOldWork(false)).queue);
+      if (deleted) return;
+      if (oldDto?.archivedAt == null) {
+        try {
+          await seams.stop({ threadId: old });
+          facts.stoppedOld = true;
+        } catch (e) {
+          deps.log?.warn?.(`orchestrator: takeover stop ${old}: ${describeError(e)}`);
+        }
+      }
+      const deadline = now() + TAKEOVER_WAIT_MS;
+      const polls = TAKEOVER_WAIT_MS / TAKEOVER_STOP_POLL_MS;
+      for (let poll = 0; ; poll++) {
+        const seen = await readOldWork(true).catch(() => null);
+        if (deleted || (seen && !seen.busy && !seen.retries.length)) return;
+        if (seen?.queue.length) await dropQueue(seen.queue);
+        if (poll >= polls || now() >= deadline) throw refuse("stop-failed");
+        await (seams.sleep ?? unrefTimeout)(TAKEOVER_STOP_POLL_MS);
+      }
+    };
+
+    /** Also after any wait: the role may have come back meanwhile. */
+    const assertOwnerWord = (): void => {
+      if (isWorking() && (wordAt === null || wordAt <= (store.threadRole(old)?.decided_at ?? 0))) {
+        throw refuse("owner-word-missing");
+      }
+    };
+
+    // Step 6: the lock and the holds; `finally` drops them on any outcome.
+    const unlock = await lockOrphan(old);
+    let failoverHeld = false;
+    let deliveriesHeld = false;
+    let done: TakeoverResult | null;
+    let moved: string[] = [];
+    let previousRole: string | null = null;
+    try {
+      failoverHeld = seams.holdFailover(old);
+      if (!failoverHeld) throw refuse("failover-busy");
+      deliveriesHeld = hold.holdDeliveries(old);
+      if (hold.inFlight(old) > 0) {
+        await Promise.race([hold.settled(old), (seams.sleep ?? unrefTimeout)(TAKEOVER_WAIT_MS)]);
+        if (hold.inFlight(old) > 0) throw refuse("send-inflight");
+      }
+
+      assertOwnerWord();
+
+      // Step 7: the automatic retry always, the turn and the queue by the flag.
+      if (isWorking()) {
+        const retries = {
+          pending: seams.providerRetry.pending,
+          cancel: async (id: string) => {
+            await seams.providerRetry.cancel(id);
+            facts.retryCancelled = true;
+          },
+        };
+        const stopNeeded = stopOld && (await readOldWork(false)).busy;
+        const cancelled = deleted || (await cancelProviderRetries(retries, old));
+        if (cancelled !== true) {
+          deps.log?.warn?.(`orchestrator: takeover ${old}: ${cancelled}`);
+          throw refuse("retry-cancel-failed");
+        }
+        if (stopNeeded && !deleted) await stopOldThread();
+      }
+
+      // Step 8: the last look; from here to the transaction nothing awaits.
+      if (isWorking()) {
+        const last = await readOldWork(true);
+        if (last.busy || last.retries.length > 0) {
+          throw refuse(stopOld ? "stop-failed" : "old-running");
+        }
+      }
+
+      // Step 9: everything is written at once or not at all.
+      done = store.inTransaction(() => {
+        const holder = parseHolderMark(store.metaGet(markKey))?.toThreadId;
+        if (store.metaGet(markKey) !== seenMark && holder && holder !== caller) {
+          throw new TakenMeanwhile(holder);
+        }
+        assertCallerRole();
+        assertOldKind();
+        assertFailoverAllows();
+        const detached = isDetached();
+        assertOwnerWord();
+        const { waiting, excluded, fields } = plan();
+        if (detached && !waiting.length) return null;
+        const installedAt = Number(store.metaGet(META_INSTALLED_AT) ?? 0) || 0;
+        const waits = [...store.coordinatorWaitKeys(old, installedAt)].map((taskKey) => ({
+          taskKey,
+          reason: store.coordinatorWait(taskKey, installedAt)?.reason ?? "",
+        }));
+        previousRole = store.threadRole(old)?.role ?? null;
+        if (!detached) {
+          store.setRoleManual(old, "none", "takeover", "delegate");
+          store.metaSet(`role_removed:${old}`, String(now()));
+        }
+        const { rebound, taskKeys } = moveWork(old, caller, "takeover", excluded, home);
+        moved = taskKeys;
+        if (!repeat) {
+          store.metaSet(
+            markKey,
+            JSON.stringify({ toThreadId: caller, at: now(), stoppedOld: facts.stoppedOld }),
+          );
+        }
+        if (failoverDetected()) store.metaDelete(`coord_failover:${old}`);
+        clearOrphanMarks(old);
+        store.metaDelete(`archived_work:${old}`);
+        if (!detached || totalWork(rebound) > 0) {
+          emitOrphanEvent(old, home, "takeover", "rebound", {
+            toThreadId: caller,
+            rebound,
+            candidates: 1,
+            via: "takeover",
+            skippedClosed: fields.skippedClosed,
+            trackerUnknown: fields.trackerUnknown,
+            takeover: {
+              actorThreadId: caller,
+              stoppedOld: facts.stoppedOld,
+              retryCancelled: facts.retryCancelled,
+              queuedDeleted: facts.queuedDeleted,
+            },
+          });
+        }
+        return result({ ...fields, rebound, waits });
+      });
+
+      // Step 10, the part that must come before the holds are dropped.
+      if (done?.roleRemoved) {
+        try {
+          afterRoleWrite({
+            threadId: old, previous: previousRole, role: "none", actor: "takeover", rebind: false,
+          });
+        } catch (e) {
+          deps.log?.warn?.(`orchestrator: takeover ${old} role tail: ${describeError(e)}`);
+        }
+      }
+    } catch (e) {
+      if (e instanceof TakenMeanwhile) throw await alreadyTaken(e.holder);
+      throw e;
+    } finally {
+      if (deliveriesHeld) hold.releaseDeliveries(old);
+      if (failoverHeld) seams.releaseFailoverHold(old);
+      unlock();
+    }
+    if (!done) return nothing(plan().tails.size);
+
+    // Step 10: nothing below can undo the transfer.
+    const attempt = async (what: string, step: () => Promise<unknown>): Promise<void> => {
+      try {
+        await step();
+      } catch (e) {
+        if (isPluginDisposedError(e)) return;
+        deps.log?.warn?.(`orchestrator: takeover ${old} ${what}: ${describeError(e)}`);
+      }
+    };
+    if (done.roleRemoved && !deleted && oldDto?.archivedAt == null) {
+      await attempt("metadata", () => seams.removeRoleMetadata(old));
+    }
+    await attempt("helpers", () =>
+      reparentPendingHelpers(listPendingHelperRebinds({ toThreadId: caller })));
+    const total = totalWork(done.rebound);
+    if (done.roleRemoved || total > 0) {
+      await attempt("push", () =>
+        runChecked(bbCli, [
+          "push-notifications", "send",
+          "--title", t()("takeover.pushTitle"),
+          "--body", t()("takeover.push", {
+            to: threadLabel(callerRead, caller),
+            from: done.fromTitle,
+            rows: total,
+            keys: [...moved].sort().slice(0, 10).join(", ") || "—",
+            stopped: done.stoppedOld ? t()("takeover.pushStopped") : "",
+            toThreadId: caller,
+          }),
+          "--thread", caller,
+        ], { timeoutMs: 10_000 }));
+    }
+    await attempt("copies", async () => {
+      done.copies = await seams.copies(old);
+    });
+    return done;
+  };
+
+  /** §60.3 (PLUG-565): the caller takes over all unfinished work of another
+   * coordinator, in every project, and that one loses the role. A refusal
+   * leaves the base as it was; its event says what step 7 has already done. */
+  const runTakeover = async (input: TakeoverInput): Promise<TakeoverResult> => {
+    const facts = {
+      projectId: null as string | null, retryCancelled: false, stoppedOld: false, queuedDeleted: 0,
+    };
+    try {
+      return await takeOver(input, facts);
+    } catch (e) {
+      if (!(e instanceof OrchestratorError) || !e.code.startsWith("takeover-")) throw e;
+      const { projectId, ...done } = facts;
+      if (!input.dryRun) {
+        store.recordTaskEvent(
+          "coordinator.takeover_refused",
+          {
+            projectId,
+            project: projectId,
+            fromThreadId: input.oldThreadId,
+            actorThreadId: input.callerThreadId ?? null,
+            code: e.code,
+            ...done,
+          },
+          now(),
+        );
+      }
+      const notes = [
+        ...(done.stoppedOld ? [t()("takeover.stopAskedNote")] : []),
+        ...(done.queuedDeleted ? [t()("takeover.queuedDeletedNote", { n: done.queuedDeleted })] : []),
+        ...(done.retryCancelled ? [t()("takeover.retryCancelledNote")] : []),
+      ];
+      throw notes.length
+        ? new OrchestratorError(e.code, [e.message, ...notes].join(" "), e.hint, done)
+        : e;
+    }
+  };
+
   /** §47.6 п.5 (решение В1): one push per set (orphan + sorted task keys)
    * after 10 minutes, only for fresh work of a non-archived thread. */
   const pushOrphanWork = async (): Promise<void> => {
@@ -1804,7 +2679,7 @@ export function createCoordinatorRebinder(deps: {
         "--title",
         t()("orphan.push"),
         "--body",
-        orphanLine(mark, t()),
+        `${orphanLine(mark, t())}\n${orphanOwnerHint(orphan, mark, t())}`,
         ...(target ? ["--thread", target] : []),
       ];
       try {
@@ -1910,7 +2785,7 @@ export function createCoordinatorRebinder(deps: {
           store.clearSetupError(d.id, "attach-verified");
         }
       }
-      if (previous === "orchestrator" || actor === "gone") {
+      if (input.rebind !== false && (previous === "orchestrator" || actor === "gone")) {
         trackBg(
           rebindOrphan({ orphanThreadId: threadId, trigger: "role-removed", threadId }).catch(
             (e) => {
@@ -1952,20 +2827,50 @@ export function createCoordinatorRebinder(deps: {
     return true;
   };
 
+  /** §60.7 п.1: keep `archived_work:<C>` in step with an archived coordinator;
+   * closed-task tails and helpers alone are not a coordinator's work. */
+  const noteArchivedWork = async (threadId: string, title: string | null): Promise<void> => {
+    const key = `archived_work:${threadId}`;
+    const rows = store.orphanWorkRows(threadId);
+    const { waiting } = splitOrphanWork(rows, await readTrackerStatuses(quietTaskKeys(rows)));
+    if (store.isRoleDetached(threadId) || !waiting.some((r) => r.kind !== "helper")) {
+      store.metaDelete(key);
+      return;
+    }
+    const mark: ArchivedWorkMark = {
+      since: parseWorkMark(store.metaGet(key))?.since ?? now(),
+      title,
+      ...countWork(waiting),
+    };
+    store.metaSet(key, JSON.stringify(mark));
+  };
+
   /** §47.6 п.2 (PLUG-558): every 10 minutes read the NOT detached
-   * coordinators with work; a deleted one becomes an orphan. Archived or
-   * live — nothing; a transient error — nothing until the next pass. */
+   * coordinators with work; a deleted one becomes an orphan. Live — nothing;
+   * archived — a mark for `status` (§60.7 п.1), never a transfer, an event or
+   * a push; a transient error — nothing until the next pass. */
   const orphanAuditPass = async (): Promise<void> => {
     const at = now();
     if (at - lastOrphanAuditAt < ORPHAN_WAIT_MS) return;
     lastOrphanAuditAt = at;
-    for (const id of store.undetachedCoordinatorIdsWithWork()) {
+    const withWork = new Set(store.undetachedCoordinatorIdsWithWork());
+    for (const { key } of store.metaListByPrefix("archived_work:")) {
+      if (!withWork.has(key.slice("archived_work:".length))) store.metaDelete(key);
+    }
+    for (const id of withWork) {
       if (store.byThreadId(id) != null || store.helperByThreadId(id) != null) continue;
       try {
         const dto = await threads.get({ threadId: id });
+        if (dto?.deletedAt == null && dto?.archivedAt != null) {
+          await noteArchivedWork(id, dto.title?.trim() || null);
+          continue;
+        }
+        store.metaDelete(`archived_work:${id}`);
         if (dto?.deletedAt != null) markCoordinatorGone(id);
       } catch (e) {
-        if (isThreadGoneError(e)) markCoordinatorGone(id);
+        if (!isThreadGoneError(e)) continue;
+        store.metaDelete(`archived_work:${id}`);
+        markCoordinatorGone(id);
       }
     }
   };
@@ -1979,6 +2884,8 @@ export function createCoordinatorRebinder(deps: {
   return {
     rebindProjectCoordinatorWork,
     rebindOrphan,
+    runTakeover,
+    resolveTakeoverChain: (threadId: string) => resolveTakeoverChain(threadId, new Map()),
     resolveProjectCoordinatorTarget,
     reconcileCoordinatorRebinds,
     pushOrphanWork,
@@ -2319,15 +3226,24 @@ export async function createPlugin(
     // §4 r33.10 (PLUG-158/NET-36): every `bb` CLI call must reach THIS
     // server — `bb.server.loopbackBaseUrl` is bind-gated (throws until
     // the server listens), so it is resolved lazily inside each run.
-    const bbCli =
+    // §60.9: the only ways this plugin starts a turn in a thread. Every
+    // module gets these, never `bb.sdk.threads.send` or a bare CLI.
+    const coordinatorHold = createCoordinatorHold(() => bb.log);
+    const bbCli = holdBbCli(
       deps.bbCli ??
-      createBbCli(undefined, () => {
-        try {
-          return bb.server.loopbackBaseUrl;
-        } catch {
-          return undefined;
-        }
-      });
+        createBbCli(undefined, () => {
+          try {
+            return bb.server.loopbackBaseUrl;
+          } catch {
+            return undefined;
+          }
+        }),
+      coordinatorHold,
+    );
+    const sendToThread = <A extends { threadId: string }>(a: A) =>
+      coordinatorHold.trackSend(a.threadId, () => bb.sdk.threads.send(a as never));
+    const compactThread = <A extends { threadId: string }>(a: A) =>
+      coordinatorHold.trackSend(a.threadId, () => bb.sdk.threads.compact(a as never));
     const sleep = deps.sleep;
 
   const settings = bb.settings.define({
@@ -3692,7 +4608,7 @@ export async function createPlugin(
             store,
             send: async (threadId, text) => {
               if (store.isRoleDetached(threadId)) return;
-              await bb.sdk.threads.send({
+              await sendToThread({
                 threadId,
                 mode: "queue-if-active",
                 input: [
@@ -4355,7 +5271,7 @@ export async function createPlugin(
       hooksRaw: currentSettings.eventHooks ?? "",
       send: async (threadId, text) => {
         if (store.isRoleDetached(threadId)) return;
-        await bb.sdk.threads.send({
+        await sendToThread({
           threadId,
           mode: "queue-if-active",
           input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
@@ -5020,15 +5936,66 @@ export async function createPlugin(
   };
 
   let keepAliveServiceRef: KeepAliveService | undefined;
+  /** §60.12 п.1: the old coordinator's live copies, read where they are —
+   * only on this host, at most 10 s each. */
+  const takeoverCopies = async (threadId: string): Promise<TakeoverCopy[]> => {
+    const localHost = await localHostId().catch(() => null);
+    return Promise.all(
+      worktreeStore.liveListByThread(threadId).map(async (copy): Promise<TakeoverCopy> => {
+        const cfg = releaseConfig.config;
+        const target = (cfg && resolveProject(cfg, copy.project_id).target.branch) || null;
+        const unchecked = { branch: copy.branch, target, commits: null, dirty: null };
+        if (!copy.worktree_path || (copy.host_id && copy.host_id !== localHost)) return unchecked;
+        const git = async (args: string[]): Promise<string | null> => {
+          const res = await cmdRunner
+            .run("git", ["-C", copy.worktree_path!, ...args], { timeoutMs: 10_000 })
+            .catch(() => null);
+          return res?.exitCode === 0 ? res.stdout.trim() : null;
+        };
+        const [ahead, changes] = await Promise.all([
+          git(["rev-list", "--count", `origin/${target ?? "HEAD"}..${copy.branch ?? "HEAD"}`]),
+          git(["--no-optional-locks", "status", "--porcelain"]),
+        ]);
+        return {
+          ...unchecked,
+          commits: ahead !== null && /^\d+$/.test(ahead) ? Number(ahead) : null,
+          dirty: changes === null ? null : changes !== "",
+        };
+      }),
+    );
+  };
+  // §60.3: the watchdog is created later — read lazily.
+  const takeoverDeps: TakeoverDeps = {
+    hold: coordinatorHold,
+    holdFailover: (id) => watchdog.holdFailover(id),
+    releaseFailoverHold: (id) => watchdog.releaseFailoverHold(id),
+    providerRetry: providerRetryCli(bbCli),
+    queuedMessages: {
+      list: async (a) => (await bb.sdk.threads.queuedMessages.list(a)) as unknown[],
+      delete: (a) => bb.sdk.threads.queuedMessages.delete(a),
+    },
+    stop: (a) => bb.sdk.threads.stop(a),
+    turnRequests: (a) =>
+      bb.sdk.threads.events.list({
+        ...a, order: "desc", types: ["client/turn/requested"],
+      } as never) as Promise<never>,
+    removeRoleMetadata: (threadId) =>
+      bb.sdk.threads.updatePluginMetadata({
+        threadId, pluginId: "orchestrator", remove: ["role", "rolePack"],
+      } as never),
+    copies: takeoverCopies,
+    ...(sleep ? { sleep } : {}),
+  };
   const coordinatorRebinder = createCoordinatorRebinder({
     store,
     bbCli,
     threads: {
       get: (a) => bb.sdk.threads.get(a as never) as Promise<never>,
-      send: (a) => bb.sdk.threads.send(a as never) as Promise<unknown>,
+      send: (a) => sendToThread(a) as Promise<unknown>,
     },
     // §47.3 п.2: the watchdog owns the tracker cache; created later, read lazily.
     trackerTaskStatuses: (keys) => watchdog.trackerTaskStatuses(keys),
+    takeover: takeoverDeps,
     // §47.6 п.5: the push only opens the owner's window.
     resolveAlertThreadId: () => resolveAlertThreadId(),
     onRoleRemoved: (threadId, at) => keepAliveServiceRef?.onRoleRemoved(threadId, at),
@@ -5042,7 +6009,7 @@ export async function createPlugin(
     get: (a) => bb.sdk.threads.get(a),
     spawn: (a) =>
       bb.sdk.threads.spawn(a as never) as never,
-    send: (a) => bb.sdk.threads.send(a as never),
+    send: (a) => sendToThread(a),
     stop: (a) => bb.sdk.threads.stop(a),
     list: (a) => bb.sdk.threads.list(a) as never,
     getPluginMetadata: (a) => bb.sdk.threads.getPluginMetadata(a),
@@ -5124,7 +6091,7 @@ export async function createPlugin(
     callerSend: async (threadId, text) => {
       if (store.isRoleDetached(threadId)) return;
       try {
-        return await bb.sdk.threads.send({
+        return await sendToThread({
           threadId,
           mode: "queue-if-active",
           input: [
@@ -5323,7 +6290,7 @@ export async function createPlugin(
    * record and the log line. */
   const notifyTaskCoordinator = async (threadId: string, text: string): Promise<void> => {
     if (store.isRoleDetached(threadId)) throw new Error("coordinator role is detached");
-    await bb.sdk.threads.send({
+    await sendToThread({
       threadId,
       mode: "queue-if-active",
       input: [{ type: "text", text: `[orchestrator] ${text}`, mentions: [] }],
@@ -5515,7 +6482,7 @@ export async function createPlugin(
     for (const threadId of targets) {
       if (store.isRoleDetached(threadId)) continue;
       try {
-        await bb.sdk.threads.send({
+        await sendToThread({
           threadId,
           mode: "queue-if-active",
           input: [{ type: "text", text: `[orchestrator] ${line}`, mentions: [] }],
@@ -6758,7 +7725,7 @@ export async function createPlugin(
     let delivered = false;
     for (const target of targets) {
       try {
-        await bb.sdk.threads.send({
+        await sendToThread({
           threadId: target,
           mode: "queue-if-active",
           input: [{
@@ -6912,7 +7879,7 @@ export async function createPlugin(
       list: (a) => bb.sdk.threads.queuedMessages.list(a),
       delete: (a) => bb.sdk.threads.queuedMessages.delete(a),
     },
-    send: (a) => bb.sdk.threads.send(a as never),
+    send: (a) => sendToThread(a),
     stop: (a) => bb.sdk.threads.stop(a),
     archive: (a) => bb.sdk.threads.archive(a),
     updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a as never),
@@ -6964,6 +7931,7 @@ export async function createPlugin(
     handoffReminder: (threadId: string, text: string) =>
       keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
     markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
+    deliveriesHeld: coordinatorHold.deliveriesHeld,
     notifyCoordinator: notifyTaskCoordinator,
     workerPoolHealth,
     serverCapabilities,
@@ -6975,7 +7943,7 @@ export async function createPlugin(
         (a: { threadId: string }) => bb.sdk.threads.get(a),
         environmentFacts,
       ),
-      send: (a: never) => bb.sdk.threads.send(a) as never,
+      send: (a: never) => sendToThread(a) as never,
       output: (a: { threadId: string }) =>
         bb.sdk.threads.output(a) as never,
       events: {
@@ -7826,7 +8794,7 @@ export async function createPlugin(
         }
       },
       threads: {
-        send: (a) => bb.sdk.threads.send(a as never) as Promise<unknown>,
+        send: (a) => sendToThread(a) as Promise<unknown>,
       },
       // §25 (r33.4): the caller's orchestrator role gates merge — not the
       // delegation's `coordinator_thread_id`; any orchestrator thread may
@@ -7945,6 +8913,7 @@ export async function createPlugin(
     coordinatorWorktreeStore: worktreeStore,
     afterRoleWrite,
     markCoordinatorGone: coordinatorRebinder.markCoordinatorGone,
+    deliveriesHeld: coordinatorHold.deliveriesHeld,
     serverCapabilities,
     store,
     resolveRepoRoot: stepsDeps.resolveRepoRoot,
@@ -8037,14 +9006,15 @@ export async function createPlugin(
   });
   const keepAliveService = new KeepAliveService({
     store,
+    deliveriesHeld: coordinatorHold.deliveriesHeld,
     threads: {
       get: (a) => bb.sdk.threads.get(a as never) as Promise<never>,
       context: (a) => bb.sdk.threads.context(a as never) as Promise<never>,
       defaultExecutionOptions: (a) =>
         bb.sdk.threads.defaultExecutionOptions(a as never) as Promise<never>,
-      compact: (a) => bb.sdk.threads.compact(a as never) as Promise<never>,
+      compact: (a) => compactThread(a) as Promise<never>,
       markRead: (a) => bb.sdk.threads.markRead(a as never) as Promise<never>,
-      send: (a) => bb.sdk.threads.send(a as never) as Promise<never>,
+      send: (a) => sendToThread(a) as Promise<never>,
       // §36.4а «Простой» (PLUG-564): a pending owner question blocks Р1/Р3.
       interactions: {
         list: (a) => bb.sdk.threads.interactions.list(a as never) as Promise<never>,
@@ -8225,8 +9195,7 @@ export async function createPlugin(
         );
         for (const hit of hits) {
           await bb.sdk.threads.stop({ threadId }).catch(() => {});
-          await bb.sdk.threads
-            .send({
+          await sendToThread({
               threadId,
               mode: "queue-if-active",
               input: [
@@ -8528,7 +9497,7 @@ export async function createPlugin(
     bbCli,
     cmd,
     threads: {
-      send: (a) => bb.sdk.threads.send(a as never) as never,
+      send: (a) => sendToThread(a) as never,
       // §17.4 (С7): paged SDK list — the one-shot CLI dump overflowed
       // its buffer at ~5700 threads. No `count`: the SDK wrapper drops
       // includeArchived/includeHidden, so the janitor proves the list
@@ -8728,8 +9697,7 @@ export async function createPlugin(
   // audit in task_transitions with push notifications to the owner's chat thread.
   const pushToThread = (threadId: string, text: string) => {
     if (store.isRoleDetached(threadId)) return;
-    void bb.sdk.threads
-      .send({
+    void sendToThread({
         threadId,
         mode: "queue-if-active",
         input: [{ type: "text", text, mentions: [] }],
@@ -9608,7 +10576,14 @@ export async function createPlugin(
   }) =>
     runOrchestratorTell(input, {
       store,
-      threads: bb.sdk.threads as unknown as TellDeps["threads"],
+      threads: {
+        get: (a) => bb.sdk.threads.get(a) as Promise<never>,
+        spawn: (a) => bb.sdk.threads.spawn(a as never) as Promise<never>,
+        send: (a) => sendToThread(a) as Promise<never>,
+        defaultExecutionOptions: (a) =>
+          bb.sdk.threads.defaultExecutionOptions(a) as Promise<never>,
+        updatePluginMetadata: (a) => bb.sdk.threads.updatePluginMetadata(a as never),
+      } satisfies TellDeps["threads"],
       t,
       now,
       isShadowProject: isShadowProjectId,
@@ -9788,7 +10763,10 @@ export async function createPlugin(
     wait: taskWait(row.task_key),
   });
 
-  const statusReport = (filter: { coordinatorThreadId?: string }) => {
+  const statusReport = (
+    filter: { coordinatorThreadId?: string },
+    viewer: OrphanStatusViewer = "agent",
+  ) => {
     const delegations = store.list(filter).map(delegationStatus);
     const counts = store.countsByStatus();
     return {
@@ -9827,9 +10805,9 @@ export async function createPlugin(
         now(),
         judgeSettings(),
       ),
-      // §47.6 п.3 (PLUG-558): «Работа ждёт нового координатора» — the same
-      // block for the owner and an agent, from the marks only (no SDK).
-      orphanWork: orphanStatusEntries(store, now(), t),
+      // §47.6 п.3 (PLUG-558) / §60.7 п.2: «Работа ждёт нового координатора»,
+      // from the marks only (no SDK); the id and the command — for the owner.
+      orphanWork: orphanStatusEntries(store, now(), t, viewer),
       // §48.3 п.10: видимость ожидания самоперезагрузки.
       selfReloadWaiting: selfReloadStatusLine(releaseDeps),
       // release r11.39 п.5: уборки копий после итога.
@@ -10250,6 +11228,11 @@ export async function createPlugin(
         name: "wait",
         summary: t("cli.helpWaitS"),
         usage: "bb orchestrator wait <KEY> --reason <text> | --clear [--json]",
+      },
+      {
+        name: "takeover",
+        summary: t("cli.helpTakeoverS"),
+        usage: "bb orchestrator takeover <threadId> [--stop-old] [--dry-run] [--json]",
       },
       {
         name: "merge",
@@ -11975,7 +12958,10 @@ export async function createPlugin(
                 : ctx.threadId
                   ? { coordinatorThreadId: ctx.threadId }
                   : {};
-          const res = statusReport(filter);
+          const res = statusReport(
+            filter,
+            !ctx.threadId && !process.env.BB_THREAD_ID ? "owner" : "agent",
+          );
           if (json) return jsonOk({ ok: true, ...res });
           let out = `active: ${res.active}` +
             (res.limits?.maxActive !== undefined
@@ -12005,11 +12991,11 @@ export async function createPlugin(
           for (const warning of res.releaseWarnings) {
             out += `${warning.path}: ${warning.message}\n`;
           }
-          // §47.6 п.3 (PLUG-558): what waits, whose and how much — no
-          // thread id, no command, no advice.
+          // §47.6 п.3 (PLUG-558) / §60.7 п.2: what waits, whose and how
+          // much; the second line depends on who reads.
           if (res.orphanWork.length) {
             out += t("status.orphanHeader") + "\n";
-            for (const entry of res.orphanWork) out += `  ${entry.line}\n`;
+            for (const entry of res.orphanWork) out += `  ${entry.line}\n    ${entry.note}\n`;
           }
           for (const release of res.releases) {
             out +=
@@ -12090,6 +13076,28 @@ export async function createPlugin(
                     ? t("cli.waitSet", { task: res.task_key, reason: res.wait.reason })
                     : t("cli.waitCleared", { task: res.task_key })) + "\n",
               };
+        }
+
+        if (cmd === "takeover") {
+          const args = argv.slice(argv.indexOf("takeover") + 1);
+          const [oldRef, ...rest] = args.filter((a) => !a.startsWith("--"));
+          const known = new Set(["--stop-old", "--dry-run", "--json"]);
+          if (!oldRef || rest.length || args.some((a) => a.startsWith("--") && !known.has(a))) {
+            throw new OrchestratorError("invalid-arguments", t("takeover.usage"));
+          }
+          const callerThreadId = ctx.threadId || process.env.BB_THREAD_ID;
+          const res = await coordinatorRebinder.runTakeover({
+            oldThreadId: oldRef.replace(/^@thread:/, ""),
+            callerThreadId,
+            stopOld: args.includes("--stop-old"),
+            dryRun: args.includes("--dry-run"),
+          });
+          if (!res.dryRun && res.outcome === "taken") {
+            watchdog.markCoordinatorAction(callerThreadId);
+          }
+          return json
+            ? jsonOk({ ok: true, ...res })
+            : { exitCode: 0, stdout: renderTakeover(res, t) + "\n" };
         }
 
         if (cmd === "cancel") {
@@ -14106,6 +15114,9 @@ abandoned: ${res.reported
     store,
     workerPoolHealth,
     watchdog,
+    coordinatorRebinder,
+    coordinatorHold,
+    keepAliveService,
     instanceId: orchInstanceId,
     instanceState,
   };

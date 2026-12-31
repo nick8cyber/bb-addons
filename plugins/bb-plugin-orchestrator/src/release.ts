@@ -431,6 +431,8 @@ export interface ReleaseDeps {
   notifyCoordinator?: (threadId: string, text: string) => Promise<void>;
   /** orchestrator §47.7 п.1 (PLUG-558): detach a confirmed-gone coordinator. */
   markCoordinatorGone?(threadId: string): boolean | void;
+  /** orchestrator §60.9 п.2 (PLUG-565): the thread is being taken over. */
+  deliveriesHeld?(threadId: string): boolean;
   /** The §4.3–4.6 dispatch steps deps (audit dispatch shares them). */
   stepsDeps: DispatchStepsDeps;
   /** ADR-0049: BB server write-once/atomic-spawn contract probe. */
@@ -6270,6 +6272,8 @@ export interface ReleaseNoticeDeps {
   /** orchestrator §47.7 п.1 (PLUG-558): a confirmed-gone coordinator thread
    * is detached by the rebinder (`markCoordinatorGone`). */
   markCoordinatorGone?(threadId: string): boolean | void;
+  /** orchestrator §60.9 п.2 (PLUG-565): the thread is being taken over. */
+  deliveriesHeld?(threadId: string): boolean;
 }
 
 /** orchestrator §47.7 п.2 (r11.33, PLUG-558): the notice text as a task
@@ -6330,6 +6334,8 @@ export async function deliverReleaseNotice(
   }
   // §59.3 п.3: mid-failover the notice waits, unclaimed, for whoever keeps the work.
   if (deps.store.isFailoverHandingOff(current.coordinator_thread_id)) return false;
+  // §60.9 п.2: held by a takeover — nor a comment, the old one is not withdrawn yet.
+  if (deps.deliveriesHeld?.(current.coordinator_thread_id)) return false;
   if (!deps.store.claimReleaseNotify(row.id)) return false;
   const fresh = deps.store.getRelease(row.id);
   const text = fresh?.notice_text;
@@ -8767,6 +8773,7 @@ export async function deliverCleanupNotice(
     };
     const coordinator = row.coordinator_thread_id;
     if (deps.store.isRoleDetached(coordinator)) return await waitForSuccessor();
+    if (deps.deliveriesHeld?.(coordinator)) return false; // orchestrator §60.9 п.2
     if (
       mark.claimedAt !== null &&
       nowMs - mark.claimedAt < CLEANUP_CLAIM_TTL_MS

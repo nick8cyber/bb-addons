@@ -121,6 +121,8 @@ export interface KeepAliveThreadsArea {
 export interface KeepAliveDeps {
   store: DelegationStore;
   threads: KeepAliveThreadsArea;
+  /** §60.9 п.2 (PLUG-565): the thread is being taken over right now. */
+  deliveriesHeld?: (threadId: string) => boolean;
   usageLimits?: (args?: { refresh?: boolean; signal?: AbortSignal }) => Promise<Record<string, KeepAliveProviderUsage>>;
   trackerTaskClosed: (taskKey: string) => boolean;
   keepAliveRaw?: () => string | undefined;
@@ -245,6 +247,50 @@ function turnStatus(e: KeepAliveJournalEvent): string {
 }
 function maxSeq(events: KeepAliveJournalEvent[]): number {
   return events.reduce((m, e) => Math.max(m, Number(e.seq) || 0), 0);
+}
+
+/**
+ * §60.3 «Слово владельца» (PLUG-565): the part of `isHumanTurnRequest` that
+ * needs no keepalive state. `requireInitiator` — an event without `initiator`
+ * does not count: the keepalive tolerates it, a takeover does not.
+ */
+export function isOwnerTurnRequest(
+  ev: KeepAliveJournalEvent,
+  opts: { requireInitiator: boolean },
+): boolean {
+  if (ev.type !== "client/turn/requested") return false;
+  if (isCompactRequest(ev) || hasCompactCommandMention(ev)) return false;
+  const text = requestText(ev);
+  if (/^\/compact(?:\s|$)/i.test(text)) return false;
+  if (text.startsWith("[orchestrator") || text.startsWith("[bb message from thread:")) return false;
+  const d = asObj(ev.data);
+  if (opts.requireInitiator || typeof d?.initiator === "string") {
+    if (d?.initiator !== "user") return false;
+  }
+  if (d?.senderThreadId) return false;
+  // §36.4 isHumanTurnRequest п.5 (PLUG-568): turns requested by the
+  // orchestrator itself or by automations are not the owner's word. Other
+  // plugins may carry the owner's own messages, so they stay human.
+  return d?.originPluginId !== "orchestrator" && d?.originPluginId !== "automations";
+}
+
+/** §60.3 «Слово владельца» (в): the message names the thread — its id in the
+ * text, or a thread mention. BB 0.52 keeps mentions inside `data.input[]`. */
+export function turnRequestNamesThread(ev: KeepAliveJournalEvent, threadId: string): boolean {
+  const mentionsThread = (list: unknown): boolean =>
+    Array.isArray(list) &&
+    list.some((m) => {
+      const resource = asObj(asObj(m)?.resource);
+      return resource?.kind === "thread" && resource.threadId === threadId;
+    });
+  const id = threadId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const inText = new RegExp(`(?<![A-Za-z0-9_])${id}(?![A-Za-z0-9_])`);
+  const d = asObj(ev.data);
+  if (mentionsThread(d?.mentions)) return true;
+  return (Array.isArray(d?.input) ? d.input : []).some((part) => {
+    const item = asObj(part);
+    return (typeof item?.text === "string" && inText.test(item.text)) || mentionsThread(item?.mentions);
+  });
 }
 
 /** §36.2: deterministic parsing of the keepAlive JSON setting. */
@@ -833,6 +879,8 @@ export class KeepAliveService {
   private usageRefreshing = false;
   private lastUsageRefreshStarted = 0;
   private usageErrors: string[] = [];
+  /** §60.9 п.2: overflow resends put off by a takeover (memory, like the hold itself). */
+  private heldResends = new Set<string>();
   /** §36.4а (PLUG-564, item 6): trigger of the open HANDOFF request, in memory. */
   private pendingAsks = new Map<string, { trigger: SizeTrigger; askedAt: number; deferredBy?: JudgeDecision["source"] }>();
   /** §36.10 п.3: last logged «Лимит близко» state per provider. */
@@ -1267,6 +1315,8 @@ export class KeepAliveService {
     markTurnEnd: boolean,
   ): Promise<{ requested: boolean; preSeq: number; busy?: boolean }> {
     const preSeq = await this.journalTipSeq(threadId);
+    // §60.9 п.2: like a busy thread — no state, no failed event, a later pass.
+    if (this.deps.deliveriesHeld?.(threadId)) return { requested: false, preSeq, busy: true };
     const before = this.store().keepAliveGet(threadId) ?? state;
     this.store().metaSet(`keepalive_compact:${threadId}`, String(nowMs));
     this.store().metaSet(`keepalive_compact_reason:${threadId}`, reason);
@@ -1333,19 +1383,7 @@ export class KeepAliveService {
 
   /** §36.4 (PLUG-509, PLUG-529): genuine human turn predicate for warm session retention (all visible roots). */
   private isHumanTurnRequest(ev: KeepAliveJournalEvent, state: KeepAliveStateRow): boolean {
-    if (!this.isRealRequest(ev, state)) return false;
-    if (isCompactRequest(ev) || hasCompactCommandMention(ev)) return false;
-    const text = requestText(ev);
-    if (/^\/compact(?:\s|$)/i.test(text)) return false;
-    if (text.startsWith("[orchestrator") || text.startsWith("[bb message from thread:")) return false;
-    const d = asObj(ev.data);
-    if (typeof d?.initiator === "string" && d.initiator !== "user") return false;
-    if (d?.senderThreadId) return false;
-    // §36.4 isHumanTurnRequest п.5 (PLUG-568): turns requested by the
-    // orchestrator itself or by automations are not the owner's word. Other
-    // plugins may carry the owner's own messages, so they stay human.
-    if (d?.originPluginId === "orchestrator" || d?.originPluginId === "automations") return false;
-    return true;
+    return this.isRealRequest(ev, state) && isOwnerTurnRequest(ev, { requireInitiator: false });
   }
 
   private async findRealRequests(
@@ -1436,6 +1474,8 @@ export class KeepAliveService {
       }
     }
 
+    // §60.9 п.2: nothing below awaits before the send.
+    if (this.deps.deliveriesHeld?.(threadId)) return { outcome: "cancelled" };
     const summary = params.prebuiltSummary ?? buildKeepAliveSummary(store, threadId, role, {
       summaryEventId: current.summary_event_id,
       summaryTransitionId: current.summary_transition_id,
@@ -1888,6 +1928,7 @@ export class KeepAliveService {
       allowHandoffSuccessor: this.store().handoffInherited(threadId),
     })) return false;
     if (fresh.status !== "idle" || (fresh.queuedMessageCount ?? 0) > 0) return false;
+    if (this.deps.deliveriesHeld?.(threadId)) return false; // §60.9 п.2
     // Stamped before `send`: the request turn may end before `send` returns.
     const previousAskedAt = state.handoff_asked_at;
     this.patch(threadId, state.role, { handoff_asked_at: nowMs }, nowMs);
@@ -2447,6 +2488,11 @@ export class KeepAliveService {
     }
     const blocks = texts.map((tx, i) => `— ${i + 1} —\n${tx}`).join("\n\n");
     const text = this.deps.t("keepalive.overflowResend", { count: texts.length, blocks });
+    if (this.deps.deliveriesHeld?.(threadId)) {
+      // §60.9 п.2: the episode stays open; the next pass after the hold resends.
+      this.heldResends.add(threadId);
+      return;
+    }
     // State first: the resend goes out exactly once per episode.
     const st = this.patch(threadId, state.role, { overflow_state: "resent", overflow_resent_at: nowMs }, nowMs);
     try {
@@ -2640,6 +2686,11 @@ export class KeepAliveService {
       }
 
       state = await this.scanCompact(threadId, state, nowMs);
+      if (this.heldResends.has(threadId) && !this.deps.deliveriesHeld?.(threadId)) {
+        this.heldResends.delete(threadId);
+        await this.overflowAfterCompact(threadId, nowMs);
+        state = store.keepAliveGet(threadId) ?? state;
+      }
 
       if (state.mode === "asleep") {
         if (!classA) continue;

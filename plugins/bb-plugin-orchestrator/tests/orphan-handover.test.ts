@@ -198,7 +198,11 @@ test("PLUG-558 §47.9 п.1: six orchestrators in the home project — nothing mo
 
   await e.pass();
   assert.equal(e.pushes.length, 1);
-  assert.equal(e.bodyOf(e.pushes[0]!), entry!.line, "push text is the status line");
+  // §60.7 п.3: the status line plus the owner's phrase with the id and the command.
+  const [line, hint, ...more] = e.bodyOf(e.pushes[0]!)!.split("\n");
+  assert.equal(line, entry!.line, "push text is the status line");
+  assert.ok(hint!.includes(`продолжи за ${C}`) && hint!.includes(`bb orchestrator takeover ${C}`));
+  assert.deepEqual(more, []);
   assert.deepEqual(e.pushes[0]!.slice(-2), ["--thread", "thr_owner_chat"]);
   await e.pass();
   await e.pass();
@@ -583,7 +587,7 @@ test("PLUG-558 §47.9 п.6: freshness and archive", async (t) => {
     assert.equal(e.pushes.length, 0);
   });
 
-  await t.test("archived coordinator with its role — nothing at all, orphanAuditPass skips it", async (t) => {
+  await t.test("archived coordinator with its role — only a status line (§60.7 п.1): no transfer, event or push", async (t) => {
     const e = env(t);
     e.addOrch(C, X, "Archived coord");
     e.threads.set(C, dto(C, X, "Archived coord", { archivedAt: e.clock.now - HOUR }));
@@ -594,7 +598,7 @@ test("PLUG-558 §47.9 п.6: freshness and archive", async (t) => {
     await e.pass();
     assert.equal(e.store.threadRole(C)?.role, "orchestrator");
     assert.equal(e.mark(C), undefined);
-    assert.equal(e.status().length, 0);
+    assert.deepEqual(e.status().map((s) => [s.outcome, s.archived]), [["archived", true]]);
     assert.equal(e.pushes.length, 0);
     assert.equal(e.events().length, 0);
     assert.equal(e.store.get(d.id)?.coordinator_thread_id, C);

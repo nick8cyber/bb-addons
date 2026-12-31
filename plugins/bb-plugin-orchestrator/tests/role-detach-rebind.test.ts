@@ -1245,6 +1245,8 @@ test("PLUG-553 (И3) skippedNoProject for unknown-project null helpers/delegatio
   assert.equal(getCalls, 0);
 
   // Deferred helper reparent via rebind_helper_pending:* completes on next reconcile pass.
+  // §60.6: only a helper is left — the mark says that ORPHAN was a coordinator.
+  store.metaSet(`role_before_none:${ORPHAN}`, "orchestrator");
   const h2 = store.insertHelperChecked(
     { callerThreadId: ORPHAN, coordinatorThreadId: ORPHAN, projectId: PROJECT, preset: "p1" },
     { perCaller: 3 },
@@ -2019,6 +2021,8 @@ test("PLUG-553 review regression (5): chained helper rebind C1->C2->C3 preserves
   // §47.9 п.11: a direct role write without `role_removed:` — the fixture
   // writes the mark itself so the В2 day window applies.
   store.metaSet(`role_removed:${C1}`, String(AT));
+  // §60.6: only a helper is left — the mark says that C1 was a coordinator.
+  store.metaSet(`role_before_none:${C1}`, "orchestrator");
   store.setThreadRole(C2, "orchestrator", "owner");
   store.noteThreadSeen(C1, AT, PROJECT, null);
   store.noteThreadSeen(C2, AT, PROJECT, null);
@@ -2099,6 +2103,7 @@ test("PLUG-553 review regression (5): chained helper rebind C1->C2->C3 preserves
   // Step 2: C2 -> C3 before reparent succeeded — pending mark must keep fromThreadId=C1.
   store.setThreadRole(C2, "none", "owner");
   store.metaSet(`role_removed:${C2}`, String(AT));
+  store.metaSet(`role_before_none:${C2}`, "orchestrator");
   store.setThreadRole(C3, "orchestrator", "owner");
   const r2 = await rebinder.rebindProjectCoordinatorWork({
     projectId: PROJECT,

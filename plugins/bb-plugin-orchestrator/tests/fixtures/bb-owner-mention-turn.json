@@ -1,0 +1,126 @@
+{
+  "bbVersion": "0.52",
+  "_note": "Shape taken by the architect from a live BB 0.52 journal; ids, texts, labels, seq and createdAt are placeholders.",
+  "mention": {
+    "type": "client/turn/requested",
+    "seq": 1,
+    "createdAt": 0,
+    "data": {
+      "direction": "outbound",
+      "source": "tell",
+      "initiator": "user",
+      "senderThreadId": null,
+      "systemMessageKind": "unlabeled",
+      "input": [
+        {
+          "type": "text",
+          "text": "@thread:thr_demo_old продолжи за этим координатором",
+          "mentions": [
+            {
+              "start": 0,
+              "end": 20,
+              "resource": {
+                "kind": "thread",
+                "threadId": "thr_demo_old",
+                "projectId": "proj_demo",
+                "label": "Координатор"
+              }
+            }
+          ]
+        }
+      ],
+      "target": {
+        "kind": "new-turn"
+      }
+    }
+  },
+  "idInText": {
+    "type": "client/turn/requested",
+    "seq": 2,
+    "createdAt": 0,
+    "data": {
+      "direction": "outbound",
+      "source": "tell",
+      "initiator": "user",
+      "senderThreadId": null,
+      "systemMessageKind": "unlabeled",
+      "input": [
+        {
+          "type": "text",
+          "text": "продолжи за thr_demo_old",
+          "mentions": []
+        }
+      ],
+      "target": {
+        "kind": "new-turn"
+      }
+    }
+  },
+  "intoRunningTurn": {
+    "type": "client/turn/requested",
+    "seq": 3,
+    "createdAt": 0,
+    "data": {
+      "direction": "outbound",
+      "source": "tell",
+      "initiator": "user",
+      "senderThreadId": null,
+      "systemMessageKind": "unlabeled",
+      "input": [
+        {
+          "type": "text",
+          "text": "@thread:thr_demo_old продолжи за этим координатором",
+          "mentions": [
+            {
+              "start": 0,
+              "end": 20,
+              "resource": {
+                "kind": "thread",
+                "threadId": "thr_demo_old",
+                "projectId": "proj_demo",
+                "label": "Координатор"
+              }
+            }
+          ]
+        }
+      ],
+      "target": {
+        "kind": "auto",
+        "expectedTurnId": "turn_demo_1"
+      }
+    }
+  },
+  "spawn": {
+    "type": "client/turn/requested",
+    "seq": 4,
+    "createdAt": 0,
+    "data": {
+      "direction": "outbound",
+      "source": "spawn",
+      "initiator": "user",
+      "senderThreadId": null,
+      "systemMessageKind": "unlabeled",
+      "input": [
+        {
+          "type": "text",
+          "text": "@thread:thr_demo_old продолжи за этим координатором",
+          "mentions": [
+            {
+              "start": 0,
+              "end": 20,
+              "resource": {
+                "kind": "thread",
+                "threadId": "thr_demo_old",
+                "projectId": "proj_demo",
+                "label": "Координатор"
+              }
+            }
+          ]
+        }
+      ],
+      "target": {
+        "kind": "thread-start"
+      }
+    }
+  }
+}

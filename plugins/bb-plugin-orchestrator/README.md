@@ -97,6 +97,13 @@ Policy-driven delegation of `bb tasks` to executor threads (spec:
   `release`, `cancel`, an owner message in the coordinator thread, or
   `wait <KEY> --clear` (§53.4). Only the task's acting coordinator or the
   owner sets it; `status` and `show` display the reason and the time.
+- **Explicit takeover (§60):** the owner writes "continue for …" to a
+  coordinator and names the old thread; that coordinator runs
+  `bb orchestrator takeover <thread> [--stop-old] [--dry-run]`. It takes
+  all unfinished work in every project and removes the old thread's role
+  in one transaction. A working thread is refused without `--stop-old`;
+  a coordinator that is live or archived is refused without the owner's
+  word. The owner gets one push and sees waiting work in `status`.
 - **Round result (§50):** a round is accepted only when the executor's
   branch contains the dispatch base — `--from` or the previous round's
   tip, pinned as a full SHA at dispatch and inherited by every reissue.

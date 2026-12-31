@@ -86,6 +86,8 @@ function createCtx(opts: {
   /** PLUG-630: judge settings (absent → no key) and its fake HTTP. */
   judge?: JudgeSettings;
   fetch?: typeof fetch;
+  /** PLUG-565: the thread is being taken over (§60.9 п.2). */
+  deliveriesHeld?: (threadId: string) => boolean;
 } = {}) {
   let now = opts.now ?? T0;
   let warmSettings: Record<string, unknown> | undefined = opts.warm;
@@ -232,6 +234,7 @@ function createCtx(opts: {
   const makeService = () => new KeepAliveService({
     store,
     threads: mockThreads as never,
+    ...(opts.deliveriesHeld ? { deliveriesHeld: opts.deliveriesHeld } : {}),
     usageLimits: async (args?: { refresh?: boolean; signal?: AbortSignal }) => {
       usageCalls.push({ refresh: args?.refresh, providerId: (args as { providerId?: string } | undefined)?.providerId, hasSignal: Boolean(args?.signal) });
       if (!currentUsage) throw new Error("usage unavailable");
@@ -6482,4 +6485,71 @@ test("PLUG-606 (§36.12 test 92) compact_after_tokens refines strictly downwards
   await turn564(nullCtx, "thr_demo_orch", 40);
   assert.equal(nullCtx.compacts.length, 1, "Р3 stays blocked when compact_after_tokens remained NULL");
   assert.ok(skipReasons(nullCtx, "thr_demo_orch").includes("size-hourly"));
+});
+
+test("PLUG-565 T24 (§60.9 п.2): a held thread gets no ping, HANDOFF request, compaction or resend; afterwards each comes once", async (tt) => {
+  await tt.test("ping", async () => {
+    let held = true;
+    const c = createCtx({ profiles: { "prov-alpha/fast": P42_FAST }, deliveriesHeld: () => held });
+    c.store.setThreadRole("warm", "orchestrator", "owner");
+    c.addThread("warm", { providerId: "prov-alpha" });
+    c.snapshotModels.set("warm", "fast");
+    c.addEvents("warm", [ev(1, "turn/completed", T0, { status: "completed" }, "t-warm")]);
+    c.store.insertTask({ taskKey: "W-565", projectId: "project-a", coordinatorThreadId: "warm", route: "feature", level: "simple", priority: 1, confirmationMode: "auto" }, T0);
+    c.advance(25 * MIN);
+    await c.service.keepAlivePass();
+    assert.equal(c.sends.length, 0);
+    assert.equal(c.store.keepAliveGet("warm")!.ping_in_flight, 0);
+    assert.equal(c.store.keepAliveGet("warm")!.last_ping_at, null, "no attempt is recorded");
+    assert.equal(keepAliveEvents(c, "keepalive.ping").length, 0);
+    held = false;
+    await c.service.keepAlivePass();
+    assert.equal(c.sends.length, 1);
+  });
+
+  await tt.test("HANDOFF request", async () => {
+    let held = true;
+    const c = createCtx({ profiles: prof564(), freshHandoff: false, deliveriesHeld: () => held });
+    seed564(c, "arch", "architect", T0, 400_001);
+    openWork564(c, "arch");
+    for (const at of [10, 50]) {
+      c.advance(T0 + at * MIN - c.now());
+      await c.service.keepAlivePass();
+    }
+    assert.equal(c.sends.length, 0);
+    assert.equal(c.store.keepAliveGet("arch")!.handoff_asked_at, null);
+    held = false;
+    await c.service.keepAlivePass();
+    assert.deepEqual(c.sends.map((x) => x.text), [t("keepalive.handoffBeforeCompact")]);
+  });
+
+  await tt.test("compaction and the resend after an overflow", async () => {
+    let held = false;
+    const c = createCtx({ profiles: prof564(), deliveriesHeld: () => held });
+    seed564(c, "orch", "orchestrator", T0, 1_500);
+    await c.service.keepAlivePass();
+    c.advance(MIN);
+    c.addEvents("orch", overflowTurn564(10, c.now(), "r-565", "synthetic request", "f565"));
+    c.threads.get("orch")!.status = "error";
+    c.advance(10);
+    held = true;
+    await c.service.onTurnFailed({ threadId: "orch", turnId: "f565", requestId: "r-565" });
+    assert.deepEqual(c.compacts, []);
+    assert.equal(c.store.keepAliveGet("orch")!.compact_requested_at, null);
+    assert.equal(compactEvents(c, "failed").length, 0, "a held compaction is not a failed one");
+    held = false;
+    await c.service.onTurnFailed({ threadId: "orch", turnId: "f565", requestId: "r-565" });
+    assert.deepEqual(c.compacts, ["orch"]);
+    c.threads.get("orch")!.status = "idle";
+    held = true;
+    await confirmCompact564(c, "orch", 30);
+    assert.equal(c.sends.length, 0);
+    assert.equal(c.store.keepAliveGet("orch")!.overflow_state, "compacting", "the episode stays open");
+    held = false;
+    await c.service.keepAlivePass();
+    assert.equal(c.sends.length, 1);
+    assert.ok(c.sends[0]!.text.includes("synthetic request"));
+    await c.service.keepAlivePass();
+    assert.equal(c.sends.length, 1);
+  });
 });

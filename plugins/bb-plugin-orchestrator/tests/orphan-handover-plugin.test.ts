@@ -131,7 +131,7 @@ async function markOrphan(h: Awaited<ReturnType<typeof harness>>, id: string) {
   h.clock.now += 11 * MIN;
 }
 
-test("PLUG-558 §47.9 п.1: the status line is the same for the owner and an agent, without a thread id or a command", async () => {
+test("PLUG-558 §47.9 п.1 / §60.7 п.2: the status line is the same for the owner and an agent; the id and the command — for the owner only", async () => {
   const h = await harness();
   const C = "thr_orphan_status";
   await orphanWithMarks(h, C);
@@ -154,7 +154,11 @@ test("PLUG-558 §47.9 п.1: the status line is the same for the owner and an age
   ) as { orphanWork: Array<{ line: string }> };
   assert.equal(`  ${tool.orphanWork[0]!.line}`, lineOf(owner.stdout));
 
-  const json = await h.orphanWork();
+  const own = await h.orphanWork();
+  assert.equal(own[0]!.threadId, C);
+  assert.equal(own[0]!.command, `bb orchestrator takeover ${C}`);
+
+  const json = await h.orphanWork("thr_agent");
   assert.equal(json.length, 1);
   assert.ok(!JSON.stringify(json).includes(C), "no thread id in --json");
   for (const field of ["title", "deleted", "archived", "taskKeys", "counts", "since", "outcome", "reason", "fresh"]) {

@@ -5872,12 +5872,31 @@ export class DelegationStore {
     if (role !== "none") this.clearRoleRemovalMarks(threadId);
   }
 
-  /** §43.1 п.2 / §47.6 п.1 (PLUG-558): a role other than `none` drops the
-   * removal mark and both orphan marks of the thread at once. */
+  /** §43.1 п.2 / §47.6 п.1 (PLUG-558) / §60.5 п.5 (PLUG-565): a role other
+   * than `none` drops the removal mark, both orphan marks and the takeover
+   * marks of the thread at once. */
   private clearRoleRemovalMarks(threadId: string): void {
     this.metaDelete(`role_removed:${threadId}`);
     this.metaDelete(`orphan_since:${threadId}`);
     this.metaDelete(`orphan_pushed:${threadId}`);
+    this.metaDelete(`takeover:${threadId}`);
+    this.metaDelete(`rebound_to:${threadId}`);
+    this.metaDelete(`role_before_none:${threadId}`);
+  }
+
+  /** §60.6 п.1 (PLUG-565): the thread has ever coordinated — a delegation, a
+   * release or a queue task in any status names it. Helpers do not count. */
+  hasCoordinatorRows(threadId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM delegations WHERE coordinator_thread_id = ?
+           UNION ALL SELECT 1 FROM releases WHERE coordinator_thread_id = ?
+           UNION ALL SELECT 1 FROM task_queue WHERE coordinator_thread_id = ?
+           LIMIT 1`,
+        )
+        .get(threadId, threadId, threadId) !== undefined
+    );
   }
 
   // ── Role packs (custom-roles §2, PLUG-539) ────────────────────────
@@ -6946,6 +6965,10 @@ export class DelegationStore {
     this.db.transaction(() => {
       this.setThreadRole(threadId, role, source, pack);
       if (role === "none") {
+        // §60.6 п.2: the role this `none` replaced; `none` over `none` keeps it.
+        if (previous !== null && previous !== "none") {
+          this.metaSet(`role_before_none:${threadId}`, previous);
+        }
         if (this.metaGet("last_owner_thread_id")?.trim() === threadId) {
           this.metaDelete("last_owner_thread_id");
           this.metaDelete("last_owner_message_at");
@@ -11908,6 +11931,18 @@ export class CoordinatorWorktreeStore {
       )
       .all() as { b: string }[];
     return new Set(rows.map((r) => r.b));
+  }
+
+  /** §60.12 п.1: every live copy of the thread, in any project. */
+  liveListByThread(threadId: string): CoordinatorWorktreeRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM coordinator_worktrees
+         WHERE coordinator_thread_id = ?
+           AND state IN ('active','archive_pending','held')
+         ORDER BY id`,
+      )
+      .all(threadId) as CoordinatorWorktreeRow[];
   }
 
   /** Bindings whose env plugin-driven cleanup must skip (§16.9). */

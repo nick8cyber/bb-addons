@@ -66,6 +66,7 @@ export const EVENT_KINDS = [
   "coordinator.failover_blocked",
   "coordinator.failover_successor_failed",
   "coordinator.rebind",
+  "coordinator.takeover_refused",
   "copy_lock.broken",
   "plugin.self_reload",
   "release.cleanup",
