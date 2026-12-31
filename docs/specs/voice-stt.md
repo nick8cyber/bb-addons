@@ -342,8 +342,8 @@ split по `\n , ;` → trim → выкинуть пустые → dedup по lo
 после `audioStreamEnd`, хвост ~8 c терялся, а отправка пачкой давала полное
 покрытие. С тех пор Gemini Live закрывает длинные пачки с `1011` / `Input
 stream rate exceeded`, поэтому первые 30 с идут пачкой, остаток — на 1.25×
-(§6.7). Сохранность хвоста в этом режиме вживую не проверена; обязательная
-проверка — [voice-stt-live.md](voice-stt-live.md) §10 п. 13.
+(§6.7). Сохранность хвоста в этом режиме проверена вживую 30.12.2026 на
+записях 45, 60 и 85 с — [voice-stt-live.md](voice-stt-live.md) §10 п. 13.
 
 - `settle`: resolve когда `sinceEnd ≥ 0.8c И sinceLastActivity ≥ 3.0c`;
   poll 80 мс. `lastActivityAt` армируется от setupComplete и обновляется на
