@@ -1,7 +1,7 @@
 ---
 title: Advisor — поддерживаемая копия BB Addons
 status: maintained
-updated: 2026-11-01
+updated: 2026-12-31
 tags: [advisor, review, localization]
 ---
 
@@ -26,6 +26,18 @@ tags: [advisor, review, localization]
 
 `outputLanguage=auto` отключает языковую инструкцию и перевод. Старый переключатель `ru.advisorRussian` больше не управляет ревью. Исторические результаты автоматически не переписываются.
 
+## Компактная карточка над композером
+
+Карточка активного замечания над полем ввода по умолчанию свёрнута в **одну строку** (уровень важности, краткий preview с обрезкой и стрелка раскрытия; 32 px на десктопе, 44 px на мобильных) без лишних заголовков и RPC при сворачивании/раскрытии. В раскрытом виде содержимое ограничено по высоте с внутренней прокруткой, доступно действие «Не проблема» (`Not an issue`), а на мобильных экранах кнопки действий выстраиваются в компактную **сетку 2×2** (`grid-cols-2`) с областью касания не меньше 44 px. Контракт — [docs/specs/advisor-compact-banner.md](../../docs/specs/advisor-compact-banner.md) и [ADR-0005](../../docs/adr/0005-advisor-compact-banner.md).
+
+## Модели и сверка reasoning на `acp-devin`
+
+Для ревьюера на провайдере `acp-devin` действует строгий белый список пар `(model, reasoningLevel)` (PLUG-438, PLUG-524):
+- `swe-2-1-medium` с reasoning `max`;
+- `claude-opus-5-5-medium` с reasoning `high`, `xhigh` или `max`.
+
+Другие модели `acp-devin` (включая `swe-2-flash-medium`) или недопустимые уровни reasoning не предлагаются в выборе и отклоняются серверной проверкой без молчаливой подмены.
+
 ## Управление
 
 | Команда | Назначение |
@@ -49,4 +61,4 @@ npm run build
 
 Перед заменой источника сохранить БД и настройки, дождаться завершения активного ревью и согласовать замену с агентами проекта. Постоянный путь — `bb-addons/plugins/bb-plugin-advisor`. Откат возвращает прежний source; исторические записи БД не удаляются.
 
-[Контракт](../../docs/specs/advisor-language.md) · [Архитектурное решение](../../docs/adr/0001-advisor-language-policy.md).
+[Контракт языка](../../docs/specs/advisor-language.md) · [Контракт компактной карточки](../../docs/specs/advisor-compact-banner.md) · [ADR-0001](../../docs/adr/0001-advisor-language-policy.md) · [ADR-0005](../../docs/adr/0005-advisor-compact-banner.md).

@@ -7,6 +7,8 @@ Install any of them straight from this repository:
 ```bash
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin ru
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin favorite-models
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin usage-pro
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin advisor
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-agy
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-web-gemini
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin pi-gateways
@@ -17,6 +19,10 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin provider-icons
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin execution-defaults
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin dreaming
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin external-compact
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin file-download
+bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin hide-dispatched
 ```
 
 Or from a local clone — handy while developing, since bb reloads a `path:`
@@ -30,7 +36,7 @@ bb plugin install ./plugins/bb-plugin-ru
 
 ### `ru` — Русификатор
 
-Translates the bb interface into Russian: a 2337-entry dictionary, exact-match
+Translates the bb interface into Russian: a 3140-entry dictionary, exact-match
 only, so conversations, code, diffs and anything you type are left alone. A
 globe button in the sidebar footer switches the language in place.
 
@@ -49,33 +55,43 @@ Details in
 
 ### `provider-agy` — Antigravity
 
-Runs bb threads on `agy`, the Antigravity CLI, as a **native provider** rather
-than through ACP: a provider declaration plus a provider bridge, the same shape
-the built-in `provider-claude-code` and `provider-codex` use. Requires `agy` on
-PATH and an authenticated `~/.gemini`.
+Runs bb threads on `agy`, the Antigravity CLI, as a **native provider** over
+its default **`agy acp`** transport (`experimental_acpProviderBridge` +
+`src/acp-wrapper.ts`, declared permission modes `["full", "accept-edits"]`,
+with legacy `stream-json` retained behind `AGY_TRANSPORT=stream-json`).
+Requires `agy` on PATH and an authenticated `~/.gemini`.
 
 What it handles on its own (details in the plugin README):
 
-- **Account pool.** Several Google accounts, one agy HOME each; a thread is
-  pinned to the least-used free account, and on a quota limit the turn moves
-  to a free sibling with a compact handoff.
+- **Account pool and visibility.** Several Google accounts, one agy HOME each;
+  a thread is pinned to the least-used free account, and on a quota limit
+  either waits out short resets (`preserveContextWaitMinutes`, default 15 min)
+  on the same session or rotates to a free sibling with a compact handoff.
+  Account status and manual selection live inside the model menu
+  (`bb/session-options`) and the Info tab with no external banners or pills
+  ([ADR 0099](docs/adr/0099-provider-agy-account-pin-and-switch-visibility.md)).
+- **Native rate-limit protocol.** When the whole pool is cooling down, ACP
+  settles turns with an atomic `provider.rateLimits (blocked)` packet (carrying
+  a finite `resetsAtMs`) and `result` instead of `-32000`, handing retry
+  scheduling to bb's persistent `provider-retry` (PLUG-621/622).
 - **Accounts Google refuses.** Google account verification (`VALIDATION_REQUIRED`
   / "Verify your account to continue") and Terms of Service bans
   (`tos-disabled`) park the account permanently until manual unpark; location
-  refusals park for 2 h; generic eligibility refusals park for 24 h; the turn
-  re-runs on a free sibling; a breaker stops parking after 3 accounts in 10
-  minutes, so a network fault cannot park the whole pool.
+  and `#3501` license refusals park for 2 h; the turn re-runs on a free
+  sibling; a breaker stops parking after 3 accounts in 10 minutes, so a
+  network fault cannot park the whole pool.
 - **Model-aware account selection.** Each account has its own model catalog
   (`accounts-models.json`) polled via `agy models`; turns pick only among
   accounts supporting the model family; senior-tier plans enter via lower
-  `priority` to serve exclusive models directly and common models only as reserve.
-- **Transient failures are retried by bb itself.** Google's own 5xx errors
-  and a frozen agy (stall-kill with no tool running) reach bb tagged so its
-  builtin `provider-retry` re-runs the turn (about 1 minute, doubling, up to
-  4 retries) instead of the thread standing still until someone types.
-- **Stall watchdog.** 15 minutes of silence during a turn with no tool
-  running, 2 hours with a tool in flight (`AGY_STALL_KILL_MS` /
-  `AGY_TOOL_STALL_MS`); the clock starts when the turn is handed to agy.
+  `priority` to serve exclusive models directly and common models only as
+  reserve.
+- **Transient failures, stall & orphan-command watchdogs.** Google's 5xx
+  errors and a frozen agy reach bb tagged for builtin `provider-retry`.
+  Stall watchdog enforces 15 min with no tool / 2 h with a tool in flight
+  (`AGY_STALL_KILL_MS` / `AGY_TOOL_STALL_MS`). On ACP, an orphan background
+  command watchdog reminds the agent after 60 minutes of silence with an open
+  command and stops the turn cleanly after a 3-minute grace window so the
+  thread does not stay stuck ([ADR 0102](docs/adr/0102-provider-agy-orphan-command-watchdog.md)).
 - **Compaction.** bb's `/compact` runs as agy's own compaction. When Google
   refuses it, the bridge compacts by hand: the agent summarizes the old
   conversation and the thread continues on a fresh one that starts from that
@@ -88,9 +104,16 @@ What it handles on its own (details in the plugin README):
   ([spec](docs/specs/provider-agy-installs.md)).
 
 Behaviour contract and decisions:
-[spec](docs/specs/provider-agy-recovery.md),
+[ACP spec](docs/specs/provider-agy-acp.md),
+[recovery spec](docs/specs/provider-agy-recovery.md),
 [ADR 0002](docs/adr/0002-provider-agy-failure-recovery.md),
-[ADR 0003](docs/adr/0003-provider-agy-compaction-fallback.md).
+[ADR 0003](docs/adr/0003-provider-agy-compaction-fallback.md),
+[ADR 0021](docs/adr/0021-provider-agy-acp-transport.md),
+[ADR 0030](docs/adr/0030-provider-agy-model-aware-accounts.md),
+[ADR 0033](docs/adr/0033-provider-agy-installs.md),
+[ADR 0072](docs/adr/0072-provider-agy-rotation-reset-keepalive-and-short-wait.md),
+[ADR 0099](docs/adr/0099-provider-agy-account-pin-and-switch-visibility.md),
+[ADR 0102](docs/adr/0102-provider-agy-orphan-command-watchdog.md).
 
 The README also documents a real trap worth reading before writing any provider
 bridge: how a refused `write_to_file` argument silently costs you a whole run —
@@ -101,23 +124,41 @@ bridge: how a refused `write_to_file` argument silently costs you a whole run �
 Runs bb threads through the native `acp-devin` provider. Its ACP bridge and
 hooks restore bb thread rules after compaction, hide executor threads and
 link them to the coordinator. Requires the `devin` CLI and its hook set.
-PLUG-438 specifies SWE-2.1 with `max` reasoning for Devin subagents.
+Includes discoverable quota RPC (`provider-usage.v1`), four-phase turn
+watchdog and two-stage session self-recovery (Stage 1 `session/load`
+preserving context, Stage 2 `wedged-sessions.json` + `session/new`, PLUG-528).
+For Devin subagents, PLUG-438 specifies SWE-2.1 (`swe-2-1-medium`) with `max`
+reasoning (and PLUG-524 adds `claude-opus-5-5-medium` with `high`/`xhigh`/`max`),
+while [ADR 0088](docs/adr/0088-devin-swe-2-flash-simple-level.md) also permits
+`swe-2-flash-medium` with `medium` for orchestrator routes at the `simple` level.
 
 Details in
+[spec](docs/specs/provider-devin.md),
+[ADR 0088](docs/adr/0088-devin-swe-2-flash-simple-level.md),
 [plugins/bb-plugin-provider-devin/README.md](plugins/bb-plugin-provider-devin/README.md).
 
-### `provider-web-gemini` — Gemini Web (`acp-web-gemini`, legacy: `acp-argon`)
+### `provider-web-gemini` — Gemini Web (`acp-web-gemini`, `acp-argon`, `acp-web-gemini-aistudio`)
 
-Runs bb threads on Google Gemini's web interface (`gemini.google.com`) without
-API keys as an `acp-web-gemini` (or `acp-argon`) ACP provider over Chrome DevTools Protocol
-(`playwright` or `playwright-core`). Used by orchestrator presets (`web-gemini-review`, `web-gemini-research`, legacy: `argon-review`, `argon-research`).
+Registers **three** keyless ACP providers over Chrome DevTools Protocol
+(`playwright` or `playwright-core`): **`acp-web-gemini`** (`gemini.google.com`),
+backward-compatible **`acp-argon`**, and **`acp-web-gemini-aistudio`** (Google
+AI Studio). Used by orchestrator presets (`web-gemini-review`,
+`web-gemini-research`, legacy: `argon-review`, `argon-research`).
 
-- **Account pool and state.** Multiple Google accounts in `pool.json` with
-  exclusive per-turn leases (`accounts-state.json`), quotas, and automatic
-  rotation on rate-limits for new chats.
-- **Reasoning levels.** Maps `thought_level` (`low`, `medium`, `high`) to
-  Gemini thinking modes (`fast`, `thinking`, `pro`), with strict checks on
-  disabled/quota-limited levels and reset-time parsing.
+- **Account pool, ordering and busy wait.** Multiple Google accounts in
+  `pool.json` with exclusive per-turn leases (`accounts-state.json`), per-site
+  health state, and per-model `accountOrder` (including strict `!<id>`
+  exclusions) and `busyWaitMs` controls
+  ([ADR 0097](docs/adr/0097-web-gemini-account-order-and-busy-refusal.md)).
+- **Inner agent & read tools.** An internal context-collection and answer
+  application agent ([ADR 0034](docs/adr/0034-provider-web-gemini-inner-agent.md))
+  paired with bounded read-only file/search tool rounds
+  ([tools spec](docs/specs/provider-web-gemini-tools.md)).
+- **Reasoning levels & empty-answer recovery.** Maps `thought_level` (`low`,
+  `medium`, `high`) to Gemini thinking modes (`fast`, `thinking`, `pro`) with
+  quota checks; on AI Studio, empty answers trigger two-step recovery (follow-up
+  ask, then a new chat with full accumulated tool context) instead of losing
+  collected work ([ADR 0098](docs/adr/0098-web-gemini-empty-answer-recovery.md)).
 - **Resource hygiene.** Multi-turn streaming with DOM isolation
   (`findTurnTarget`), prompt paste safety for large context (>500 chars),
   stop-button cancel handling, and automatic idle tab parking to `about:blank`
@@ -130,25 +171,35 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 Architecture and design contract:
-[spec](docs/specs/provider-argon.md),
+[Gemini Web spec](docs/specs/provider-argon.md),
+[AI Studio spec](docs/specs/provider-web-gemini-aistudio.md),
+[inner-agent spec](docs/specs/provider-web-gemini-inner-agent.md),
+[tools spec](docs/specs/provider-web-gemini-tools.md),
 [ADR 0027](docs/adr/0027-provider-argon-acp.md),
+[ADR 0034](docs/adr/0034-provider-web-gemini-inner-agent.md),
+[ADR 0097](docs/adr/0097-web-gemini-account-order-and-busy-refusal.md),
+[ADR 0098](docs/adr/0098-web-gemini-empty-answer-recovery.md),
 [plugins/bb-plugin-provider-web-gemini/README.md](plugins/bb-plugin-provider-web-gemini/README.md).
 
 ### `pi-gateways`
 
-Offers the free models of **OpenCode Zen** and the **Kilo Code gateway** to the
-`pi` provider over their HTTP APIs, so neither CLI has to run — on our machine
-that took two 650 MB bridge processes out of the picture. Credentials are read
-from the stores those CLIs already keep and are never copied into config;
-`models.json` holds only a reader command. Selection is by price, so paid models
-are never offered.
+Connects **Google AI Studio**, **TokenRouter**, **OpenRouter**, **NVIDIA Build**,
+**Radeon Cloud**, free models of **OpenCode Zen** and the **Kilo Code gateway**,
+plus **Custom** endpoints to the `pi` provider over HTTP APIs, so heavyweight
+CLI bridges never have to run. Manages and adopts **every** provider entry in
+`~/.pi/agent/models.json` with drift detection, collision-safe id allocation,
+and reference-only credential storage (`!command` / `$VAR`, never literal keys).
+Free-model gateways select strictly by price; unpriced catalogues (Google AI
+Studio, NVIDIA Build, Radeon Cloud) require explicit model selection.
 
 ```bash
 bb pi-gateways status
+bb pi-gateways presets
+bb pi-gateways list
 bb pi-gateways refresh
 ```
 
-Design notes, including the two traps it exists to avoid, are in
+Design notes, adoption rules, and the two traps it exists to avoid are in
 [plugins/bb-plugin-pi-gateways/README.md](plugins/bb-plugin-pi-gateways/README.md).
 
 ### `speak` 🔊
@@ -181,11 +232,17 @@ Details in [plugins/bb-plugin-speak/README.md](plugins/bb-plugin-speak/README.md
 A live voice call with the bb coordinator over the Gemini Live API: talk, interrupt,
 and let it read threads, message agents, and start them — the last only after you
 say «запускай». The call is relayed by the bb server, so Google sees the bb host,
-never your device. One `gemini-4-live` session with tools (Extended is off, ADR-0006
-rev. 2). Three kinds of call: to the coordinator, about a thread, and about a project
-with its MCP connectors from an owner-approved registry. Every write is confirmed by a
-server-side gate (voice «да» / buttons); confirmation rules and accepted residual risks
-are in ADR-0012.
+never your device. Audio playback uses a streaming 24 kHz `AudioWorklet` player
+([ADR 0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md)).
+One `gemini-4-live` session with tools (Extended is off, ADR-0006 rev. 2).
+**Four kinds of call**: to the coordinator, about a thread, about a project with
+its MCP connectors from an owner-approved registry, and about a specific message
+([ADR 0026](docs/adr/0026-live-call-message-call.md)). A configurable "Second Brain"
+engine defaults to **Gemini Helium** (`agy` / `high`), lets you pick any provider,
+model, and reasoning level available on the host, and falls back to **Gemini 3.5
+Flash Lite** via the plugin's API keys ([ADR 0089](docs/adr/0089-live-call-brain-engines.md)).
+Every write is confirmed by a server-side gate (voice «да» / buttons); confirmation
+rules and accepted residual risks are in ADR-0012.
 
 ```bash
 bb call status
@@ -196,15 +253,17 @@ Two Gemini API keys go into the plugin's secret setting at install; nothing else
 
 [Spec](docs/specs/live-call.md),
 [contract](docs/specs/live-call-contract.md),
-ADRs [0005](docs/adr/0005-live-call-server-relay.md)–[0012](docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](docs/adr/0017-live-call-project-brain.md), [0020](docs/adr/0020-live-call-fast-confirmation.md), [0026](docs/adr/0026-live-call-message-call.md), [0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md),
+[project brain spec](docs/specs/live-call-project-brain.md),
+ADRs [0005](docs/adr/0005-live-call-server-relay.md)–[0012](docs/adr/0012-live-call-voice-confirmation-rules.md), [0017](docs/adr/0017-live-call-project-brain.md), [0020](docs/adr/0020-live-call-fast-confirmation.md), [0026](docs/adr/0026-live-call-message-call.md), [0054](docs/adr/0054-live-call-worklet-playback-and-bridge-hardening.md), [0089](docs/adr/0089-live-call-brain-engines.md),
 [plugin README](plugins/bb-plugin-live-call/README.md).
 
 ### `voice-stt` 🎙️ — Gemini STT Live Voice (voice input)
 
-Voice input for bb in two modes:
+Voice input for bb (`0.1.32`) in two modes:
 
 - **Native mic** in the composer. bb hands the recording to the plugin's
-  `ai.voice.transcribe` service: Gemini Live, then Codex, then Groq as fallbacks.
+  `ai.voice.transcribe` service: Gemini Live, then Codex, then Groq as fallbacks
+  (with Whisper silence-hallucination filtering).
 - **Live dictation**: a floating mic button you can drag anywhere. Tap to start and
   tap again to stop, hold to talk, or drag to move it. Speech streams to Gemini Live
   while you talk, and the text lands in the composer draft 1–2 s after you stop.
@@ -223,9 +282,9 @@ Voice input for bb in two modes:
   If on-the-fly decoding fails, the whole file is transcribed when you stop.
 - **Queued messages**: if a queued message is open for editing, dictation goes into
   that editor, unless the cursor is in the bottom composer.
-- **Unstable networks and long recordings**: a dropped WebSocket reconnects while you
-  keep talking. Audio is paced into Gemini Live (a 30 s burst, then 1.25x real time)
-  to stay within its input rate limit.
+- **Unstable networks and long recordings**: `Screen Wake Lock` keeps mobile active,
+  a dropped WebSocket reconnects while you keep talking, and audio is paced into
+  Gemini Live (a 30 s burst, then 1.25x real time) to stay within its input rate limit.
 
 ```bash
 bb voice-stt status
@@ -239,7 +298,8 @@ and a Groq key is optional.
 [spec (live dictation)](docs/specs/voice-stt-live.md),
 ADRs [0014](docs/adr/0014-voice-stt-live-floating-button.md),
 [0016](docs/adr/0016-voice-stt-mic-capture.md),
-[0063](docs/adr/0063-voice-stt-zero-loss-dictation.md).
+[0063](docs/adr/0063-voice-stt-zero-loss-dictation.md),
+[plugin README](plugins/bb-plugin-voice-stt/README.md).
 
 ### `privacy-blur`
 
@@ -262,24 +322,30 @@ anything waiting on you are never folded away, so the limit only ever hides
 chats you are done with.
 
 It replaces bb's thread list through the exclusive
-`experimental_threadList` slot, so it also rebuilds what a row does: open,
-open in split, pin, read/unread, inline rename, archive, delete, the status
-indicator and bb's keyboard-shortcut DOM contract. What it does not rebuild —
-list virtualization, project sections, pull-request badges — is listed in the
-plugin README, along with the Settings switch that brings bb's own list back.
+`experimental_threadList` slot, rebuilding open, open in split, pin,
+read/unread (including `unreadFirst` sorting and the green dot for unread
+successful completions, PLUG-479), inline rename, archive, delete, status
+indicators, bb's keyboard-shortcut DOM contract, and **multi-select**
+(`Shift+Click` range / `Shift+Cmd/Ctrl+Click` toggle, bulk actions menu,
+`Cmd/Ctrl+C` `@thread:` copy, and batch dragging via `dragThreadIds`, PLUG-627).
+Upstream SDK parity is guarded by `npm run check:upstream`.
 
-The plugin also carries bb's screen-space fixes: it caps the whole message
-composer (text + attachments + toolbar) at one third of the working area on
-desktop and mobile, with overflow absorbed by the editor's own scroll —
-[spec](docs/specs/composer-viewport-cap.md),
-[ADR 0019](docs/adr/0019-composer-viewport-cap.md).
+The plugin also carries bb's screen-space and theme fixes:
+- caps the whole message composer (text + attachments + toolbar) at one third
+  of the working area on desktop and mobile ([composer spec](docs/specs/composer-viewport-cap.md),
+  [ADR 0019](docs/adr/0019-composer-viewport-cap.md));
+- folds sidebar navigation into a top chrome icon row ([nav-icon-row spec](docs/specs/nav-icon-row.md));
+- auto-syncs the `System` theme with `prefers-color-scheme` on focus, visibility
+  return, and every 45 s ([ADR 0052](docs/adr/0052-system-theme-sync.md)).
 
 ```bash
 bb plugin config compact-ui set visibleThreads 10
 ```
 
-Details in
-[plugins/bb-plugin-compact-ui/README.md](plugins/bb-plugin-compact-ui/README.md).
+[Spec](docs/specs/compact-ui.md),
+[nav-icon-row spec](docs/specs/nav-icon-row.md),
+[ADR 0052](docs/adr/0052-system-theme-sync.md),
+[plugin README](plugins/bb-plugin-compact-ui/README.md).
 
 ### `thread-timestamps`
 
@@ -328,7 +394,7 @@ Details in
 
 ### `housekeeping`
 
-Scheduled cleanup of archived threads, working copies/worktrees, disk artifacts, and temporary directories, with fail-closed protection checks for active orchestrator tasks and rescue work.
+Scheduled cleanup of archived threads (including `.jsonl.zst` cold storage offloading via `threads.coldStore` and optional retention cleanup), working copies/worktrees, disk artifacts, and temporary directories, with fail-closed protection checks for active orchestrator tasks and rescue work (including `undeliveredRescueRecordedAtMs` expiry timestamps from `orchestrator.housekeepingProtection`).
 
 ```bash
 bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin housekeeping
@@ -346,24 +412,62 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 
 [Spec](docs/specs/execution-defaults.md), [ADR 0090](docs/adr/0090-execution-defaults-plugin.md), [plugin README](plugins/bb-plugin-execution-defaults/README.md).
 
-## Themes
+### `usage-pro`
 
-### `arctic-ledger`
+Multi-account provider quota panel and sidebar footer with reset countdowns, replacing builtin `provider-usage`:
+- **OpenAI Codex** (native + Pi routes, canonical account deduplication, and bounded auto-retry on `workspace_member_credits_depleted` via bb's native thread queue);
+- **Claude Code** (session/weekly windows and external `claude-key` billing toggle between subscription and API tokens);
+- **Google Antigravity** (`agy` pool via native `agy --output-format json -p /usage`, pool-less `direct` mode, `install:` / `Parked:` / `Out of rotation` markers) and **Google AI Ultra via Pi** (`agy:pi-ultra`);
+- **Devin** (`acp-devin` via discoverable `provider-usage.v1` RPC) and **Gemini Web** (`acp-argon` reading `provider-web-gemini`'s `accounts-usage.json`);
+- **All Machines** aggregation across enrolled hosts with optional footer bars.
 
-A high-contrast blue light theme with a matching dark appearance.
+[Account display spec](docs/specs/usage-account-display.md),
+[All Machines spec](docs/specs/usage-pro-all-machines.md),
+[Claude key toggle spec](docs/specs/usage-pro-claude-key-toggle.md),
+[ADR 0004](docs/adr/0004-usage-account-display.md),
+[ADR 0029](docs/adr/0029-usage-pro-native-google-sources.md),
+[ADR 0067](docs/adr/0067-devin-usage-tracking.md),
+[ADR 0088](docs/adr/0088-devin-swe-2-flash-simple-level.md),
+[plugin README](plugins/bb-plugin-usage-pro/README.md).
 
-```bash
-cp -r themes/arctic-ledger "$(bb theme dir)/"
-bb theme set arctic-ledger
-```
+### `advisor`
 
-## Layout
+Independent thread reviewer (maintained MIT fork of `salemsayed/bb-plugin-advisor`): checks work before completion, tracks finding chains, and surfaces review failures honestly instead of silent approval. Enforces Russian output with automatic translation (`outputLanguage=ru`), renders a compact single-row collapsible card above the composer with a 2×2 action button grid on mobile, and validates `acp-devin` reviewer pairs (`swe-2-1-medium` + `max`, `claude-opus-5-5-medium` + `high|xhigh|max`).
 
-```
-.bb/plugins.json   manifest bb reads when installing from a git URL
-plugins/           one directory per plugin, each with its own README
-themes/            one directory per theme
-```
+[Language spec](docs/specs/advisor-language.md),
+[compact banner spec](docs/specs/advisor-compact-banner.md),
+[ADR 0001](docs/adr/0001-advisor-language-policy.md),
+[ADR 0005](docs/adr/0005-advisor-compact-banner.md),
+[plugin README](plugins/bb-plugin-advisor/README.md).
+
+### `dreaming`
+
+Two-stage consolidation for `bb memory` and Markdown knowledge bases: a 0-token read-only Pre-Scanner, a 3-Gate `dream-sweep` scheduler (off by default), semantic synthesis in a hidden `readonly`/`accept-edits` thread, deterministic 6-signal REM/Deep-Sleep scoring, pre-mutation `dream_backups` snapshots with one-step `undo`, a full UI panel/inspector with pending badge, and an out-of-process read-only orchestrator connector.
+
+[Spec](docs/specs/dreaming.md),
+[ADR 0085](docs/adr/0085-dreaming-plugin-architecture.md),
+[plugin README](plugins/bb-plugin-dreaming/README.md).
+
+### `external-compact`
+
+Compresses cooled-off bb threads outside the provider session via AI Studio Gemini (configurable `model`, default `gemini-3.6-flash`, 1–2 API keys with 429 rotation, hierarchical chunking above ~800k tokens, explicit `too_large` refusal instead of silent truncation). Surfaces a `⏳ compact?` cache-expiry badge on idle/error threads, propagates `reasoningLevel` to the continuation thread, and enforces pre-export validation on `acp-devin` when model or reasoning is unknown.
+
+[Spec](docs/specs/external-compact.md),
+[plugin README](plugins/bb-plugin-external-compact/README.md).
+
+### `file-download`
+
+Explicit download banner above file previews in bb web/PWA via `experimental_saveFile` (no auto-download on open, 100 MB size cap), built-in `<iframe>` PDF preview when `navigator.pdfViewerEnabled` is true (reusing one fetched Blob), and remote `hostId` resolution across `workspace`, `host`, and `thread-storage` sources.
+
+[Spec](docs/specs/file-download.md),
+[plugin README](plugins/bb-plugin-file-download/README.md).
+
+### `hide-dispatched`
+
+Automatically hides child threads (`parentThreadId`, keeping user forks visible when `hideForks=false`) and dispatches from tracked plugins (`visibility: "hidden"`) out of the sidebar, with `bb hide-dispatched status|on|off|sweep` CLI controls.
+
+[Spec](docs/specs/hide-dispatched.md),
+[plugin README](plugins/bb-plugin-hide-dispatched/README.md).
 
 ### `server-switcher` — Compact server selector
 
@@ -394,6 +498,25 @@ bb plugin install git:https://github.com/nick8cyber/bb-addons.git@main --plugin 
 ```
 
 [Spec](docs/specs/provider-icons.md), [ADR 0087](docs/adr/0087-provider-icons-for-hand-declared-acp-agents.md), [plugin README](plugins/bb-plugin-provider-icons/README.md).
+
+## Themes
+
+### `arctic-ledger`
+
+A high-contrast blue light theme with a matching dark appearance.
+
+```bash
+cp -r themes/arctic-ledger "$(bb theme dir)/"
+bb theme set arctic-ledger
+```
+
+## Layout
+
+```
+.bb/plugins.json   manifest bb reads when installing from a git URL
+plugins/           one directory per plugin, each with its own README
+themes/            one directory per theme
+```
 
 ## Development
 

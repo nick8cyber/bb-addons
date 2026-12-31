@@ -17,8 +17,10 @@ deliverable on the generic ACP dialect (thread.start is gated on adapter
 capabilities). The legacy stream-json bridge stays available behind
 `AGY_TRANSPORT=stream-json` for one release as a no-deploy rollback.
 
-Built and verified against **bb 0.40.0** (`@get-bb/plugin-sdk` 0.4.21), which
-speaks **provider bridge protocol version 2** and thread-delta grammar v3.
+Built and verified against **bb 0.52+** (`@get-bb/plugin-sdk` `0.6.x`, currently
+`0.6.132`), speaking **provider bridge protocol version 2** and thread-delta
+grammar v3 (including `bb/session-options` account selection in the model menu
+and native `provider.rateLimits` snapshots).
 
 ## Setup
 
@@ -90,15 +92,14 @@ on its own surfaces when a host has no working agy.
 
 ## Before you install it
 
-**Threads on this provider run without approval prompts.** agy's stream-json
-has no approval back channel — there is no message the bridge could answer a
-permission request with — so the bridge declares a single permission mode,
-`full`, and starts agy with `--dangerously-skip-permissions`. A thread on agy
-reads, writes and runs commands in its workspace directory without asking
-first. Give it a directory you would let an unattended process edit. This is a
-property of the CLI's dialect, not a default this plugin could flip; if agy
-grows a `control_request`/`control_response` channel, the bridge can declare
-the narrower modes and this paragraph goes away.
+**Permission modes and unattended execution.** On the default **`agy acp`**
+transport the provider declares `["full", "accept-edits"]`. Turns run in
+**`full`** mode — and every turn on the legacy `stream-json` fallback
+(`AGY_TRANSPORT=stream-json`, which has no approval back channel and launches
+`agy` with `--dangerously-skip-permissions`) — read, write and run commands in
+the workspace directory without approval prompts. Give `full`-mode threads (or
+`stream-json` sessions) a directory you would let an unattended process edit;
+use `accept-edits` on ACP when you want non-edit actions gated by approvals.
 
 **What the bridge writes down.** `bridge.log`, in the plugin's data directory,
 records the agy command line, `HOME`, `PATH` and agy's stderr — the daemon
