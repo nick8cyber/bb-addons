@@ -7986,7 +7986,7 @@ bb orchestrator takeover <старый тред> [--stop-old] [--dry-run] [--jso
 - `plugins/bb-plugin-orchestrator/server.ts`: проброс `pipe`.
 - Документы: `docs/adr/0108-orchestrator-janitor-fast-sweep.md` [new], `docs/specs/acceptance/PLUG-554.md` [new].
 
-## 63. Ревизия 34.95: уборщик видит все среды (`PLUG-644`)
+## 63. Ревизия 34.95: уборщик видит все среды (`PLUG-644`, [ADR-0110](../adr/0110-orchestrator-janitor-paged-envs-and-git-launcher.md))
 
 **Зачем.** `listEnvironments` зовёт `bb environment list --json` без `--limit`, а CLI по умолчанию отдаёт 200 строк, от старых к новым. На стенде сред больше 800, и уборщик каждый час смотрит на 200 самых старых. Ни у одной из них каталога уже нет, поэтому плановый проход живые копии не убирает совсем: их чистит только `taskCleanup` после выкладки. Раздел даёт уборщику полный список, запрещает делать выводы из неполного и убирает то, из-за чего полный проход останавливал бы сервер BB на минуты.
 
@@ -8000,7 +8000,7 @@ bb orchestrator takeover <старый тред> [--stop-old] [--dry-run] [--jso
 | §62.6 | команды чтения git запускают два процесса-помощника, а не сервер BB (§63.6) |
 | §62.10 п.4–5, §62.12 | расчёт на полный объём заменён замером (§63.6) |
 
-**Что не меняется.** Условия удаления §15–§17, проверки перед архивом, §62.2–§62.5 и §62.7–§62.9, причины удержания, настройки `janitor`, чтение списка тредов §17.4. Нового ADR нет: это доводка [ADR-0060](../adr/0060-orchestrator-janitor-blind-spots.md) и [ADR-0108](../adr/0108-orchestrator-janitor-fast-sweep.md). Договор приёмки — [PLUG-644](acceptance/PLUG-644.md) [new].
+**Что не меняется.** Условия удаления §15–§17, проверки перед архивом, §62.2–§62.5 и §62.7–§62.9, причины удержания, настройки `janitor`, чтение списка тредов §17.4. Решение и отвергнутые варианты — [ADR-0110](../adr/0110-orchestrator-janitor-paged-envs-and-git-launcher.md) [new]; он дополняет [ADR-0060](../adr/0060-orchestrator-janitor-blind-spots.md) и [ADR-0108](../adr/0108-orchestrator-janitor-fast-sweep.md). Договор приёмки — [PLUG-644](acceptance/PLUG-644.md) [new].
 
 ### 63.1 Что измерено
 
@@ -8190,4 +8190,4 @@ bb orchestrator takeover <старый тред> [--stop-old] [--dry-run] [--jso
 - `plugins/bb-plugin-orchestrator/server.ts`: `janitor run` завершается ошибкой, когда список не доказан или помощники упали дважды.
 - `plugins/bb-plugin-orchestrator/tests/janitor-env-list.test.ts` [new]; поддельный CLI прежних тестов — по договору.
 - Миграций и новых настроек нет.
-- Документы: `docs/specs/acceptance/PLUG-644.md` [new].
+- Документы: `docs/adr/0110-orchestrator-janitor-paged-envs-and-git-launcher.md` [new], `docs/specs/acceptance/PLUG-644.md` [new]; `docs/adr/0108-orchestrator-janitor-fast-sweep.md` — пометка к остаточному риску 1.
