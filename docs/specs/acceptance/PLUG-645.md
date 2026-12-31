@@ -18,8 +18,8 @@
 | Файл | Что меняется |
 |---|---|
 | `src/ui/composerTarget.ts` [new] | `resolveComposerTarget`, `isFollowUpComposerFocused` [new], типы; без импортов React, SDK и `node:*` |
-| `src/ui/RecordingOverlay.tsx` | `useBbContext`, вызовы нового модуля, `pressTarget` [new] |
-| `src/ui/recorder.ts` | `ComposerTarget.scope` [new], выбор `dest` [new] в `deliver` |
+| `src/ui/RecordingOverlay.tsx` | `useBbContext`, вызовы нового модуля, `pressTarget` [new], опция `ignoreFollowUpFocus` [new] в резолвере |
+| `src/ui/recorder.ts` | `ComposerTarget.scope` [new], опция резолвера `ignoreFollowUpFocus` [new], `initialQueuedKey` [new] в `pressStart`, выбор `dest` [new] в `deliver` |
 | `package.json`, `STATUS.md` | Версия `0.1.32`, факты и число тестов |
 | `tests/composer-target.test.ts` [new], `tests/recorder.test.ts` | Критерии Q1–Q8 |
 
@@ -47,15 +47,16 @@
 | № | Условие | Ожидание |
 |---|---|---|
 | Q6 | Старт с `queued(thr_1, qm_1)`, в нём текст «Проверь логи»; финал «и перезапусти» | В `queued` вставлено `" и перезапусти"` с `at: "end"`; в `thread(thr_1)` вставок нет |
-| Q7а | Старт с `thread(thr_1)`; до финала резолвер начал отдавать `queued(thr_1, qm_1)` с непустым текстом | Вставка с ведущим пробелом в `queued(thr_1, qm_1)`, на десктопе `focus` у него же; `thread(thr_1)` не тронут |
+| Q7а | Старт с `thread(thr_1)`, редактор не открыт (резолвер отдаёт `thread(thr_1)`); до финала резолвер начал отдавать `queued(thr_1, qm_1)` с непустым текстом | Вставка с ведущим пробелом в `queued(thr_1, qm_1)`, на десктопе `focus` у него же; `thread(thr_1)` не тронут |
 | Q7б | То же, но резолвер отдаёт `thread(thr_2)` / `queued(thr_2, qm_9)` | Вставка в исходный `thread(thr_1)`; чужой композер не тронут |
+| Q7в | Старт с `thread(thr_1)`, хотя редактор уже открыт: `targetResolver({ ignoreFollowUpFocus: true })` отдаёт `queued(thr_1, qm_1)`, без опции — `thread(thr_1)`. К финалу резолвер и без опции отдаёт: тот же `queued(thr_1, qm_1)` / `queued(thr_1, qm_2)` / `queued(thr_1, qm_1)` с другим `key` (новый сеанс правки) | Вставка в `thread(thr_1)`, `queued` не тронут / в `queued(thr_1, qm_2)` / в `queued(thr_1, qm_1)` нового сеанса; в двух последних случаях `thread(thr_1)` не тронут |
 | Q8 | Старт с `queued(thr_1, qm_1)`; к финалу его `insert` бросает `This composer is no longer available.`, резолвер отдаёт `thread(thr_1)` | `phase: "done"`, `inserted: false`, `finalText` — распознанный текст; в `thread(thr_1)` вставок нет |
 
-`pressTarget` и `useBbContext` в `RecordingOverlay.tsx` юнитами не покрыты: их подтверждают `npm run typecheck`, чтение кода на ревью и ручная проверка.
+`pressTarget`, `useBbContext` и передача `ignoreFollowUpFocus` в `RecordingOverlay.tsx` юнитами не покрыты: их подтверждают `npm run typecheck`, чтение кода на ревью и ручная проверка.
 
 ## Мутации
 
-Каждую правку внести, увидеть падение, вернуть. Варианты (а)–(в) проверяются по отдельности. Результат — в отчёте.
+Каждую правку внести, увидеть падение, вернуть. Варианты (а)–(г) проверяются по отдельности. Результат — в отчёте.
 
 | № | Мутация | Падает |
 |---|---|---|
@@ -63,7 +64,7 @@
 | M2 | Искать `queued-message` с начала списка | Q2 |
 | M3 | (а) не учитывать `followUpFocused`; (б) убрать из `isFollowUpComposerFocused` проверку `[data-queued-message-inline-editor]` | (а) Q3а; (б) Q3б |
 | M4 | Убрать отбор по `activeThreadId` | Q4а, Q4б |
-| M5 | В `deliver`: (а) всегда `dest = target`; (б) убрать сравнение `threadId`; (в) в `catch` повторить вставку в `live` | (а) Q7а; (б) Q7б; (в) Q8 |
+| M5 | В `deliver`: (а) всегда `dest = target`; (б) убрать сравнение `threadId`; (в) в `catch` повторить вставку в `live`; (г) убрать условие `live.key !== initialQueuedKey` | (а) Q7а; (б) Q7б; (в) Q8; (г) Q7в |
 
 ## Проверки этапа `spec`
 

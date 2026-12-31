@@ -156,6 +156,11 @@
    тот же `resolveComposerTarget` (п. 1). `ComposersBridge` отдаёт его
    рекордеру через `setTargetResolver` и обновляет при смене списка
    композеров или `threadId`; фокус читается при каждом вызове.
+   Тип резолвера — `(opts?: { readonly ignoreFollowUpFocus?: boolean }) =>
+   ComposerTarget | null`: при `ignoreFollowUpFocus: true` [new]
+   `ComposersBridge` передаёт `followUpFocused: false`, иначе — ответ
+   `isFollowUpComposerFocused()`. Опцию использует только `pressStart`
+   (§3.3).
 
 ### 3.2. Оверлей записи (`experimental_appOverlay`)
 
@@ -225,11 +230,21 @@
 - **Подхват редактора отложенного сообщения (`0.1.32`, PLUG-645).**
   `ComposerTarget` получает необязательное `scope` [new] (`kind`,
   `threadId`, `queuedMessageId`, `projectId`). В `deliver` при ненулевом
-  `target` один раз читается `live = targetResolver?.() ?? null`:
+  `target` один раз читается `live = targetResolver?.() ?? null`.
+
+  Подхватывается только редактор, открытый **после** старта. Для этого
+  `pressStart`, начиная запись, рядом с присвоением `target` один раз
+  вызывает `targetResolver?.({ ignoreFollowUpFocus: true })` и пишет в
+  `initialQueuedKey` [new] `key` ответа, если его `scope.kind ===
+  "queued-message"`, иначе `null`. Каждый новый старт перезаписывает
+  значение; повторное нажатие, которое завершает запись, его не трогает.
+  `key` у bb свой на каждый сеанс правки, поэтому то же сообщение, закрытое
+  и открытое заново во время записи, — новый редактор.
 
   | `target` на старте | `live` при вставке | Куда вставляем (`dest`) |
   |---|---|---|
-  | `thread` с непустым `threadId` | `queued-message` с тем же `threadId` | `live` |
+  | `thread` с непустым `threadId` | `queued-message` с тем же `threadId`, `live.key !== initialQueuedKey` | `live` |
+  | `thread` с непустым `threadId` | `queued-message` с тем же `threadId`, `live.key === initialQueuedKey` | `target` |
   | `thread` | `thread` или `queued-message` другого треда | `target` |
   | `queued-message` | любой | `target` |
   | прочее | любой | `target` |
@@ -241,10 +256,9 @@
   available.`: `inserted = false`, текст остаётся на плашке для
   копирования. В нижнее поле он **не** вставляется.
 
-  **Граница:** `deliver` не помнит, был ли редактор открыт уже на старте.
-  Если запись начата с курсором в нижнем поле при открытом редакторе того
-  же треда, а к вставке курсор оттуда ушёл (клик по плашке, свёрнутая
-  клавиатура), текст попадёт в редактор.
+  Вторая строка таблицы — запись, начатая с курсором в нижнем поле при уже
+  открытом редакторе: выбор пользователя сохраняется, даже если к вставке
+  курсор оттуда ушёл (клик по плашке, свёрнутая клавиатура).
 - **Экран не гаснет (`0.1.31`).** Рекордер держит
   `navigator.wakeLock?.request("screen")` во всех фазах `recording` /
   `reconnecting` / `finishing`:
@@ -1541,7 +1555,8 @@ WS-сервером на `node:http` (`upgrade` + кадрирование RFC 6
     - «Редактировать», на телефоне свернуть клавиатуру, диктовать через FAB
       → текст в конце правки, нижнее поле не изменилось;
     - редактор открыт, курсор в нижнем поле, FAB → запись → FAB → текст в
-      нижнем поле;
+      нижнем поле; то же с завершением тапом по плашке, а на телефоне — со
+      свёрнутой во время записи клавиатурой;
     - начать диктовку в нижнее поле, во время записи открыть «Редактировать»
       в том же треде → текст в правке;
     - начать диктовку в правку и отменить её до конца записи → текст на
@@ -1611,5 +1626,5 @@ PLUG-645 (`0.1.32`):
 - `docs/specs/acceptance/PLUG-645.md` [new]
 - `plugins/bb-plugin-voice-stt/src/ui/composerTarget.ts` [new]: `ScopedComposerLike` [new], `ResolveComposerTargetOptions` [new] (`activeThreadId` [new], `followUpFocused` [new]), `isFollowUpComposerFocused` [new], `resolveComposerTarget` (перенесена из `RecordingOverlay.tsx`), внутренняя `pickFrom` [new]
 - `plugins/bb-plugin-voice-stt/src/ui/RecordingOverlay.tsx`: `FabGesture.pressTarget` [new]
-- `plugins/bb-plugin-voice-stt/src/ui/recorder.ts`: поле `ComposerTarget.scope` [new], локальная `dest` [new] в `deliver`
+- `plugins/bb-plugin-voice-stt/src/ui/recorder.ts`: поле `ComposerTarget.scope` [new], опция резолвера `ignoreFollowUpFocus` [new], `initialQueuedKey` [new], локальная `dest` [new] в `deliver`
 - `plugins/bb-plugin-voice-stt/tests/composer-target.test.ts` [new]
