@@ -5,10 +5,11 @@
  * «копировать» для финала, который не удалось вставить (§3.3).
  */
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
-import { useComposers, useSettings } from "@get-bb/plugin-sdk/app";
+import { useBbContext, useComposers, useSettings } from "@get-bb/plugin-sdk/app";
 
 import { MicGlyph } from "./MicGlyph.js";
 import { isDesktop } from "./capture.js";
+import { isFollowUpComposerFocused, resolveComposerTarget } from "./composerTarget.js";
 import { fabMoveAction, fabStateClass, type FabGestureMode } from "./fabGesture.js";
 import {
   FAB_MARGIN,
@@ -27,27 +28,22 @@ import {
   type RecorderView,
 } from "./recorder.js";
 
-type ComposerList = readonly (ComposerTarget & { scope?: { kind?: string } })[];
-
 /**
- * Предпочитаем композер треда — «primary» на экране треда; иначе первый
- * on-screen (new-thread, queued-message). Нет композеров — «no-target»:
- * финал остаётся в оверлее с «копировать» (§3.1 п. 3–4).
- */
-function resolveComposerTarget(list: ComposerList): ComposerTarget | null {
-  return list.find((c) => c.scope?.kind === "thread") ?? list[0] ?? null;
-}
-
-/**
- * Мост useComposers → синглтон: хуки недоступны из обычных функций,
- * а резолвер цели нужен футеру и команде (§3.1 п. 2–3).
+ * Мост useComposers + useBbContext → синглтон: хуки недоступны из обычных функций,
+ * а резолвер цели нужен футеру, команде и подхвату редактора (§3.1 п. 3, §3.3).
  */
 function ComposersBridge() {
   const composers = useComposers();
+  const { threadId } = useBbContext();
   useEffect(() => {
-    voiceRecorder.setTargetResolver(() => resolveComposerTarget(composers as ComposerList));
+    voiceRecorder.setTargetResolver((opts) =>
+      resolveComposerTarget(composers as readonly ComposerTarget[], {
+        activeThreadId: threadId,
+        followUpFocused: opts?.ignoreFollowUpFocus === true ? false : isFollowUpComposerFocused(),
+      }),
+    );
     return () => voiceRecorder.setTargetResolver(null);
-  }, [composers]);
+  }, [composers, threadId]);
   return null;
 }
 
@@ -77,6 +73,8 @@ interface FabGesture {
    * drag — переносим кнопку.
    */
   mode: FabGestureMode;
+  /** Цель вставки, зафиксированная синхронно на касании (§3.1). */
+  pressTarget: ComposerTarget | null;
   timer: ReturnType<typeof setTimeout> | null;
   primeTimer: ReturnType<typeof setTimeout> | null;
   last: { left: number; top: number } | null;
@@ -189,6 +187,7 @@ const DEFAULT_RATIO: FabRatio = { xr: 1, yr: 0.5 };
  */
 function FloatingMic() {
   const composers = useComposers();
+  const { threadId } = useBbContext();
   const view = useSyncExternalStore(voiceRecorder.subscribe, voiceRecorder.getSnapshot);
   const area = useVisibleArea();
   const [ratio, setRatio] = useState<FabRatio | null>(() => loadFabRatio());
@@ -200,7 +199,11 @@ function FloatingMic() {
 
   const local = ratioToPx(ratio ?? DEFAULT_RATIO, area.w, area.h);
   const style = { left: area.x + local.left, top: area.y + local.top, right: "auto" };
-  const target = (): ComposerTarget | null => resolveComposerTarget(composers as ComposerList);
+  const target = (): ComposerTarget | null =>
+    resolveComposerTarget(composers as readonly ComposerTarget[], {
+      activeThreadId: threadId,
+      followUpFocused: isFollowUpComposerFocused(),
+    });
 
   const clearTimer = (g: FabGesture): void => {
     if (g.timer !== null) {
@@ -231,7 +234,7 @@ function FloatingMic() {
     }
     if (g.mode === "pending") {
       if (cancelled) voiceRecorder.unprime();
-      else voiceRecorder.toggle(target()); // тап — старт, конец — следующим тапом
+      else voiceRecorder.toggle(g.pressTarget ?? target()); // тап — старт, конец — следующим тапом
       return;
     }
     if (g.mode === "stop") {
@@ -271,6 +274,7 @@ function FloatingMic() {
           dx: e.clientX - rect.left,
           dy: e.clientY - rect.top,
           mode: active ? "stop" : "pending",
+          pressTarget: active ? null : target(),
           timer: null,
           primeTimer: null,
           last: null,
@@ -280,7 +284,7 @@ function FloatingMic() {
           // Мышь/трекпад: микрофон стартует сразу — задержка ради плавного
           // переноса нужна только iOS (там старт аудио вешал отрисовку).
           g.mode = "start";
-          voiceRecorder.pressStart(target(), e.nativeEvent.pointerId);
+          voiceRecorder.pressStart(g.pressTarget ?? target(), e.nativeEvent.pointerId);
         } else if (!active) {
           setPressed(true);
           voiceRecorder.wake(); // AudioContext в жесте (iOS) — дёшево, без микрофона
@@ -294,7 +298,7 @@ function FloatingMic() {
             g.timer = null;
             if (gesture.current !== g || g.mode !== "pending") return;
             g.mode = "hold";
-            voiceRecorder.pressStart(target(), pointerId, { hold: true });
+            voiceRecorder.pressStart(g.pressTarget ?? target(), pointerId, { hold: true });
           }, HOLD_START_MS);
         }
       }}

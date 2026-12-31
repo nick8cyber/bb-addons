@@ -813,6 +813,12 @@ export const RU: Record<string, string> = {
   "orphan.untitledThread": "тред без заголовка",
   "orphan.archived": " (в архиве)",
   "orphan.moreKeys": " и ещё {n}",
+  "orphan.pushBody": "{who}: {counts}. Скажите нужному координатору: продолжи за {threadId}.",
+  "orphan.pushKeys": " Задачи: {keys}",
+  "orphan.pushDelegations": "раздач {n}",
+  "orphan.pushReleases": "выкладок {n}",
+  "orphan.pushHelpers": "помощников {n}",
+  "orphan.pushTasks": "в очереди {n}",
   // §60 (PLUG-565): explicit takeover.
   "status.orphanOwnerHint": "скажите нужному координатору: продолжи за {threadId} („{title}“); команда — bb orchestrator takeover {threadId}",
   "status.orphanAgentNote": "передача — только по прямому слову владельца",

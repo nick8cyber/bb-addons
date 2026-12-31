@@ -102,6 +102,12 @@ export interface ComposerTarget {
   readonly key: string;
   readonly text?: string;
   readonly draft?: { readonly text?: string };
+  readonly scope?: {
+    readonly kind?: string;
+    readonly threadId?: string;
+    readonly queuedMessageId?: string;
+    readonly projectId?: string | null;
+  };
   insert(parts: string, options?: { at?: "cursor" | "end" }): void;
   focus?(): void;
 }
@@ -300,7 +306,11 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
   };
 
   let target: ComposerTarget | null = null;
-  let targetResolver: (() => ComposerTarget | null) | null = null;
+  /** Ключ редактора отложенного сообщения, который уже был открыт на старте записи (§3.3). */
+  let initialQueuedKey: string | null = null;
+  let targetResolver:
+    | ((opts?: { readonly ignoreFollowUpFocus?: boolean }) => ComposerTarget | null)
+    | null = null;
   let liveEnabled = true;
   let attempt: Attempt | null = null;
   let pcm: Uint8Array[] = [];
@@ -738,15 +748,26 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     if (target !== null) {
       try {
         const live = targetResolver?.() ?? null;
-        const textSource = live !== null && live.key === target.key ? live : target;
+        const targetThreadId = target.scope?.threadId;
+        const dest =
+          target.scope?.kind === "thread" &&
+          typeof targetThreadId === "string" &&
+          targetThreadId !== "" &&
+          live !== null &&
+          live.scope?.kind === "queued-message" &&
+          live.scope.threadId === targetThreadId &&
+          live.key !== initialQueuedKey
+            ? live
+            : target;
+        const textSource = live !== null && live.key === dest.key ? live : dest;
         const existing = textSource.text ?? textSource.draft?.text ?? "";
         const toInsert =
           existing !== "" && !/\s$/u.test(existing) && !/^\s/u.test(text) ? ` ${text}` : text;
-        target.insert(toInsert, { at: "end" });
+        dest.insert(toInsert, { at: "end" });
         inserted = true;
         if (isDesktop()) {
           try {
-            target.focus?.();
+            dest.focus?.();
           } catch {
             // фокус — best effort
           }
@@ -1137,7 +1158,11 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
     },
 
     /** Резолвер «primary/focused» композера — ставит ComposersBridge. */
-    setTargetResolver(resolver: (() => ComposerTarget | null) | null): void {
+    setTargetResolver(
+      resolver:
+        | ((opts?: { readonly ignoreFollowUpFocus?: boolean }) => ComposerTarget | null)
+        | null,
+    ): void {
       targetResolver = resolver;
     },
 
@@ -1214,6 +1239,11 @@ export function createVoiceRecorder(deps: RecorderDeps = {}) {
       activePointerId = pointerId ?? null;
       clearDismiss(); // протухший авто-скрыватель не должен жить в новой сессии
       target = composer ?? null;
+      const initialQueued = targetResolver?.({ ignoreFollowUpFocus: true }) ?? null;
+      initialQueuedKey =
+        initialQueued !== null && initialQueued.scope?.kind === "queued-message"
+          ? initialQueued.key
+          : null;
       // Предзахват уже идёт — его звук становится началом записи.
       const sb = standby;
       standby = null;

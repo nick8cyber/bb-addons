@@ -815,6 +815,12 @@ export const EN: Record<string, string> = {
   "orphan.untitledThread": "untitled thread",
   "orphan.archived": " (archived)",
   "orphan.moreKeys": " and {n} more",
+  "orphan.pushBody": "{who}: {counts}. Tell the coordinator you choose: continue for {threadId}.",
+  "orphan.pushKeys": " Tasks: {keys}",
+  "orphan.pushDelegations": "delegations {n}",
+  "orphan.pushReleases": "releases {n}",
+  "orphan.pushHelpers": "helpers {n}",
+  "orphan.pushTasks": "queued {n}",
   // §60 (PLUG-565): explicit takeover.
   "status.orphanOwnerHint": "tell the coordinator you choose: continue for {threadId} (\"{title}\"); command: bb orchestrator takeover {threadId}",
   "status.orphanAgentNote": "a transfer needs the owner's direct word",

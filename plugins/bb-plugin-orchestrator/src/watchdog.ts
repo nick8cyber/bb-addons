@@ -45,7 +45,11 @@ import {
   type ProjectPolicyLoad,
 } from "./project-config.js";
 import { DeliveryHeldError } from "./coordinator-hold.js";
-import { OrchestratorError, isThreadGoneError } from "./errors.js";
+import {
+  OrchestratorError,
+  isThreadDeletedError,
+  isThreadGoneError,
+} from "./errors.js";
 import {
   checkRoundBase,
   continueBaseRef,
@@ -1393,6 +1397,9 @@ function hasEarlierCleanTurn(events: WatchdogThreadEvent[]): boolean {
   }
 }
 
+/** §61.3 п.2 (PLUG-578): log a failing coordinator read at most once per 10 min per delegation. */
+export const COORD_READ_LOG_MS = 10 * 60_000;
+
 export function createWatchdog(deps: WatchdogDeps) {
   const store = deps.store;
   const now = deps.now ?? Date.now;
@@ -1406,6 +1413,8 @@ export function createWatchdog(deps: WatchdogDeps) {
   /** Latest provider/system error per delegation, for `failed` reports;
    * `at` is the event's own time (§52.2 п.1). */
   const lastErrorText = new Map<number, QuotaRefusal>();
+  /** §61.3 п.3: last time a non-deleted coordinator read error was logged, by delegation id. */
+  const coordReadLogAt = new Map<number, number>();
 
   const clearMarks = (id: number) => {
     interrupted.delete(id);
@@ -1597,8 +1606,8 @@ export function createWatchdog(deps: WatchdogDeps) {
       });
       decorated.accepted();
     } catch (e) {
-      // §47.7 п.1 (PLUG-558): a confirmed-gone coordinator is detached.
-      if (isThreadGoneError(e)) deps.markCoordinatorGone?.(row.coordinator_thread_id);
+      // §61.1 п.3 (PLUG-578): only confirmed deletion detaches a coordinator.
+      if (isThreadDeletedError(e)) deps.markCoordinatorGone?.(row.coordinator_thread_id);
       log.warn?.(`orchestrator: notify ${row.coordinator_thread_id}: ${message(e)}`);
     }
   };
@@ -5159,12 +5168,20 @@ export function createWatchdog(deps: WatchdogDeps) {
       coord = await deps.threads.get({ threadId: fresh.coordinator_thread_id });
       if (!coord) throw new Error("Empty coordinator thread response");
     } catch (e) {
-      if (isThreadGoneError(e)) {
+      if (isThreadDeletedError(e)) {
         coord = null;
       } else {
-        log.warn?.(
-          `orchestrator: coordinator ${fresh.coordinator_thread_id}: ${message(e)}`,
-        );
+        const at = now();
+        const last = coordReadLogAt.get(fresh.id);
+        if (last === undefined || at - last >= COORD_READ_LOG_MS) {
+          for (const [id, ts] of coordReadLogAt) {
+            if (at - ts >= COORD_READ_LOG_MS) coordReadLogAt.delete(id);
+          }
+          coordReadLogAt.set(fresh.id, at);
+          log.warn?.(
+            `orchestrator: coordinator ${fresh.coordinator_thread_id}: ${message(e)}`,
+          );
+        }
         store.releaseResultClaim(fresh.id);
         return;
       }
@@ -5280,9 +5297,9 @@ ${specNextStep}` : "");
     } catch (e) {
       store.releaseResultClaim(fresh.id);
       if (e instanceof DeliveryHeldError) return; // §60.9: not a failed attempt
-      // §47.7 п.1 (PLUG-558): confirmed absence on send — detach the
+      // §61.1 п.3 (PLUG-578): only confirmed deletion on send detaches the
       // coordinator; the result waits for the successor (no retry count).
-      if (isThreadGoneError(e) && deps.markCoordinatorGone) {
+      if (isThreadDeletedError(e) && deps.markCoordinatorGone) {
         deps.markCoordinatorGone(coord.id);
         if (store.isRoleDetached(coord.id)) return;
       }

@@ -212,12 +212,20 @@ Voice input for bb in two modes:
   Esc cancels. Nothing is ever sent automatically.
 - **Microphone**: Auto picks a sensible input. On a Mac it skips the Continuity
   iPhone mic and virtual devices. You can also pick a device per device under the
-  plugin's settings, with a level check. The mic stays warm for 30 s after a
-  dictation (`micWarmSeconds`), so the next one starts instantly and includes
-  ~0.5 s before the tap. If iOS Web Audio goes silent, capture switches to
-  `MediaRecorder`. The audio is decoded on the fly and streamed to the same Gemini
-  Live session, so live text keeps coming (verified in Chromium emulation; not yet
-  on a real iPhone). If on-the-fly decoding fails, the whole file is transcribed when you stop.
+  plugin's settings, with a level check. On desktop the mic stays warm for 30 s after
+  a dictation (`micWarmSeconds`), so the next one starts instantly and includes
+  ~0.5 s before the tap. On phones and tablets the mic turns off right after the
+  recording.
+- **No lost first words on mobile**: a shadow `MediaRecorder` runs from 0 ms. If iOS
+  Web Audio stays silent for 600 ms, capture switches to it seamlessly, with the
+  start of the phrase intact. The audio is decoded on the fly and streamed to the
+  same Gemini Live session, so live text keeps coming (confirmed on a real iPhone).
+  If on-the-fly decoding fails, the whole file is transcribed when you stop.
+- **Queued messages**: if a queued message is open for editing, dictation goes into
+  that editor, unless the cursor is in the bottom composer.
+- **Unstable networks and long recordings**: a dropped WebSocket reconnects while you
+  keep talking. Audio is paced into Gemini Live (a 30 s burst, then 1.25x real time)
+  to stay within its input rate limit.
 
 ```bash
 bb voice-stt status
@@ -230,7 +238,8 @@ and a Groq key is optional.
 [Spec (file pipeline)](docs/specs/voice-stt.md),
 [spec (live dictation)](docs/specs/voice-stt-live.md),
 ADRs [0014](docs/adr/0014-voice-stt-live-floating-button.md),
-[0016](docs/adr/0016-voice-stt-mic-capture.md).
+[0016](docs/adr/0016-voice-stt-mic-capture.md),
+[0063](docs/adr/0063-voice-stt-zero-loss-dictation.md).
 
 ### `privacy-blur`
 

@@ -1,6 +1,6 @@
 # voice-stt-live — живой голосовой ввод (стриминг) через плагин-UI
 
-Статус: реализовано (плагин `0.1.30`; отображаемое имя «Gemini STT Live Voice», id `voice-stt`); изменения PLUG-642 (§3.1–3.3, §4.1, §4.3а, §4.3в–§4.3е, §5, §7, §8.0, §9, §10 п. 10–13) утверждены, реализация — `0.1.31`. Решения: UI — ADR-0014, захват микрофона — ADR-0016, нулевая потеря диктовки — [ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md) [new] (дополнение от 2026-12-13 — изоляция сессии в `worker_threads`, длинный стриминг `MediaRecorder`; дополнение от 2026-12-30 — живой реконнект, пейсинг, зомби-сокеты). Договоры приёмки: [PLUG-536](acceptance/PLUG-536.md), [PLUG-642](acceptance/PLUG-642.md) [new].
+Статус: реализовано (плагин `0.1.32`, в main; отображаемое имя «Gemini STT Live Voice», id `voice-stt`); изменения PLUG-642 (§3.1–3.3, §4.1, §4.3а, §4.3в–§4.3е, §5, §7, §8.0, §9, §10 п. 10–13) вошли в `0.1.31`; изменения PLUG-645 (§3.1, §3.3, §10 п. 14: вставка в редактируемое отложенное сообщение) вошли в `0.1.32`. Решения: UI — [ADR-0014](../adr/0014-voice-stt-live-floating-button.md) (дополнение от 2026-12-31 — выбор композера), захват микрофона — ADR-0016, нулевая потеря диктовки — [ADR-0063](../adr/0063-voice-stt-zero-loss-dictation.md) [new] (дополнение от 2026-12-13 — изоляция сессии в `worker_threads`, длинный стриминг `MediaRecorder`; дополнение от 2026-12-30 — живой реконнект, пейсинг, зомби-сокеты). Договоры приёмки: [PLUG-536](acceptance/PLUG-536.md), [PLUG-642](acceptance/PLUG-642.md) [new], [PLUG-645](acceptance/PLUG-645.md) [new].
 База: `bb-plugin-voice-stt` (файловый путь, в main).
 Связано: `docs/specs/voice-stt.md` — остаётся контрактом файлового пайплайна;
 настоящая спека добавляет второй режим и перекрывает §12 («UI не трогаем»)
@@ -117,13 +117,50 @@
      `var(--warning, #f59e0b)`, тёмная иконка, **без** `animation`;
      `title` — «Включаю микрофон — нажмите, чтобы завершить». Мгновенный
      отклик `vsl-fab--pressed` на касание в покое не меняется.
-   Цель вставки — через резолвер `useComposers()` (композер треда, иначе
-   первый на экране; нет — no-target, финал в плашке).
+   - **Цель вставки (`0.1.32`, PLUG-645).** Выбирает чистая функция
+     `resolveComposerTarget(list, { activeThreadId, followUpFocused })` в
+     `src/ui/composerTarget.ts` [new] (без React, SDK и `node:*`). `list` —
+     `useComposers()`, порядок «старые первыми»; `activeThreadId` [new] —
+     `useBbContext().threadId`; `followUpFocused` [new] — ответ
+     `isFollowUpComposerFocused()` [new] в момент вызова.
+
+     Внутренний выбор `pickFrom(candidates)` [new]:
+     1. `followUpFocused !== true` → **последний** в списке композер
+        `scope.kind === "queued-message"`, если есть;
+     2. иначе первый `scope.kind === "thread"`, если есть;
+     3. иначе `null`.
+
+     Порядок поиска:
+     1. список пуст → `null` (no-target, финал в плашке);
+     2. `activeThreadId` — непустая строка → `pickFrom` по композерам с
+        `scope.threadId === activeThreadId`; ненулевой ответ — итог;
+     3. `pickFrom` по всему списку, затем `list[0]` (так выбирается
+        `new-thread` и любой будущий вид композера).
+   - **Курсор в нижнем поле.** `isFollowUpComposerFocused(doc?)` берёт
+     `activeElement` у `doc`, а без него — у глобального `document`, и
+     возвращает `true`, только если элемент лежит внутри
+     `[data-follow-up-composer-anchor]` и **не** внутри
+     `[data-queued-message-inline-editor]`. Нет документа, элемента или
+     метода `closest` — `false`. Свёрнутая клавиатура (`activeElement` —
+     `body`) даёт `false`, поэтому открытый редактор выигрывает; курсор,
+     явно поставленный в нижнее поле, оставляет цель за ним.
+   - **Цель фиксируется на касании.** `onPointerDown` синхронно пишет в
+     `FabGesture.pressTarget` [new] `target()`, а при активной записи —
+     `null`. `pressStart` (мышь и удержание 300 мс) и `toggle` (тап)
+     получают `g.pressTarget ?? target()`: сдвиг фокуса между нажатием и
+     отпусканием цель не меняет.
 2. `app.composer.experimental_registerCommand` — команда «Gemini STT Live Voice:
    диктовка» с шорткатом (Mod+Shift+V); `run({composer})` даёт bound
    композер.
 3. `experimental_sidebarFooter` action «Диктовка» — запасной вход; цель —
-   резолвер `useComposers()`.
+   тот же `resolveComposerTarget` (п. 1). `ComposersBridge` отдаёт его
+   рекордеру через `setTargetResolver` и обновляет при смене списка
+   композеров или `threadId`; фокус читается при каждом вызове.
+   Тип резолвера — `(opts?: { readonly ignoreFollowUpFocus?: boolean }) =>
+   ComposerTarget | null`: при `ignoreFollowUpFocus: true` [new]
+   `ComposersBridge` передаёт `followUpFocused: false`, иначе — ответ
+   `isFollowUpComposerFocused()`. Опцию использует только `pressStart`
+   (§3.3).
 
 ### 3.2. Оверлей записи (`experimental_appOverlay`)
 
@@ -171,9 +208,10 @@
 - Состояние записи — **одиночный объект уровня приложения** (не состояние
   компонента): компоненты кнопки перемонтируются при смене раскладки и
   навигации, запись не должна прерываться.
-- Привязка к композеру: цель резолвится на старте (`useComposers()`:
-  композер треда, иначе первый на экране; команда — bound `composer`); при
-  финише — `insert(..., {at:"end"})` по сохранённому handle. Композер ушёл с
+- Привязка к композеру: цель резолвится на старте (FAB и футер —
+  `resolveComposerTarget`, §3.1 п. 1; команда — bound `composer`); при
+  финише — `insert(..., {at:"end"})` по сохранённому handle, кроме
+  подхвата редактора отложенного сообщения (ниже). Композер ушёл с
   экрана — текст остаётся в плашке, тап по ней копирует (best-effort
   вставка, без тихих потерь).
 - **Вставка с пробелом и фокус (`0.1.31`).** `ComposerTarget` получает
@@ -181,13 +219,46 @@
   `readonly draft?: { readonly text?: string }`. В `deliver` текущий текст
   черновика — `text ?? draft?.text ?? ""`. Хендл с момента нажатия может
   нести старый текст, поэтому, если `targetResolver?.()` возвращает композер
-  **с тем же `key`**, текст читается у него; вставка всегда идёт в исходный
-  `target`. Если черновик непуст и не кончается пробельным символом
+  **с тем же `key`**, текст читается у него; вставка идёт в исходный
+  `target`, а при подхвате (следующий пункт) — в `dest` [new].
+  Если черновик непуст и не кончается пробельным символом
   (`!/\s$/u.test(existing)`), а распознанный текст с пробельного не
   начинается, вставляется `` ` ${text}` ``; иначе — `text` без изменений.
   Диагностика и `finalText` используют текст без добавленного пробела.
-  `target.focus?.()` вызывается только при `isDesktop()`: на телефоне фокус
-  выбрасывал экранную клавиатуру.
+  `focus?.()` вызывается у того композера, куда вставлен текст, и только
+  при `isDesktop()`: на телефоне фокус выбрасывал экранную клавиатуру.
+- **Подхват редактора отложенного сообщения (`0.1.32`, PLUG-645).**
+  `ComposerTarget` получает необязательное `scope` [new] (`kind`,
+  `threadId`, `queuedMessageId`, `projectId`). В `deliver` при ненулевом
+  `target` один раз читается `live = targetResolver?.() ?? null`.
+
+  Подхватывается только редактор, открытый **после** старта. Для этого
+  `pressStart`, начиная запись, рядом с присвоением `target` один раз
+  вызывает `targetResolver?.({ ignoreFollowUpFocus: true })` и пишет в
+  `initialQueuedKey` [new] `key` ответа, если его `scope.kind ===
+  "queued-message"`, иначе `null`. Каждый новый старт перезаписывает
+  значение; повторное нажатие, которое завершает запись, его не трогает.
+  `key` у bb свой на каждый сеанс правки, поэтому то же сообщение, закрытое
+  и открытое заново во время записи, — новый редактор.
+
+  | `target` на старте | `live` при вставке | Куда вставляем (`dest`) |
+  |---|---|---|
+  | `thread` с непустым `threadId` | `queued-message` с тем же `threadId`, `live.key !== initialQueuedKey` | `live` |
+  | `thread` с непустым `threadId` | `queued-message` с тем же `threadId`, `live.key === initialQueuedKey` | `target` |
+  | `thread` | `thread` или `queued-message` другого треда | `target` |
+  | `queued-message` | любой | `target` |
+  | прочее | любой | `target` |
+
+  Текст черновика для пробела берётся у `live`, если
+  `live.key === dest.key`, иначе у `dest`; `insert` и `focus` — у `dest`.
+  Если редактор, бывший целью, закрылся до вставки (отмена правки или
+  автоотправка очереди), `insert` бросает `This composer is no longer
+  available.`: `inserted = false`, текст остаётся на плашке для
+  копирования. В нижнее поле он **не** вставляется.
+
+  Вторая строка таблицы — запись, начатая с курсором в нижнем поле при уже
+  открытом редакторе: выбор пользователя сохраняется, даже если к вставке
+  курсор оттуда ушёл (клик по плашке, свёрнутая клавиатура).
 - **Экран не гаснет (`0.1.31`).** Рекордер держит
   `navigator.wakeLock?.request("screen")` во всех фазах `recording` /
   `reconnecting` / `finishing`:
@@ -1479,11 +1550,32 @@ WS-сервером на `node:http` (`upgrade` + кадрирование RFC 6
     60 и 85 с с известной последней фразой — движок `gemini-live`, последняя
     фраза на месте, в логе нет `Input stream rate exceeded`. Файл 100 с — в
     логе `skipped (recording > 90s…`, движок `codex` или `groq`.
+14. (PLUG-645, `0.1.32`) Телефон и десктоп, в очереди есть отложенное
+    сообщение:
+    - «Редактировать», на телефоне свернуть клавиатуру, диктовать через FAB
+      → текст в конце правки, нижнее поле не изменилось;
+    - редактор открыт, курсор в нижнем поле, FAB → запись → FAB → текст в
+      нижнем поле; то же с завершением тапом по плашке, а на телефоне — со
+      свёрнутой во время записи клавиатурой;
+    - начать диктовку в нижнее поле, во время записи открыть «Редактировать»
+      в том же треде → текст в правке;
+    - начать диктовку в правку и отменить её до конца записи → текст на
+      плашке, тап копирует, нижнее поле не изменилось;
+    - split-view с двумя тредами → текст в активном треде.
 
 Проверено 07.11 (WebKit, эмуляция iPhone 15 и окно 1440×900, touch- и
 mouse-события): п. 1–4, 7; плюс реальные диктовки владельца с телефона
 через FAB — финалы `gemini-live`. На физическом iPhone жест переноса
 подтверждён владельцем.
+
+Проверено вживую 30–31.12.2026:
+
+- п. 10 — реальные диктовки с физического iPhone: теневой `MediaRecorder`,
+  пишущий с 0 мс, промоутится в потоковый режим с финалами `gemini-live`;
+  Web Audio восстанавливается; начало речи не теряется;
+- п. 13 — записи 45, 60 и 85 с: движок `gemini-live`, финальная фраза на
+  месте; запись 100 с ушла в батч-фоллбэк в обход Gemini Live; 0 ошибок
+  `Input stream rate exceeded`.
 
 ## 11. Публичный репозиторий
 
@@ -1505,6 +1597,11 @@ UI живого режима менялся по обратной связи в�
 теневым `MediaRecorder`, сдвиг пальца не срывает запись, обрыв сокета
 лечится по ходу записи, отправка в Gemini Live идёт с пейсингом —
 дополнения от 2026-12-30 к ADR-0014, ADR-0016 и ADR-0063.
+В `0.1.32` (PLUG-645) целевой композер выбирается с учётом активного треда
+split-view, а открытый редактор отложенного сообщения важнее нижнего поля,
+если курсор не стоит в нижнем поле явно; редактор, открытый во время записи
+в том же треде, подхватывается при вставке — дополнение от 2026-12-31 к
+[ADR-0014](../adr/0014-voice-stt-live-floating-button.md).
 
 ## Новые сущности / New Entities
 
@@ -1537,3 +1634,11 @@ PLUG-642 (`0.1.31`):
 - `plugins/bb-plugin-voice-stt/src/chain.ts`: `GEMINI_FILE_MAX_AUDIO_MS` [new]; `plugins/bb-plugin-voice-stt/src/groq.ts`: `stripWhisperSilenceHallucination` [new]
 - `plugins/bb-plugin-voice-stt/src/live-session-worker.ts`: новое значение `WORKER_PROTOCOL_VERSION` = 2
 - `plugins/bb-plugin-voice-stt/tests/fab-gesture.test.ts` [new], `plugins/bb-plugin-voice-stt/tests/capture-shadow.test.ts` [new]
+
+PLUG-645 (`0.1.32`):
+
+- `docs/specs/acceptance/PLUG-645.md` [new]
+- `plugins/bb-plugin-voice-stt/src/ui/composerTarget.ts` [new]: `ScopedComposerLike` [new], `ResolveComposerTargetOptions` [new] (`activeThreadId` [new], `followUpFocused` [new]), `isFollowUpComposerFocused` [new], `resolveComposerTarget` (перенесена из `RecordingOverlay.tsx`), внутренняя `pickFrom` [new]
+- `plugins/bb-plugin-voice-stt/src/ui/RecordingOverlay.tsx`: `FabGesture.pressTarget` [new]
+- `plugins/bb-plugin-voice-stt/src/ui/recorder.ts`: поле `ComposerTarget.scope` [new], опция резолвера `ignoreFollowUpFocus` [new], `initialQueuedKey` [new], локальная `dest` [new] в `deliver`
+- `plugins/bb-plugin-voice-stt/tests/composer-target.test.ts` [new]
