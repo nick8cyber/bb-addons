@@ -1,6 +1,6 @@
 # Спека: bb-plugin-voice-stt — голосовой ввод через Gemini Live STT
 
-- Статус: draft → review
+- Статус: реализовано (плагин 0.1.32, в main; изменения PLUG-536 и PLUG-642 отражены в §5, §6.6, §6.7, §8)
 - Дата: 2026-11-06
 - Референсы логики: `nick8cyber/OmniFlow` (`Sources/GeminiLiveTranscription*.swift`,
   `LiveTranscriptAccumulator.swift`, `GeminiTranscription.swift`,
