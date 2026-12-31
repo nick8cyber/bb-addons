@@ -15,6 +15,7 @@ bb external-compact status        # key configured? readiness?
 | Setting | What |
 |---|---|
 | `geminiApiKey` (secret) | 1–2 AI Studio keys, one per line — the second is a 429 fallback |
+| `model` | External summarizer model (default `gemini-3.6-flash`) |
 | `autoArchiveSource` | Archive the source thread after a successful compact (default off; the source is never deleted) |
 
 ## How it works
@@ -25,10 +26,15 @@ bb external-compact status        # key configured? readiness?
    slices at agent-message boundaries → per-chunk summaries → merged summary
    (extra reduce rounds if the merge itself overflows). What still doesn't fit
    is refused explicitly (`too_large`), never silently truncated.
-3. REST `generateContent` call on `gemini-3.6-flash`; on 429/403/5xx the next
-   key is tried, on 400/404 the request is not retried.
-4. A new thread spawns in the same project and environment; its first message is
-   the summary plus a link to the source thread.
+3. REST `generateContent` call on the configured `model` (default
+   `gemini-3.6-flash`); on 429/403/5xx the next key is tried, on 400/404 the
+   request is not retried.
+4. A new thread spawns in the same project and environment, inheriting the
+   source thread's provider, model, and `reasoningLevel`; its first message is
+   the summary plus a link to the source thread. For `acp-devin`, if the source
+   thread's model or `reasoningLevel` cannot be determined, compaction refuses
+   immediately (`spawn_failed`) before exporting history or calling Gemini
+   (PLUG-438).
 
 Keys only ever travel in the `x-goog-api-key` request header — never in logs,
 errors, or RPC output.

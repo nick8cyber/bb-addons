@@ -121,7 +121,9 @@
 
 ## 7. Тесты, сборка и верификация
 
+- **SDK**: `@get-bb/plugin-sdk` версии `0.6.132` (совместима с Node 22 ESM, без ошибки динамического `require("child_process")` в `dist/host.js`). Договор приёмки обновления SDK — [acceptance/PLUG-651.md](acceptance/PLUG-651.md).
 - **Типизация**: `npm run typecheck` (`tsc --noEmit`).
+- **Сборка**: `bb plugin build .` — без ошибок и без импортов `node:*` в собранном `dist/app.js`.
 - **Тесты**: запуск через Node.js test runner со стриппингом типов:
   ```bash
   node --experimental-strip-types --import ./tests/ts-resolver.mjs --test tests/*.test.ts

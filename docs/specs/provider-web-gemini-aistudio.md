@@ -1,6 +1,6 @@
 ---
 title: provider-web-gemini — провайдер «Gemini (AI Studio)»
-status: draft
+status: implemented
 owner: coordinator
 date: 2026-12-04
 updated: 2026-12-26
