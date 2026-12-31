@@ -16,6 +16,7 @@ import { T_RU, type T } from "./i18n/index.js";
 import type { WorkGraphMode } from "./workgraph-mode.js";
 import {
   COORDINATOR_WAITS_MIGRATION,
+  JANITOR_COMMIT_PROPS_MIGRATION,
   ROUTE_HOLDS_PROBE_MIGRATION,
   ROUTE_HOLDS_SCOPE_MIGRATION,
   type RouteHoldScope,
@@ -858,6 +859,9 @@ ALTER TABLE delegations ADD COLUMN role_pack_target_branch TEXT;`,
   // before this migration, open or closed, stay `unknown`.
   `ALTER TABLE task_queue ADD COLUMN project_source TEXT NOT NULL DEFAULT 'unknown'
      CHECK (project_source IN ('tracker', 'unknown'))`,
+  // §62.2 п.2 & §62.4 п.4 (r34.94, PLUG-554): immutable commit properties
+  // cache and scan-stage merged proofs.
+  JANITOR_COMMIT_PROPS_MIGRATION,
 ];
 
 /**
@@ -11477,6 +11481,41 @@ export interface JanitorBranchPendingRow {
   last_checked_at: number | null;
 }
 
+export interface JanitorUpsertItemFields {
+  projectId?: string | null;
+  threadId?: string | null;
+  path?: string | null;
+  branch?: string | null;
+  state: JanitorItemState;
+  reason?: string | null;
+  sizeKb?: number | null;
+  firstSeenAt?: number | null;
+  removedAt?: number | null;
+  /** §17.4 (PLUG-218/220): stamped by the pre-delete «removing»
+   * write and confirmed by «removed»; a later
+   * «ветки больше нет» write never erases it (`fields ?? prev`). */
+  tipSha?: string | null;
+}
+
+export interface JanitorCommitPropsRow {
+  common_dir: string;
+  sha: string;
+  format: string;
+  is_merge: number | null;
+  contentless: number | null;
+  verbatim_patch_id: string | null;
+  stable_patch_id: string | null;
+  last_seen_at: number;
+}
+
+export interface JanitorMergedProofRow {
+  common_dir: string;
+  sha: string;
+  target_ref: string;
+  target_sha: string;
+  last_seen_at: number;
+}
+
 export class JanitorStore {
   private readonly db: Database;
 
@@ -11503,21 +11542,7 @@ export class JanitorStore {
    */
   upsertItem(
     envId: string,
-    fields: {
-      projectId?: string | null;
-      threadId?: string | null;
-      path?: string | null;
-      branch?: string | null;
-      state: JanitorItemState;
-      reason?: string | null;
-      sizeKb?: number | null;
-      firstSeenAt?: number | null;
-      removedAt?: number | null;
-      /** §17.4 (PLUG-218/220): stamped by the pre-delete «removing»
-       * write and confirmed by «removed»; a later
-       * «ветки больше нет» write never erases it (`fields ?? prev`). */
-      tipSha?: string | null;
-    },
+    fields: JanitorUpsertItemFields,
     at: number,
   ): void {
     const prev = this.item(envId);
@@ -11574,6 +11599,81 @@ export class JanitorStore {
         next.removed_at,
         next.tip_sha,
       );
+  }
+
+  /**
+   * §62.7 п.2 (PLUG-554): batch upsert of normal ledger rows in a single
+   * synchronous SQLite transaction (no `await` inside).
+   */
+  upsertItems(
+    entries: readonly {
+      envId: string;
+      fields: JanitorUpsertItemFields;
+      at: number;
+    }[],
+  ): void {
+    if (entries.length === 0) return;
+    const selectStmt = this.db.prepare(
+      `SELECT * FROM janitor_items WHERE env_id = ?`,
+    );
+    const upsertStmt = this.db.prepare(
+      `INSERT INTO janitor_items (
+        env_id, project_id, thread_id, path, branch, state, reason,
+        size_kb, first_seen_at, last_checked_at, removed_at, tip_sha
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(env_id) DO UPDATE SET
+        project_id = excluded.project_id,
+        thread_id = excluded.thread_id,
+        path = excluded.path,
+        branch = excluded.branch,
+        state = excluded.state,
+        reason = excluded.reason,
+        size_kb = excluded.size_kb,
+        first_seen_at = excluded.first_seen_at,
+        last_checked_at = excluded.last_checked_at,
+        removed_at = excluded.removed_at,
+        tip_sha = excluded.tip_sha`,
+    );
+    const runTx = this.db.transaction(() => {
+      for (const { envId, fields, at } of entries) {
+        const prev = selectStmt.get(envId) as JanitorItemRow | undefined;
+        const next = {
+          project_id: fields.projectId ?? prev?.project_id ?? null,
+          thread_id: fields.threadId ?? prev?.thread_id ?? null,
+          path: fields.path ?? prev?.path ?? null,
+          branch: fields.branch ?? prev?.branch ?? null,
+          state: fields.state,
+          reason:
+            fields.reason !== undefined ? fields.reason : (prev?.reason ?? null),
+          size_kb:
+            fields.sizeKb !== undefined ? fields.sizeKb : (prev?.size_kb ?? null),
+          first_seen_at:
+            fields.firstSeenAt !== undefined
+              ? fields.firstSeenAt
+              : (prev?.first_seen_at ?? null),
+          removed_at:
+            fields.removedAt !== undefined
+              ? fields.removedAt
+              : (prev?.removed_at ?? null),
+          tip_sha: fields.tipSha ?? prev?.tip_sha ?? null,
+        };
+        upsertStmt.run(
+          envId,
+          next.project_id,
+          next.thread_id,
+          next.path,
+          next.branch,
+          next.state,
+          next.reason,
+          next.size_kb,
+          next.first_seen_at,
+          at,
+          next.removed_at,
+          next.tip_sha,
+        );
+      }
+    });
+    runTx();
   }
 
   /** Forget an env row entirely (env disappeared and nothing to report). */
@@ -11800,6 +11900,196 @@ export class JanitorStore {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
       .run(key, value);
+  }
+
+  // ── §62.2 & §62.4 (PLUG-554): commit props & merged proofs cache ────
+
+  getCommitProps(
+    commonDir: string,
+    shas: readonly string[],
+  ): Map<string, JanitorCommitPropsRow> {
+    const result = new Map<string, JanitorCommitPropsRow>();
+    if (shas.length === 0) return result;
+    const CHUNK = 500;
+    for (let i = 0; i < shas.length; i += CHUNK) {
+      const chunk = shas.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM janitor_commit_props
+           WHERE common_dir = ? AND sha IN (${placeholders})`,
+        )
+        .all(commonDir, ...chunk) as JanitorCommitPropsRow[];
+      for (const row of rows) {
+        result.set(row.sha, row);
+      }
+    }
+    return result;
+  }
+
+  upsertCommitProps(rows: readonly JanitorCommitPropsRow[]): void {
+    if (rows.length === 0) return;
+    const CHUNK = 500;
+    const stmt = this.db.prepare(
+      `INSERT INTO janitor_commit_props (
+        common_dir, sha, format, is_merge, contentless,
+        verbatim_patch_id, stable_patch_id, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(common_dir, sha) DO UPDATE SET
+        format = excluded.format,
+        is_merge = CASE WHEN janitor_commit_props.format = excluded.format
+          THEN COALESCE(excluded.is_merge, janitor_commit_props.is_merge)
+          ELSE excluded.is_merge END,
+        contentless = CASE WHEN janitor_commit_props.format = excluded.format
+          THEN COALESCE(excluded.contentless, janitor_commit_props.contentless)
+          ELSE excluded.contentless END,
+        verbatim_patch_id = CASE WHEN janitor_commit_props.format = excluded.format
+          THEN COALESCE(excluded.verbatim_patch_id, janitor_commit_props.verbatim_patch_id)
+          ELSE excluded.verbatim_patch_id END,
+        stable_patch_id = CASE WHEN janitor_commit_props.format = excluded.format
+          THEN COALESCE(excluded.stable_patch_id, janitor_commit_props.stable_patch_id)
+          ELSE excluded.stable_patch_id END,
+        last_seen_at = MAX(janitor_commit_props.last_seen_at, excluded.last_seen_at)`,
+    );
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const chunk = rows.slice(i, i + CHUNK);
+      const runTx = this.db.transaction(() => {
+        for (const r of chunk) {
+          stmt.run(
+            r.common_dir,
+            r.sha,
+            r.format,
+            r.is_merge,
+            r.contentless,
+            r.verbatim_patch_id,
+            r.stable_patch_id,
+            r.last_seen_at,
+          );
+        }
+      });
+      runTx();
+    }
+  }
+
+  touchCommitProps(
+    commonDir: string,
+    shas: readonly string[],
+    at: number,
+  ): void {
+    if (shas.length === 0) return;
+    const CHUNK = 500;
+    for (let i = 0; i < shas.length; i += CHUNK) {
+      const chunk = shas.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const runTx = this.db.transaction(() => {
+        this.db
+          .prepare(
+            `UPDATE janitor_commit_props
+             SET last_seen_at = ?
+             WHERE common_dir = ? AND sha IN (${placeholders}) AND last_seen_at < ?`,
+          )
+          .run(at, commonDir, ...chunk, at);
+      });
+      runTx();
+    }
+  }
+
+  pruneCommitProps(olderThanMs: number): number {
+    const info = this.db
+      .prepare(`DELETE FROM janitor_commit_props WHERE last_seen_at < ?`)
+      .run(olderThanMs);
+    return info.changes;
+  }
+
+  getMergedProofs(
+    commonDir: string,
+    shas: readonly string[],
+  ): Map<string, JanitorMergedProofRow[]> {
+    const result = new Map<string, JanitorMergedProofRow[]>();
+    if (shas.length === 0) return result;
+    const CHUNK = 500;
+    for (let i = 0; i < shas.length; i += CHUNK) {
+      const chunk = shas.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM janitor_merged_proofs
+           WHERE common_dir = ? AND sha IN (${placeholders})`,
+        )
+        .all(commonDir, ...chunk) as JanitorMergedProofRow[];
+      for (const row of rows) {
+        const list = result.get(row.sha) ?? [];
+        list.push(row);
+        result.set(row.sha, list);
+      }
+    }
+    return result;
+  }
+
+  upsertMergedProofs(rows: readonly JanitorMergedProofRow[]): void {
+    if (rows.length === 0) return;
+    const CHUNK = 500;
+    const stmt = this.db.prepare(
+      `INSERT INTO janitor_merged_proofs (
+        common_dir, sha, target_ref, target_sha, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(common_dir, sha, target_ref) DO UPDATE SET
+        target_sha = excluded.target_sha,
+        last_seen_at = MAX(janitor_merged_proofs.last_seen_at, excluded.last_seen_at)`,
+    );
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const chunk = rows.slice(i, i + CHUNK);
+      const runTx = this.db.transaction(() => {
+        for (const r of chunk) {
+          stmt.run(
+            r.common_dir,
+            r.sha,
+            r.target_ref,
+            r.target_sha,
+            r.last_seen_at,
+          );
+        }
+      });
+      runTx();
+    }
+  }
+
+  touchMergedProofs(
+    entries: readonly { commonDir: string; sha: string; targetRef: string }[],
+    at: number,
+  ): void {
+    if (entries.length === 0) return;
+    const CHUNK = 500;
+    const stmt = this.db.prepare(
+      `UPDATE janitor_merged_proofs
+       SET last_seen_at = ?
+       WHERE common_dir = ? AND sha = ? AND target_ref = ? AND last_seen_at < ?`,
+    );
+    for (let i = 0; i < entries.length; i += CHUNK) {
+      const chunk = entries.slice(i, i + CHUNK);
+      const runTx = this.db.transaction(() => {
+        for (const e of chunk) {
+          stmt.run(at, e.commonDir, e.sha, e.targetRef, at);
+        }
+      });
+      runTx();
+    }
+  }
+
+  deleteMergedProof(commonDir: string, sha: string, targetRef: string): void {
+    this.db
+      .prepare(
+        `DELETE FROM janitor_merged_proofs
+         WHERE common_dir = ? AND sha = ? AND target_ref = ?`,
+      )
+      .run(commonDir, sha, targetRef);
+  }
+
+  pruneMergedProofs(olderThanMs: number): number {
+    const info = this.db
+      .prepare(`DELETE FROM janitor_merged_proofs WHERE last_seen_at < ?`)
+      .run(olderThanMs);
+    return info.changes;
   }
 
 }

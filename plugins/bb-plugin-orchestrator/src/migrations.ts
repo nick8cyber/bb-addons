@@ -48,3 +48,28 @@ export const COORDINATOR_WAITS_MIGRATION = `CREATE TABLE coordinator_waits (
     reason TEXT NOT NULL,
     set_at INTEGER NOT NULL
   )`;
+
+/** orchestrator §62.2 п.2 & §62.4 п.4 (PLUG-554, ADR-0108): immutable
+ * commit properties cache (`janitor_commit_props`) and scan-stage merged
+ * proof cache (`janitor_merged_proofs`), both pruned after 30 days idle. */
+export const JANITOR_COMMIT_PROPS_MIGRATION = `CREATE TABLE janitor_commit_props (
+    common_dir TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    format TEXT NOT NULL,
+    is_merge INTEGER,
+    contentless INTEGER,
+    verbatim_patch_id TEXT,
+    stable_patch_id TEXT,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (common_dir, sha)
+  );
+  CREATE INDEX janitor_commit_props_last_seen_idx ON janitor_commit_props (last_seen_at);
+  CREATE TABLE janitor_merged_proofs (
+    common_dir TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    target_sha TEXT NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (common_dir, sha, target_ref)
+  );
+  CREATE INDEX janitor_merged_proofs_last_seen_idx ON janitor_merged_proofs (last_seen_at)`;

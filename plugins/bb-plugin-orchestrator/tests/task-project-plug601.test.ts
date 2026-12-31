@@ -295,7 +295,7 @@ const shadowHarness = (
 
 test("R1: the migration marks every earlier row `unknown` and changes nothing else", () => {
   const at = MIGRATIONS.findIndex((m) => m.includes("ADD COLUMN project_source"));
-  assert.equal(at, MIGRATIONS.length - 1);
+  assert.ok(at >= 0, "project_source migration must exist in MIGRATIONS");
   const db = new Database(":memory:");
   for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
   const insert = db.prepare(

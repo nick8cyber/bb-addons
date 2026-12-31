@@ -6097,7 +6097,15 @@ export async function createPlugin(
     },
     // Zero-Leak §3.2 п.3: the caller delegation's task diff joins the
     // confidential touch (resolved lazily — both are declared below).
-    cmd: { run: (...a: Parameters<typeof cmdRunner.run>) => cmdRunner.run(...a) },
+    cmd: {
+      run: (...a: Parameters<typeof cmdRunner.run>) => cmdRunner.run(...a),
+      get pipe() {
+        return cmdRunner.pipe
+          ? (...a: Parameters<NonNullable<typeof cmdRunner.pipe>>) =>
+              cmdRunner.pipe!(...a)
+          : undefined;
+      },
+    },
     resolveRepoRoot: async (row: DelegationRow) =>
       (await resolveWorktreeContext(row.coordinator_thread_id, row.project_id ?? undefined, undefined)
         .catch(() => null))?.repoRoot,
