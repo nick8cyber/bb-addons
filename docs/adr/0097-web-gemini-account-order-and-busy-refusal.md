@@ -1,6 +1,6 @@
 ---
 title: ADR-0097 — Порядок аккаунтов веб-Gemini по модели и отказ при занятом аккаунте
-status: proposed
+status: accepted
 date: 2026-12-26
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: Live Call — контракт для исполнителей
-status: draft
+status: approved
 owner: coordinator
 date: 2026-11-02
 updated: 2026-12-11

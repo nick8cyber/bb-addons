@@ -1,6 +1,6 @@
 ---
 title: ADR-0102 — Сторож осиротевших фоновых команд в provider-agy
-status: proposed
+status: accepted
 date: 2026-12-30
 ---
 
