@@ -917,3 +917,14 @@ test("T61 c: a reissued review moves only to a static route and keeps its range"
   assert.equal(h.spawns.length, spawned, "no route outside the list is taken");
   assert.match(h.store.get(next.id)!.setup_errors, /public-review-route-unavailable/);
 });
+
+test("T61 h: a review that ended without a verdict, its package too big, admits nothing", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], reviewChain: ["studio"], worktree: true });
+  await publicResult(h);
+  const review = await h.delegate({ level: "review" });
+  h.store.addSetupError(review.delegationId, "errored-resume-sent", "1");
+  await h.wd.onThreadFailed(h.dtos.get(review.threadId!)!, "mandatory task and manifest exceed delivery budget");
+  assert.equal(h.store.get(review.delegationId)!.status, "failed");
+  assert.ok(h.calls.some((args) => args[0] === "tasks" && args[1] === "comment" && args.join(" ").includes("delivery budget")), "the ordinary message about a failed launch");
+  await assert.rejects(h.delegate({ route: "trusted" }), code("public-result-not-admitted"));
+});

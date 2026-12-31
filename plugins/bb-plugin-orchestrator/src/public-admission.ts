@@ -59,7 +59,8 @@ export const isStaticReviewProvider = (provider: string | null | undefined): boo
   (STATIC_REVIEW_PROVIDERS as readonly string[]).includes(provider ?? "");
 
 export type PublicAdmission =
-  /** `sha` is `null` when nothing public is known and the ref was not read. */
+  /** `sha` is `null` when public rounds are no concern of this launch: then
+   * the caller goes on with the name it had, as before. */
   | { admitted: true; sha: string | null }
   /** `base` — the nearest ancestor without unadmitted public commits. */
   | { admitted: false; sha: string | null; base: string | null };
@@ -86,11 +87,12 @@ export async function publicAdmission(input: {
   }
   if (!origins.size) return { admitted: true, sha: null };
 
+  const ownRounds = input.projectId != null &&
+    [...origins.values()].flat().some((row) => row.project_id === input.projectId);
   const unknown = (): PublicAdmission => {
     const name = ref.toLowerCase();
-    const suspicious = PUBLIC_BRANCH_RE.test(ref) ||
-      (/^[0-9a-f]{7,64}$/.test(name) && [...origins.keys()].some((sha) => sha.startsWith(name))) ||
-      (input.projectId != null && [...origins.values()].flat().some((row) => row.project_id === input.projectId));
+    const suspicious = ownRounds || PUBLIC_BRANCH_RE.test(ref) ||
+      (/^[0-9a-f]{7,64}$/.test(name) && [...origins.keys()].some((sha) => sha.startsWith(name)));
     return suspicious ? { admitted: false, sha: null, base: null } : { admitted: true, sha: null };
   };
   if (!repoRoot || !ref || ref.startsWith("-")) return unknown();
@@ -123,7 +125,7 @@ export async function publicAdmission(input: {
     sha = (await projectGit(repoRoot, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]))
       .stdout.toString("utf8").trim();
     await readHistory([sha]);
-    if (!order.some((commit) => origins.has(commit))) return { admitted: true, sha };
+    if (!order.some((commit) => origins.has(commit))) return { admitted: true, sha: ownRounds ? sha : null };
     // The OK that opens a commit may stand on a later one, outside its
     // history: a fix reviewed over the whole range opens the first result.
     const heads = [...reviews].filter(([, review]) => review.ok).map(([head]) => head);

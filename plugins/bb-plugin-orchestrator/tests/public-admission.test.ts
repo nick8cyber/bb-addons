@@ -18,7 +18,7 @@ import {
 } from "../src/public-admission.js";
 import { withPublicEgress, withPublicSha } from "../src/public-egress.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
-import { executeChecks, runTddFailFirstVerification } from "../src/workgraph.js";
+import { executeChecks, runEnqueue, runRunQueue, runTddFailFirstVerification } from "../src/workgraph.js";
 import { withExecutionMode } from "../src/zero-leak-gate.js";
 import { createCmd } from "../src/cmd.js";
 import { makeRecorder, makeRepo, writeFiles, type Files, type Repo } from "./helpers/public-round.js";
@@ -120,6 +120,9 @@ test("T60: an unreadable ref is refused only where public rounds could be behind
   publicRow(store, sha);
   assert.equal(await admitted(store, repo, "no-such"), false, "the same project");
   assert.equal(await admitted(store, repo, "no-such", "proj-b"), true, "a project without public rounds");
+  // Such a project keeps the names it launches from; its own rounds pin them.
+  assert.deepEqual(await publicAdmission({ store, repoRoot: repo.dir, ref: "main", projectId: "proj-b" }), { admitted: true, sha: null });
+  assert.deepEqual(await publicAdmission({ store, repoRoot: repo.dir, ref: "main", projectId: "proj-a" }), { admitted: true, sha: repo.base });
   assert.equal(await admitted(store, repo, sha, "proj-b"), false, "a recorded commit");
   assert.equal(await admitted(store, repo, "bb/x-public-3", "proj-b"), false, "a public branch name");
   assert.equal((await publicAdmission({ store, repoRoot: undefined, ref: sha })).admitted, false);
@@ -307,6 +310,55 @@ test("T60: the TDD check refuses before the copy, also when every test is new", 
   assert.deepEqual([none.result.outcome, none.started], ["skipped_no_commands", []]);
   review(store, { base: repo.base, head: p2 });
   assert.equal((await run({ tdd_commands: ["node tests/new.test.ts"] })).result.outcome, "skipped_new_test");
+});
+
+test("T60: enqueue --acceptance in shadow runs its own check and refuses the same way", async () => {
+  delete process.env.BB_THREAD_ID; // the command belongs to the owner
+  const { repo, store, p2 } = publicChain();
+  repo.git("branch", "bb/work", p2);
+  repo.git("checkout", "-q", "--detach", repo.base);
+  store.insertTask({
+    taskKey: "DEMO-1", projectId: "proj-a", coordinatorThreadId: COORD, route: "simple", level: "simple",
+    confirmationMode: "manual",
+  } as never);
+  store.updateTask("DEMO-1", { node: "owner_gate", status: "waiting_approval", branch: "bb/work" } as never);
+  const counter = countingCmd();
+  const enqueue = () => runEnqueue({
+    taskKey: "DEMO-1", route: "simple", acceptance: "# DEMO-1\n\n## Acceptance tests\n\n```bash\nnode --test tests/new.test.ts\n```\n",
+  } as never, {
+    store, cmd: counter.cmd, repoRoot: repo.dir, workGraphMode: "shadow", t: T_RU,
+    ctx: { projectId: "proj-a" }, confirmedProject: { status: "confirmed", projectId: "proj-a" }, projectSettled: true,
+  } as never);
+  store.updateTask("DEMO-1", { payload: JSON.stringify({ tdd_commands: ["node tests/new.test.ts"] }) } as never);
+  await assert.rejects(enqueue(), (error: any) => {
+    assert.equal(error.code, "tdd-check-not-run");
+    assert.match(error.message, /public-result-not-admitted/);
+    return true;
+  });
+  assert.deepEqual(counter.started(), []);
+});
+
+test("T60: switched to strict before checks, the task stops there with its counters", async () => {
+  const { repo, store, p2 } = publicChain();
+  repo.git("checkout", "-q", "--detach", repo.base);
+  store.insertTask({
+    taskKey: "DEMO-1", projectId: "proj-a", coordinatorThreadId: COORD, route: "simple", level: "simple", confirmationMode: "auto",
+  } as never);
+  store.updateTask("DEMO-1", {
+    node: "checks", status: "running", check_attempts: 1, code_attempts: 1,
+    payload: JSON.stringify({ result_sha: p2, checks_commands: ["node --version"] }),
+  } as never);
+  const counter = countingCmd();
+  const launched: unknown[] = [];
+  await runRunQueue({
+    store, workGraphMode: "strict", repoRoot: repo.dir, cmd: counter.cmd, t: T_RU, log: { info() {}, warn() {} },
+    dispatchNode: async (...args: unknown[]) => void launched.push(args),
+  } as never);
+  const task = store.getTask("DEMO-1")!;
+  assert.equal(task.node, "checks");
+  assert.deepEqual([task.check_attempts, task.code_attempts], [1, 1]);
+  assert.match(task.payload!, /public-result-not-admitted/);
+  assert.deepEqual([launched, counter.started()], [[], []]);
 });
 
 test("T61 c, d, e: only a static route open to the project reviews a public result", () => {
