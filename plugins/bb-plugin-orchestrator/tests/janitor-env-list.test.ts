@@ -2153,12 +2153,17 @@ test("T27: helper killed once keeps copies/branches and restarts once; killed tw
             kills += 1;
             const pids = inner.pids();
             if (pids[0]) process.kill(pids[0], "SIGKILL");
-            await new Promise((r) => setTimeout(r, 80));
+            const restarted = await waitUntil(
+              () => inner.restarts() >= 1,
+              5_000,
+            );
+            assert.equal(restarted, true, "first kill must spawn replacement helper");
             const pids2 = inner.pids();
             if (kills === 1 && pids2[0]) {
               kills += 1;
               process.kill(pids2[0], "SIGKILL");
-              await new Promise((r) => setTimeout(r, 80));
+              const failed = await waitUntil(() => inner.failed(), 5_000);
+              assert.equal(failed, true, "second kill must abort the launcher");
             }
           }
           return inner.run(file, args, runOpts);
@@ -2311,6 +2316,11 @@ test("T29: apply with removable copy, orphan branch, and service worktree runs u
   let maxInFlightReads = 0;
   let threadListActive = false;
   let overlappedFetchWithThreads = false;
+  let fetchSeenFlag = false;
+  let resolveFetchSeen!: () => void;
+  const fetchSeen = new Promise<void>((resolve) => {
+    resolveFetchSeen = resolve;
+  });
 
   const directSpy: CmdRunner = {
     run: (file, args, opts) => {
@@ -2327,9 +2337,20 @@ test("T29: apply with removable copy, orphan branch, and service worktree runs u
     cmd: directSpy,
     config: { mode: "apply", afterMerge: "10h", deleteBranches: true },
     onThreadList: async () => {
+      if (fetchSeenFlag) return;
       threadListActive = true;
-      await new Promise((r) => setTimeout(r, 80));
-      threadListActive = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          fetchSeen,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 10_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        threadListActive = false;
+      }
     },
     createLauncher: (opts) => {
       const inner = createGitLauncher(opts);
@@ -2338,8 +2359,14 @@ test("T29: apply with removable copy, orphan branch, and service worktree runs u
         run: async (file, args, runOpts) => {
           if (file === "git") {
             launcherGitCalls.push(args);
-            if (args.includes("fetch") && threadListActive) {
-              overlappedFetchWithThreads = true;
+            if (args.includes("fetch")) {
+              if (!fetchSeenFlag) {
+                fetchSeenFlag = true;
+                resolveFetchSeen();
+              }
+              if (threadListActive) {
+                overlappedFetchWithThreads = true;
+              }
             }
           }
           inFlightReads += 1;
