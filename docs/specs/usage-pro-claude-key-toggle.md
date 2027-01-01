@@ -1,9 +1,9 @@
 ---
 title: Usage Pro — переключатель биллинга Claude (подписка ↔ ключ Console)
-status: "implemented (по ревизию 8.1); ревизия 9 (0.2.1) — на ревью спеки"
+status: approved
 owner: coordinator
 date: 2027-01-01
-revision: "9 (PLUG-661 — usage-pro 0.2.1: §2 UI — окно подтверждения со сбросом кэша в обе стороны, вторая точка монтирования в Настройках, синхронизация экземпляров, защита портала, вёрстка и темы; §3 — границы 0.2.1; §4.3 — приёмка; §4.2 — архив; 8.1: PLUG-437 — единый нижний слот в обоих режимах и приёмка на фикстурах; правки по ревью #2773: возвращены общий запрет живого файла в §2 и приёмка rev7 как §4.1, приёмка PLUG-437 на fake runner проверяет только вызов и перечитывание — §4.2; rev7 — полный ответ claudeKey.set с enabled и settingsReadable, описание скрытия переключателя до первого ответа с available: true и приглушения на время set по аудиту выкладки PLUG-411; rev6 — §RPC/§UI приведены к полю available claudeKey.status; аудит выкладки: §2 UI приведён к коду — фиксированная подпись «Использовать API токены», подпись режима только в ON, KeyRound всегда, pill-switch; §1 без путей к секретам; §4 без хостовых файлов; rev8.1 — аудит выкладки PLUG-437: статус документа и стадия §4.2, ограничения сохранены)"
+revision: "9.1 (PLUG-661, раунд 2 — правила `20rem` действуют только внутри `section[data-testid*='usage-pro']`, `data-bb-plugin-root` на подложке портала, `status: approved`; 9: PLUG-661 — usage-pro 0.2.1: §2 UI — окно подтверждения со сбросом кэша в обе стороны, вторая точка монтирования в Настройках, синхронизация экземпляров, защита портала, вёрстка и темы; §3 — границы 0.2.1; §4.3 — приёмка; §4.2 — архив; 8.1: PLUG-437 — единый нижний слот в обоих режимах и приёмка на фикстурах; правки по ревью #2773: возвращены общий запрет живого файла в §2 и приёмка rev7 как §4.1, приёмка PLUG-437 на fake runner проверяет только вызов и перечитывание — §4.2; rev7 — полный ответ claudeKey.set с enabled и settingsReadable, описание скрытия переключателя до первого ответа с available: true и приглушения на время set по аудиту выкладки PLUG-411; rev6 — §RPC/§UI приведены к полю available claudeKey.status; аудит выкладки: §2 UI приведён к коду — фиксированная подпись «Использовать API токены», подпись режима только в ON, KeyRound всегда, pill-switch; §1 без путей к секретам; §4 без хостовых файлов; rev8.1 — аудит выкладки PLUG-437: статус документа и стадия §4.2, ограничения сохранены)"
 tags: [usage-pro, claude-code, billing]
 ---
 
@@ -43,7 +43,7 @@ tags: [usage-pro, claude-code, billing]
 - Компонент `ClaudeKeyToggle` монтируется в двух точках: в нижнем слоте вкладки `claude-code` панели «Provider usage» (`Ym`) и отдельной карточкой в секции `Settings → Usage limits` (`Jm` внутри `Vm`, `settingsSection` с `id: "usage"`).
 - У вкладки `claude-code` блока «Provider usage» один нижний слот за пределами прокручиваемой области вкладки: строк ошибок источников и состояния машин, подсказки и списка карточек (раскладка — [«Все машины», §3.2](usage-pro-all-machines.md#32-вид-все-машины-поповер)). Он используется и в «Все машины», и при выборе одной машины. При успешном `claudeKey.status` с `available: true` в слоте ровно один переключатель. На других вкладках слота нет.
 - Слот привязан к выбранной вкладке. На слот не влияют наличие у сервера карточек или записей доступности Claude, строки состояния машин, ошибки, пустые состояния и длина списка. Если вкладка `claude-code` активна, слот сохраняется и при временно пустом списке её карточек. Переключатель управляет биллингом Claude Code на сервере, в том числе при выборе другой машины.
-- Карточка в Настройках (`variant="settings"`) стоит сразу после карточки «Скрывать Claude-модели в статистике» и оформлена так же: `rounded-lg border border-border bg-card px-4 py-3`. Она не зависит от выбранной машины и списка квот. Карточка видна целиком: правила высоты `20rem` её не обрезают.
+- Карточка в Настройках (`variant="settings"`) стоит сразу после карточки «Скрывать Claude-модели в статистике» и оформлена так же: `rounded-lg border border-border bg-card px-4 py-3`. Она не зависит от выбранной машины и списка квот. Правила высоты `20rem` и `overflow: hidden` действуют только в панели футера сайдбара («Ловушка №1» ниже). Поэтому вся секция `Settings → Usage limits` — карточка скрытия Claude, карточка переключателя и карточки лимитов под ней — растёт по естественной высоте содержимого без обрезки.
 - Обе точки возвращают `null`, пока нет успешного `claudeKey.status` с `available: true`, и после ошибки `status`. Исключение — уже открытое окно подтверждения (ниже).
 
 #### Строка переключателя
@@ -85,8 +85,11 @@ tags: [usage-pro, claude-code, billing]
 
 #### Портал и родительская панель
 
-- Окно рендерится через `createPortal` (`Kl(…, document.body)`). Корневая подложка несёт `data-bb-portaled-overlay=""`, `data-bb-plugin="usage-pro"` и `data-usage-pro-confirm-overlay=""`. Без первых двух атрибутов хост не считает портал частью `usage-pro`.
-- **Ловушка №1 — высота `20rem`.** Атрибут `data-bb-plugin="usage-pro"` подводит портал под жёсткие правила поповера в `app.css`. Селекторы `div:has(> [data-bb-plugin="usage-pro"])`, `[data-bb-plugin="usage-pro"]` и их дочерние правила сужаются до `[data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay])`. Классы содержимого поповера внутри окна не используются.
+- Окно рендерится через `createPortal` (`Kl(…, document.body)`). Корневая подложка несёт четыре обязательных атрибута: `data-bb-portaled-overlay=""`, `data-bb-plugin-root=""`, `data-bb-plugin="usage-pro"` и `data-usage-pro-confirm-overlay=""`. Первые три — стандартный контракт порталов BB (`usePortalScopeProps`): без них хост не считает портал частью `usage-pro`.
+- **Ловушка №1 — высота `20rem`.** До `0.2.1` жёсткие правила поповера в `app.css` привязаны к `[data-bb-plugin="usage-pro"]` и задевают портал и секцию настроек: у обоих есть этот атрибут.
+  - Разметка хоста (проверена по `bb-app 0.52.1`). Панель футера сайдбара: `<section data-testid="plugin-sidebar-footer-disclosure-usage-pro-usage"> → <div> → <div data-bb-plugin-root="" data-bb-plugin="usage-pro">`. Страница `Settings → Usage limits`: обычный карточный `<div> → … → <div data-bb-plugin-root="" data-bb-plugin="usage-pro">`, без `section[data-testid*="usage-pro"]` и без внутреннего `[role="tabpanel"]`.
+  - **Все** правила `20rem`, `calc(20rem - 2.5rem)` и `overflow: hidden` для контейнера `[data-bb-plugin="usage-pro"]`, его обёртки (`> div`, `div:has(> …)`) и дочернего `[role="tabpanel"]` действуют только внутри `section[data-testid*="usage-pro"]`. В селекторах контейнера сохраняется `:not([data-bb-portaled-overlay])`: `section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay])`.
+  - В итоге ни портал в `document.body`, ни секция `Settings → Usage limits` не получают `20rem` и `overflow: hidden`. Высота панели футера остаётся `20rem`. Классы содержимого поповера внутри окна не используются.
 - **Ловушка №2 — закрытие панели «Provider usage».** Действия в окне не должны закрывать панель под ним:
   - в capture-обработчике `pointerdown` в `Qm` фильтр `x.closest(…)` дополняется `[data-usage-pro-confirm-overlay],[data-bb-portaled-overlay]`;
   - окно слушает `keydown` на `window` с `capture: true` и при `e.key === "Escape"` всегда вызывает `e.preventDefault(); e.stopPropagation();`. При `!busy` закрывается только окно, при `busy` — ни окно, ни панель. Слушатель снимается при закрытии и размонтировании.
@@ -94,7 +97,7 @@ tags: [usage-pro, claude-code, billing]
 #### Вёрстка и темы (`app.css`)
 
 - `.usage-pro-confirm-backdrop`: `position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center; overflow-y: auto; overscroll-behavior: contain;` и `padding: max(1rem, env(safe-area-inset-top, 0px)) max(1rem, env(safe-area-inset-right, 0px)) max(1rem, env(safe-area-inset-bottom, 0px)) max(1rem, env(safe-area-inset-left, 0px));`.
-- `.usage-pro-confirm-dialog` (`role="dialog"`, `aria-modal="true"`): `width: min(calc(100vw - 2rem), 25rem); max-width: 100%; max-height: calc(100dvh - 2rem); overflow-y: auto; overflow-wrap: anywhere; word-break: normal;`. Нет `truncate`, `white-space: nowrap` и горизонтальной прокрутки. На `1920×1080` и `2560×1440` окно центрировано и не шире `420px`.
+- `.usage-pro-confirm-dialog` (`role="dialog"`, `aria-modal="true"`): `width: min(calc(100vw - 2rem), 25rem); max-width: 100%; max-height: calc(100dvh - 2rem); overflow-y: auto; overflow-wrap: anywhere; word-break: normal;`. Ширина `25rem` — это `400px` при корневом размере шрифта `16px`; на `1920×1080` и `2560×1440` окно центрировано и не шире `420px` с учётом рамок и субпикселей. Нет `truncate`, `white-space: nowrap` и горизонтальной прокрутки.
 - Цвета — только токены хоста: `var(--popover, var(--card))`, `var(--popover-foreground, var(--foreground))`, `var(--border)`, `var(--muted)`, `var(--muted-foreground)`, `var(--destructive)`; для кнопки `ON → OFF` — `var(--primary)` и `var(--primary-foreground)`. Исключение — янтарный акцент `OFF → ON`, тот же, что у свитча. В тёмной и светлой палитрах, включая `arctic-ledger`, контраст текста окна, плашки, ошибки и активных кнопок с их фоном не ниже `4.5:1`.
 - `.usage-pro-confirm-btn`: `min-height: 2.75rem` (`44px`), `padding: 0.625rem 1rem`, `font-size: 0.875rem`, `touch-action: manipulation`.
 - `.usage-pro-confirm-actions`: `display: flex; justify-content: flex-end; gap: 0.625rem;`. При `@media (max-width: 360px)` — `flex-direction: column-reverse; align-items: stretch; gap: 0.5rem;`.
@@ -112,7 +115,7 @@ tags: [usage-pro, claude-code, billing]
 | Файл | Что меняется |
 |---|---|
 | `app.bundle.js` | `ClaudeKeyToggle` (окно, `variant="settings"`, общий `Set` слушателей), карточка в `Jm`, фильтр `pointerdown` в `Qm`. Правка точечная, без переписывания бандла. |
-| `app.css` | Сужение правил `20rem`, стили `.usage-pro-confirm-*`. |
+| `app.css` | Правила `20rem` только внутри `section[data-testid*="usage-pro"]`, стили `.usage-pro-confirm-*`. |
 | `package.json` | Версия `0.2.0 → 0.2.1`, без новых зависимостей. |
 | `README.md` | Окно подтверждения и карточка в Настройках. |
 | `claude-key-ui.test.ts` [new] | Тесты поведения UI и CSS-регрессия. |
@@ -182,6 +185,6 @@ tags: [usage-pro, claude-code, billing]
 | Успех | Состояние из ответа, окно закрыто, `status` перечитан, второй экземпляр обновлён без своего `set`. |
 | Ошибка `set` при исправном `status` и при ошибке `status` | Окно открыто, сообщение видно и после `refresh()`, повтор возможен. |
 | `available: false`, ошибка `status` до открытия окна | Переключателя нет ни в панели, ни в Настройках. |
-| Портал и CSS | Три атрибута на подложке, правила `20rem` к порталу не применяются, высота панели прежняя. |
+| Портал и CSS | Четыре атрибута на подложке. Правила `20rem` не применяются ни к порталу, ни к секции `Settings → Usage limits`: её карточки и список лимитов не обрезаны. Высота панели футера прежняя. |
 | Playwright: `320×568`, `375×812`, `812×375`, `768×1024`, `1280×800`, `1920×1080`, `2560×1440`, тёмная и светлая темы | Окно целиком доступно, нет горизонтальной прокрутки и обрезанного текста, кнопки не ниже `44px`. Страница изолирована: реальные `dist/app.js` и `dist/app.css`, запросы `/api/v1/plugins/usage-pro/rpc/*` замоканы. |
 | Тесты, типы, сборка | `npm test` (включая `usage-sourcemaps.test.ts` и `usage-app-schema.test.ts`), `npm run typecheck` и `npm run build` проходят. |
