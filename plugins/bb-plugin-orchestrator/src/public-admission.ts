@@ -62,7 +62,7 @@ export type PublicAdmission =
   /** `sha` is `null` when public rounds are no concern of this launch: then
    * the caller goes on with the name it had, as before. */
   | { admitted: true; sha: string | null }
-  /** `base` — the nearest ancestor without unadmitted public commits. */
+  /** `base` — the nearest ancestor that may be launched by itself. */
   | { admitted: false; sha: string | null; base: string | null };
 
 type AdmissionStore = Pick<DelegationStore, "publicOriginRows" | "publicReviewRows" | "get" | "setAttach">;
@@ -111,6 +111,7 @@ export async function publicAdmission(input: {
       return { admitted: false, sha, base: null };
     }
     const objects = await git(["cat-file", "--batch-check"], [...origins.keys()]);
+    if (objects.length !== origins.size) throw new Error("incomplete answer");
     if (objects.every((line) => line.endsWith(" missing"))) return { admitted: true, sha: ownRounds ? sha : null };
 
     /** Children before parents. */

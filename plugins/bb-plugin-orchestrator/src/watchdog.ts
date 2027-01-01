@@ -69,10 +69,10 @@ import {
 } from "./public-admission.js";
 import {
   attachPublicShas,
+  classifyGuardedRoute,
   finishPublicRound,
   formatPublicEgressLog,
   isPublicEgressDenied,
-  classifyGuardedRoute,
   withPublicEgressDenied,
   withPublicSha,
 } from "./public-egress.js";

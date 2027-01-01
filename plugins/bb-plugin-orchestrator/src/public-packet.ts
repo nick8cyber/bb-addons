@@ -40,7 +40,7 @@ const TASK_SHOW_TIMEOUT_MS = 15_000;
 const ATTACHMENT_TIMEOUT_MS = 30_000;
 const ATTACHMENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** `bb tasks show --json` attachment: a DTO, normally without a local path. */
+/** `bb tasks show --json` attachment: a DTO without a local path. */
 export interface PublicTaskAttachment {
   id?: string;
   fileName?: string;

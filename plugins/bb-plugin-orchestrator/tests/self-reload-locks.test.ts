@@ -1297,7 +1297,7 @@ test("§48.6 п.6: незаписанный коммит release — (а) зак
       const wrappedCmd = {
         run: async (file: string, args: string[], opts?: any) => {
           const res = await REAL_CMD.run(file, args, opts);
-          if (file === "git" && args.includes(syncMode) && args.includes("origin/main")) {
+          if (file === "git" && args[2] === syncMode) {
             // Симулируем закрытие БД сразу после завершения git merge/rebase (до addReleasePipelineShas)
             db.close();
           }
@@ -1374,7 +1374,7 @@ test("§48.6 п.6: незаписанный коммит release — (а) зак
       let fetchCount = 0;
       const stealCmd = {
         run: async (file: string, args: string[], opts?: any) => {
-          if (file === "git" && args.includes("merge") && args.includes("origin/main")) {
+          if (file === "git" && args[2] === "merge") {
             mergeCalledByOld = true;
           }
           const res = await REAL_CMD.run(file, args, opts);
@@ -1388,7 +1388,7 @@ test("§48.6 п.6: незаписанный коммит release — (а) зак
               );
             }
           }
-          if (stealPhase === "finally" && file === "git" && args.includes("merge") && args.includes("origin/main")) {
+          if (stealPhase === "finally" && file === "git" && args[2] === "merge") {
             unregisterLiveInstance(instOld.instanceId);
             writeFileSync(
               lockPath,
