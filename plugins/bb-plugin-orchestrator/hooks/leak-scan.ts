@@ -874,27 +874,13 @@ export function parseRawDiffZ(input: Buffer | string): RawDiffEntry[] {
       start = i + 1;
     }
   }
-  if (start < buf.length) {
-    const tail = buf.subarray(start);
-    if (tail.length > 0) {
-      throw new Error("raw diff -z output missing trailing NUL");
-    }
-  }
+  if (start < buf.length) throw new Error("raw diff -z output missing trailing NUL");
   const entries: RawDiffEntry[] = [];
   let i = 0;
   while (i < parts.length) {
-    const headerRaw = decoder.decode(parts[i]!);
-    if (!headerRaw) {
-      i += 1;
-      continue;
-    }
-    // Optional leading commit sha line if caller omitted --no-commit-id
-    const header = /^[0-9a-f]{40,64}\n:/.test(headerRaw)
-      ? headerRaw.slice(headerRaw.indexOf("\n") + 1)
-      : /^[0-9a-f]{40,64}$/.test(headerRaw)
-        ? null
-        : headerRaw;
-    if (header === null) {
+    const header = decoder.decode(parts[i]!);
+    // Under `-z` a commit id (no `--no-commit-id`) is an item of its own.
+    if (!header || /^[0-9a-f]{40,64}$/.test(header)) {
       i += 1;
       continue;
     }

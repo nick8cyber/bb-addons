@@ -72,7 +72,7 @@ import {
   finishPublicRound,
   formatPublicEgressLog,
   isPublicEgressDenied,
-  parsePiGatewayModel,
+  classifyGuardedRoute,
   withPublicEgressDenied,
   withPublicSha,
 } from "./public-egress.js";
@@ -2928,20 +2928,15 @@ export function createWatchdog(deps: WatchdogDeps) {
     }
     const groups = await info.quotaGroups();
     const globalPolicy = (await deps.loadPolicy().catch(() => null))?.policy;
-    const enabledGateways = new Set(globalPolicy?.publicEgress?.gateways ?? []);
     const routeDef = findRoute(globalPolicy, fresh.route);
-    const parsedPiModel =
-      fresh.provider === "pi"
-        ? parsePiGatewayModel(
-            routeDef?.model ?? (await presetModelMap(deps.bbCli).catch(() => new Map())).get(fresh.preset),
-          )
-        : null;
-    const isGuardedRoute = Boolean(
-      routeDef &&
-      effectiveRouteTrust(routeDef).trust === "public" &&
-      parsedPiModel?.isGuardEntry &&
-      enabledGateways.has(parsedPiModel.gatewayId),
-    );
+    const isGuardedRoute = routeDef !== undefined && fresh.provider === "pi" && classifyGuardedRoute({
+      route: routeDef,
+      preset: {
+        providerId: fresh.provider,
+        model: routeDef.model ?? (await presetModelMap(deps.bbCli).catch(() => new Map())).get(fresh.preset),
+      },
+      policy: globalPolicy,
+    }).guarded;
     const probeAllowed = probeAllowedFor(
       globalPolicy, fresh.route, fresh.provider, isGuardedRoute,
     );

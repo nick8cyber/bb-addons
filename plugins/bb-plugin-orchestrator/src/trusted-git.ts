@@ -53,8 +53,6 @@ const TRUSTED_GIT_CONFIG = [
 export interface TrustedGitResult {
   exitCode: number | null;
   stdout: Buffer;
-  /** Never forwarded to a message or a log: may quote the untrusted tree. */
-  stderr: string;
 }
 
 /** A trusted Git call that did not do its job. The message names the command
@@ -92,10 +90,9 @@ async function runTrustedGit(args: readonly string[], opts: TrustedGitOptions = 
   const command = args.find((arg, i) => !arg.startsWith("-") && args[i - 1] !== "-c" && args[i - 1] !== "-C") ?? "git";
   const maxBytes = opts.maxBytes ?? GIT_MAX_BYTES;
   return await new Promise<TrustedGitResult>((resolve, reject) => {
-    const child = spawn("git", [...args], { env: opts.env ?? trustedGitEnv(), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn("git", [...args], { env: opts.env ?? trustedGitEnv(), stdio: ["pipe", "pipe", "ignore"] });
     const out: Buffer[] = [];
     let size = 0;
-    let stderr = "";
     let problem: TrustedGitError | null = null;
     const abort = (error: TrustedGitError) => {
       problem ??= error;
@@ -107,7 +104,6 @@ async function runTrustedGit(args: readonly string[], opts: TrustedGitOptions = 
       if (size > maxBytes) abort(new TrustedGitError(command, "output is too large", true));
       else out.push(chunk);
     });
-    child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 64_000) stderr += chunk.toString("utf8"); });
     child.stdin.on("error", () => undefined);
     child.on("error", () => { problem ??= new TrustedGitError(command, "cannot be started"); });
     child.on("close", (exitCode) => {
@@ -116,7 +112,7 @@ async function runTrustedGit(args: readonly string[], opts: TrustedGitOptions = 
       if (exitCode !== 0 && !opts.allow?.includes(exitCode ?? -1)) {
         return reject(new TrustedGitError(command, `failed (${exitCode ?? "signal"})`));
       }
-      resolve({ exitCode, stdout: Buffer.concat(out), stderr });
+      resolve({ exitCode, stdout: Buffer.concat(out) });
     });
     child.stdin.end(opts.input ?? "");
   });

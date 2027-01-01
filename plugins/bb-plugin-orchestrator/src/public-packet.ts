@@ -18,7 +18,6 @@ import {
   classifyGuardedRoute,
   formatPublicEgressLog,
   isPublicEgressDenied,
-  readAttachmentFile,
   withPublicEgress,
   type AssessPublicPacketResult,
   type GuardedRouteClassification,
@@ -45,7 +44,6 @@ const ATTACHMENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export interface PublicTaskAttachment {
   id?: string;
   fileName?: string;
-  path?: string;
   mime?: string;
   mimeType?: string;
 }
@@ -165,15 +163,10 @@ function rawAttachments(card: PublicTaskCard, bbCli: BbCli): RawPublicAttachment
     const id = a.id && ATTACHMENT_ID_RE.test(a.id) ? a.id : undefined;
     const mimeType = a.mimeType ?? a.mime;
     return {
-      name: a.fileName ?? a.path ?? "attachment",
-      path: a.path ?? a.fileName,
+      name: a.fileName ?? "attachment",
       ...(mimeType ? { mimeType } : {}),
-      // Neither a path nor an id: unreadable, hence `scan-failed` (§64.3 п.5).
-      ...(a.path
-        ? { read: () => readAttachmentFile(a.path!) }
-        : id
-          ? { read: () => downloadAttachment(bbCli, id) }
-          : {}),
+      // No usable id: unreadable, hence `scan-failed` (§64.3 п.5).
+      ...(id ? { read: () => downloadAttachment(bbCli, id) } : {}),
     };
   });
 }

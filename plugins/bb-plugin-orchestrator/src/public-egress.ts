@@ -7,7 +7,7 @@
  * logs, events, or refusal messages.
  */
 import { createHash } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { hostname as osHostname } from "node:os";
 import path from "node:path";
 import { checkRolePackEntry, parseRawDiffZ, scanAddedLinesCore, type AddedLine } from "../hooks/leak-scan.js";
@@ -1038,24 +1038,12 @@ function safeBranchSlug(taskKey: string): string {
   return cleaned || "task";
 }
 
-const BUILTIN_CLOSED_NON_EXAMPLE_GLOBS = [
-  ".env",
-  ".env.local",
-  ".env.production",
-  ".env.development",
-  ".env.staging",
-  ".env.test",
-  "*.pem",
-  "*.key",
-  "*.p12",
-  "*.pfx",
-  "id_rsa*",
-  "id_ed25519*",
-  ".ssh/**",
-  ".aws/**",
-  ".netrc",
-  "secrets/**",
-] as const;
+/** `BUILTIN_CLOSED_PATHS` for the first check of the patch: its globs cannot
+ * leave `.env.example` out, so the usual names stand in for `.env*`. */
+const PATCH_CLOSED_GLOBS = [
+  ...BUILTIN_CLOSED_PATHS.filter((glob) => glob !== ".env*"),
+  ...["", ".local", ".production", ".development", ".staging", ".test"].map((suffix) => `.env${suffix}`),
+];
 
 const SECRET_MASK_RE = /__BB_REDACTED_SECRET_\d+__/g;
 
@@ -1107,7 +1095,7 @@ export async function finishPublicRound(
       trust: "public",
       reportText: preparePublicReportText(opts.reportText),
       comments: (opts.comments ?? []).map((c) => preparePublicReportText(c)),
-      confidentialPaths: [...(opts.confidentialPaths ?? []), ...BUILTIN_CLOSED_NON_EXAMPLE_GLOBS],
+      confidentialPaths: [...(opts.confidentialPaths ?? []), ...PATCH_CLOSED_GLOBS],
       allowedDomains: opts.allowedDomains,
     });
     if (!collect.ok) throw new PublicReturnError(collect.code);
@@ -1186,9 +1174,4 @@ export async function finishPublicRound(
     await rm(opts.launchFilePath ?? `${opts.handle.sandboxDir}.launch.json`, { force: true }).catch(() => undefined);
     await destroySnapshotSandbox(opts.handle).catch(() => undefined);
   }
-}
-
-/** Read a file safely for public-packet attachment loading. */
-export async function readAttachmentFile(filePath: string): Promise<Buffer> {
-  return await readFile(filePath);
 }
