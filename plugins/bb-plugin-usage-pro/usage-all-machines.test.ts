@@ -1008,32 +1008,46 @@ describe("PLUG-411 Fix 4: ClaudeKeyToggle hides switcher when available is false
     expect(rendered.type).toBe("div");
   });
 
-  it("does not mutate on mount or polling, and one explicit click calls set once with inverse enabled then re-reads status", async () => {
+  it("does not mutate on mount, polling, or initial click; confirming in modal calls set once with inverse enabled then re-reads status", async () => {
     const srcClaudeKeyToggle = extractFunctionSource(bundle, "ClaudeKeyToggle");
     const rpcCalls: { method: string; args?: any }[] = [];
     const stateLog: any[] = [];
     const stateBox = { value: { available: true, enabled: false, busy: false, failed: false } };
 
     const fn = new Function("stateBox", "stateLog", "rpcCalls", `
-      let effect = null;
+      let effects = [];
       let intervalCb = null;
+      const refs = [];
+      let refIdx = 0;
       const G = () => [stateBox.value, (next) => {
         stateBox.value = typeof next === "function" ? next(stateBox.value) : next;
         stateLog.push(stateBox.value);
       }];
+      const tu = (init) => {
+        const idx = refIdx++;
+        if (!(idx in refs)) refs[idx] = { current: init };
+        return refs[idx];
+      };
+      const Nu = () => "ck-test";
       const J = (cb) => cb;
-      const pu = (cb) => { effect = cb; };
+      const pu = (cb) => { effects.push(cb); };
       const window = {
         setInterval: (cb) => { intervalCb = cb; return 1; },
         clearInterval: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
       };
-      const document = { visibilityState: "visible" };
+      const document = { visibilityState: "visible", body: {} };
+      const jt = "Fragment";
+      const Kl = (el) => el;
       const p = (type, props) => ({ type, props });
       const A = (type, props) => ({ type, props });
       const K = () => null;
       const w = (...args) => args.filter(Boolean).join(" ");
       const CLAUDE_KEY_HINT = "hint";
       const CLAUDE_KEY_POLL_MS = 10000;
+      const claudeKeyListeners = new Set();
+      const notifyClaudeKeyEnabled = () => {};
       const claudeKeyRpc = async (method, args) => {
         rpcCalls.push({ method, args });
         if (method === "claudeKey.status") return { available: true, enabled: false, settingsReadable: true };
@@ -1041,18 +1055,19 @@ describe("PLUG-411 Fix 4: ClaudeKeyToggle hides switcher when available is false
         throw new Error("unexpected RPC " + method);
       };
       ${srcClaudeKeyToggle}
+      const render = () => { effects = []; refIdx = 0; return ClaudeKeyToggle(); };
       return {
-        rendered: ClaudeKeyToggle(),
-        runEffect: () => effect(),
+        render,
+        runMountEffect: () => effects[0]?.(),
         poll: () => intervalCb(),
       };
     `);
     const fixture = fn(stateBox, stateLog, rpcCalls);
-    const rendered = fixture.rendered;
+    const rendered = fixture.render();
     expect(rendered).not.toBeNull();
     expect(rpcCalls).toHaveLength(0);
 
-    fixture.runEffect();
+    fixture.runMountEffect();
     await Promise.resolve();
     await Promise.resolve();
     fixture.poll();
@@ -1072,7 +1087,17 @@ describe("PLUG-411 Fix 4: ClaudeKeyToggle hides switcher when available is false
     };
     const switchButton = walk(rendered, (n) => n.props?.role === "switch")[0];
     expect(switchButton).toBeDefined();
+    // Step 1: clicking the switch opens the confirmation modal without calling set
     switchButton.props.onClick();
+    await Promise.resolve();
+    expect(rpcCalls.filter((call) => call.method === "claudeKey.set")).toHaveLength(0);
+    expect((stateBox.value as any).pending).toBe(true);
+
+    // Step 2: confirming inside the modal calls set once and re-reads status
+    const withModal = fixture.render();
+    const confirmButton = walk(withModal, (n) => n.type === "button" && n.props?.children === "Переключить")[0];
+    expect(confirmButton).toBeDefined();
+    confirmButton.props.onClick();
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
