@@ -27,7 +27,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import type { Policy } from "./policy.js";
-import { trustedGitEnv } from "./trusted-git.js";
+import { openPrivateGitCopy, trustedGitEnv } from "./trusted-git.js";
 import type { RouteHoldScope } from "./migrations.js";
 import { effectiveRouteTrust, zeroLeakSandboxImplemented } from "./zero-leak-gate.js";
 import {
@@ -945,7 +945,9 @@ export interface CreateSandboxOptions {
   dlp: DlpRedactionEngine;
   /** Parent of the one-shot directory; `/tmp` by default (§3.1 п.1). */
   baseDir?: string;
-  /** §64.7 п.1: redact and re-scan every snapshot file before `git init`. */
+  /** §64.7 п.1, a public round: redact and re-scan every snapshot file before
+   * `git init`. The tree then comes from a private Git copy, because `git
+   * archive` runs the smudge filters of the configuration it finds. */
   redactFiles?: boolean | RedactSnapshotFilesOptions;
 }
 
@@ -1388,6 +1390,9 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
     throw new SandboxError("sandbox-create-failed", "base commit must be a commit id");
   }
   const baseDir = await assertNoSymlinkPath(opts.baseDir ?? "/tmp");
+  // `PublicGitUnsafeError` is passed on as it is: no snapshot exists yet.
+  const copy = opts.redactFiles ? await openPrivateGitCopy(opts.repoRoot, baseDir) : null;
+  const sourceRoot = copy?.workTree ?? opts.repoRoot;
   const runId = safeIdPart(opts.runId ?? randomBytes(4).toString("hex"), "run");
   const prefix = path.join(baseDir, `bb-sandbox-${safeIdPart(opts.taskKey, "task")}-${runId}-`);
   const sandboxDir = await mkdtemp(prefix);
@@ -1404,12 +1409,12 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
   try {
     await chmod(sandboxDir, 0o700);
     const confidentialPaths = [...(opts.confidentialPaths ?? [])].map(normalizeGlob).filter(Boolean);
-    const baseTree = await resolveBaseTree(opts.repoRoot, opts.baseSha);
-    const treeFiles = await listTreeFiles(opts.repoRoot, baseTree);
+    const baseTree = await resolveBaseTree(sourceRoot, opts.baseSha);
+    const treeFiles = await listTreeFiles(sourceRoot, baseTree);
     const { mounts, matched } = resolveConfidentialMounts(treeFiles, confidentialPaths);
 
     await exportArchive(
-      opts.repoRoot,
+      sourceRoot,
       baseTree,
       [
         ...confidentialExcludeArgs(confidentialPaths),
@@ -1506,6 +1511,8 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
     await destroySnapshotSandbox(partial);
     if (error instanceof SandboxError) throw error;
     throw new SandboxError("sandbox-create-failed", "snapshot could not be created");
+  } finally {
+    await copy?.close().catch(() => undefined);
   }
 }
 

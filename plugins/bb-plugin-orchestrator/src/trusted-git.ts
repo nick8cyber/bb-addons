@@ -9,7 +9,7 @@
  */
 import { spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -238,6 +238,9 @@ async function inspectProject(projectRoot: string): Promise<ProjectRepository> {
       () => { throw new PublicGitUnsafeError("info/grafts is present"); },
       (error: unknown) => { if (!isMissing(error)) throw error; },
     );
+    if (await line(["rev-parse", "--is-shallow-repository"]) !== "false") {
+      throw new PublicGitUnsafeError("the history is incomplete");
+    }
     const objects = await gitPath("objects");
     await readable(objects);
     const alternates = await readFile(path.join(objects, "info", "alternates"), "utf8").catch((error: unknown) => {
@@ -286,10 +289,8 @@ export async function openPrivateGitCopy(projectRoot: string, tempRoot = "/tmp")
     ]);
     const gitDir = path.join(workTree, ".git");
     await mkdir(path.join(gitDir, "objects", "info"), { recursive: true });
+    await mkdir(path.join(gitDir, "info"), { recursive: true }); // for `info/attributes`
     await writeFile(path.join(gitDir, "objects", "info", "alternates"), `${project.objects}\n`);
-    await copyFile(await project.gitPath("shallow"), path.join(gitDir, "shallow")).catch((error: unknown) => {
-      if (!isMissing(error)) throw error;
-    });
   } catch (error) {
     await close();
     throw error;

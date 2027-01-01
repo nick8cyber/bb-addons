@@ -424,6 +424,15 @@ function sendDenied(res: ServerResponse, reason: string, opts: { close?: boolean
   );
 }
 
+function isJsonText(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Resolve `task` unless `signal` fires first; a late outcome of `task` is
  * swallowed, so an abandoned key reader never becomes an unhandled rejection. */
 async function orAborted<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -896,10 +905,12 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
         // The refusal answers this very request, so its own controller stays.
         for (const other of session.inflight) if (other.signal !== signal) other.abort();
         sessions.delete(session.token);
-        await session.onContentDenied?.({
+        // §64.5 п.8: the callback marks the delegation before its first await;
+        // the answer waits neither for the stop of the thread nor for a failure.
+        void (async () => session.onContentDenied?.({
           reason: "residual-finding",
           categories: msgs.categories ?? {},
-        });
+        }))().catch(() => opts.log?.warn?.("orchestrator: public-egress content-denied callback failed"));
       }
       sendDenied(res, msgs.reason);
       return;
@@ -990,9 +1001,8 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
         errText = `HTTP ${upstreamRes.status}`;
       }
       const sanitizedErr = stripKeyFromError(errText, keyRes.token);
-      const ct = upstreamRes.headers.get("content-type") ?? "application/json; charset=utf-8";
       res.writeHead(upstreamRes.status, {
-        "content-type": ct,
+        "content-type": isJsonText(sanitizedErr) ? "application/json" : "text/plain; charset=utf-8",
         "content-length": String(Buffer.byteLength(sanitizedErr, "utf8")),
         "cache-control": "no-store",
       });
@@ -1000,9 +1010,11 @@ export function createEgressGuard(opts: EgressGuardOptions = {}): EgressGuard {
       return;
     }
 
-    // Stream 2xx response directly without modification.
+    // Stream 2xx response directly without modification. §64.5 п.9: of the
+    // gateway's headers only the kind of the body is told, in our own words.
+    const isStream = /^text\/event-stream\s*(?:;|$)/i.test(upstreamRes.headers.get("content-type")?.trim() ?? "");
     const headers: Record<string, string> = {
-      "content-type": upstreamRes.headers.get("content-type") ?? "application/json",
+      "content-type": isStream ? "text/event-stream" : "application/json",
       "cache-control": "no-store",
     };
     res.writeHead(upstreamRes.status, headers);

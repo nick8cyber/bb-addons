@@ -100,6 +100,19 @@ test("T58 c: a text hidden by an attribute does not pass the second barrier", as
   assert.equal(await problem(repo, repo.base, head), null);
   writeFileSync(path.join(repo.dir, ".git", "info", "attributes"), "*.ts -diff\n");
   assert.equal(await problem(repo, repo.base, head), "dlp-violation");
+  writeFileSync(path.join(repo.dir, ".git", "info", "attributes"), "*.ts text\n");
+  assert.equal(await problem(repo, repo.base, head), null, "a harmless attribute of the project is no obstacle");
+});
+
+test("T58 c: a removed text that an attribute reduces to statistics is a refusal", async () => {
+  const repo = makeRepo({ "src/a.ts": "a\n", "src/b.ts": "b\n" });
+  writeFileSync(path.join(repo.dir, ".git", "info", "attributes"), "src/a.ts -diff\n");
+  assert.equal(await problem(repo, repo.base, commit(repo, { "src/a.ts": null })), SCOPE);
+  assert.equal(await change("a\n", null), null, "an ordinary removal passes");
+  repo.git("checkout", "-q", "--detach", repo.base);
+  assert.equal(await problem(repo, repo.base, commit(repo, { "src/b.ts": null })), null, "another file is not concerned");
+  const inTree = makeRepo({ ".gitattributes": "*.ts -diff\n", "src/a.ts": "a\n" });
+  assert.equal(await problem(inTree, inTree.base, commit(inTree, { "src/a.ts": null })), SCOPE);
 });
 
 test("T58 d: exactly the limit passes, one byte more does not", async () => {
@@ -173,6 +186,9 @@ test("T58 g: invisible characters in an added line or a path", async () => {
   for (const [name, text] of refused) assert.equal(await change("x\n", text), SCOPE, name);
   assert.equal(await change("x\n", "y\n", "src/a\u202Eb.ts"), SCOPE, "path");
   assert.equal(await change("x\n", null, "src/a\u202Eb.ts"), SCOPE, "path of a removed file");
+  for (const [before, after] of [["x\n", "y\n"], [null, "y\n"], ["x\n", null]] as const) {
+    assert.equal(await change(before, after, "\uFEFFa.ts"), SCOPE, "a path that starts with U+FEFF");
+  }
   const passed: [string, string, string][] = [
     ["CRLF", "x\r\n", "x\r\ny\r\n"], ["tab", "x\n", "\ty\tz\n"], ["emoji", "x\n", "\u26A0\uFE0F ok\n"],
     ["keycap", "x\n", "1\uFE0F\u20E3\n"], ["removed", "a\u200Bb\nx\n", "x\n"], ["context", "a\u200Bb\nx\n", "a\u200Bb\ny\n"],

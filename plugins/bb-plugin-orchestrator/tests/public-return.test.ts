@@ -9,6 +9,8 @@ import path from "node:path";
 import test from "node:test";
 import { attachPublicShas, withPublicEgress, withPublicEgressDenied, withPublicSha } from "../src/public-egress.js";
 import { projectGit } from "../src/trusted-git.js";
+import { createDlpEngine } from "../src/zero-leak-dlp.js";
+import { createSnapshotSandbox, destroySnapshotSandbox } from "../src/zero-leak-sandbox.js";
 import { PUBLIC_EGRESS_SAMPLES as S, REVIEW_MASKED_CALL } from "./fixtures/leak-samples.js";
 import { makeRecorder, makeRepo, publicRound, refs, type Repo, type RoundOptions } from "./helpers/public-round.js";
 import { makeTempDir } from "./helpers/temp.js";
@@ -60,6 +62,36 @@ test("T36: one checked commit from the fixed base, no project program run", asyn
   assert.equal(repo.git("rev-parse", "HEAD"), head);
   assert.equal(repo.git("status", "--porcelain"), "");
   assert.deepEqual(recorder.calls(), []);
+});
+
+test("T33: the snapshot of an unadmitted base starts no smudge filter of the project", async () => {
+  const repo = makeRepo();
+  const recorder = makeRecorder(repo.root);
+  // The result of the round before has switched the filter on by itself.
+  writeFileSync(path.join(repo.dir, ".gitattributes"), "*.ts filter=evil\n");
+  repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "public result");
+  repo.base = repo.git("rev-parse", "HEAD");
+  repo.git("config", "filter.evil.smudge", recorder.program("smudge", undefined, "cat\n"));
+  const snapshot = (redactFiles: boolean) => createSnapshotSandbox({
+    repoRoot: repo.dir, baseSha: repo.base, taskKey: "DEMO-1", dlp: createDlpEngine({}), baseDir: repo.root, redactFiles,
+  });
+  const handle = await snapshot(true);
+  assert.deepEqual(recorder.calls(), []);
+  assert.equal(readFileSync(path.join(handle.sandboxDir, "src/app.ts"), "utf8"), "export const mode = 1;\n");
+  await destroySnapshotSandbox(handle);
+  assert.deepEqual(readdirSync(repo.root).filter((name) => name.startsWith("bb-")), [], "the private copy is removed");
+  await destroySnapshotSandbox(await snapshot(false));
+  assert.deepEqual(recorder.calls(), ["smudge"], "a trusted snapshot is made as before");
+});
+
+test("T33: a shallow project is refused before any snapshot exists", async () => {
+  const repo = makeRepo();
+  writeFileSync(path.join(repo.dir, ".git", "shallow"), `${repo.base}\n`);
+  await assert.rejects(createSnapshotSandbox({
+    repoRoot: repo.dir, baseSha: repo.base, taskKey: "DEMO-1", dlp: createDlpEngine({}), baseDir: repo.root, redactFiles: true,
+  }), { code: "public-git-unsafe" });
+  assert.deepEqual(readdirSync(repo.root).filter((name) => name.startsWith("bb-")), []);
 });
 
 test("T54: the patch rewrites the repository's own pre-commit", async () => {
@@ -187,6 +219,10 @@ test("T57: a repository whose objects cannot be trusted is refused", async () =>
   const cases: [string, (repo: Repo) => () => void][] = [
     ["info/grafts", (repo) => {
       writeFileSync(path.join(repo.dir, ".git", "info", "grafts"), "");
+      return () => undefined;
+    }],
+    ["a history cut during the round", (repo) => {
+      writeFileSync(path.join(repo.dir, ".git", "shallow"), `${repo.base}\n`);
       return () => undefined;
     }],
     ["promisor remote", (repo) => { repo.git("config", "remote.origin.promisor", "true"); return () => undefined; }],

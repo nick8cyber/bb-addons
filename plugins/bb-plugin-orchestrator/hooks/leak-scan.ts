@@ -864,7 +864,8 @@ const RAW_ENTRY_RE = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}(?:[0-9a-f]{24})?) ([
 export function parseRawDiffZ(input: Buffer | string): RawDiffEntry[] {
   const buf = Buffer.isBuffer(input) ? input : Buffer.from(input, "utf8");
   if (buf.length === 0) return [];
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  // A leading U+FEFF is a part of the path.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const parts: Buffer[] = [];
   let start = 0;
   for (let i = 0; i < buf.length; i += 1) {

@@ -857,6 +857,50 @@ test("T59/T60: the commit is on record; no trusted launch reaches it before OK, 
   assert.deepEqual(baseOf(h.spawns.at(-1)!), { kind: "named", name: h.repo.head });
 });
 
+test("T26: the mark stands and the refusal is out although the stop of the thread hangs", { timeout: 20_000 }, async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"], noDeniedCallback: true });
+  const res = await h.delegate();
+  const { round } = activeRound(h);
+  const stop = h.threads.stop;
+  let asked = 0;
+  h.threads.stop = () => { asked += 1; return new Promise(() => undefined); };
+  const answer = await h.ask(round.token, `leak ${S.unmaskedToken}`);
+  assert.equal(answer.status, 403);
+  assert.equal(isPublicEgressDenied(h.store.get(res.delegationId)!.attach), true);
+  assert.equal(asked, 1);
+  assert.equal(h.runtime.guard.hasActiveSession(round.token), false);
+  h.threads.stop = stop;
+});
+
+test("T33: a shallow project ends the launch and the reissue, no other route is taken; a trusted launch goes", async (t) => {
+  const h = await harness(t, { chain: ["trusted2", "guarded", "trusted"] });
+  await writeFile(path.join(h.repo.dir, ".git", "shallow"), `${h.repo.head}\n`);
+  const first = await h.delegate();
+  assert.equal(first.route, "trusted2");
+  await h.quota(first.threadId!);
+  const reissued = h.rows().at(-1)!;
+  assert.deepEqual([reissued.route, reissued.status, reissued.thread_id], ["guarded", "failed", null]);
+  h.advance(60 * 60_000);
+  await h.wd.checkTimers();
+  await h.wd.reconcile();
+  assert.equal(h.spawns.length, 1, "the trusted route after it is not taken");
+  assert.ok(h.calls.some((args) => args.join(" ").includes("public-git-unsafe")), "the coordinator is told");
+
+  await assert.rejects(h.delegate({ taskKey: "DEMO-2", route: "guarded" }), code("public-git-unsafe"));
+  assert.equal(h.spawns.length, 1);
+  assert.equal(h.runtime.activeRounds.size, 0);
+  const own = await h.delegate({ taskKey: "DEMO-3", route: "trusted" });
+  assert.ok(own.threadId);
+});
+
+test("T33: a chain that reaches the guarded route first is refused as a whole", async (t) => {
+  const h = await harness(t, { chain: ["guarded", "trusted"] });
+  await writeFile(path.join(h.repo.dir, ".git", "shallow"), `${h.repo.head}\n`);
+  await assert.rejects(h.delegate(), code("public-git-unsafe"));
+  assert.equal(h.spawns.length, 0);
+  assert.equal(h.store.listActive().length, 0);
+});
+
 test("T60: the target branch itself is checked, not only --from", async (t) => {
   const h = await harness(t, { chain: ["guarded", "trusted"], worktree: true });
   const row = await publicResult(h);

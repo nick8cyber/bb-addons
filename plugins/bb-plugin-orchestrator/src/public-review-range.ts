@@ -176,25 +176,29 @@ export async function collectPublicReviewView(
   let stat = "";
   let patch = "";
   const literal = (file: string) => `:(top,literal)${file}`;
-  const diff = async (extra: readonly string[], files: readonly string[]): Promise<string> => {
+  const diff = async (extra: readonly string[], files: readonly string[]): Promise<Buffer> => {
     try {
-      const { stdout } = await copy.git(
+      return (await copy.git(
         [...attributes.config, "diff", ...REVIEW_DIFF_OPTIONS, base, tree, ...extra, "--", ...files.map(literal)],
         { ...options, maxBytes: maxBytes + 1 },
-      );
-      return decodeText(stdout) ?? refuse("binary content");
+      )).stdout;
     } catch (error) {
       if (error instanceof TrustedGitError && error.tooLarge) return refuse("the change is too large");
       throw error;
     }
   };
+  const removed = new Set(entries.filter((entry) => entry.status === "D").map((entry) => entry.path));
   let batch: string[] = [];
   let batchBytes = 0;
   const flush = async () => {
     if (!batch.length) return;
-    stat += await diff(["--stat", "--stat-width=4096"], batch);
-    patch += await diff(["-U10"], batch);
+    stat += decodeText(await diff(["--stat", "--stat-width=4096"], batch)) ?? refuse("binary content");
+    patch += decodeText(await diff(["-U10"], batch)) ?? refuse("binary content");
     if (Buffer.byteLength(stat) + Buffer.byteLength(patch) > maxBytes) refuse("the change is too large");
+    // A changed or added text hidden like this is found by the scan below.
+    for (const line of (await diff(["--numstat", "-z"], batch)).toString("utf8").split("\0")) {
+      if (line.startsWith("-\t-\t") && removed.has(line.slice(4))) refuse("only the statistics of a removal are shown");
+    }
     batch = [];
     batchBytes = 0;
   };

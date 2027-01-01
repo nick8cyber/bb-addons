@@ -476,6 +476,24 @@ test("T60: the TDD check refuses before the copy, also when every test is new", 
   assert.equal((await run({ tdd_commands: ["node tests/new.test.ts"] })).result.outcome, "skipped_new_test");
 });
 
+test("T60 g: a tree that cannot be named runs as before on an empty stand and in a foreign project", async () => {
+  const empty = { repo: makeRepo(), store: makeStore() };
+  const foreign = { repo: makeRepo(), store: makeStore() };
+  publicRow(foreign.store, "a".repeat(40), { project: "proj-z" });
+  for (const { repo, store } of [empty, foreign]) {
+    // The branch of the task is not there: the folder itself is checked.
+    const counter = countingCmd();
+    const own = await executeChecks({ cmd: counter.cmd, repoRoot: repo.dir, store },
+      taskRow({ checks_commands: ["node --version"] }, { branch: "bb/gone" }), ["node"]);
+    assert.doesNotMatch(own.output ?? "", /public-result-not-admitted/);
+    assert.ok(counter.started().length, "it goes on to Git as it used to");
+    const tdd = countingCmd();
+    const check = await runTddFailFirstVerification({ cmd: tdd.cmd, repoRoot: repo.dir, store }, taskRow({ tdd_commands: ["node src/app.ts"] }), "no-such", ["node"]);
+    assert.doesNotMatch(check.output ?? "", /public-result-not-admitted/);
+    assert.ok(tdd.started().length);
+  }
+});
+
 test("T60: enqueue --acceptance in shadow runs its own check and refuses the same way", async () => {
   delete process.env.BB_THREAD_ID; // the command belongs to the owner
   const { repo, store, p2 } = publicChain();

@@ -264,6 +264,62 @@ for (const phase of ["body", "key", "stream"] as const) {
   }
 }
 
+test("T26: the refusal waits neither for a hanging nor for a failing content-denied callback", { timeout: 20_000 }, async (t) => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const fx = await setup(t);
+  const callbacks: Record<string, () => void | Promise<void>> = {
+    hangs: () => new Promise<void>(() => undefined),
+    rejects: async () => { throw new Error("text-of-the-callback-error"); },
+    throws: () => { throw new Error("text-of-the-callback-error"); },
+  };
+  for (const [name, callback] of Object.entries(callbacks)) {
+    let called = 0;
+    const reg = fx.register({ onContentDenied: () => { called += 1; return callback(); } });
+    const res = await fx.post(CHAT, reg.headerValue, { model: MODEL, messages: [{ role: "user", content: RESIDUAL }] });
+    assert.equal(res.status, 403, name);
+    assert.match(await res.text(), /public-egress-denied/);
+    assert.equal(called, 1);
+    assert.equal(fx.guard.hasActiveSession(reg.token), false);
+  }
+  await until("both failures are logged", () => fx.logs.filter((line) => line.endsWith("content-denied callback failed")).length === 2);
+  assert.doesNotMatch(fx.logs.join("\n"), /text-of-the-callback-error/);
+  assert.deepEqual(unhandled, []);
+});
+
+test("T27: the guard names the type of an answer itself and passes on no header of the gateway", async (t) => {
+  const key = PUBLIC_EGRESS_SAMPLES.fakeGatewayApiKey;
+  let answer: () => Response = () => new Response("{}");
+  const fx = await setup(t, { fetchImpl: (async () => answer()) as typeof fetch });
+  const reg = fx.register();
+  const cases: [number, string | null, string, string][] = [
+    [200, `text/event-stream; charset=${key}`, "data: {}\n\n", "text/event-stream"],
+    [200, "Text/Event-Stream", "data: {}\n\n", "text/event-stream"],
+    [200, `application/json; note=${key}`, "{}", "application/json"],
+    [200, `text/event-stream-${key}`, "{}", "application/json"],
+    [200, null, "{}", "application/json"],
+    [402, `application/json; note=${key}`, JSON.stringify({ error: { message: `insufficient_quota ${key}` } }), "application/json"],
+    [500, "text/event-stream", JSON.stringify({ error: 1 }), "application/json"],
+    [502, "text/html", `<h1>${key}</h1>`, "text/plain; charset=utf-8"],
+    [502, "text/event-stream", `data: ${key}`, "text/plain; charset=utf-8"],
+    [500, "application/json", "", "text/plain; charset=utf-8"],
+  ];
+  for (const [status, type, body, expected] of cases) {
+    answer = () => {
+      const res = new Response(new TextEncoder().encode(body), { status, headers: { "x-note": key, ...(type ? { "content-type": type } : {}) } });
+      return res;
+    };
+    const res = await fx.post(CHAT, reg.headerValue, HELLO);
+    const name = `${status} ${type}`;
+    assert.equal(res.status, status, name);
+    assert.equal(res.headers.get("content-type"), expected, name);
+    assert.equal(JSON.stringify([...res.headers]).includes(key), false, name);
+    assert.equal((await res.text()).includes(key), false, name);
+  }
+});
+
 test("T63: /exec does not run after its admission ended", async (t) => {
   let runs = 0;
   const fx = await setup(t, { runInSandboxImpl: async () => { runs += 1; return { exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false } as never; } });

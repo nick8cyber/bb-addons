@@ -159,6 +159,7 @@ import {
   publicReviewRouteUnavailable,
   withPublicReview,
 } from "./public-admission.js";
+import { PublicGitUnsafeError } from "./trusted-git.js";
 import { publicReviewRangeLine } from "./public-review-range.js";
 import {
   classifyGuardedRoute,
@@ -5090,6 +5091,9 @@ async function dispatchViaSpawn(
         redactFiles: true,
       });
     } catch (e) {
+      // §64.7 п.1: the project cannot be opened to the gateway as it is set up.
+      // The owner has to see that, so no other route is taken instead.
+      if (e instanceof PublicGitUnsafeError) return refuseDispatch(row, opts, deps, e.message, e.code);
       return refuseDispatch(row, opts, deps, `sandbox-unavailable: ${message(e)}`, "sandbox-unavailable");
     }
     const round: ActivePublicRound = {
