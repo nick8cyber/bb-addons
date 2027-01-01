@@ -8,14 +8,14 @@ section[data-testid*="usage-pro"] {
 }
 
 section[data-testid*="usage-pro"] > div,
-div:has(> [data-bb-plugin="usage-pro"]) {
+section[data-testid*="usage-pro"] div:has(> [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay])) {
   overflow: hidden !important;
   height: 20rem !important;
   max-height: 20rem !important;
   min-height: 20rem !important;
 }
 
-[data-bb-plugin="usage-pro"] {
+section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay]) {
   height: 20rem !important;
   max-height: 20rem !important;
   min-height: 20rem !important;
@@ -23,22 +23,22 @@ div:has(> [data-bb-plugin="usage-pro"]) {
   flex-direction: column !important;
 }
 
-[data-bb-plugin="usage-pro"] [data-provider-usage-header] {
+section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay]) [data-provider-usage-header] {
   flex-shrink: 0 !important;
   height: 2.5rem !important;
 }
 
-[data-bb-plugin="usage-pro"] [role="tablist"] {
+section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay]) [role="tablist"] {
   overflow: visible !important;
 }
 
-[data-bb-plugin="usage-pro"] [role="tab"] {
+section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay]) [role="tab"] {
   cursor: pointer !important;
   user-select: none !important;
   -webkit-user-select: none !important;
 }
 
-[data-bb-plugin="usage-pro"] [role="tabpanel"] {
+section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-portaled-overlay]) [role="tabpanel"] {
   flex: 1 1 0% !important;
   min-height: 0 !important;
   height: calc(20rem - 2.5rem) !important;
@@ -198,5 +198,182 @@ div:has(> [data-bb-plugin="usage-pro"]) {
 
 .usage-pro-machines-strip[data-fit="compact"] .usage-pro-machines-item .lbl {
   display: none;
+}
+
+/* PLUG-661: портальное окно подтверждения переключения биллинга Claude Code */
+.usage-pro-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgb(0 0 0 / 0.55);
+  padding: max(1rem, env(safe-area-inset-top, 0px))
+    max(1rem, env(safe-area-inset-right, 0px))
+    max(1rem, env(safe-area-inset-bottom, 0px))
+    max(1rem, env(safe-area-inset-left, 0px));
+  box-sizing: border-box;
+}
+
+.usage-pro-confirm-dialog {
+  width: min(calc(100vw - 2rem), 25rem);
+  max-width: 100%;
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  margin: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1.25rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: var(--popover, var(--card));
+  color: var(--popover-foreground, var(--foreground));
+  box-shadow: var(--shadow-lg, 0 10px 25px rgb(0 0 0 / 0.25));
+}
+
+.usage-pro-confirm-dialog:focus {
+  outline: none;
+}
+
+.usage-pro-confirm-dialog:focus-visible {
+  outline: 2px solid var(--ring, var(--sidebar-ring, #3b82f6));
+  outline-offset: 2px;
+}
+
+.usage-pro-confirm-title {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--popover-foreground, var(--foreground));
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.usage-pro-confirm-warn {
+  margin: 0;
+  padding: 0.75rem 0.875rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid #f59e0b;
+  background: var(--muted);
+  color: var(--popover-foreground, var(--foreground));
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.usage-pro-confirm-desc {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.usage-pro-confirm-error {
+  margin: 0;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--destructive);
+  border-left: 3px solid var(--destructive);
+  background: var(--muted);
+  background: color-mix(in srgb, var(--destructive) 12%, var(--popover, var(--card)));
+  color: var(--popover-foreground, var(--foreground));
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.usage-pro-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.625rem;
+  margin-top: 0.25rem;
+}
+
+.usage-pro-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
+  padding: 0.625rem 1rem;
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.25;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.usage-pro-confirm-btn:focus-visible {
+  outline: 2px solid var(--ring, var(--sidebar-ring, #3b82f6));
+  outline-offset: 2px;
+}
+
+.usage-pro-confirm-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.usage-pro-confirm-btn-cancel {
+  border: 1px solid var(--border);
+  background: var(--popover, var(--card));
+  color: var(--popover-foreground, var(--foreground));
+}
+
+.usage-pro-confirm-btn-cancel:hover:not(:disabled) {
+  background: var(--muted);
+}
+
+.usage-pro-confirm-btn-primary {
+  border: 1px solid transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.usage-pro-confirm-btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.usage-pro-confirm-btn-amber {
+  border: 1px solid transparent;
+  background: #f59e0b;
+  color: #111827;
+  font-weight: 600;
+}
+
+.usage-pro-confirm-btn-amber:hover:not(:disabled) {
+  background: #d97706;
+}
+
+@media (max-width: 360px) {
+  .usage-pro-confirm-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+
+  .usage-pro-confirm-btn {
+    width: 100%;
+  }
 }
 
