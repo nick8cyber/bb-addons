@@ -189,10 +189,11 @@ export async function publicAdmission(input: {
 export const publicResultNotAdmitted = (t: T): OrchestratorError =>
   new OrchestratorError("public-result-not-admitted", t("pub.notAdmitted"), t("pub.notAdmittedHint"));
 
-export const publicReviewRouteUnavailable = (t: T, route: string | null, skippedRoutes: string[] = []): OrchestratorError =>
+/** `skippedRoutes` — every route passed over, whatever kept it out. */
+export const publicReviewRouteUnavailable = (t: T, skippedRoutes: string[]): OrchestratorError =>
   new OrchestratorError(
     "public-review-route-unavailable",
-    t("pub.reviewRoute", { route: route ?? "—" }),
+    t("pub.reviewRoute", { routes: skippedRoutes.join(", ") || "—" }),
     t("pub.reviewRouteHint", { providers: STATIC_REVIEW_PROVIDERS.join(", ") }),
     { skippedRoutes },
   );

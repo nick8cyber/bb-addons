@@ -46,6 +46,7 @@ import {
   runGitAsync,
   startDelegationCheckpointLoop,
 } from "../src/remote-delegate.js";
+import { withPublicSha } from "../src/public-egress.js";
 import { buildSeedPrompt, dispatchToRoute, type DispatchStepsDeps } from "../src/delegate.js";
 import { runMerge, type MergeDeps } from "../src/merge.js";
 import { createJanitor } from "../src/janitor.js";
@@ -2832,7 +2833,7 @@ test("PLUG-608 (§50.6 п.6г): a remote reissue is built on the pinned base aft
     const pool = new WorkerPoolHealth({
       hostClient,
       readAcceptedPoolRaw: () =>
-        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 4 }]),
+        makePoolConfig([{ id: "worker-a", hostId: "worker-a", maxDelegateSlots: 8 }]),
       readAcceptedAllowRaw: () => JSON.stringify({ proj_a: true }),
     });
     await pool.pingNode("worker-a");
@@ -2869,14 +2870,17 @@ test("PLUG-608 (§50.6 п.6г): a remote reissue is built on the pinned base aft
         return json({});
       },
     };
-    const dispatch = async (taskKey: string, level: string, attach: string | null) => {
+    const dispatch = async (
+      taskKey: string, level: string, attach: string | null,
+      over: { immutableBaseSha?: string; expectedBase?: string } = {},
+    ) => {
       const row = store.insert({
         taskKey, projectId: "proj_a", coordinatorThreadId: "thr_c",
         level, route: "r1", preset: "p1", provider: "codex",
         continueFrom: "prev-round", attach,
       });
       // The watchdog's reissue passes the original ref in `from`.
-      await dispatchToRoute(row, { from: "prev-round" }, {
+      await dispatchToRoute(row, { from: "prev-round", ...(over.immutableBaseSha ? { immutableBaseSha: over.immutableBaseSha } : {}) }, {
         store, bbCli,
         threads: {
           spawn: async () => ({ id: `thr_${row.id}` }),
@@ -2892,7 +2896,7 @@ test("PLUG-608 (§50.6 п.6г): a remote reissue is built on the pinned base aft
         probeRemoteSandbox,
       });
       const fresh = store.get(row.id)!;
-      assert.equal(fresh.remote_base_sha, baseSha, "the round went to the remote node");
+      assert.equal(fresh.remote_base_sha, over.expectedBase ?? baseSha, "the round went to the remote node");
       return {
         startedOn: prepared.at(-1)!.continueFromSha,
         pinned: JSON.parse(fresh.attach!).continue_base_sha as string | undefined,
@@ -2911,6 +2915,29 @@ test("PLUG-608 (§50.6 п.6г): a remote reissue is built on the pinned base aft
     // A review has no result — no key.
     const review = await dispatch("PLUG-610", "review", null);
     assert.equal(review.pinned, undefined);
+
+    // PLUG-648, §64.7 п.6 (T60 h): an older row — `from` is a name that leads
+    // to a public result, the same name moves, the prepared base is another.
+    git(repo, ["checkout", "-q", "-b", "tainted", baseSha]);
+    const publicSha = commitFile(repo, "src/public.ts", "export const own = 1;\n");
+    git(repo, ["checkout", "-q", "main"]);
+    const origin = store.insert({
+      taskKey: "PLUG-620", projectId: "proj_a", coordinatorThreadId: "thr_c",
+      level: "simple", route: "g", preset: "g", provider: "pi",
+    });
+    store.setStatus(origin.id, "failed");
+    store.setAttach(origin.id, withPublicSha(null, publicSha));
+    const calls = prepared.length;
+    const same = await dispatch("PLUG-621", "simple", null, { immutableBaseSha: baseSha });
+    assert.equal(same.startedOn, moved, "the base is the admitted one");
+    const older = await dispatch("PLUG-622", "simple", null, { immutableBaseSha: pinned, expectedBase: pinned });
+    assert.equal(older.startedOn, moved, "another base, admitted by itself");
+    assert.equal(prepared.length, calls + 2);
+    await assert.rejects(
+      dispatch("PLUG-623", "simple", null, { immutableBaseSha: publicSha }),
+      { code: "public-result-not-admitted" },
+    );
+    assert.equal(prepared.length, calls + 2, "nothing was prepared");
   } finally {
     db.close();
   }

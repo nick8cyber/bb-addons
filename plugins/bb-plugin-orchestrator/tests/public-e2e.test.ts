@@ -27,7 +27,7 @@ import { extractSpecSections } from "../src/public-packet.js";
 import { DelegationStore, MIGRATIONS } from "../src/store.js";
 import { createWatchdog, type WatchdogThreadDto, type WatchdogThreadEvent } from "../src/watchdog.js";
 import { runRunQueue } from "../src/workgraph.js";
-import { attachZeroLeakLaunch } from "../src/zero-leak-gate.js";
+import { attachZeroLeakLaunch, setSandboxImplementedOverrideForTests } from "../src/zero-leak-gate.js";
 import { createDlpEngine } from "../src/zero-leak-dlp.js";
 import {
   createSnapshotSandbox,
@@ -864,6 +864,38 @@ test("T60: the target branch itself is checked, not only --from", async (t) => {
   await assert.rejects(h.delegate({ route: "trusted", fresh: true }), code("public-result-not-admitted"));
 });
 
+test("T60 f: a launch moved to a managed worktree is checked on the base it will really get", async (t) => {
+  const h = await harness(t, { chain: ["other"], project: "public", worktree: true });
+  const row = await publicResult(h);
+  await h.repo.git("push", "-q", "origin", `${row.result_sha}:refs/heads/main`);
+  await h.repo.git("fetch", "-q", "origin");
+  await h.repo.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  assert.equal(await h.repo.git("rev-parse", "HEAD"), h.repo.head, "HEAD of the folder itself is admitted");
+  const run = h.cli.run;
+  h.cli.run = async (args, o) => {
+    const res = await run(args, o);
+    return args.join(" ").startsWith("tasks preset show p-other")
+      ? { ...res, stdout: res.stdout.replace('"environmentKind":"worktree"', '"environmentKind":"project-default"') }
+      : res;
+  };
+  h.dtos.set(COORD, { id: COORD, projectId: "proj-elsewhere" } as never);
+  const nodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "test";
+  setSandboxImplementedOverrideForTests(true);
+  t.after(async () => {
+    setSandboxImplementedOverrideForTests(undefined);
+    if (nodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = nodeEnv;
+  });
+  const before = h.spawns.length;
+  await assert.rejects(h.delegate({ taskKey: "DEMO-2", route: "other" }), code("public-result-not-admitted"));
+  assert.equal(h.spawns.length, before);
+  // The same launch from an admitted default base goes, pinned to its commit.
+  await h.repo.git("push", "-q", "-f", "origin", `${h.repo.head}:refs/heads/main`);
+  await h.repo.git("fetch", "-q", "origin");
+  await h.delegate({ taskKey: "DEMO-3", route: "other" });
+  assert.deepEqual(baseOf(h.spawns.at(-1)!), { kind: "named", name: h.repo.head });
+});
+
 test("T61: the review gets the pinned range and stands on the target branch; its OK opens the work on the SHA", async (t) => {
   const h = await harness(t, { chain: ["guarded", "trusted"], reviewChain: ["trusted", "trusted2", "studio"], worktree: true });
   const first = await publicResult(h);
@@ -916,6 +948,35 @@ test("T61 c: a reissued review moves only to a static route and keeps its range"
   await h.quota(next.thread_id!);
   assert.equal(h.spawns.length, spawned, "no route outside the list is taken");
   assert.match(h.store.get(next.id)!.setup_errors, /public-review-route-unavailable/);
+});
+
+test("T61 d: a reissued review with every other route out — held, used, refused — names them and takes none", async (t) => {
+  const h = await harness(t, {
+    chain: ["guarded", "trusted"], reviewChain: ["studio", "trusted", "gemini"], worktree: true,
+  });
+  await publicResult(h);
+  const review = await h.delegate({ level: "review" });
+  const held = h.store.heldGroups.bind(h.store);
+  h.store.heldGroups = (at, scope) => new Set([...held(at, scope), "gemini"]);
+  const spawned = h.spawns.length;
+  await h.quota(review.threadId!);
+  assert.equal(h.spawns.length, spawned);
+  const errors = JSON.parse(h.store.get(review.delegationId)!.setup_errors) as { step: string; message: string }[];
+  const refusal = errors.find((e) => e.step === "public-review-route-unavailable");
+  assert.ok(refusal, JSON.stringify(errors));
+  assert.deepEqual(JSON.parse(refusal.message).details.skippedRoutes, ["trusted", "gemini"]);
+  assert.ok(h.calls.some((args) => args[1] === "comment" && args.join(" ").includes("trusted, gemini")), "the coordinator reads the list");
+});
+
+test("T61 d: a reissued review whose only other route the gate refuses ends with the same code", async (t) => {
+  const h = await harness(t, {
+    chain: ["guarded", "trusted"], reviewChain: ["studio", "gemini"], worktree: true,
+    policy: { routes: { ...ROUTES, gemini: { preset: "p-gemini", provider: "acp-web-gemini" } } },
+  });
+  await publicResult(h);
+  const review = await h.delegate({ level: "review" });
+  await h.quota(review.threadId!);
+  assert.match(h.store.get(review.delegationId)!.setup_errors, /public-review-route-unavailable/);
 });
 
 test("T61 h: a review that ended without a verdict, its package too big, admits nothing", async (t) => {

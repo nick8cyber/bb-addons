@@ -1586,7 +1586,7 @@ export const RU: Record<string, string> = {
   "zl.publicEgressBlockedHint": "используйте маршрут trusted-cloud/trusted-local или уберите чувствительные данные и закрытые пути из пакета задачи",
   "pub.notAdmitted": "public-result-not-admitted: в истории этого коммита есть результат нетрастового шлюза без принятого ревью кода (§64.7)",
   "pub.notAdmittedHint": "проведите ревью кода этого результата или начните от последней проверенной базы",
-  "pub.reviewRoute": "public-review-route-unavailable: маршрут {route} не подходит для ревью результата нетрастового шлюза (§64.7)",
+  "pub.reviewRoute": "public-review-route-unavailable: нет маршрута для ревью результата нетрастового шлюза (§64.7), пропущены: {routes}",
   "pub.reviewRouteHint": "нужен открытый для проекта маршрут не под привратником с провайдером из списка: {providers}",
   "zl.guardedNeedsConfig": "needs-configuration: маршрут под привратником {route} нарушает §64.2 ({reasons})",
   "zl.guardedNeedsConfigHint": "настройте запись <шлюз>-guard, сохраните trust: public, задайте confidentialPaths для приватного проекта и используйте маршрут только для executor-раздач с кодом",

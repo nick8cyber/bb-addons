@@ -1837,7 +1837,7 @@ export async function runDelegate(
     }
     presetSnapshot = snapshot;
     routeName = `preset:${params.preset}`;
-    if (staticReviewOnly && !isStaticReviewProvider(provider)) throw publicReviewRouteUnavailable(t, routeName);
+    if (staticReviewOnly && !isStaticReviewProvider(provider)) throw publicReviewRouteUnavailable(t, [routeName]);
     const oneOffCls = classifyGuardedRoute({
       route: { provider },
       preset: snapshot,
@@ -2902,6 +2902,8 @@ export interface DispatchOpts {
   _skipped?: { route: string; reason: string }[];
   specBeforeCode?: boolean;
   immutableBaseSha?: string;
+  /** §64.7 п.6: the commit admitted for `from`; names are not read again. */
+  admittedFrom?: string | null;
   /** ADR-0049: root delegation ID of the release-audit chain. */
   auditRootDelegationId?: number;
   /** §49.2 п.1 & §49.3 п.2з: pre-confirmed tracker project outcome (`confirmed` or `unlinked`). */
@@ -3164,10 +3166,7 @@ export async function dispatchToRoute(
       if (isSkipped(name) || isUnavailable(name)) continue;
       const next = findRoute(policy, name);
       if (!next) continue;
-      if (pinnedReview && !isStaticReviewProvider(next.provider)) {
-        sandboxError ??= publicReviewRouteUnavailable(t, name);
-        continue;
-      }
+      if (pinnedReview && !isStaticReviewProvider(next.provider)) continue;
       // §33.0: a forbidden public route is skipped in chain order like a
       // quota-held route; the zero-leak refusal is terminal only when the
       // chain offers no trusted successor.
@@ -3229,6 +3228,10 @@ export async function dispatchToRoute(
         confirmedProject: nextConfirmedProject,
       };
       return dispatchToRoute(store.get(row.id) ?? row, nextOpts, deps);
+    }
+    // §64.7 п.6: whatever kept each of them out, none may review this result.
+    if (pinnedReview && candidates.length) {
+      return refuseDispatch(row, opts, deps, publicReviewRouteUnavailable(t, candidates));
     }
     if (sandboxError) {
       return refuseDispatch(row, opts, deps, new OrchestratorError(
@@ -3343,6 +3346,7 @@ export async function dispatchToRoute(
     role, route: policyRoute, policy, projectId: rowProjectId,
   });
   const continueFrom = publicLaunch.sha ?? row.continue_from;
+  opts.admittedFrom = publicLaunch.sha;
 
   let instructions: string | undefined;
   if (row.level !== "release-audit") {
@@ -3540,7 +3544,7 @@ async function admitPublicLaunch(
       return refuseDispatch(row, opts, deps, publicResultNotAdmitted(t));
     }
     if (guarded.guarded || !isStaticReviewProvider(row.provider)) {
-      return refuseDispatch(row, opts, deps, publicReviewRouteUnavailable(t, row.route));
+      return refuseDispatch(row, opts, deps, publicReviewRouteUnavailable(t, [row.route]));
     }
     review = { base: state.base, head: state.sha };
     sha = state.sha;
@@ -4733,8 +4737,16 @@ async function dispatchViaSpawn(
       (finalGuarded.sandboxAvailable ?? finalInputs.sandboxAvailable) && !launchTarget.unresolved,
   }, t);
   if (!finalGate.allowed) return refuseDispatch(row, opts, deps, finalGate.error);
+  if (finalGate.executionMode === "snapshot-sandbox" && projectDefaultBinding) {
+    environment = {
+      type: "host",
+      hostId: projectDefaultBinding.hostId,
+      workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
+    };
+  }
   // §64.7 п.6: the tree the thread starts on, whatever branch names it — a
   // checkout already runs the project's hooks.
+  let admittedBase: string | null = null;
   if (!finalCls.guarded && !isReleaseAudit) {
     const branch = environment.type === "host" && environment.workspace.type === "managed-worktree"
       ? environment.workspace.baseBranch
@@ -4746,16 +4758,10 @@ async function dispatchViaSpawn(
       projectId: spawnProjectId,
     });
     if (!start.admitted) return refuseDispatch(row, opts, deps, publicResultNotAdmitted(t));
+    admittedBase = start.sha;
     if (start.sha && environment.type === "host" && environment.workspace.type === "managed-worktree") {
       environment.workspace.baseBranch = { kind: "named", name: start.sha };
     }
-  }
-  if (finalGate.executionMode === "snapshot-sandbox" && projectDefaultBinding) {
-    environment = {
-      type: "host",
-      hostId: projectDefaultBinding.hostId,
-      workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
-    };
   }
   // §33.0 п.4: the launch runs in the mode of the LAST admission.
   let executionMode: ZeroLeakExecutionMode = finalGate.executionMode;
@@ -4916,7 +4922,7 @@ async function dispatchViaSpawn(
       let baseShaCandidate: string | null =
         opts.immutableBaseSha && SHA40_RE.test(opts.immutableBaseSha)
           ? opts.immutableBaseSha
-          : null;
+          : admittedBase;
       if (
         !baseShaCandidate &&
         environment.type === "host" &&
@@ -4946,6 +4952,14 @@ async function dispatchViaSpawn(
         if (rev.exitCode === 0 && SHA40_RE.test(rev.stdout.trim())) {
           baseShaCandidate = rev.stdout.trim();
         }
+      }
+
+      // §64.7 п.6: a base other than the admitted one answers for itself.
+      if (baseShaCandidate && baseShaCandidate !== admittedBase) {
+        const own = await publicAdmission({
+          store, repoRoot: canonicalRepo, ref: baseShaCandidate, projectId: spawnProjectId,
+        });
+        if (!own.admitted) return refuseDispatch(row, opts, deps, publicResultNotAdmitted(t));
       }
 
       if (baseShaCandidate) {
@@ -4981,7 +4995,7 @@ async function dispatchViaSpawn(
           // ref in `opts.from`, and a branch may have moved since.
           continueFrom:
             attachContinueBase(store.get(row.id)?.attach ?? row.attach) ??
-            opts.from ?? liveRow.continue_from ?? null,
+            opts.admittedFrom ?? opts.from ?? liveRow.continue_from ?? null,
           recordContinueBase: roleForLevel(row.level, knownPolicy) !== "auditor",
           targetBranch: p?.baseBranch ?? null,
           contractBaseSha,

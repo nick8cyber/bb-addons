@@ -13865,6 +13865,39 @@ test("§64.7 T60: release refuses a target branch that already holds an unadmitt
   await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, deps), { code: "public-result-not-admitted" });
 });
 
+for (const sync of ["merge", "rebase"]) {
+  test(`§64.7 T60 e: the target that moved between the two fetches is checked again, sync=${sync}`, async () => {
+    const { repo, seed } = makeRepo();
+    const { deps, store } = makeDeps(repo, {
+      releaseText: JSON.stringify({
+        commitIdentity: "Agent <agent@x.io>",
+        defaults: { target: { action: "push", branch: "main" }, checks: [] },
+        projects: { proj_main: { sync } },
+      }),
+    });
+    writeFileSync(join(seed, "foreign.txt"), "foreign\n");
+    gitR(seed, ["add", "."]);
+    gitR(seed, ["commit", "-m", "foreign"]);
+    recordPublicCommit(store, gitR(seed, ["rev-parse", "HEAD"]));
+    const tip = gitR(repo, ["rev-parse", "HEAD"]);
+    const ran: string[] = [];
+    let fetches = 0;
+    const realRun = deps.cmd.run;
+    deps.cmd = {
+      run: async (file, args, o) => {
+        ran.push([file, ...args].join(" "));
+        const res = await realRun(file, args, o);
+        if (file === "git" && args.includes("fetch") && ++fetches === 1) gitR(seed, ["push", "origin", "main"]);
+        return res;
+      },
+    };
+    await assert.rejects(runRelease({ taskKey: "PLUG-1", caller: COORD }, deps), { code: "public-result-not-admitted" });
+    assert.equal(fetches, 2);
+    assert.deepEqual(ran.filter((line) => /^git .* (?:merge|rebase) /.test(line)), []);
+    assert.equal(gitR(repo, ["rev-parse", "HEAD"]), tip);
+  });
+}
+
 test("§64.7 T60: a work landed outside is not released before its public commit is admitted", async () => {
   const { repo, remote } = makeRepo();
   const resultSha = gitR(repo, ["rev-parse", "HEAD"]);

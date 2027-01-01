@@ -1574,7 +1574,7 @@ export const EN: Record<string, string> = {
   "zl.publicEgressBlockedHint": "dispatch to a trusted-cloud/trusted-local route or remove sensitive data and closed paths from the task packet",
   "pub.notAdmitted": "public-result-not-admitted: the history of this commit holds a result of an untrusted gateway without an accepted code review (§64.7)",
   "pub.notAdmittedHint": "review the code of that result or start from the last admitted base",
-  "pub.reviewRoute": "public-review-route-unavailable: route {route} cannot review a result of an untrusted gateway (§64.7)",
+  "pub.reviewRoute": "public-review-route-unavailable: no route to review a result of an untrusted gateway (§64.7), skipped: {routes}",
   "pub.reviewRouteHint": "a route open to the project, not behind the guard, with one of these providers is needed: {providers}",
   "zl.guardedNeedsConfig": "needs-configuration: guarded route {route} violates §64.2 ({reasons})",
   "zl.guardedNeedsConfigHint": "configure a <gateway>-guard entry, keep trust as public, declare confidentialPaths for private projects, and use guarded routes only for code-producing executor delegations",

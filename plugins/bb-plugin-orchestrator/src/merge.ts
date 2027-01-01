@@ -37,7 +37,7 @@
  * git operations run off the `delegate` queue (§16.8): the autofix
  * delegation itself goes through `delegate`, which is queued internally.
  */
-import { requirePublicAdmission } from "./public-admission.js";
+import { publicResultNotAdmitted, requirePublicAdmission } from "./public-admission.js";
 import {
   rolePackPinOf,
   rolePackViolationSummary,
@@ -436,6 +436,8 @@ async function runMarkMerged(
     }
     mergedSha = upstreamMergedSha(undefined, resultSha, c);
   }
+  // §64.7 п.6: the commit the work has become may stand on another result.
+  await requirePublicAdmission({ store: deps.store, repoRoot: repo, ref: mergedSha, projectId: rowProjectId, t });
   const marked = deps.store.markMergedUpstream(
     row.id,
     resultSha,
@@ -598,8 +600,25 @@ export async function runMerge(
     );
   }
   const repo = env.path;
-  // §64.7 п.6: before the lock, the switch and the merge commit's hooks.
+  // `--into` must name a LOCAL branch — `check-ref-format --branch` validates
+  // the name here, `show-ref` under the lock proves that the branch is there.
+  let requestedInto: string | null = null;
+  if (params.into?.trim()) {
+    const fmt = await deps.git(repo, ["check-ref-format", "--branch", params.into.trim()]);
+    requestedInto = fmt.exitCode === 0 ? fmt.stdout.trim().replace(/^refs\/heads\//, "") : "";
+    if (!requestedInto) {
+      throw new OrchestratorError(
+        "unknown-branch",
+        t("mg.intoNotBranch", { into: params.into.trim() }),
+      );
+    }
+  }
+  // §64.7 п.6: the result and the branch it goes into, before the lock, the
+  // switch and the merge commit's hooks.
   await requirePublicAdmission({ store, repoRoot: repo, ref: resultSha, projectId: rowProjectId, t });
+  const admittedTip = await requirePublicAdmission({
+    store, repoRoot: repo, ref: requestedInto ? `refs/heads/${requestedInto}` : "HEAD", projectId: rowProjectId, t,
+  });
   // §41.6 п.2: When `projectConfigs` is non-empty, resolve the repository's
   // canonical bb project fail-closed (no silent fallback on git/list failure or
   // ambiguity; clean no-match falls back to delegation.project_id with warning).
@@ -758,29 +777,10 @@ export async function runMerge(
     recordLockState(lockPath, currentBranch, originalHead, { owner: lockOwner });
 
     // §14 check 3: the merge target is `--into` or the current branch.
-    // `--into` must name a LOCAL branch — `check-ref-format --branch`
-    // validates the name, `show-ref --verify refs/heads/<name>` proves it
-    // is a local branch (ref forms, tags and SHAs are refused). The
-    // protected list sees the normalized name.
-    let into = currentBranch;
-    if (params.into?.trim()) {
-      const fmt = await git([
-        "check-ref-format",
-        "--branch",
-        params.into.trim(),
-      ]);
-      let normalized = fmt.exitCode === 0 ? fmt.stdout.trim() : "";
-      if (normalized.startsWith("refs/heads/")) {
-        normalized = normalized.slice("refs/heads/".length);
-      }
-      if (!normalized) {
-        throw new OrchestratorError(
-          "unknown-branch",
-          t("mg.intoNotBranch", { into: params.into.trim() }),
-        );
-      }
-      into = normalized;
-    }
+    // `show-ref --verify refs/heads/<name>` proves that `--into` is a local
+    // branch (ref forms, tags and SHAs are refused). The protected list sees
+    // the normalized name.
+    const into = requestedInto ?? currentBranch;
     const protectedBranches =
       deps.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES;
     if (protectedBranches.includes(into)) {
@@ -790,7 +790,7 @@ export async function runMerge(
         t("mg.protectedHint"),
       );
     }
-    if (params.into?.trim()) {
+    if (requestedInto) {
       const local = await git([
         "show-ref",
         "--verify",
@@ -802,6 +802,12 @@ export async function runMerge(
           t("mg.intoNotLocal", { into }),
         );
       }
+    }
+
+    // The branch has moved off the tip admitted above: it is not known what
+    // stands there now.
+    if (admittedTip && (await gitText(["rev-parse", `refs/heads/${into}`])).trim() !== admittedTip) {
+      throw publicResultNotAdmitted(t);
     }
 
     // §16.2 & §6.3 п.4 (PLUG-486): the recorded result must still match —

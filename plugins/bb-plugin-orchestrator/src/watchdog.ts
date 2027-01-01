@@ -2299,10 +2299,7 @@ export function createWatchdog(deps: WatchdogDeps) {
         const r = findRoute(policy, name);
         if (!r || isUsed(name) || isUnavailable(name)) continue;
         // §64.7 п.6: a public result is reviewed by a static provider only.
-        if (pinnedReview && !isStaticReviewProvider(r.provider)) {
-          admissionError ??= publicReviewRouteUnavailable(t, name);
-          continue;
-        }
+        if (pinnedReview && !isStaticReviewProvider(r.provider)) continue;
         const qg = quotaGroupOf(r, name, policy);
         // §5.2 holds sit on quota groups, §5.3 `unavailable` on route
         // names — a candidate is out when either is held.
@@ -2352,9 +2349,12 @@ export function createWatchdog(deps: WatchdogDeps) {
         } catch (e) {
           if (!(e instanceof OrchestratorError)) throw e;
           admissionError ??= e;
+          if (pinnedReview) continue;
         }
         break;
       }
+      // Whatever kept each of them out, no other route may take the review.
+      if (pinnedReview && !nextName && candidates.length) admissionError = publicReviewRouteUnavailable(t, candidates);
     }
     if (nextName && nextRoute && context) {
       const role = levelRole(info.policy, row.level);

@@ -1739,6 +1739,8 @@ async function syncBranch(
   ctx: {
     taskKey: string;
     expectedSha: string;
+    /** §64.7 п.6: the project of the target's admission. */
+    projectId: string | null;
     lock?: { lockPath: string; owner: string; gitDir: string };
   },
 ): Promise<{
@@ -1797,6 +1799,11 @@ async function syncBranch(
   const remoteBaseSha = (await gitRefExists(deps, repo, target))
     ? await git(deps, repo, ["rev-parse", target])
     : null;
+  // §64.7 п.6: the target may have moved with this fetch. From here on the
+  // checked commit is used, never the name again.
+  if (remoteBaseSha) {
+    await requirePublicAdmission({ store: deps.store, repoRoot: repo, ref: remoteBaseSha, projectId: ctx.projectId, t });
+  }
   const pipelineShas: string[] = [];
   let verifiedTip = ctx.expectedSha;
   if (remoteBaseSha) {
@@ -1846,7 +1853,7 @@ async function syncBranch(
       }
       const res = await deps.cmd.run(
         "git",
-        ["-C", repo, "rebase", target],
+        ["-C", repo, "rebase", remoteBaseSha],
         { timeoutMs: 300_000 },
       );
       if (res.exitCode !== 0) {
@@ -1920,7 +1927,7 @@ async function syncBranch(
           "merge",
           "-m",
           `merge ${remoteBaseSha.slice(0, 7)}`,
-          target,
+          remoteBaseSha,
         ],
         { timeoutMs: 300_000 },
       );
@@ -5442,7 +5449,7 @@ async function runReleaseSteps(
         executor.merge_status === "merged"
           ? { ...project, sync: "merge" }
           : project,
-        { taskKey, expectedSha: preSyncSha, lock: ctx.lockCtx },
+        { taskKey, expectedSha: preSyncSha, projectId: ctx.delegationProjectId, lock: ctx.lockCtx },
       );
     deps.store.addReleasePipelineShas(release.id, pipelineShas);
     clearLockSync(ctx.lockCtx.lockPath, ctx.lockCtx.owner);

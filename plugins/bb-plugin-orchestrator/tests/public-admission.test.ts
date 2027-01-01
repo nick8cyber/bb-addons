@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import diagnosticsChannel from "node:diagnostics_channel";
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
@@ -327,20 +327,15 @@ function countingCmd() {
   };
 }
 
-test("T60: merge and merge --mark-merged refuse before the copy is touched", async () => {
-  const { repo, store, p2 } = publicChain();
-  repo.git("checkout", "-q", "-b", "coordinator", repo.base);
-  const recorder = makeRecorder(repo.root);
-  for (const hook of ["post-checkout", "pre-merge-commit", "post-merge", "commit-msg"]) {
-    recorder.program(hook, path.join(repo.dir, ".git", "hooks"));
-  }
+/** `runMerge` in the copy `repo`; `touched` — Git calls that are not reads. */
+function mergeHarness(repo: Repo, store: DelegationStore) {
   const touched: string[] = [];
   const { cmd } = countingCmd();
   const deps = {
     store, t: T_RU, isExecutorLevel: (level: string) => level === "simple", callerIsCoordinator: async () => true,
     environment: async () => ({ path: repo.dir }),
     git: async (dir: string, args: string[]) => {
-      if (!["rev-parse", "symbolic-ref", "status"].includes(args[0]!)) touched.push(args.join(" "));
+      if (!["rev-parse", "symbolic-ref", "status", "check-ref-format"].includes(args[0]!)) touched.push(args.join(" "));
       return (cmd as { run: Function }).run("git", ["-C", dir, ...args]);
     },
     upstream: {
@@ -349,8 +344,30 @@ test("T60: merge and merge --mark-merged refuse before the copy is touched", asy
       releaseConfig: () => ({ config: { version: 1, defaults: {}, projects: {} } }),
     },
   } as never;
+  return { touched, call: (over: object) => runMerge({ ref: "DEMO-1", callerThreadId: COORD, ...over } as never, deps) };
+}
+
+/** A finished round of a trusted executor, task DEMO-5. */
+function trustedRow(store: DelegationStore, sha: string) {
+  const row = store.insert({
+    taskKey: "DEMO-5", projectId: "proj-a", coordinatorThreadId: COORD, level: "simple", route: "trusted", preset: "p-trusted",
+    provider: "claude-code", round: 1, continueFrom: null, explicitRoute: false, noCode: false, attach: null,
+  } as never);
+  store.setStatusIf(row.id, "dispatching", "running");
+  store.setStatusIf(row.id, "running", "done");
+  store.setRoundResult(row.id, { envId: null, branch: "bb/y", sha, commits: 1, dirty: false });
+  return row.id;
+}
+
+test("T60: merge and merge --mark-merged refuse before the copy is touched", async () => {
+  const { repo, store, p2 } = publicChain();
+  repo.git("checkout", "-q", "-b", "coordinator", repo.base);
+  const recorder = makeRecorder(repo.root);
+  for (const hook of ["post-checkout", "pre-merge-commit", "post-merge", "commit-msg"]) {
+    recorder.program(hook, path.join(repo.dir, ".git", "hooks"));
+  }
+  const { touched, call } = mergeHarness(repo, store);
   const expected = { code: "public-result-not-admitted" };
-  const call = (over: object) => runMerge({ ref: "DEMO-1", callerThreadId: COORD, ...over } as never, deps);
   await assert.rejects(call({}), expected);
   await assert.rejects(call({ markMerged: true }), expected);
   await assert.rejects(call({ markMerged: p2 }), expected);
@@ -361,6 +378,50 @@ test("T60: merge and merge --mark-merged refuse before the copy is touched", asy
   const outcome = await call({});
   assert.ok(outcome);
   assert.equal(repo.git("merge-base", "--is-ancestor", p2, "HEAD"), "");
+});
+
+test("T60 d: a clean result does not go into an unadmitted branch", async () => {
+  const { repo, store, p1, p2 } = publicChain();
+  repo.git("branch", "tainted", p2);
+  repo.git("checkout", "-q", "-b", "result", repo.base);
+  const clean = commit(repo, { "src/own.ts": "1\n" });
+  trustedRow(store, clean);
+  repo.git("checkout", "-q", "tainted");
+  repo.git("checkout", "-q", "-b", "coordinator", repo.base);
+  const { touched, call } = mergeHarness(repo, store);
+  const expected = { code: "public-result-not-admitted" };
+  await assert.rejects(call({ ref: "DEMO-5", into: "tainted" }), expected);
+  await assert.rejects(call({ ref: "DEMO-5", into: "@{-1}" }), expected, "a name that only Git can read");
+  repo.git("checkout", "-q", "tainted");
+  await assert.rejects(call({ ref: "DEMO-5" }), expected, "the current branch");
+  assert.deepEqual(touched, []);
+  assert.equal(existsSync(path.join(repo.dir, ".git", "orchestrator-merge.lock")), false);
+  assert.equal(repo.git("rev-parse", "HEAD"), p2);
+
+  // `--mark-merged`: the named commit of the target stands on a public one.
+  repo.git("clone", "-q", "--bare", repo.dir, path.join(repo.root, "origin.git"));
+  repo.git("remote", "add", "origin", path.join(repo.root, "origin.git"));
+  repo.git("checkout", "-q", "-b", "landing", p1);
+  repo.git("merge", "-q", "--no-ff", "-m", "merge", clean);
+  const landed = repo.git("rev-parse", "HEAD");
+  repo.git("push", "-q", "-f", "origin", `${landed}:refs/heads/main`);
+  await assert.rejects(call({ ref: "DEMO-5", markMerged: landed }), expected);
+  assert.equal(store.delegationsByTask("DEMO-5")[0]!.merge_status ?? null, null);
+
+  repo.git("checkout", "-q", "coordinator");
+  assert.ok(await call({ ref: "DEMO-5" }), "a clean branch takes it");
+});
+
+test("T60 d: a branch that moved after the check is not merged into", async () => {
+  const { repo, store, p2 } = publicChain();
+  repo.git("checkout", "-q", "-b", "result", repo.base);
+  trustedRow(store, commit(repo, { "src/own.ts": "1\n" }));
+  repo.git("checkout", "-q", "-b", "coordinator", repo.base);
+  const { call } = mergeHarness(repo, store);
+  const setStatus = store.get.bind(store);
+  store.get = (id: number) => { repo.git("reset", "-q", "--hard", p2); return setStatus(id); }; // the re-read under the lock
+  await assert.rejects(call({ ref: "DEMO-5" }), { code: "public-result-not-admitted" });
+  assert.equal(repo.git("rev-parse", "HEAD"), p2);
 });
 
 const taskRow = (payload: object, over: object = {}) =>
@@ -493,6 +554,11 @@ test("T61 c, d, e: only a static route open to the project reviews a public resu
   assert.throws(() => pick([...others, "gemini", "studio"], priv), unavailable);
   assert.throws(() => pick(["studio"], { ...priv, requested: "studio" }), unavailable);
   assert.equal(pick([...others, "gemini", "studio"], priv, { studio: { ...routes.studio, trust: "trusted-cloud" } }), "studio");
+  const skipped = (chain: string[], over: object = {}) => {
+    try { pick(chain, over); } catch (error) { return (error as { details?: { skippedRoutes?: string[] } }).details?.skippedRoutes; }
+  };
+  assert.deepEqual(skipped(others), others, "the refusal names every route passed over");
+  assert.deepEqual(skipped([...others, "studio"], priv), [...others, "studio"]);
   // On hold is not unsuitable: the ordinary refusal, it will be back.
   assert.throws(() => pick(["claude", "studio"], { heldGroups: new Set(["studio"]) }), { code: "route-unavailable" });
   // An ordinary review is chosen as before.

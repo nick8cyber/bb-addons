@@ -1727,11 +1727,11 @@ export function pickRoute(
   const reviewsStatically = (name: string): boolean =>
     opts.staticReviewOnly !== true ||
     (STATIC_REVIEW_PROVIDERS as readonly string[]).includes(resolvePolicyRoute(policy, name)?.route.provider ?? "");
-  const reviewRouteError = (name: string | null) => new OrchestratorError(
+  const reviewRouteError = (skippedRoutes: string[]) => new OrchestratorError(
     "public-review-route-unavailable",
-    `public-review-route-unavailable: ${name ? `route "${name}"` : `level "${levelName}"`} cannot review a result of an untrusted gateway`,
+    `public-review-route-unavailable: no route to review a result of an untrusted gateway, skipped: ${skippedRoutes.join(", ")}`,
     `providers: ${STATIC_REVIEW_PROVIDERS.join(", ")}`,
-    { skippedRoutes: [...zeroLeakSkipped] },
+    { skippedRoutes },
   );
   const usable = (name: string) => {
     if (!reviewsStatically(name)) return false;
@@ -1781,9 +1781,9 @@ export function pickRoute(
         `routes: ${Object.keys(policy.routes).join(", ")}`,
       );
     }
-    if (!reviewsStatically(resolved.name)) throw reviewRouteError(resolved.name);
+    if (!reviewsStatically(resolved.name)) throw reviewRouteError([resolved.name]);
     const zeroError = zeroLeakErrorFor(resolved.name);
-    if (zeroError) throw opts.staticReviewOnly ? reviewRouteError(resolved.name) : zeroError;
+    if (zeroError) throw opts.staticReviewOnly ? reviewRouteError([resolved.name]) : zeroError;
     if (!baseUsable(resolved.name) && !baseUsable(opts.requested)) {
       noteHeldSandboxRefusal(resolved.name);
       const sandboxError = zeroLeakErrors.get(resolved.name);
@@ -1825,7 +1825,7 @@ export function pickRoute(
   if (!name) {
     // A suitable route that is only on hold will be back: an ordinary refusal.
     if (opts.staticReviewOnly && !level.chain.some((n) => reviewsStatically(n) && !baseUsable(n))) {
-      throw reviewRouteError(null);
+      throw reviewRouteError([...level.chain]);
     }
     if (zeroLeakSkipped.length) {
       const first = zeroLeakErrors.get(zeroLeakSkipped[0]!) ??
