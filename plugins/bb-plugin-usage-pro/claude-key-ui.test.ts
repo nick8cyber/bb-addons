@@ -599,7 +599,6 @@ describe("PLUG-661 AC-3..AC-17: confirmation modal behavior, focus, keyboard, sy
           expect(dlg.props["aria-modal"]).toBe("true");
           const h3 = walkNodes(dlg, (n) => n.type === "h3")[0];
           const warn = walkNodes(dlg, (n) => n.props?.className === "usage-pro-confirm-warn")[0];
-          const desc = walkNodes(dlg, (n) => n.props?.className === "usage-pro-confirm-desc")[0];
           expect(dlg.props["aria-labelledby"]).toBe(h3.props.id);
           expect(dlg.props["aria-describedby"]).toBe(warn.props.id);
 
@@ -609,13 +608,12 @@ describe("PLUG-661 AC-3..AC-17: confirmation modal behavior, focus, keyboard, sy
             toApi ? "Переключить Claude Code на API-токены?" : "Вернуть Claude Code на подписку?",
           );
           expect(warn.props.children).toBe(
-            "Горячий кэш всех открытых сессий Claude Code сбросится и пересоберётся заново на следующем ходе во всех активных чатах.",
+            "Кэш активных сессий Claude сбросится — сделайте компактинг, чтобы минимизировать расход",
           );
-          expect(desc.props.children).toBe(
-            toApi
-              ? "Со следующего хода запросы пойдут по API-ключу со списанием из кредитов организации (время жизни кэша — 1 час)."
-              : "Со следующего хода запросы снова пойдут по подписке без расхода кредитов организации.",
-          );
+
+          // No other explanations in the dialog: .usage-pro-confirm-desc must be gone
+          expect(walkNodes(dlg, (n) => n.props?.className === "usage-pro-confirm-desc")).toHaveLength(0);
+          expect(walkNodes(dlg, (n) => n.type === "p")).toHaveLength(0);
 
           const cancelBtn = inst.getCancelBtn()!;
           const confirmBtn = inst.getConfirmBtn()!;
@@ -826,7 +824,7 @@ describe("PLUG-661 AC-3..AC-17: confirmation modal behavior, focus, keyboard, sy
     expect(inst.getDialog()).not.toBeNull();
     expect(inst.getConfirmBtn()!.props.disabled).toBe(false);
     expect(inst.getAlert()!.props.children).toBe(
-      "Не удалось переключить режим. Проверьте доступность сервера и попробуйте снова.",
+      "Не удалось переключить. Попробуйте снова.",
     );
     expect(h.mockDoc.activeElement).toBe(inst.getCancelEl());
 
@@ -880,7 +878,7 @@ describe("PLUG-661 AC-3..AC-17: confirmation modal behavior, focus, keyboard, sy
     expect(inst.getSwitchNode()).toBeNull();
     expect(inst.getDialog()).not.toBeNull();
     expect(inst.getAlert()!.props.children).toBe(
-      "Не удалось переключить режим. Проверьте доступность сервера и попробуйте снова.",
+      "Не удалось переключить. Попробуйте снова.",
     );
 
     // Close modal -> returns null until status succeeds again
@@ -1035,6 +1033,8 @@ describe("PLUG-661 AC-18, AC-19, AC-21, AC-22: CSS regression, pointerdown filte
 
   it("AC-21 & AC-22: app.css and dist/app.css include responsive layout, 44px button height, mobile column-reverse, and host theme tokens", () => {
     for (const [label, css] of [["app.css", sourceCss], ["dist/app.css", distCss]] as const) {
+      // The unused .usage-pro-confirm-desc selector must be gone from both stylesheets
+      expect(css, `${label} must not define .usage-pro-confirm-desc`).not.toContain(".usage-pro-confirm-desc");
       expect(css, label).toContain(".usage-pro-confirm-backdrop");
       expect(css, label).toContain(".usage-pro-confirm-dialog");
       expect(css, label).toContain("min-height:2.75rem".replace(":", label === "app.css" ? ": " : ":"));

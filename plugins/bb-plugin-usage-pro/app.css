@@ -273,15 +273,6 @@ section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-port
   word-break: normal;
 }
 
-.usage-pro-confirm-desc {
-  margin: 0;
-  font-size: 0.8125rem;
-  line-height: 1.45;
-  color: var(--muted-foreground);
-  overflow-wrap: anywhere;
-  word-break: normal;
-}
-
 .usage-pro-confirm-error {
   margin: 0;
   padding: 0.625rem 0.75rem;
