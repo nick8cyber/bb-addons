@@ -1096,6 +1096,7 @@ test("--dry-run: a merge-tree error is git-failed, not a conflict", async () => 
 test("--into: the copy moves to the target via git switch", async () => {
   const { coord, exec, resultSha } = makeRepos();
   gitR(coord, ["branch", "target"]);
+  const targetSha = gitR(coord, ["rev-parse", "refs/heads/target"]);
   const calls: string[][] = [];
   const { deps, row } = makeDeps({ coord, exec });
   recordResult(deps.store, row, resultSha);
@@ -1107,7 +1108,7 @@ test("--into: the copy moves to the target via git switch", async () => {
 
   const res = await runMerge({ ...PARAMS, into: "target" }, deps);
   assert.ok("mergeStatus" in res && res.mergeStatus === "merged");
-  assert.ok(calls.some((a) => a[0] === "switch" && a[1] === "target"));
+  assert.ok(calls.some((a) => a[0] === "switch" && a[1] === "--detach" && a[2] === targetSha));
   assert.ok(!calls.some((a) => a[0] === "checkout"));
 });
 

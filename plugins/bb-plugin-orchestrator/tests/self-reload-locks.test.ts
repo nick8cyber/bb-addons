@@ -799,7 +799,9 @@ test("§48.6 п.4 & п.14: таблица исходов замков §48.2 и 
     });
     rel7();
 
-    // 8. branch записана → копия возвращена на неё; чужой коммит на ветке после обрыва → замок снят, коммит цел
+    // 8. §64.7 п.6 (r34.97): при записанном SHA и сдвинувшейся ветке — отказ
+    // copy-not-restored без раскладки нового дерева; при замке без SHA —
+    // копия возвращается на ветку, чужой коммит на ветке цел и замок снят.
     gitSync(repo, ["checkout", "-q", "-b", "other"]);
     writeFileSync(join(repo, "f.txt"), "foreign\n");
     gitSync(repo, ["add", "f.txt"]);
@@ -810,10 +812,28 @@ test("§48.6 п.4 & п.14: таблица исходов замков §48.2 и 
     gitSync(repo, ["commit", "-q", "-m", "foreign commit on main after crash"]);
     const mainWithForeign = gitSync(repo, ["rev-parse", "HEAD"]);
     gitSync(repo, ["checkout", "-q", "other"]);
-    // Замок указывает на main@seedSha (до чужого коммита), владелец протух
+    // 8a. Замок указывает на main@seedSha (до чужого коммита), владелец протух
     writeFileSync(
       lockPath,
       `${process.pid}\n${new Date(Date.now() - 5000).toISOString()}\nmain\n${seedSha}\nmerge:${instDead}:x\n`,
+    );
+    await assert.rejects(
+      acquireCopyLock(git, repo, lockPath, {
+        owner: `merge:${instB}:n8-pinned`,
+        instanceState: stateB,
+        store,
+      }),
+      (e: unknown) => e instanceof OrchestratorError && e.code === "copy-not-restored",
+    );
+    assert.equal(gitSync(repo, ["rev-parse", "refs/heads/main"]), mainWithForeign);
+    assert.equal(existsSync(join(repo, "after-crash.txt")), false, "чужое дерево не разложено");
+    assert.ok(existsSync(lockPath), "замок остался на месте при сдвинувшейся ветке");
+    assert.equal(gitSync(repo, ["rev-parse", "HEAD"]), seedSha, "копия отсоединена на исходном коммите");
+    assert.equal(gitSync(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    // 8b. Замок без SHA (пустая 4-я строка) — возвращается на ветку, чужой коммит цел, замок снят
+    writeFileSync(
+      lockPath,
+      `${process.pid}\n${new Date(Date.now() - 5000).toISOString()}\nmain\n\nmerge:${instDead}:x\n`,
     );
     const rel8 = await acquireCopyLock(git, repo, lockPath, {
       owner: `merge:${instB}:n8`,

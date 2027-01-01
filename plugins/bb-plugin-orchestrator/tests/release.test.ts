@@ -2198,7 +2198,7 @@ test("release (merged): restore failure → copy-not-restored", async () => {
       const res = await realRun(file, args, o);
       // Once the pipeline moves the copy onto `work`, `work-2` is
       // deleted behind its back — the restore switch must fail.
-      if (file === "git" && args[2] === "switch" && args[3] === "work") {
+      if (file === "git" && args[2] === "switch" && args[3] === "--detach" && args[4] === workTip) {
         gitR(coord, ["branch", "-D", "work-2"]);
       }
       return res;

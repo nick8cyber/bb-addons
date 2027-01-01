@@ -186,7 +186,7 @@ test("T60: a project cut after its public round is refused until it is whole aga
   assert.equal(await admitted(store, repo, trusted), true);
   writeFileSync(path.join(repo.dir, ".git", "shallow"), `${trusted}\n`);
   assert.equal(await admitted(store, repo, trusted), false);
-  assert.equal(await admitted(store, repo, trusted, "proj-b"), true, "a foreign project is not asked");
+  assert.equal(await admitted(store, repo, trusted, "proj-b"), false, "a foreign shallow project holding a public object is refused (§64.7 r34.97)");
 });
 
 test("T60: only an OK without blockers of a code review on the same SHA, task and project", async () => {

@@ -2121,7 +2121,7 @@ for (const variant of ["same instance", "reload", "reload with a retry"] as cons
         const run = deps.cmd.run;
         newDeps.cmd = {
           run: async (file, args, opts) =>
-            file === "git" && args[2] === "switch" && args[3] === "orig"
+            file === "git" && args[2] === "switch" && args[3] === "--detach" && args[4] === rel.restore_head
               ? { exitCode: 1, stdout: "", stderr: "temporary switch failure" }
               : run(file, args, opts),
         };
