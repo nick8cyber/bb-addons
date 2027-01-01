@@ -3526,7 +3526,7 @@ async function admitPublicLaunch(
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
   const codeReview = launch.role === "auditor" && spec.kind !== "spec_review";
   const start = attachContinueBase(attach) ?? text(opts.from) ?? row.continue_from ?? text(spec.from);
-  const repoRoot = await packetRepoRoot(row, deps);
+  const repoRoot = () => packetRepoRoot(row, deps);
   let sha: string | null = null;
   let review: { base: string; head: string } | null = null;
   for (const ref of new Set([start, text(spec.headSha)])) {
@@ -4741,7 +4741,7 @@ async function dispatchViaSpawn(
       : null;
     const start = await publicAdmission({
       store,
-      repoRoot: await packetRepoRoot(liveRow, deps),
+      repoRoot: () => packetRepoRoot(liveRow, deps),
       ref: branch ? (branch.kind === "named" ? branch.name : "refs/remotes/origin/HEAD") : "HEAD",
       projectId: spawnProjectId,
     });

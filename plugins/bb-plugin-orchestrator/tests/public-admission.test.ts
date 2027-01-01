@@ -4,6 +4,7 @@
  * are real; launches, merges and graph runs go through their own entry points.
  */
 import assert from "node:assert/strict";
+import diagnosticsChannel from "node:diagnostics_channel";
 import { chmodSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -129,15 +130,63 @@ test("T60: an unreadable ref is refused only where public rounds could be behind
   assert.equal((await publicAdmission({ store, repoRoot: undefined, ref: sha })).admitted, false);
 });
 
-test("T60: a known public commit stays refused when the rest of the history cannot be read", async () => {
-  const { repo, store, p1, p2 } = publicChain();
-  review(store, { base: repo.base, head: p2 });
-  // The commit under the OK is damaged; `p1` is asked for by a foreign project.
-  const file = path.join(repo.dir, ".git", "objects", p2.slice(0, 2), p2.slice(2));
+/** Break one loose object, so that Git cannot walk past it. */
+function damage(repo: Repo, sha: string): void {
+  const file = path.join(repo.dir, ".git", "objects", sha.slice(0, 2), sha.slice(2));
   chmodSync(file, 0o644);
   writeFileSync(file, "damaged");
-  const state = await publicAdmission({ store, repoRoot: repo.dir, ref: p1, projectId: "proj-b" });
-  assert.equal(state.admitted, false);
+}
+
+/** Every Git call of this process, by subcommand, while `run` lasts. */
+async function gitCalls(run: () => Promise<unknown>): Promise<string[]> {
+  const started: { spawnargs?: string[] }[] = [];
+  const onSpawn = (message: unknown) => void started.push((message as { process: object }).process);
+  diagnosticsChannel.subscribe("child_process", onSpawn);
+  try {
+    await run();
+  } finally {
+    diagnosticsChannel.unsubscribe("child_process", onSpawn);
+  }
+  return started.map(({ spawnargs: args = [] }) =>
+    ["rev-list", "rev-parse", "cat-file"].find((name) => args.includes(name)) ?? args.join(" "));
+}
+
+test("T60 a: without public rounds nobody asks for the repository, nor Git", async () => {
+  const store = makeStore();
+  let asked = 0;
+  const repoRoot = async () => { asked += 1; return "/nowhere"; };
+  const calls = await gitCalls(async () =>
+    assert.deepEqual(await publicAdmission({ store, repoRoot, ref: "main", projectId: "proj-a" }), { admitted: true, sha: null }));
+  assert.deepEqual([asked, calls], [0, []]);
+  publicRow(store, "a".repeat(40));
+  await publicAdmission({ store, repoRoot, ref: "main", projectId: "proj-b" });
+  assert.equal(asked, 1, "asked once there is something to look for");
+});
+
+test("T60 b, c: a foreign project walks its history only with a known public object, and then must read it", async () => {
+  const { repo, store, p1 } = publicChain();
+  const child = commit(repo, { "src/own.ts": "1\n" });
+  const ask = async (dir: string, ref: string) =>
+    (await publicAdmission({ store, repoRoot: dir, ref, projectId: "proj-b" })).admitted;
+
+  const clean = makeRepo();
+  let calls = await gitCalls(async () => assert.equal(await ask(clean.dir, "main"), true));
+  assert.deepEqual(calls, ["rev-parse", "cat-file"]);
+  calls = await gitCalls(async () => assert.equal(await ask(repo.dir, repo.base), true));
+  assert.ok(calls.includes("rev-list"), "a public object is here");
+
+  damage(repo, p1);
+  assert.equal(await ask(repo.dir, child), false, "the history cannot be read");
+});
+
+test("T60: a project cut after its public round is refused until it is whole again", async () => {
+  const { repo, store } = publicChain();
+  repo.git("checkout", "-q", "-b", "side", repo.base);
+  const trusted = commit(repo, { "src/side.ts": "1\n" });
+  assert.equal(await admitted(store, repo, trusted), true);
+  writeFileSync(path.join(repo.dir, ".git", "shallow"), `${trusted}\n`);
+  assert.equal(await admitted(store, repo, trusted), false);
+  assert.equal(await admitted(store, repo, trusted, "proj-b"), true, "a foreign project is not asked");
 });
 
 test("T60: only an OK without blockers of a code review on the same SHA, task and project", async () => {
@@ -180,14 +229,25 @@ test("T61 a: an admission lasts, a later CHANGES takes it back, a new public com
   assert.equal(await admitted(store, repo, p1), false);
 });
 
-test("T61 b: CHANGES, a fix and an OK over the whole range admit both; a shorter range admits nothing", async () => {
+test("T61 b: an OK over the whole range opens its head and what grows from it; a shorter range admits nothing", async () => {
   const whole = publicChain();
   review(whole.store, { base: whole.repo.base, head: whole.p1 }, { verdict: "CHANGES", blockers: 1 });
   assert.deepEqual(await publicAdmission({ store: whole.store, repoRoot: whole.repo.dir, ref: whole.p2 }),
     { admitted: false, sha: whole.p2, base: whole.repo.base });
   review(whole.store, { base: whole.repo.base, head: whole.p2 });
   assert.equal(await admitted(whole.store, whole.repo, whole.p2), true);
-  assert.equal(await admitted(whole.store, whole.repo, whole.p1), true);
+  const grown = commit(whole.repo, { "src/own.ts": "1\n" });
+  assert.equal(await admitted(whole.store, whole.repo, grown), true, "a descendant");
+  // The final diff no longer shows what the fix has removed.
+  assert.equal(await admitted(whole.store, whole.repo, whole.p1), false, "the earlier public commit itself");
+  whole.repo.git("checkout", "-q", "-b", "side", whole.p1);
+  const aslant = commit(whole.repo, { "src/side.ts": "1\n" });
+  assert.deepEqual(await publicAdmission({ store: whole.store, repoRoot: whole.repo.dir, ref: aslant }),
+    { admitted: false, sha: aslant, base: whole.repo.base });
+  whole.repo.git("merge", "-q", "--no-ff", "-m", "merge", grown);
+  assert.equal(await admitted(whole.store, whole.repo, "HEAD"), true, "a merge grows from the reviewed head as well");
+  review(whole.store, { base: whole.repo.base, head: whole.p1 });
+  assert.equal(await admitted(whole.store, whole.repo, aslant), true, "its own OK");
 
   const short = publicChain();
   review(short.store, { base: short.p1, head: short.p2 });
@@ -210,6 +270,30 @@ test("T61 b: CHANGES, a fix and an OK over the whole range admit both; a shorter
   assert.deepEqual(await publicAdmission({ store, repoRoot: repo.dir, ref: sha }), { admitted: false, sha, base: own });
   review(store, { base: repo.base, head: sha });
   assert.equal(await admitted(store, repo, sha), true);
+});
+
+test("T61 b: the next base is a commit that may be launched itself, not one an OK has only passed over", async () => {
+  const { repo, store, p1, p2 } = publicChain();
+  review(store, { base: repo.base, head: p2 });
+  repo.git("checkout", "-q", "-b", "side", p1);
+  const late = commit(repo, { "src/side.ts": "1\n" });
+  // The tree of the later line comes first in the walk.
+  const merged = repo.git("commit-tree", `${late}^{tree}`, "-p", p2, "-p", late, "-m", "merge");
+  publicRow(store, merged);
+  assert.deepEqual(await publicAdmission({ store, repoRoot: repo.dir, ref: merged }),
+    { admitted: false, sha: merged, base: p2 }, `${late} stands on an unreviewed commit`);
+});
+
+test("T61 b: only the reviews of the same task and project have a say", async () => {
+  const { repo, store, p2 } = publicChain();
+  const range = { base: repo.base, head: p2 };
+  const changes = { verdict: "CHANGES", blockers: 1 };
+  review(store, range);
+  review(store, range, changes, { task: "OTHER-2" });
+  review(store, range, changes, { project: "proj-b" });
+  assert.equal(await admitted(store, repo, p2), true);
+  review(store, range, changes);
+  assert.equal(await admitted(store, repo, p2), false);
 });
 
 test("T61 g: an OK over something the reviewer could not see does not admit", async () => {
