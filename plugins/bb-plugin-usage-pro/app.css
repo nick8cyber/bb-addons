@@ -368,3 +368,33 @@ section[data-testid*="usage-pro"] [data-bb-plugin="usage-pro"]:not([data-bb-port
   }
 }
 
+/* PLUG-668: кнопка «Повторить» при холодном сбое getUsage (data === null && error !== null) */
+[data-bb-plugin="usage-pro"] button[data-usage-pro-retry] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  box-sizing: border-box;
+  transition: opacity 0.15s ease;
+}
+
+[data-bb-plugin="usage-pro"] button[data-usage-pro-retry]:hover {
+  opacity: 0.9;
+}
+
+[data-bb-plugin="usage-pro"] button[data-usage-pro-retry]:focus-visible {
+  outline: 2px solid var(--ring, var(--sidebar-ring, #3b82f6));
+  outline-offset: 2px;
+}
+
