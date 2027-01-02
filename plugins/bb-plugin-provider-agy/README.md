@@ -138,6 +138,7 @@ provider is configured and not only here.
 | `src/orphan-watchdog.ts` | the pure half of the forgotten-command watchdog: thresholds, the wait/nudge/stop verdict, the subagent journal walk, the texts (see "Forgotten background commands") |
 | `harness-plug632.mjs` | the forgotten-command watchdog and the background-command guide: reminder, stop, held requests and their replay, late boundaries, every hands-off case. Each scenario runs in its own process, a few at once; `PLUG632_ONLY=A1,B5` narrows it, `PLUG632_JOBS=<n>` sets how many run together |
 | `harness-plug641.mjs` | the account in the model menu: nothing outside it, the option in `model/list` and in `bb/session-options`, a pick from the menu on both transports, and that bb lets go of a pick — kept or refused — delta by delta and in one batch. Each scenario runs in its own process, a few at once; `PLUG641_ONLY=W3.1,W5` narrows it, `PLUG641_JOBS=<n>` sets how many run together |
+| `harness-plug663.mjs` | cross-process `agy models` probe claim, backoff ladder, global spacing, non-blocking `model/list`, auto-reset on unpark, and `scripts/refresh-account-models.mjs` (S1–S6, D1–D8, strictly offline on `fake-agy-acp.mjs`) |
 | `scripts/test-harnesses.mjs` | sequential runner for all offline `harness-*.mjs` suites (`npm run test:harnesses`) |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
@@ -514,19 +515,59 @@ pool keeps a per-account catalog and the model family participates in every
 pick (spec §2.3, ADR-0030; ACP transport only).
 
 - **Per-account catalog**: the bridge polls `agy models` inside each account
-  home (at most two probe children at a time, each bounded and reaped like a
-  session child) and writes `accounts-models.json` next to
-  `accounts-state.json`:
-  `accounts[label] = { raw, families, unsupported, atMs, probeFailure? }`.
-  Records are refreshed lazily — when a pick or `model/list` sees an entry
-  older than six hours — but a stale record stays valid for selection until a
-  successful poll replaces it; a failed or empty poll never erases it and
-  re-polls a label at most once every 30 minutes (`agy models` does not
-  respawn on every turn). Never polled: `priority: 0` accounts, parked
-  accounts (any `parkedReason`), and accounts cooling down past the record's
-  TTL. The cooldown counted here is the soonest end across quota groups, so an
-  account blocked only on its Claude (`3p`) quota while Gemini stays open is
-  still re-polled (spec revision 34).
+  home — **strictly one probe at a time per process (`MAX_MODEL_PROBES = 1`)**,
+  bounded and reaped like a session child — and writes `accounts-models.json`
+  under an inter-process file lock (`accounts-models.json.lock`, 500 ms wait,
+  15 s stale takeover) next to `accounts-state.json`:
+  `accounts[label] = { raw, families, unsupported, atMs, probeFailure?, probeState? }`
+  plus root `lastGlobalProbeAtMs?` (backward-compatible with older files).
+  Each probe is claimed in `probeState` **before** `spawn`; a busy lock refuses
+  the claim without spawning `agy models`. Records are refreshed lazily when
+  older than six hours, while a stale record stays valid for selection until a
+  successful poll replaces it; a failed or empty poll never erases it.
+  - **Backoff ladder**: consecutive unrecognized failures wait
+    `30m → 1h → 2h → 4h → 6h` across all wrapper processes via
+    `probeState.nextEligibleAtMs` (reset to `0` failures and `now + 6h` on
+    success). An explicit `validation-required` / `tos-disabled` refusal whose
+    parking was held back by the parking limit or eligibility breaker silences
+    that account immediately for `6h`.
+  - **Spacing and two queues**: background refreshes of different accounts are
+    spaced by `GLOBAL_PROBE_SPACING_MS = 60_000` ms plus `0..15 000` ms jitter
+    (overridable in offline tests via `AGY_GLOBAL_PROBE_SPACING_MS`, integer
+    `>= 0`; jitter is capped at a quarter of the spacing) on a single `unref()`
+    timer so background refreshes never hold the process open. Urgent probes
+    (true cold start, model-refusal sibling lookup, `#3501` license probe,
+    `/usage` cooldown lift, and unpark reset) run sequentially with a `1 500` ms
+    gap (`COLD_PROBE_SPACING_MS`) inside the 30 s pick budget.
+  - Never polled: `priority: 0` accounts, parked accounts (any `parkedReason`),
+    unavailable installs, and accounts cooling down past the record's TTL. The
+    cooldown counted here is the soonest end across quota groups, so an account
+    blocked only on its Claude (`3p`) quota while Gemini stays open is still
+    re-polled (spec revision 34).
+- **Auto-reset after manual unpark**: the wrapper stamps
+  `probeState.observedParked = true` once when it sees a parked account (and
+  immediately on `parkAccountPermanently`). When the operator later removes
+  `parkedReason`, the next catalog pass or `model/list` automatically clears
+  `observedParked`, resets `nextEligibleAtMs = 0` and `consecutiveFailures = 0`,
+  removes `acp-models-cache.json`, returns the account's previous models
+  immediately, and schedules one fresh probe.
+- **Manual single-account refresh (`scripts/refresh-account-models.mjs`)**:
+  after upgrading an account's subscription (e.g. to Pro/Ultra) or wanting an
+  immediate single-account refresh without waiting 6 hours, run:
+
+  ```bash
+  node scripts/refresh-account-models.mjs --label <label> [--data-dir <dir>]
+  node scripts/refresh-account-models.mjs --label <label> --reset-only [--data-dir <dir>]
+  ```
+
+  Runs **one** `agy models` probe for `<label>` under the account's bound
+  install, `HOME`, proxy, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, updates
+  `accounts-models.json` under the lock, removes `acp-models-cache.json`, and
+  prints newly discovered model families. `--reset-only` resets `probeState`
+  and removes the disk cache without contacting Google. A live wrapper picks up
+  the updated catalog on the next `model/list` with no restart and no extra
+  probe. Refuses parked accounts (`exit 1`) and concurrent `in-flight`/locked
+  probes (`exit 2`).
 - **Probe journal and parking**: a failed `agy models` probe buffers the last
   16 384 characters of stderr (dropping any incomplete non-whitespace token at
   the left cut boundary), masks token-like runs across the whole buffer,
@@ -557,7 +598,12 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   revision 10.
 - **Merged discovery**: `model/list` answers the union of all non-zero
   priority, non-parked catalogs, each raw entry expanded into effort
-  variants as before.
+  variants as before. When at least one eligible account already has a
+  non-empty `raw` catalog on disk, `model/list` responds immediately without
+  waiting for background probes; it only waits (bounded to 30 s) on a true
+  cold start when no eligible account has any `raw` entries yet. Cold ACP
+  fallback discovery (`queryAcpSessionModels`) is limited to at most one run
+  per failed `agy models` probe actually executed by the current process.
 - **Honest refusal**: asking for a family no account offers fails the
   `thread/start` with `model <id> is not offered by any pool account` —
   nothing is launched. On a resume or start retry refused for the
@@ -610,10 +656,11 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   `thread <id>: move <from> → <to> (<reason>)` — so a rotation trail can be
   audited without instrumenting agy.
 - **Merged-list cache**: `model/list` answers are also cached in
-  `acp-models-cache.json` for six hours, so after an upgrade (or after
-  parking/unparking accounts) the merged model list may keep its old shape
-  until that file's TTL expires — delete `acp-models-cache.json` to refresh
-  it immediately.
+  `acp-models-cache.json` for six hours. If `acp-models-cache.json` is deleted
+  or modified by another process (including `refresh-account-models.mjs` or a
+  background probe discovering a new model), a live wrapper detects the change
+  via `modelCacheStale()` and rebuilds its in-memory `modelCatalog` from
+  `accounts-models.json` without querying Google.
 - **Recorded thread state (`threads-state.json`)**: maps each `threadId` to
   `{ cwd, providerThreadId }` in the plugin data directory. The file is
   instance-local (keeper never syncs it), allowing the wrapper to restore an
