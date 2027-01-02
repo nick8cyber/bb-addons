@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import ts from "typescript";
 import * as i18n from "../../src/i18n/index.js";
+import * as roleCache from "../../src/role-cache.js";
 import * as settingCard from "../../src/setting-card.js";
 import * as workgraphMode from "../../src/workgraph-mode.js";
 
@@ -19,11 +20,33 @@ type Component = (props: Props) => unknown;
 interface ElementNode { type: unknown; props: Props }
 type RpcCall = (method: string, input: Record<string, unknown>) => Promise<unknown>;
 
+interface EffectCell {
+  deps: unknown[] | undefined;
+  ran: boolean;
+  cleanup?: () => void;
+}
+interface PendingEffect {
+  cell: EffectCell;
+  run: () => void | (() => void);
+  deps: unknown[] | undefined;
+}
 interface Instance { hooks: unknown[]; index: number }
+
+interface MountContext {
+  rpc: { call: RpcCall };
+  settings: Record<string, unknown>;
+  composer: Record<string, unknown>;
+  rendering: boolean;
+  renderPhaseUpdated: boolean;
+  flushingEffects: boolean;
+  needsRerender: boolean;
+  pendingEffects: PendingEffect[];
+  activeEffects: Set<EffectCell>;
+  scheduleRender: () => void;
+}
+
 let current: Instance | null = null;
-let rerender: () => void = () => {};
-let effects: Array<() => void> = [];
-let runtime: { rpc: { call: RpcCall }; settings: Record<string, unknown> } | null = null;
+let activeCtx: MountContext | null = null;
 
 function hook<S>(create: () => S): S {
   if (!current) throw new Error("hook called outside render");
@@ -33,13 +56,23 @@ function hook<S>(create: () => S): S {
 }
 
 const react = {
-  useState<V>(initial: V) {
+  useState<V>(initial: V | (() => V)) {
+    const ownerCtx = activeCtx!;
     const cell = hook(() => {
       const c = {
-        value: initial,
+        value: typeof initial === "function" ? (initial as () => V)() : initial,
         set: (next: V | ((prev: V) => V)) => {
-          c.value = typeof next === "function" ? (next as (prev: V) => V)(c.value) : next;
-          rerender();
+          const prev = c.value;
+          const resolved = typeof next === "function" ? (next as (prev: V) => V)(prev) : next;
+          if (Object.is(prev, resolved)) return;
+          c.value = resolved;
+          if (ownerCtx.rendering) {
+            ownerCtx.renderPhaseUpdated = true;
+          } else if (ownerCtx.flushingEffects) {
+            ownerCtx.needsRerender = true;
+          } else {
+            ownerCtx.scheduleRender();
+          }
         },
       };
       return c;
@@ -47,17 +80,68 @@ const react = {
     return [cell.value, cell.set] as const;
   },
   useRef: <V>(value: V) => hook(() => ({ current: value })),
-  useMemo: <V>(create: () => V) => create(),
+  useMemo<V>(create: () => V, deps?: unknown[]): V {
+    const cell = hook(() => ({
+      value: undefined as V,
+      deps: undefined as unknown[] | undefined,
+      computed: false,
+    }));
+    if (
+      !cell.computed ||
+      !deps ||
+      !cell.deps ||
+      deps.length !== cell.deps.length ||
+      !cell.deps.every((d, i) => Object.is(d, deps[i]))
+    ) {
+      cell.value = create();
+      cell.deps = deps;
+      cell.computed = true;
+    }
+    return cell.value;
+  },
   useEffect(run: () => void | (() => void), deps?: unknown[]) {
-    const cell = hook(() => ({ deps: undefined as unknown[] | undefined, ran: false }));
-    if (cell.ran && deps && cell.deps?.every((d, i) => Object.is(d, deps[i]))) return;
-    cell.ran = true;
-    cell.deps = deps;
-    effects.push(run);
+    const ownerCtx = activeCtx!;
+    const cell = hook<EffectCell>(() => ({ deps: undefined, ran: false }));
+    const unchanged =
+      cell.ran &&
+      deps !== undefined &&
+      cell.deps !== undefined &&
+      deps.length === cell.deps.length &&
+      cell.deps.every((d, i) => Object.is(d, deps[i]));
+    if (!unchanged) {
+      ownerCtx.pendingEffects.push({ cell, run, deps });
+    }
   },
 };
 
-function loadSlots(): Map<string, Component> {
+const dropdownMenuStub = {
+  Root: ({ children }: Props) => children ?? null,
+  Trigger: ({ children }: Props) => children ?? null,
+  Portal: ({ children }: Props) => children ?? null,
+  Content: ({ children, ...rest }: Props) => ({
+    type: "dropdown-content",
+    props: { ...rest, children },
+  }),
+  Label: ({ children, ...rest }: Props) => ({
+    type: "dropdown-label",
+    props: { ...rest, children },
+  }),
+  Item: ({ children, ...rest }: Props) => ({
+    type: "dropdown-item",
+    props: { ...rest, children },
+  }),
+  Separator: (props: Props) => ({
+    type: "dropdown-separator",
+    props: { ...props, children: null },
+  }),
+};
+
+interface LoadedApp {
+  slots: Map<string, Component>;
+  composerActions: Map<string, Component>;
+}
+
+function loadApp(): LoadedApp {
   const source = readFileSync(new URL("../../app.tsx", import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, {
     fileName: "app.tsx",
@@ -72,38 +156,78 @@ function loadSlots(): Map<string, Component> {
     react,
     "./app.css": {},
     "./src/i18n/index.js": i18n,
+    "./src/role-cache.js": roleCache,
     "./src/setting-card.js": settingCard,
     "./src/workgraph-mode.js": workgraphMode,
-    "@radix-ui/react-dropdown-menu": {},
+    "@radix-ui/react-dropdown-menu": dropdownMenuStub,
     "@get-bb/plugin-sdk/app": {
       definePluginApp: (setup: unknown) => setup,
-      useRpc: () => runtime!.rpc,
-      useSettings: () => ({ values: runtime!.settings }),
-      useComposer: () => ({}),
+      useRpc: () => activeCtx!.rpc,
+      useSettings: () => ({ values: activeCtx!.settings }),
+      useComposer: () => activeCtx!.composer,
     },
   };
   const mod = { exports: {} as { default?: (app: unknown) => void } };
   new Function("require", "module", "exports", outputText)(
-    (id: string) => id in modules ? modules[id] : nodeRequire(id), mod, mod.exports,
+    (id: string) => (id in modules ? modules[id] : nodeRequire(id)),
+    mod,
+    mod.exports,
   );
   const slots = new Map<string, Component>();
-  const register = (slot: { id: string; component: Component }) => { slots.set(slot.id, slot.component); };
+  const composerActions = new Map<string, Component>();
+  const register = (slot: { id: string; component: Component }) => {
+    slots.set(slot.id, slot.component);
+  };
   mod.exports.default!({
-    composer: { customize() {} },
+    composer: {
+      customize(cfg: { actions?: Array<{ id: string; component: Component }> }) {
+        for (const action of cfg?.actions ?? []) {
+          composerActions.set(action.id, action.component);
+        }
+      },
+    },
     slots: { pendingInteraction: register, settingsSection: register },
   });
-  return slots;
+  return { slots, composerActions };
 }
 
-let slots: Map<string, Component> | undefined;
+let cachedApp: LoadedApp | undefined;
 
-/** Mounts one registered slot and returns text/button access to it. */
-export function mountSlot(id: string, props: Props, opts: { rpc: RpcCall; settings?: Record<string, unknown> }) {
-  slots ??= loadSlots();
-  const component = slots.get(id);
-  if (!component) throw new Error(`slot "${id}" is not registered`);
+/** Reloads `app.tsx` on next mount (used if tests need a fresh compile). */
+export function resetLoadedApp(): void {
+  cachedApp = undefined;
+}
+
+export interface MountOptions {
+  rpc: RpcCall;
+  settings?: Record<string, unknown>;
+  composer?: Record<string, unknown>;
+  onCommit?: (frame: {
+    text: string;
+    triggerText: string;
+    triggerTitle: string;
+  }) => void;
+}
+
+function mountComponent(component: Component, props: Props, opts: MountOptions) {
   const instances = new Map<string, Instance>();
   let tree: unknown[] = [];
+  let unmounted = false;
+
+  const ctx: MountContext = {
+    rpc: { call: opts.rpc },
+    settings: opts.settings ?? { language: "ru" },
+    composer: opts.composer ?? {},
+    rendering: false,
+    renderPhaseUpdated: false,
+    flushingEffects: false,
+    needsRerender: false,
+    pendingEffects: [],
+    activeEffects: new Set<EffectCell>(),
+    scheduleRender: () => {
+      if (!unmounted) render();
+    },
+  };
 
   const expand = (node: unknown, path: string): unknown[] => {
     if (Array.isArray(node)) return node.flatMap((child, i) => expand(child, `${path}.${i}`));
@@ -123,34 +247,166 @@ export function mountSlot(id: string, props: Props, opts: { rpc: RpcCall; settin
     const children = expand(p.children, `${path}/`);
     return typeof type === "symbol" ? children : [{ type, props: { ...p, children } }];
   };
+
+  const elements = (nodes: unknown[] = tree): ElementNode[] =>
+    nodes.flatMap((node) =>
+      typeof node === "object"
+        ? [node as ElementNode, ...elements((node as ElementNode).props.children as unknown[])]
+        : [],
+    );
+  const textOf = (nodes: unknown[]): string =>
+    nodes
+      .map((node) =>
+        typeof node === "object"
+          ? textOf((node as ElementNode).props.children as unknown[])
+          : String(node),
+      )
+      .join("");
+  const buttons = () =>
+    elements()
+      .filter((el) => el.type === "button")
+      .map((el) => ({
+        text: textOf(el.props.children as unknown[]),
+        title: String(el.props.title ?? ""),
+        className: String(el.props.className ?? ""),
+        disabled: el.props.disabled === true,
+        click: el.props.onClick as () => void,
+      }));
+  const menuItems = () =>
+    elements()
+      .filter((el) => el.type === "dropdown-item")
+      .map((el) => ({
+        text: textOf(el.props.children as unknown[]),
+        title: String(el.props.title ?? ""),
+        disabled: el.props.disabled === true,
+        select: () => (el.props.onSelect as (() => void) | undefined)?.(),
+      }));
+  const menuLabels = () =>
+    elements()
+      .filter((el) => el.type === "dropdown-label")
+      .map((el) => textOf(el.props.children as unknown[]));
+  const hasSeparator = () => elements().some((el) => el.type === "dropdown-separator");
+
   const render = () => {
-    runtime = { rpc: { call: opts.rpc }, settings: opts.settings ?? { language: "ru" } };
-    tree = expand({ type: component, props }, "root");
-    const run = effects;
-    effects = [];
-    for (const effect of run) effect();
+    if (unmounted) return;
+    const prevCtx = activeCtx;
+    activeCtx = ctx;
+    try {
+      let attempts = 0;
+      let nextTree: unknown[] = [];
+      let committedEffects: PendingEffect[] = [];
+      do {
+        attempts++;
+        if (attempts > 25) {
+          throw new Error("Too many re-renders during render phase");
+        }
+        ctx.rendering = true;
+        ctx.renderPhaseUpdated = false;
+        ctx.pendingEffects = [];
+        try {
+          nextTree = expand({ type: component, props }, "root");
+        } finally {
+          ctx.rendering = false;
+        }
+        committedEffects = ctx.pendingEffects;
+      } while (ctx.renderPhaseUpdated);
+
+      tree = nextTree;
+      if (opts.onCommit) {
+        const trigger = buttons()[0];
+        opts.onCommit({
+          text: textOf(tree),
+          triggerText: trigger?.text ?? "",
+          triggerTitle: trigger?.title ?? "",
+        });
+      }
+
+      ctx.flushingEffects = true;
+      ctx.needsRerender = false;
+      try {
+        for (const pending of committedEffects) {
+          if (pending.cell.cleanup) {
+            const oldCleanup = pending.cell.cleanup;
+            pending.cell.cleanup = undefined;
+            oldCleanup();
+          }
+          pending.cell.ran = true;
+          pending.cell.deps = pending.deps;
+          const cleanup = pending.run();
+          if (typeof cleanup === "function") {
+            pending.cell.cleanup = cleanup;
+          }
+          ctx.activeEffects.add(pending.cell);
+        }
+      } finally {
+        ctx.flushingEffects = false;
+      }
+      if (ctx.needsRerender && !unmounted) {
+        ctx.needsRerender = false;
+        render();
+      }
+    } finally {
+      activeCtx = prevCtx;
+    }
   };
-  rerender = render;
+
   render();
 
-  const elements = (nodes: unknown[] = tree): ElementNode[] => nodes.flatMap((node) =>
-    typeof node === "object" ? [node as ElementNode, ...elements((node as ElementNode).props.children as unknown[])] : []);
-  const textOf = (nodes: unknown[]): string => nodes.map((node) =>
-    typeof node === "object" ? textOf((node as ElementNode).props.children as unknown[]) : node).join("");
-  const buttons = () => elements().filter((el) => el.type === "button").map((el) => ({
-    text: textOf(el.props.children as unknown[]),
-    className: String(el.props.className ?? ""),
-    disabled: el.props.disabled === true,
-    click: el.props.onClick as () => void,
-  }));
   return {
     text: () => textOf(tree),
     buttons,
+    menuItems,
+    menuLabels,
+    hasSeparator,
     click(text: string) {
       const button = buttons().find((b) => b.text === text);
       if (!button) throw new Error(`no button "${text}"`);
       if (button.disabled) throw new Error(`button "${text}" is disabled`);
       button.click();
     },
+    selectMenuItem(matcher: string | RegExp) {
+      const item = menuItems().find((it) =>
+        typeof matcher === "string" ? it.text.includes(matcher) : matcher.test(it.text),
+      );
+      if (!item) throw new Error(`no menu item matching ${String(matcher)}`);
+      if (item.disabled) throw new Error(`menu item "${item.text}" is disabled`);
+      item.select();
+    },
+    setComposer(nextComposer: Record<string, unknown>) {
+      ctx.composer = nextComposer;
+      render();
+    },
+    setSettings(nextSettings: Record<string, unknown>) {
+      ctx.settings = nextSettings;
+      render();
+    },
+    unmount() {
+      if (unmounted) return;
+      unmounted = true;
+      for (const cell of ctx.activeEffects) {
+        if (cell.cleanup) {
+          const fn = cell.cleanup;
+          cell.cleanup = undefined;
+          fn();
+        }
+      }
+      ctx.activeEffects.clear();
+    },
   };
+}
+
+/** Mounts one registered slot and returns text/button access to it. */
+export function mountSlot(id: string, props: Props, opts: MountOptions) {
+  cachedApp ??= loadApp();
+  const component = cachedApp.slots.get(id);
+  if (!component) throw new Error(`slot "${id}" is not registered`);
+  return mountComponent(component, props, opts);
+}
+
+/** Mounts one registered composer action (e.g. `"role-menu"`). */
+export function mountComposerAction(id: string, opts: MountOptions) {
+  cachedApp ??= loadApp();
+  const component = cachedApp.composerActions.get(id);
+  if (!component) throw new Error(`composer action "${id}" is not registered`);
+  return mountComponent(component, {}, opts);
 }

@@ -19,6 +19,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { rpcContract } from "./server";
 import { createT, resolveLang } from "./src/i18n/index.js";
 import {
+  patchRoleCache,
+  readRoleCache,
+  roleCacheKey,
+  writeRoleCache,
+  type CachedPackView,
+} from "./src/role-cache.js";
+import {
   decideSettingCard,
   peekSettingCard,
   readSettingCardRef,
@@ -81,8 +88,62 @@ const BUILTIN_ENTRIES: RoleEntry[] = ROLE_OPTIONS.map((o) => ({
 }));
 
 /** custom-roles §7.4 п.2: the thread's pack binding as `threadRole` reports it. */
-type PackView = { rev: number | null; active: boolean | null; name: string | null };
+type PackView = CachedPackView;
 const NO_PACK_VIEW: PackView = { rev: null, active: null, name: null };
+
+type RoleMenuState = {
+  loadingRole: boolean;
+  role: string;
+  base: string;
+  packView: PackView;
+  lockedLabel: string | null;
+  mode: "auto" | "manual" | null;
+  taskKey: string | null;
+  serverWorkGraph: "off" | "shadow" | "strict" | null;
+  resolvedProjectId: string | null;
+};
+
+/** §65.2 п.4 (PLUG-658): synchronous state initialization from cache or neutral loading. */
+function initialRoleState(isThread: boolean, scopeKey: string | null): RoleMenuState {
+  const cached = readRoleCache(scopeKey);
+  if (cached) {
+    return {
+      loadingRole: false,
+      role: cached.role,
+      base: cached.base,
+      packView: cached.packView,
+      lockedLabel: cached.lockedLabel,
+      mode: cached.mode,
+      taskKey: cached.taskKey,
+      serverWorkGraph: cached.serverWorkGraph,
+      resolvedProjectId: cached.resolvedProjectId,
+    };
+  }
+  if (isThread) {
+    return {
+      loadingRole: true,
+      role: "",
+      base: "",
+      packView: NO_PACK_VIEW,
+      lockedLabel: null,
+      mode: null,
+      taskKey: null,
+      serverWorkGraph: null,
+      resolvedProjectId: null,
+    };
+  }
+  return {
+    loadingRole: false,
+    role: DEFAULT_ROLE,
+    base: DEFAULT_ROLE,
+    packView: NO_PACK_VIEW,
+    lockedLabel: null,
+    mode: null,
+    taskKey: null,
+    serverWorkGraph: null,
+    resolvedProjectId: null,
+  };
+}
 
 /**
  * §29.2 (20.11 решение владельца, PLUG-359):
@@ -104,34 +165,80 @@ function RoleApprovalMenu() {
   const isThread = scope?.kind === "thread";
   const projectId = scope?.kind === "new-thread" ? scope.projectId : null;
   const threadId = scope?.kind === "thread" ? scope.threadId : null;
+  const scopeKey = roleCacheKey(scope);
+  const scopeSig = `${scope?.kind ?? ""}:${threadId ?? ""}:${projectId ?? ""}`;
 
-  const [role, setRole] = useState<string>(DEFAULT_ROLE);
+  const [prevScopeSig, setPrevScopeSig] = useState<string>(scopeSig);
+  const scopeChanged = prevScopeSig !== scopeSig;
+
+  const initRef = useRef<RoleMenuState | null>(null);
+  if (initRef.current === null) {
+    initRef.current = initialRoleState(isThread, scopeKey);
+  }
+
+  const [loadingRole, setLoadingRole] = useState<boolean>(() => initRef.current!.loadingRole);
+  const [role, setRole] = useState<string>(() => initRef.current!.role);
   // custom-roles §7.4: the archetype of the current pick, the pack binding
   // of the thread, the role list and the last refusal text.
-  const [base, setBase] = useState<string>(DEFAULT_ROLE);
-  const [packView, setPackView] = useState<PackView>(NO_PACK_VIEW);
+  const [base, setBase] = useState<string>(() => initRef.current!.base);
+  const [packView, setPackView] = useState<PackView>(() => initRef.current!.packView);
   const [entries, setEntries] = useState<RoleEntry[] | null>(null);
   const [roleError, setRoleError] = useState<string | null>(null);
   const [roleRefresh, setRoleRefresh] = useState(0);
-  const [lockedLabel, setLockedLabel] = useState<string | null>(null);
-  const [taskKey, setTaskKey] = useState<string | null>(null);
-  const [mode, setMode] = useState<"auto" | "manual" | null>(null);
-  const [serverWorkGraph, setServerWorkGraph] = useState<"off" | "shadow" | "strict" | null>(null);
-  const [resolvedProjectId, setResolvedProjectId] = useState<string | null>(null);
+  const [lockedLabel, setLockedLabel] = useState<string | null>(() => initRef.current!.lockedLabel);
+  const [taskKey, setTaskKey] = useState<string | null>(() => initRef.current!.taskKey);
+  const [mode, setMode] = useState<"auto" | "manual" | null>(() => initRef.current!.mode);
+  const [serverWorkGraph, setServerWorkGraph] = useState<"off" | "shadow" | "strict" | null>(
+    () => initRef.current!.serverWorkGraph,
+  );
+  const [resolvedProjectId, setResolvedProjectId] = useState<string | null>(
+    () => initRef.current!.resolvedProjectId,
+  );
 
-  // Reset per-thread/scope state when threadId or projectId changes (§32.2)
-  useEffect(() => {
-    setRole(DEFAULT_ROLE);
-    setBase(DEFAULT_ROLE);
-    setPackView(NO_PACK_VIEW);
+  // §65.2 п.4 (PLUG-658): reset/hydrate synchronously during render on scope change
+  // so 0 frames show the previous thread's role or a false DEFAULT_ROLE.
+  if (scopeChanged) {
+    const next = initialRoleState(isThread, scopeKey);
+    setPrevScopeSig(scopeSig);
+    setLoadingRole(next.loadingRole);
+    setRole(next.role);
+    setBase(next.base);
+    setPackView(next.packView);
     setEntries(null);
     setRoleError(null);
-    setLockedLabel(null);
-    setTaskKey(null);
-    setMode(null);
-    setServerWorkGraph(null);
-    setResolvedProjectId(null);
-  }, [threadId, projectId]);
+    setLockedLabel(next.lockedLabel);
+    setTaskKey(next.taskKey);
+    setMode(next.mode);
+    setServerWorkGraph(next.serverWorkGraph);
+    setResolvedProjectId(next.resolvedProjectId);
+  }
+
+  const liveStateRef = useRef({
+    scopeKey,
+    loadingRole,
+    role,
+    base,
+    packView,
+    lockedLabel,
+    mode,
+    taskKey,
+    serverWorkGraph,
+    resolvedProjectId,
+  });
+  if (!scopeChanged) {
+    liveStateRef.current = {
+      scopeKey,
+      loadingRole,
+      role,
+      base,
+      packView,
+      lockedLabel,
+      mode,
+      taskKey,
+      serverWorkGraph,
+      resolvedProjectId,
+    };
+  }
 
   const effectivePid = projectId || resolvedProjectId;
   const rawWorkGraph = values?.workGraph;
@@ -145,14 +252,29 @@ function RoleApprovalMenu() {
     return map[effectivePid] ?? null;
   }, [effectivePid, rawWorkGraphProjects]);
 
-  // Reset serverWorkGraph when settings change so stale cache doesn't stick
+  // §65.2 п.4: reset serverWorkGraph only when settings actually change (not on initial mount)
+  const prevSettingsRef = useRef({
+    rawWorkGraph,
+    rawWorkGraphProjects,
+    rawProjectConfigs,
+  });
   useEffect(() => {
+    const prev = prevSettingsRef.current;
+    if (
+      Object.is(prev.rawWorkGraph, rawWorkGraph) &&
+      Object.is(prev.rawWorkGraphProjects, rawWorkGraphProjects) &&
+      Object.is(prev.rawProjectConfigs, rawProjectConfigs)
+    ) {
+      return;
+    }
+    prevSettingsRef.current = { rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs };
     setServerWorkGraph(null);
   }, [rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs]);
 
   const report = (entry: RoleEntry) => {
     // Keep the saved selection visible until the write succeeds.
     setRoleError(null);
+    const capturedScopeKey = scopeKey;
     const reportError = (e: unknown) => {
       setRoleError(e instanceof Error ? e.message : String(e));
     };
@@ -160,12 +282,67 @@ function RoleApprovalMenu() {
       ? rpc.call("setThreadRole", { threadId, role: entry.token })
       : rpc.call("setPendingRole", { projectId, role: entry.token });
     void save
+      .then(() => {
+        const nextPackView: PackView =
+          entry.kind === "pack"
+            ? {
+                rev: entry.pinned?.rev ?? entry.revId ?? null,
+                active: entry.pinned?.active ?? (entry.disabled === true ? false : true),
+                name: entry.name ?? null,
+              }
+            : NO_PACK_VIEW;
+        const prev =
+          liveStateRef.current.scopeKey === capturedScopeKey
+            ? liveStateRef.current
+            : readRoleCache(capturedScopeKey);
+        const baseChanged = !prev || prev.base !== entry.base;
+        const nextMode = baseChanged ? null : prev.mode;
+        const nextTaskKey = baseChanged ? null : prev.taskKey;
+        const nextServerWorkGraph = prev?.serverWorkGraph ?? null;
+        const nextResolvedProjectId = prev?.resolvedProjectId ?? null;
+        writeRoleCache(capturedScopeKey, {
+          role: entry.token,
+          base: entry.base,
+          packView: nextPackView,
+          lockedLabel: null,
+          mode: nextMode,
+          taskKey: nextTaskKey,
+          serverWorkGraph: nextServerWorkGraph,
+          resolvedProjectId: nextResolvedProjectId,
+        });
+        if (liveStateRef.current.scopeKey === capturedScopeKey) {
+          liveStateRef.current = {
+            ...liveStateRef.current,
+            loadingRole: false,
+            role: entry.token,
+            base: entry.base,
+            packView: nextPackView,
+            lockedLabel: null,
+            mode: nextMode,
+            taskKey: nextTaskKey,
+          };
+          setRole(entry.token);
+          setBase(entry.base);
+          setPackView(nextPackView);
+          setLockedLabel(null);
+          if (baseChanged) {
+            setMode(null);
+            setTaskKey(null);
+          }
+          setLoadingRole(false);
+        }
+      })
       .then(() => setRoleRefresh((current) => current + 1))
       .catch(reportError);
   };
 
   const switchMode = (nextMode: "auto" | "manual") => {
+    const capturedScopeKey = scopeKey;
     setMode(nextMode);
+    if (!loadingRole) {
+      liveStateRef.current = { ...liveStateRef.current, mode: nextMode };
+      patchRoleCache(capturedScopeKey, { mode: nextMode });
+    }
     if (base === "orchestrator") {
       const targetPid = isThread ? undefined : (projectId ?? undefined);
       void rpc
@@ -177,9 +354,25 @@ function RoleApprovalMenu() {
               threadId: threadId ?? undefined,
             })
             .then((res) => {
-              setMode(res?.mode ?? null);
-              if (res?.workGraph) setServerWorkGraph(normalizeWorkGraphMode(res.workGraph));
-              if (res?.projectId) setResolvedProjectId(res.projectId);
+              const restoredMode = res?.mode ?? null;
+              const nextWg = res?.workGraph ? normalizeWorkGraphMode(res.workGraph) : undefined;
+              const nextPid = res?.projectId || undefined;
+              if (liveStateRef.current.scopeKey === capturedScopeKey) {
+                setMode(res?.mode ?? null);
+                if (nextWg !== undefined) setServerWorkGraph(nextWg);
+                if (nextPid !== undefined) setResolvedProjectId(nextPid);
+                liveStateRef.current = {
+                  ...liveStateRef.current,
+                  mode: restoredMode,
+                  ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+                  ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+                };
+              }
+              patchRoleCache(capturedScopeKey, {
+                mode: restoredMode,
+                ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+                ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+              });
             })
             .catch(() => {});
         });
@@ -190,9 +383,17 @@ function RoleApprovalMenu() {
     }
   };
 
+  // §65.3 п.1 (Effect 1): read threadRole / pendingRole and availableRoles once per scope/refresh
   useEffect(() => {
     let alive = true;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const currentScopeKey = roleCacheKey(
+      isThread
+        ? { kind: "thread", threadId }
+        : projectId !== null || scope?.kind === "new-thread"
+          ? { kind: "new-thread", projectId }
+          : null,
+    );
 
     type RoleAnswer = {
       role?: string | null;
@@ -201,25 +402,81 @@ function RoleApprovalMenu() {
       rolePackActive?: boolean | null;
       rolePackName?: string | null;
     } | null | undefined;
+
     const applyRole = (res: RoleAnswer, fallback: string) => {
       if (!alive) return;
       const next = res?.role ?? fallback;
       const nextBase = res?.base ?? next;
-      if (PICKABLE.has(next) || (PACK_TOKEN_RE.test(next) && PICKABLE.has(nextBase))) {
-        setRole(next);
-        setBase(nextBase);
-        setPackView(
-          res?.rolePackRev !== undefined
-            ? {
-                rev: res?.rolePackRev ?? null,
-                active: res?.rolePackActive ?? null,
-                name: res?.rolePackName ?? null,
-              }
-            : NO_PACK_VIEW,
-        );
+      const isPickable =
+        PICKABLE.has(next) || (PACK_TOKEN_RE.test(next) && PICKABLE.has(nextBase));
+      const nextPackView: PackView =
+        isPickable && res?.rolePackRev !== undefined
+          ? {
+              rev: res?.rolePackRev ?? null,
+              active: res?.rolePackActive ?? null,
+              name: res?.rolePackName ?? null,
+            }
+          : NO_PACK_VIEW;
+      const nextLockedLabel = isPickable
+        ? null
+        : next === "helper"
+          ? t("app.roleHelper")
+          : next;
+
+      const cur = liveStateRef.current;
+      const baseChanged = cur.base !== nextBase;
+      const nextMode = baseChanged ? null : cur.mode;
+      const nextTaskKey = baseChanged ? null : cur.taskKey;
+
+      liveStateRef.current = {
+        ...cur,
+        loadingRole: false,
+        role: next,
+        base: nextBase,
+        packView: nextPackView,
+        lockedLabel: nextLockedLabel,
+        mode: nextMode,
+        taskKey: nextTaskKey,
+      };
+
+      setRole(next);
+      setBase(nextBase);
+      setPackView(nextPackView);
+      setLockedLabel(nextLockedLabel);
+      if (baseChanged) {
+        setMode(null);
+        setTaskKey(null);
+      }
+      setLoadingRole(false);
+
+      writeRoleCache(currentScopeKey, {
+        role: next,
+        base: nextBase,
+        packView: nextPackView,
+        lockedLabel: nextLockedLabel,
+        mode: nextMode,
+        taskKey: nextTaskKey,
+        serverWorkGraph: cur.serverWorkGraph,
+        resolvedProjectId: cur.resolvedProjectId,
+      });
+    };
+
+    const handleLoadFailure = () => {
+      if (!alive) return;
+      if (isThread && liveStateRef.current.loadingRole) {
+        liveStateRef.current = {
+          ...liveStateRef.current,
+          loadingRole: false,
+          role: "none",
+          base: "none",
+          packView: NO_PACK_VIEW,
+          lockedLabel: null,
+        };
+        setRole("none");
+        setBase("none");
+        setPackView(NO_PACK_VIEW);
         setLockedLabel(null);
-      } else {
-        setLockedLabel(next === "helper" ? t("app.roleHelper") : next);
+        setLoadingRole(false);
       }
     };
 
@@ -234,7 +491,7 @@ function RoleApprovalMenu() {
                 void rpc
                   .call("threadRole", { threadId })
                   .then((res) => applyRole(res, "none"))
-                  .catch(() => applyRole(null, "none"));
+                  .catch(() => handleLoadFailure());
               }, 1000);
             })
         : rpc
@@ -246,7 +503,7 @@ function RoleApprovalMenu() {
                 void rpc
                   .call("pendingRole", { projectId })
                   .then((res) => applyRole(res, DEFAULT_ROLE))
-                  .catch(() => applyRole(null, DEFAULT_ROLE));
+                  .catch(() => handleLoadFailure());
               }, 1000);
             });
 
@@ -260,16 +517,47 @@ function RoleApprovalMenu() {
       })
       .catch(() => {});
 
-    // Mode loading for current thread/project: inside thread, omit targetPid so thread's project resolves cleanly without stale state from previous thread
+    return () => {
+      alive = false;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+    };
+  }, [isThread, threadId, projectId, roleRefresh]);
+
+  // §65.3 п.2 (Effect 2): read approvalMode / taskConfirmationMode only after !loadingRole,
+  // without effectivePid or role in deps to prevent self-retriggering cascades.
+  useEffect(() => {
+    if (loadingRole) return;
+    let alive = true;
+    const currentScopeKey = roleCacheKey(
+      isThread
+        ? { kind: "thread", threadId }
+        : projectId !== null || scope?.kind === "new-thread"
+          ? { kind: "new-thread", projectId }
+          : null,
+    );
     const targetPid = isThread ? undefined : (projectId ?? undefined);
     if (base === "orchestrator") {
       void rpc
         .call("projectApprovalMode", { projectId: targetPid, threadId: threadId ?? undefined })
         .then((res) => {
           if (!alive) return;
+          const nextMode = res?.mode ?? null;
+          const nextWg = res?.workGraph ? normalizeWorkGraphMode(res.workGraph) : undefined;
+          const nextPid = res?.projectId || undefined;
           setMode(res?.mode ?? null);
-          if (res?.workGraph) setServerWorkGraph(normalizeWorkGraphMode(res.workGraph));
-          if (res?.projectId) setResolvedProjectId(res.projectId);
+          if (nextWg !== undefined) setServerWorkGraph(nextWg);
+          if (nextPid !== undefined) setResolvedProjectId(nextPid);
+          liveStateRef.current = {
+            ...liveStateRef.current,
+            mode: nextMode,
+            ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+            ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+          };
+          patchRoleCache(currentScopeKey, {
+            mode: nextMode,
+            ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+            ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+          });
         })
         .catch(() => {});
     } else if (base === "executor") {
@@ -280,31 +568,56 @@ function RoleApprovalMenu() {
         })
         .then((res) => {
           if (!alive) return;
-          setTaskKey(res?.taskKey ?? null);
-          if (res?.mode) setMode(res.mode);
-          if (res?.workGraph) setServerWorkGraph(normalizeWorkGraphMode(res.workGraph));
-          if (res?.projectId) setResolvedProjectId(res.projectId);
+          const nextTaskKey = res?.taskKey ?? null;
+          const nextMode = res?.mode ?? undefined;
+          const nextWg = res?.workGraph ? normalizeWorkGraphMode(res.workGraph) : undefined;
+          const nextPid = res?.projectId || undefined;
+          setTaskKey(nextTaskKey);
+          if (nextMode) setMode(nextMode);
+          if (nextWg !== undefined) setServerWorkGraph(nextWg);
+          if (nextPid !== undefined) setResolvedProjectId(nextPid);
+          liveStateRef.current = {
+            ...liveStateRef.current,
+            taskKey: nextTaskKey,
+            ...(nextMode ? { mode: nextMode } : {}),
+            ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+            ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+          };
+          patchRoleCache(currentScopeKey, {
+            taskKey: nextTaskKey,
+            ...(nextMode ? { mode: nextMode } : {}),
+            ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+            ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+          });
         })
         .catch(() => {});
-    } else {
-      // In composer with role="none": still query projectApprovalMode to prime workGraph mode
-      if (threadId || targetPid) {
-        void rpc
-          .call("projectApprovalMode", { projectId: targetPid, threadId: threadId ?? undefined })
-          .then((res) => {
-            if (!alive) return;
-            if (res?.workGraph) setServerWorkGraph(normalizeWorkGraphMode(res.workGraph));
-            if (res?.projectId) setResolvedProjectId(res.projectId);
-          })
-          .catch(() => {});
-      }
+    } else if (threadId || targetPid) {
+      // In composer with non-orchestrator/non-executor role: still prime workGraph mode
+      void rpc
+        .call("projectApprovalMode", { projectId: targetPid, threadId: threadId ?? undefined })
+        .then((res) => {
+          if (!alive) return;
+          const nextWg = res?.workGraph ? normalizeWorkGraphMode(res.workGraph) : undefined;
+          const nextPid = res?.projectId || undefined;
+          if (nextWg !== undefined) setServerWorkGraph(nextWg);
+          if (nextPid !== undefined) setResolvedProjectId(nextPid);
+          liveStateRef.current = {
+            ...liveStateRef.current,
+            ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+            ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+          };
+          patchRoleCache(currentScopeKey, {
+            ...(nextWg !== undefined ? { serverWorkGraph: nextWg } : {}),
+            ...(nextPid !== undefined ? { resolvedProjectId: nextPid } : {}),
+          });
+        })
+        .catch(() => {});
     }
 
     return () => {
       alive = false;
-      if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
-  }, [projectId, threadId, isThread, role, base, roleRefresh, rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs, effectivePid]);
+  }, [isThread, threadId, projectId, loadingRole, base, rawWorkGraph, rawWorkGraphProjects, rawProjectConfigs]);
 
   // Determine if workGraph is active: effective project mode (server is canonical source of truth; falls back to client project override and normalized global) (§29.2, §32.2)
   const workGraphVal = computeEffectiveWorkGraphMode(
@@ -314,6 +627,7 @@ function RoleApprovalMenu() {
   );
   // custom-roles §7.4 п.4: the approval section follows the archetype.
   const hasApproval =
+    !loadingRole &&
     shouldShowApprovalMenu(workGraphVal, base) &&
     (base !== "executor" || !PACK_TOKEN_RE.test(role) || taskKey !== null);
 
@@ -330,19 +644,21 @@ function RoleApprovalMenu() {
     entry.kind === "pack" ? (entry.name ?? entry.token) : archetypeLabel(entry.token);
   // custom-roles §7.4 п.2: a pack binding matches by revision, never by token.
   const isCurrent = (entry: RoleEntry) =>
-    packView.rev !== null ? entry.pinned?.rev === packView.rev : entry.token === role;
+    !loadingRole &&
+    (packView.rev !== null ? entry.pinned?.rev === packView.rev : entry.token === role);
   const currentEntry = list.find(isCurrent);
-  const inactivePack = packView.rev !== null && packView.active === false;
-  const roleLabel =
-    lockedLabel !== null
-      ? lockedLabel
-      : inactivePack
-      ? (packView.name ?? role)
-      : currentEntry
-      ? entryLabel(currentEntry)
-      : PACK_TOKEN_RE.test(role)
-      ? (packView.name ?? role)
-      : archetypeLabel(role);
+  const inactivePack = !loadingRole && packView.rev !== null && packView.active === false;
+  const roleLabel = loadingRole
+    ? "…"
+    : lockedLabel !== null
+    ? lockedLabel
+    : inactivePack
+    ? (packView.name ?? role)
+    : currentEntry
+    ? entryLabel(currentEntry)
+    : PACK_TOKEN_RE.test(role)
+    ? (packView.name ?? role)
+    : archetypeLabel(role);
 
   return (
     <DropdownMenu.Root>

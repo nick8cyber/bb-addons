@@ -9902,9 +9902,22 @@ export async function createPlugin(
     ...pendingRoleRpc(store, defaultRole, { log: (m) => bb.log.warn(m) }),
     ...roleRpc,
     async threadRole(input) {
-      const facts = store.threadRole(input.threadId)?.role === "orchestrator"
-        ? await roleThreadFacts(input.threadId).catch(() => undefined)
-        : undefined;
+      const known = store.threadFacts(input.threadId);
+      if (known !== undefined) {
+        return roleRpc.threadRole(input);
+      }
+      if (store.threadRole(input.threadId)?.role !== "orchestrator") {
+        return roleRpc.threadRole(input);
+      }
+      const facts = await roleThreadFacts(input.threadId).catch(() => undefined);
+      if (facts !== undefined) {
+        store.noteThreadSeen(
+          input.threadId,
+          undefined,
+          facts.projectId ?? null,
+          facts.parentThreadId,
+        );
+      }
       return roleRpc.threadRole(input, facts);
     },
     async housekeepingProtection(input) {
@@ -9925,14 +9938,29 @@ export async function createPlugin(
       };
     },
     async projectApprovalMode(input) {
-      let pid = input?.projectId;
+      let pid = input?.projectId || undefined;
       if (!pid && input?.threadId) {
-        try {
-          const t = (await bb.sdk.threads.get({ threadId: input.threadId })) as {
-            projectId?: string | null;
-          };
-          if (t?.projectId) pid = t.projectId;
-        } catch {}
+        const known = store.threadFacts(input.threadId);
+        pid = known?.projectId || undefined;
+        if (!pid) {
+          try {
+            const t = (await bb.sdk.threads.get({ threadId: input.threadId })) as {
+              projectId?: string | null;
+              parentThreadId?: string | null;
+            } | null | undefined;
+            if (t) {
+              store.noteThreadSeen(
+                input.threadId,
+                undefined,
+                t.projectId ?? known?.projectId ?? null,
+                t.parentThreadId !== undefined
+                  ? t.parentThreadId
+                  : (known?.parentThreadId ?? null),
+              );
+              if (t.projectId) pid = t.projectId;
+            }
+          } catch {}
+        }
       }
       const behavior = projectBehavior(pid);
       return {
