@@ -13,6 +13,7 @@ import {
   formatArgonAge
 } from "../argon-usage.js";
 import { PI_ULTRA_CARD_ID, createPiUltraUsage } from "../pi-ultra-usage.js";
+import { createAgyPoolUsage } from "../agy-pool-usage.js";
 const ALLOWED_ACP_SOURCE_PROVIDER_IDS = new Set(["acp-devin"]);
 const require = __createRequire(import.meta.url);
 const __bbUserHome = require("node:os").homedir();
@@ -15803,39 +15804,6 @@ function providerUsagePlugin(bb, options = {}) {
     return windows;
   };
 
-  const agyOutOfRotation = (baseDir) => {
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const parked = new Set();
-    try {
-      const state = JSON.parse(fs.readFileSync(path.join(baseDir, "..", "accounts-state.json"), "utf8"));
-      for (const label of Object.keys(state.accounts ?? {})) {
-        if (state.accounts[label]?.priority === 0) parked.add(label);
-      }
-    } catch {}
-    return parked;
-  };
-
-  // §6 п.4а (ревизия 3.2): ANY parkedReason means never poll — the account
-  // waits for a manual owner check, so even a force refresh stays off it.
-  const agyParkedReasons = (baseDir) => {
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const parked = new Map();
-    try {
-      const state = JSON.parse(fs.readFileSync(path.join(baseDir, "..", "accounts-state.json"), "utf8"));
-      for (const label of Object.keys(state.accounts ?? {})) {
-        const reason = state.accounts[label]?.parkedReason;
-        if (typeof reason === "string" && reason.length > 0) parked.set(label, reason);
-      }
-    } catch {}
-    return parked;
-  };
-
-  const agyUnpolledUsage = (label) => ({
-    status: "ok", accountEmail: label, planLabel: "Out of rotation", windows: []
-  });
-
   // -------------------------------------------------------------------
   // Parallel installs (provider-agy-installs §9 п.3): the registry is the
   // provider-agy plugin's own file — usage-pro reads it from the same
@@ -15983,31 +15951,15 @@ function providerUsagePlugin(bb, options = {}) {
     return out;
   };
 
-  // The parked/rotation/install markers are stamped on every read, never
-  // on the cached poll result: a state that flips after polling still shows.
-  const agyUsageFor = (label, parked, parkedReasons, installs = new Map()) => {
-    const usage = agyAccountsCache.get(label)?.usage ?? null;
-    const info = installs.get(label);
-    const installTag = info?.name != null ? { install: info.name } : {};
-    if (parkedReasons.has(label)) {
-      return {
-        ...(usage ?? agyUnpolledUsage(label)),
-        planLabel: `Parked: ${parkedReasons.get(label)}`,
-        ...installTag
-      };
-    }
-    // §9 п.3: an install this host cannot run is never polled — the card
-    // shows the marker over whatever the cache still holds.
-    if (info?.unavailable) {
-      return {
-        ...(usage ?? agyUnpolledUsage(label)),
-        planLabel: `Install unavailable: ${info.name ?? "?"}`,
-        ...installTag
-      };
-    }
-    if (!parked.has(label)) return usage === null ? usage : { ...usage, ...installTag };
-    return { ...(usage ?? agyUnpolledUsage(label)), planLabel: "Out of rotation", ...installTag };
-  };
+  // Serial agy pool usage scheduler, disk cache, and targeted invalidation (§6 пп.4б–4д).
+  const agyPoolUsage = createAgyPoolUsage({
+    userHome: getUserHome,
+    now: getNow,
+    spawn: runSpawn,
+    agyPath: getAgyPath,
+    getInstalls: agyInstallsFor,
+    toolPath: __bbToolPath
+  });
 
   const getCachedAgyAccounts = () => {
     try {
@@ -16028,13 +15980,7 @@ function providerUsagePlugin(bb, options = {}) {
           warning: cached?.warning ?? null
         }];
       }
-      const parked = agyOutOfRotation(baseDir);
-      const parkedReasons = agyParkedReasons(baseDir);
-      const installs = agyInstallsFor(baseDir);
-      return labels.map(label => ({
-        label,
-        usage: agyUsageFor(label, parked, parkedReasons, installs)
-      }));
+      return agyPoolUsage.getCachedAccounts();
     } catch {
       return [];
     }
@@ -16174,125 +16120,12 @@ function providerUsagePlugin(bb, options = {}) {
     return p;
   };
 
-  const runAgySingleAccount = async (baseDir, label, agyBin, statePath, installEnv = {}) => {
-    if (agyInFlight.has(label)) {
-      return agyInFlight.get(label);
-    }
-    const p = (async () => {
-      try {
-        const fs = require("node:fs");
-        const path = require("node:path");
-        const accDir = path.join(baseDir, label);
-        let proxyUrl = null;
-        let proxySummary = null;
-        try {
-          const proxyRaw = fs.readFileSync(path.join(accDir, "proxy"), "utf8").trim();
-          if (proxyRaw.length > 0) {
-            proxyUrl = proxyRaw;
-            proxySummary = proxyRaw.replace(/^[a-zA-Z0-9]+:\/\//, "").replace(/^.*@/, "");
-          }
-        } catch {}
-
-        let state = {};
-        try {
-          state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-        } catch {}
-
-        const res = await new Promise((resolve) => {
-          // Pool accounts always use file-based token storage (matching provider-agy):
-          // passing AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 alongside SSH_CONNECTION prevents
-          // agy on macOS/desktop from reading the shared OS keyring instead of
-          // <accDir>/.gemini/antigravity-cli/antigravity-oauth-token.
-          const fileTokenEnv = nodeProcess.env?.AGY_KEYRING === "1"
-            ? {}
-            : {
-                SSH_CONNECTION: nodeProcess.env?.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
-                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
-              };
-          const env = {
-            ...(nodeProcess.env || {}),
-            ...installEnv,
-            ...fileTokenEnv,
-            HOME: accDir,
-            ...(nodeProcess.platform !== "win32" ? { PATH: __bbToolPath } : {}),
-            ...(proxyUrl ? { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl } : {})
-          };
-          const proc = runSpawn(agyBin, ["--output-format", "json", "-p", "/usage"], {
-            env,
-            timeout: 15000
-          });
-          let stdout = "";
-          let stderr = "";
-          proc.stdout?.on("data", d => stdout += d.toString());
-          proc.stderr?.on("data", d => stderr += d.toString());
-          proc.on("error", err => resolve({ ok: false, error: err.message }));
-          proc.on("close", code => {
-            if (code === 0) {
-              try {
-                const parsed = JSON.parse(stdout);
-                resolve({ ok: true, data: parsed });
-              } catch {
-                resolve({ ok: false, error: "Invalid JSON" });
-              }
-            } else {
-              resolve({ ok: false, error: stderr.trim() || ("Exit code " + code) });
-            }
-          });
-        });
-
-        if (res.ok && res.data?.command?.data?.groups) {
-          const windows = parseAgyUsageGroups(res.data.command.data.groups);
-          const item = {
-            loadedAt: getNow(),
-            usage: {
-              status: "ok",
-              accountEmail: label,
-              planLabel: proxySummary ? ("Proxy: " + proxySummary) : "Direct",
-              windows
-            }
-          };
-          agyAccountsCache.set(label, item);
-          return item;
-        } else {
-          const cdUntil = state.accounts?.[label]?.cooldownUntilMs || 0;
-          const isCooling = cdUntil > getNow();
-          const item = {
-            loadedAt: getNow(),
-            usage: {
-              status: "ok",
-              accountEmail: label,
-              planLabel: isCooling ? "Cooldown" : (proxySummary ? ("Proxy: " + proxySummary) : "Direct"),
-              windows: [
-                {
-                  label: "Quota",
-                  usedPercent: isCooling ? 100 : 0,
-                  resetsAt: isCooling ? new Date(cdUntil).toISOString() : null,
-                  cost: null
-                }
-              ]
-            }
-          };
-          agyAccountsCache.set(label, item);
-          return item;
-        }
-      } catch (err) {
-        console.error("[usage-pro] agy single fetch error for " + label + ":", err);
-        return null;
-      } finally {
-        agyInFlight.delete(label);
-      }
-    })();
-    agyInFlight.set(label, p);
-    return p;
-  };
-
   const fetchAgyAccountsUsage = async (force, maxAgeMs) => {
     try {
       const path = require("node:path");
       const home = getUserHome();
       const agyBin = getAgyPath();
       const baseDir = path.join(home, ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
-      const statePath = path.join(home, ".bb", "plugins", "provider-agy", "bridge-data", "accounts-state.json");
       const labels = agyAccountLabels(baseDir);
       const ttl = Math.max(maxAgeMs || 0, 180000);
       if (labels.length === 0) {
@@ -16315,54 +16148,7 @@ function providerUsagePlugin(bb, options = {}) {
           warning: latest?.warning ?? null
         }];
       }
-      const parked = agyOutOfRotation(baseDir);
-      const parkedReasons = agyParkedReasons(baseDir);
-      // §6 п.13 / §9 п.3: per-label install binary; an install that cannot
-      // run on this host is never polled — not by warm-up, not by refresh.
-      const installs = agyInstallsFor(baseDir);
-      const agyBinFor = (label) => installs.get(label)?.bin ?? agyBin;
-      const installEnvFor = (label) => installs.get(label)?.env ?? {};
-      const pollable = (label) =>
-        !parkedReasons.has(label) && installs.get(label)?.unavailable == null;
-
-      const staleLabels = [];
-      const missingLabels = [];
-
-      for (const label of labels) {
-        // Accounts parked at priority 0 are only polled on explicit refresh;
-        // a parkedReason account is never polled at all (§6 п.4а).
-        if (parked.has(label) || !pollable(label)) continue;
-        const cached = agyAccountsCache.get(label);
-        if (!cached) {
-          missingLabels.push(label);
-        } else if (getNow() - cached.loadedAt >= ttl) {
-          staleLabels.push(label);
-        }
-      }
-
-      if (force) {
-        await Promise.all(
-          labels
-            .filter(label => pollable(label))
-            .map(label => runAgySingleAccount(baseDir, label, agyBinFor(label), statePath, installEnvFor(label)))
-        );
-      } else {
-        if (missingLabels.length > 0) {
-          await Promise.all(
-            missingLabels.map(label => runAgySingleAccount(baseDir, label, agyBinFor(label), statePath, installEnvFor(label)))
-          );
-        }
-        if (staleLabels.length > 0) {
-          await Promise.all(
-            staleLabels.map(label => runAgySingleAccount(baseDir, label, agyBinFor(label), statePath, installEnvFor(label)))
-          );
-        }
-      }
-
-      return labels.map(label => ({
-        label,
-        usage: agyUsageFor(label, parked, parkedReasons, installs)
-      }));
+      return await agyPoolUsage.fetchAccounts(force, maxAgeMs);
     } catch (e) {
       console.error("[usage-pro] agy fetch error:", e);
       return [];
@@ -16669,12 +16455,15 @@ function providerUsagePlugin(bb, options = {}) {
     if (shouldFetchAgy) {
       const prevAgyLoaded = new Map();
       for (const [k, v] of agyAccountsCache) prevAgyLoaded.set(k, v.loadedAt);
+      for (const [k, loadedAt] of agyPoolUsage.getLoadedAtMap()) prevAgyLoaded.set(k, loadedAt);
       agyAccounts = await fetchAgyAccountsUsage(request.force, request.maxAgeMs);
       if (primaryHostId && agyAccounts.some((a) => a.usage?.status === "ok")) {
         const hasFreshAgy = agyAccounts.some((a) => {
           const cacheKey = a.cacheKey ?? a.label;
-          const c = agyAccountsCache.get(cacheKey);
-          return c && c.loadedAt !== prevAgyLoaded.get(cacheKey) && a.usage?.status === "ok" && !a.warning;
+          const loadedAt = cacheKey === AGY_DIRECT_CACHE_KEY
+            ? agyAccountsCache.get(cacheKey)?.loadedAt
+            : agyPoolUsage.getLoadedAt(cacheKey);
+          return loadedAt !== undefined && loadedAt !== prevAgyLoaded.get(cacheKey) && a.usage?.status === "ok" && !a.warning;
         });
         if (hasFreshAgy) freshSuccessHosts.add(primaryHostId);
       }
@@ -17034,13 +16823,28 @@ function providerUsagePlugin(bb, options = {}) {
   };
 
   bb.rpc.register(providerUsageRpcContract, { getUsage: readUsage });
-  const markDirty = () => {
+  const markDirty = (event) => {
     for (const value of measurements.values()) value.loadedAt = 0;
     codexPiCache.loadedAt = 0;
-    for (const v of agyAccountsCache.values()) v.loadedAt = 0;
+    const providerId = event?.thread?.providerId;
+    if (typeof providerId === "string" && providerId !== "agy") {
+      return;
+    }
+    const path = require("node:path");
+    const baseDir = path.join(getUserHome(), ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
+    const labels = agyAccountLabels(baseDir);
+    if (labels.length === 0) {
+      const direct = agyAccountsCache.get(AGY_DIRECT_CACHE_KEY);
+      if (direct) direct.loadedAt = 0;
+      return;
+    }
+    agyPoolUsage.markDirty(event);
   };
   bb.events.on("thread.idle", markDirty);
   bb.events.on("thread.failed", markDirty);
+  bb.onDispose?.(() => {
+    agyPoolUsage.dispose();
+  });
 
   if (options.prewarm !== false) {
     fetchCodexPiUsage(false, 300000).catch(() => {});

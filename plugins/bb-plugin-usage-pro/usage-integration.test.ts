@@ -1513,8 +1513,8 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
       force: true, machineIds: null, providerId: null, maxAgeMs: 0,
     });
 
-    // Stale cache: only the rotating account respawns.
-    currentTime += 600_000;
+    // Stale cache (>= 60 min): only the rotating account respawns.
+    currentTime += 60 * 60_000;
     h.mockSpawn.mockClear();
     await h.registeredRpc.getUsage({
       force: false, machineIds: null, providerId: null, maxAgeMs: 0,
@@ -1522,9 +1522,12 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
     expect(h.mockSpawn.mock.calls.map((call: any) => call[2]?.env?.HOME))
       .toEqual([path.join(baseDir, "active@example.com")]);
 
-    // thread.idle resets every cache entry's loadedAt; the parked account
-    // still does not launch.
-    await h.fakeHost.harness.behavior.emitThreadEvent("thread.idle", {} as any);
+    // thread.idle for agy marks rotating account dirty; after >= 3 min
+    // only the rotating account launches, parked account stays untouched.
+    await h.fakeHost.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: { id: "thread-agy-1", providerId: "agy" },
+    } as any);
+    currentTime += 3 * 60_000;
     h.mockSpawn.mockClear();
     await h.registeredRpc.getUsage({
       force: false, machineIds: null, providerId: null, maxAgeMs: 0,
@@ -3140,6 +3143,223 @@ describe("PLUG-82 Usage Integration with real A and fake-host DI", () => {
       "Кредиты запросов",
       "Кредиты действий",
     ]);
+  });
+
+  it("PLUG-669: pool agy failure keeps cached ok windows with warning without advancing updatedAtMs and clears on recovery", async () => {
+    const baseDir = path.join(tmpUserHome, ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
+    const label = "pool-warn@example.com";
+    const dir = path.join(baseDir, label, ".gemini", "antigravity-cli");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "antigravity-oauth-token"), "mock-token");
+
+    let failMode = false;
+    const h = setupHarness({
+      hosts: [{ id: "host-primary", name: "Primary", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity", logoUrl: null }],
+      spawnRunner: () => {
+        const proc = new EventEmitter() as any;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => {
+          if (failMode) {
+            proc.stderr.emit("data", Buffer.from("upstream 503"));
+            proc.emit("close", 1);
+          } else {
+            proc.stdout.emit(
+              "data",
+              Buffer.from(
+                JSON.stringify({
+                  command: {
+                    data: {
+                      groups: [
+                        {
+                          name: "Gemini",
+                          buckets: [
+                            { name: "Gemini 5h", window: "5h", remaining_fraction: 0.7, reset_time: "2027-01-03T00:00:00Z" },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                }),
+              ),
+            );
+            proc.emit("close", 0);
+          }
+        }, 5);
+        return proc;
+      },
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+
+    // Initial ok poll sets updatedAtMs
+    const snap1 = await h.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    const m1 = snap1.machines.find((m: any) => m.id === "host-primary");
+    const c1 = m1.providers.find((p: any) => p.accountLabel === label);
+    expect(c1.usage.status).toBe("ok");
+    expect(c1.usage.windows[0].usedPercent).toBe(30);
+    expect(c1.warning).toBeUndefined();
+    expect(m1.updatedAtMs).toBe(currentTime);
+    const initialUpdatedAt = m1.updatedAtMs;
+
+    // Subsequent failure on force keeps ok windows + warning and does NOT advance updatedAtMs
+    failMode = true;
+    currentTime += 60_000;
+    const snap2 = await h.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    const m2 = snap2.machines.find((m: any) => m.id === "host-primary");
+    const c2 = m2.providers.find((p: any) => p.accountLabel === label);
+    expect(m2.error).toBeNull();
+    expect(c2.usage.status).toBe("ok");
+    expect(c2.usage.windows[0].usedPercent).toBe(30);
+    expect(c2.warning).toBe("Usage could not be refreshed. Showing last known data.");
+    expect(m2.updatedAtMs).toBe(initialUpdatedAt);
+
+    // Recovery clears warning and advances updatedAtMs
+    failMode = false;
+    currentTime += 60_000;
+    const snap3 = await h.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    const m3 = snap3.machines.find((m: any) => m.id === "host-primary");
+    const c3 = m3.providers.find((p: any) => p.accountLabel === label);
+    expect(c3.warning).toBeUndefined();
+    expect(m3.updatedAtMs).toBe(currentTime);
+  });
+
+  it("PLUG-669: thread.idle and thread.failed from codex/claude-code do not invalidate agy pool cache", async () => {
+    const baseDir = path.join(tmpUserHome, ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
+    const label = "isolated@example.com";
+    const dir = path.join(baseDir, label, ".gemini", "antigravity-cli");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "antigravity-oauth-token"), "mock-token");
+
+    const h = setupHarness({
+      hosts: [{ id: "host-primary", name: "Primary", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity", logoUrl: null }],
+    });
+
+    await providerUsagePlugin(h.bb, h.collectorOpts);
+    await h.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    expect(h.mockSpawn).toHaveBeenCalledTimes(1);
+
+    currentTime += 5 * 60_000;
+    h.mockSpawn.mockClear();
+    await h.fakeHost.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: { id: "thr-codex-1", providerId: "codex" },
+    } as any);
+    await h.fakeHost.harness.behavior.emitThreadEvent("thread.failed", {
+      thread: { id: "thr-claude-1", providerId: "claude-code" },
+    } as any);
+
+    await h.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    expect(h.mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it("PLUG-669: multi-account pool polls serially (maxConcurrency=1) and persists disk cache across plugin instances", async () => {
+    const baseDir = path.join(tmpUserHome, ".bb", "plugins", "provider-agy", "bridge-data", "accounts");
+    for (const label of ["alpha@example.com", "beta@example.com", "gamma@example.com"]) {
+      const dir = path.join(baseDir, label, ".gemini", "antigravity-cli");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "antigravity-oauth-token"), "mock-token");
+    }
+
+    let active = 0;
+    let maxActive = 0;
+    const h1 = setupHarness({
+      hosts: [{ id: "host-primary", name: "Primary", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity", logoUrl: null }],
+      spawnRunner: () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        const proc = new EventEmitter() as any;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        setTimeout(() => {
+          proc.stdout.emit(
+            "data",
+            Buffer.from(
+              JSON.stringify({
+                command: {
+                  data: {
+                    groups: [
+                      {
+                        name: "Gemini",
+                        buckets: [
+                          { name: "Gemini 5h", window: "5h", remaining_fraction: 0.6, reset_time: "2027-01-03T00:00:00Z" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+            ),
+          );
+          active -= 1;
+          proc.emit("close", 0);
+        }, 5);
+        return proc;
+      },
+    });
+
+    await providerUsagePlugin(h1.bb, h1.collectorOpts);
+
+    // First getUsage polls strictly 1 account (alpha) — no burst across all 3
+    const snap1 = await h1.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    expect(maxActive).toBe(1);
+    expect(h1.mockSpawn).toHaveBeenCalledTimes(1);
+    expect(h1.mockSpawn.mock.calls[0][2]?.env?.HOME).toBe(path.join(baseDir, "alpha@example.com"));
+    const alpha1 = snap1.machines[0].providers.find((p: any) => p.accountLabel === "alpha@example.com");
+    expect(alpha1.usage.windows[0].usedPercent).toBe(40);
+
+    // Poll beta and gamma serially via force with >= 15s spacing
+    currentTime += 20_000;
+    await h1.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    currentTime += 20_000;
+    await h1.registeredRpc.getUsage({
+      force: true, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    expect(maxActive).toBe(1);
+    expect(h1.mockSpawn).toHaveBeenCalledTimes(3);
+
+    // Second plugin instance hydrates disk cache and does 0 agy spawns on force=false
+    currentTime += 5 * 60_000;
+    const h2 = setupHarness({
+      hosts: [{ id: "host-primary", name: "Primary", status: "connected" }],
+      primaryHostId: "host-primary",
+      sources: [],
+      inventories: {},
+      providers: [{ id: "agy", displayName: "Antigravity", logoUrl: null }],
+    });
+    await providerUsagePlugin(h2.bb, h2.collectorOpts);
+    const snap2 = await h2.registeredRpc.getUsage({
+      force: false, machineIds: null, providerId: "agy", maxAgeMs: 0,
+    });
+    expect(h2.mockSpawn).not.toHaveBeenCalled();
+    const cards2 = snap2.machines[0].providers.filter((p: any) => p.providerId === "agy");
+    expect(cards2).toHaveLength(3);
+    expect(cards2.every((c: any) => c.usage?.status === "ok" && c.usage.windows[0]?.usedPercent === 40)).toBe(true);
   });
 
 });

@@ -33,6 +33,8 @@
     "argon-usage.test.ts",
     "pi-ultra-usage.ts",
     "pi-ultra-usage.test.ts",
+    "agy-pool-usage.ts",
+    "agy-pool-usage.test.ts",
     "dist/provider-usage-base.d.ts"
   ]
 }
