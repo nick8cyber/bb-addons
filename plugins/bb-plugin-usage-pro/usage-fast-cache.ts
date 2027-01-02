@@ -50,6 +50,7 @@ export interface UsageFastCacheOptions {
 interface CachedEntry {
   savedAtMs: number;
   snapshot: GetUsageSnapshot;
+  seq: number;
 }
 
 const TIMEOUT_SENTINEL = Symbol("usage-swr-budget-timeout");
@@ -139,7 +140,10 @@ export function wrapGetUsageWithFastCache(
   const validateSnapshot = options.validateSnapshot ?? defaultValidateSnapshot;
 
   const scopeCache = new Map<string, CachedEntry>();
+  const scopeLastSeq = new Map<string, number>();
   const inFlight = new Map<string, Promise<GetUsageSnapshot>>();
+  let nextRequestSeq = 0;
+  let lastAppliedFullSeq = 0;
   let fullSnapshot: CachedEntry | null = null;
   let kvLoaded = false;
   let kvLoadPromise: Promise<CachedEntry | null> | null = null;
@@ -177,16 +181,24 @@ export function wrapGetUsageWithFastCache(
     input: GetUsageInput,
     scopeKey: string,
     snapshot: GetUsageSnapshot,
+    seq: number,
   ): void => {
     if (!snapshot || !Array.isArray(snapshot.machines) || snapshot.machines.length === 0) {
       return;
     }
-    const entry: CachedEntry = { savedAtMs: now(), snapshot };
-    scopeCache.set(scopeKey, entry);
+    const entry: CachedEntry = { savedAtMs: now(), snapshot, seq };
+    const prevScopeSeq = scopeLastSeq.get(scopeKey) ?? 0;
+    if (seq >= prevScopeSeq) {
+      scopeCache.set(scopeKey, entry);
+      scopeLastSeq.set(scopeKey, seq);
+    }
     if (input.machineIds === null && input.providerId === null) {
-      fullSnapshot = entry;
-      kvLoaded = true;
-      persistFullToKv(entry);
+      if (seq >= lastAppliedFullSeq) {
+        fullSnapshot = entry;
+        lastAppliedFullSeq = seq;
+        kvLoaded = true;
+        persistFullToKv(entry);
+      }
     }
   };
 
@@ -234,9 +246,12 @@ export function wrapGetUsageWithFastCache(
           if (now() - savedAtMs > maxStaleMs) {
             return null;
           }
-          const entry: CachedEntry = { savedAtMs, snapshot: parsed.data };
+          const entry: CachedEntry = { savedAtMs, snapshot: parsed.data, seq: 0 };
           const currentFull = fullSnapshot as CachedEntry | null;
-          if (currentFull === null || currentFull.savedAtMs < entry.savedAtMs) {
+          if (
+            lastAppliedFullSeq === 0 &&
+            (currentFull === null || currentFull.savedAtMs < entry.savedAtMs)
+          ) {
             fullSnapshot = entry;
           }
           return isFreshEnough(fullSnapshot) ? fullSnapshot : null;
@@ -261,19 +276,21 @@ export function wrapGetUsageWithFastCache(
     const scopeKey = normalizeUsageScopeKey(input);
 
     if (input.force) {
+      const requestSeq = ++nextRequestSeq;
       const snapshot = await baseGetUsage(input, ctx);
-      recordSnapshot(input, scopeKey, snapshot);
+      recordSnapshot(input, scopeKey, snapshot, requestSeq);
       return snapshot;
     }
 
     let livePromise = inFlight.get(scopeKey);
     if (!livePromise) {
+      const requestSeq = ++nextRequestSeq;
       let settled = false;
       let created!: Promise<GetUsageSnapshot>;
       created = (async () => {
         try {
           const snapshot = await baseGetUsage(input, ctx);
-          recordSnapshot(input, scopeKey, snapshot);
+          recordSnapshot(input, scopeKey, snapshot, requestSeq);
           return snapshot;
         } finally {
           settled = true;
@@ -294,6 +311,13 @@ export function wrapGetUsageWithFastCache(
     const exactCached = scopeCache.get(scopeKey);
     if (isFreshEnough(exactCached)) {
       fallback = exactCached;
+      if (
+        isFreshEnough(fullSnapshot) &&
+        fullSnapshot.seq > exactCached.seq &&
+        fullSnapshotCoversScope(fullSnapshot.snapshot, input)
+      ) {
+        fallback = fullSnapshot;
+      }
     } else {
       const fullCached = await loadFullSnapshotOnce();
       if (isFreshEnough(fullCached) && fullSnapshotCoversScope(fullCached.snapshot, input)) {

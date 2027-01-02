@@ -551,4 +551,214 @@ describe("PLUG-668 server SWR + Single-Flight + KV fast cache", () => {
     // force:true error is NEVER replaced with stale cache
     await expect(wrapped(makeInput({ force: true }))).rejects.toThrow("forced error");
   });
+
+  it("AC-8b: stale background force:false completing after newer force:true never overwrites scopeCache, fullSnapshot, or KV", async () => {
+    vi.useFakeTimers();
+    let clock = 1_700_000_000_000;
+    const kv = createMemoryKv();
+    const log = createMockLog();
+
+    const snapInitial = makeSnapshot([makeMachine("m1", [makeProvider("codex", 10)], true)]);
+    const snapNormal = makeSnapshot([makeMachine("m1", [makeProvider("codex", 25)], true)]);
+    const snapForced = makeSnapshot([makeMachine("m1", [makeProvider("codex", 91)], true)]);
+
+    const slowNormal = deferred<GetUsageSnapshot>();
+    const fastForced = deferred<GetUsageSnapshot>();
+    const laterSlowFull = deferred<GetUsageSnapshot>();
+    const laterSlowScoped = deferred<GetUsageSnapshot>();
+
+    const baseGetUsage = vi
+      .fn<Parameters<typeof wrapGetUsageWithFastCache>[0]>()
+      .mockResolvedValueOnce(snapInitial)
+      .mockImplementationOnce(() => slowNormal.promise)
+      .mockImplementationOnce(() => fastForced.promise)
+      .mockImplementationOnce(() => laterSlowFull.promise)
+      .mockImplementationOnce(() => laterSlowScoped.promise);
+
+    const wrapped = wrapGetUsageWithFastCache(baseGetUsage, {
+      storageKv: kv,
+      log,
+      now: () => clock,
+    });
+
+    // Warm cache with snapInitial
+    expect(await wrapped(makeInput())).toEqual(snapInitial);
+    expect(kv.set).toHaveBeenCalledTimes(1);
+
+    // t0: slow force:false starts and exceeds SWR budget -> returns snapInitial while staying in flight
+    clock += 1_000;
+    const pSlowNormal = wrapped(makeInput({ force: false }));
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pSlowNormal).toEqual(snapInitial);
+
+    // t1 -> t2: newer force:true starts and completes with snapForced
+    clock += 5_000;
+    const pForced = wrapped(makeInput({ force: true }));
+    fastForced.resolve(snapForced);
+    expect(await pForced).toEqual(snapForced);
+    expect(kv.set).toHaveBeenCalledTimes(2);
+    expect((kv.store.get(KV_SNAPSHOT_KEY) as any).snapshot).toEqual(snapForced);
+
+    // t3 > t2: older slowNormal finally resolves with stale snapNormal -> MUST NOT overwrite cache or KV
+    clock += 5_000;
+    slowNormal.resolve(snapNormal);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+    expect(kv.set).toHaveBeenCalledTimes(2);
+    expect((kv.store.get(KV_SNAPSHOT_KEY) as any).snapshot).toEqual(snapForced);
+
+    // Subsequent slow full request hits scopeCache["*|*"] and MUST receive snapForced (not snapNormal)
+    clock += 1_000;
+    const pAfterFull = wrapped(makeInput({ force: false }));
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pAfterFull).toEqual(snapForced);
+
+    // Subsequent slow scoped request hits fullSnapshot and MUST also receive snapForced (not snapNormal)
+    const pAfterScoped = wrapped(makeInput({ force: false, machineIds: ["m1"], providerId: "codex" }));
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pAfterScoped).toEqual(snapForced);
+
+    // Clean up pending background promises
+    laterSlowFull.resolve(snapForced);
+    laterSlowScoped.resolve(snapForced);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+
+  it("AC-8c: two parallel force:true requests preserve the later-started snapshot in scopeCache, fullSnapshot, and KV when the earlier one finishes last", async () => {
+    vi.useFakeTimers();
+    let clock = 1_700_000_000_000;
+    const kv = createMemoryKv();
+    const log = createMockLog();
+
+    const snapOlderFull = makeSnapshot([makeMachine("m1", [makeProvider("codex", 18)], true)]);
+    const snapNewerFull = makeSnapshot([makeMachine("m1", [makeProvider("codex", 77)], true)]);
+    const snapOlderScoped = makeSnapshot([makeMachine("m1", [makeProvider("claude-code", 22)], true)]);
+    const snapNewerScoped = makeSnapshot([makeMachine("m1", [makeProvider("claude-code", 84)], true)]);
+
+    const forcedFull1 = deferred<GetUsageSnapshot>();
+    const forcedFull2 = deferred<GetUsageSnapshot>();
+    const probeFull = deferred<GetUsageSnapshot>();
+    const forcedScoped1 = deferred<GetUsageSnapshot>();
+    const forcedScoped2 = deferred<GetUsageSnapshot>();
+    const probeScoped = deferred<GetUsageSnapshot>();
+
+    const baseGetUsage = vi
+      .fn<Parameters<typeof wrapGetUsageWithFastCache>[0]>()
+      .mockImplementationOnce(() => forcedFull1.promise)
+      .mockImplementationOnce(() => forcedFull2.promise)
+      .mockImplementationOnce(() => probeFull.promise)
+      .mockImplementationOnce(() => forcedScoped1.promise)
+      .mockImplementationOnce(() => forcedScoped2.promise)
+      .mockImplementationOnce(() => probeScoped.promise);
+
+    const wrapped = wrapGetUsageWithFastCache(baseGetUsage, {
+      storageKv: kv,
+      log,
+      now: () => clock,
+    });
+
+    // 1. Two parallel full-scope force:true calls; #2 starts after #1 and finishes first
+    const pFull1 = wrapped(makeInput({ force: true }));
+    clock += 1_000;
+    const pFull2 = wrapped(makeInput({ force: true }));
+
+    clock += 1_000;
+    forcedFull2.resolve(snapNewerFull);
+    expect(await pFull2).toEqual(snapNewerFull);
+    expect(kv.set).toHaveBeenCalledTimes(1);
+    expect((kv.store.get(KV_SNAPSHOT_KEY) as any).snapshot).toEqual(snapNewerFull);
+
+    // #1 finishes later with stale data -> must NOT overwrite memory or KV
+    clock += 5_000;
+    forcedFull1.resolve(snapOlderFull);
+    expect(await pFull1).toEqual(snapOlderFull);
+
+    expect(kv.set).toHaveBeenCalledTimes(1);
+    expect((kv.store.get(KV_SNAPSHOT_KEY) as any).snapshot).toEqual(snapNewerFull);
+
+    const pProbeFull = wrapped(makeInput({ force: false }));
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pProbeFull).toEqual(snapNewerFull);
+
+    // 2. Two parallel narrow-scope force:true calls; #2 wins in scopeCache even though #1 finishes last
+    const narrowInput = makeInput({ force: true, machineIds: ["m1"], providerId: "claude-code" });
+    const pScoped1 = wrapped(narrowInput);
+    clock += 1_000;
+    const pScoped2 = wrapped(narrowInput);
+
+    clock += 1_000;
+    forcedScoped2.resolve(snapNewerScoped);
+    expect(await pScoped2).toEqual(snapNewerScoped);
+
+    clock += 5_000;
+    forcedScoped1.resolve(snapOlderScoped);
+    expect(await pScoped1).toEqual(snapOlderScoped);
+
+    const pProbeScoped = wrapped(
+      makeInput({ force: false, machineIds: ["m1"], providerId: "claude-code" }),
+    );
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pProbeScoped).toEqual(snapNewerScoped);
+    // Narrow requests also did not touch KV
+    expect(kv.set).toHaveBeenCalledTimes(1);
+
+    probeFull.resolve(snapNewerFull);
+    probeScoped.resolve(snapNewerScoped);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+
+  it("AC-8d: slow KV hydration (seq=0) never overwrites a live snapshot (seq>=1) completed while KV read was pending", async () => {
+    vi.useFakeTimers();
+    let clock = 1_700_000_000_000;
+    const log = createMockLog();
+
+    const snapKv = makeSnapshot([makeMachine("m1", [makeProvider("codex", 15)], true)]);
+    const snapLive = makeSnapshot([makeMachine("m1", [makeProvider("codex", 95)], true)]);
+
+    const kvRead = deferred<unknown>();
+    const kvStore = new Map<string, unknown>();
+    const storageKv = {
+      get: vi.fn(async () => kvRead.promise),
+      set: vi.fn(async (key: string, value: unknown) => {
+        kvStore.set(key, value);
+      }),
+    };
+
+    const slowFirst = deferred<GetUsageSnapshot>();
+    const probeAfter = deferred<GetUsageSnapshot>();
+
+    const baseGetUsage = vi
+      .fn<Parameters<typeof wrapGetUsageWithFastCache>[0]>()
+      .mockImplementationOnce(() => slowFirst.promise)
+      .mockResolvedValueOnce(snapLive)
+      .mockImplementationOnce(() => probeAfter.promise);
+
+    const wrapped = wrapGetUsageWithFastCache(baseGetUsage, {
+      storageKv,
+      log,
+      now: () => clock,
+    });
+
+    // Starts a cold force:false that awaits storageKv.get()
+    const pCold = wrapped(makeInput({ force: false }));
+    await Promise.resolve();
+
+    // While KV read is pending, a live force:true finishes with snapLive (seq >= 1)
+    expect(await wrapped(makeInput({ force: true }))).toEqual(snapLive);
+    expect((kvStore.get(KV_SNAPSHOT_KEY) as any).snapshot).toEqual(snapLive);
+
+    // KV read now resolves with older snapshot (even with a slightly future savedAtMs)
+    kvRead.resolve({ savedAtMs: clock + 500, snapshot: snapKv });
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pCold).toEqual(snapLive);
+
+    // Next slow request MUST still get snapLive, never snapKv
+    const pProbe = wrapped(makeInput({ force: false }));
+    await vi.advanceTimersByTimeAsync(SWR_FAST_BUDGET_MS);
+    expect(await pProbe).toEqual(snapLive);
+
+    slowFirst.resolve(snapKv);
+    probeAfter.resolve(snapLive);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
 });
