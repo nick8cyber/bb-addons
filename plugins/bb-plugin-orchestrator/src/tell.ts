@@ -4,11 +4,42 @@
  * root `architect` and `orchestrator` roles within the same project, with lazy
  * auto-creation of a visible root coordinator on the first real transfer.
  */
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { PresetShowResponse } from "./delegate.js";
 import { OrchestratorError } from "./errors.js";
 import { T_RU, type T } from "./i18n/index.js";
+import {
+  canonicalPresetName,
+  coordinatorFailoverTrusted,
+  parsePolicy,
+  type Policy,
+} from "./policy.js";
+import {
+  parseProjectConfigs,
+  policyLoadRefusalError,
+  resolveProjectPolicyFromParsed,
+} from "./project-config.js";
+import type { CustomizableRoleId } from "./roles.js";
 import type { DelegationStore } from "./store.js";
 
 export type TellRole = "orchestrator" | "architect";
+
+/** §39.2 п.2 (r34.98, PLUG-667): spawn args derived directly from the BB plugin SDK. */
+export type TellSpawnArgs = Extract<
+  Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0],
+  { prompt: string }
+>;
+export type TellSpawnEnvironment = TellSpawnArgs["environment"];
+
+export type CoordinatorPresetData = NonNullable<PresetShowResponse["preset"]>;
+
+export interface TellPolicySettings {
+  rawPolicy?: string | null;
+  rawProjectConfigs?: string | null;
+  handoffPath?: string;
+  approvalMode?: "auto" | "manual" | null;
+  globalRoleTexts?: Partial<Record<CustomizableRoleId, string>>;
+}
 
 export interface TellInput {
   callerThreadId?: string | null;
@@ -38,16 +69,7 @@ export interface TellThreadsApi {
     mode?: "queue-if-active" | "send-now" | "queue";
     input: Array<{ type: "text"; text: string; mentions: never[] }>;
   }): Promise<unknown>;
-  spawn(args: {
-    projectId: string;
-    title?: string;
-    visibility?: "visible" | "hidden";
-    prompt: string;
-    providerId?: string;
-    model?: string;
-    reasoningLevel?: string;
-    permissionMode?: "full" | "auto" | "accept-edits";
-  }): Promise<{ id: string }>;
+  spawn(args: TellSpawnArgs): Promise<{ id: string }>;
   defaultExecutionOptions?(args: { threadId: string }): Promise<{
     model?: string | null;
     reasoningLevel?: string | null;
@@ -70,6 +92,15 @@ export interface TellDeps {
   coordinatorCreateLocks?: Map<string, Promise<unknown>>;
   /** §36.4а HANDOFF п.3 (PLUG-564): HANDOFF reminder for orchestrator/architect. */
   handoffReminder?: (threadId: string, text: string) => { text: string; accepted: (at?: number) => void };
+  /** §39.2 п.2 (r34.98, PLUG-667): raw policy/projectConfigs read structurally without preset catalog. */
+  readPolicySettings?: () => TellPolicySettings;
+  /** §39.2 п.2 (r34.98, PLUG-667): reads `bb tasks preset show <presetName> --json` (15 s timeout). */
+  resolveCoordinatorPreset?: (
+    projectId: string,
+    presetName: string,
+  ) => Promise<CoordinatorPresetData | null | undefined>;
+  /** §39.2 п.2 (r34.98, PLUG-667): default machine fallback for `environmentKind: "new-worktree"`. */
+  primaryHostId?: () => Promise<string | null | undefined>;
 }
 
 export interface TellResult {
@@ -197,6 +228,128 @@ async function withProjectCreateLock<R>(
   }
 }
 
+type TellPermissionMode = "full" | "auto" | "accept-edits";
+
+function parseTellPermissionMode(
+  raw: string | null | undefined,
+): TellPermissionMode | null {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "full";
+  if (trimmed === "full" || trimmed === "auto" || trimmed === "accept-edits") {
+    return trimmed;
+  }
+  return null;
+}
+
+function isPlainRecord(x: unknown): x is Record<string, unknown> {
+  return typeof x === "object" && x !== null && !Array.isArray(x);
+}
+
+/**
+ * §39.2 п.2 (r34.98, PLUG-667): structural resolution of `(rawPolicy, rawProjectConfigs)`
+ * without preset catalog and bypassing `presetCheckedProjectConfigs`.
+ * Returns the effective project policy, or `null` for Branch B, or throws
+ * `policy-invalid` / `project-policy-invalid` strictly per the 7-row table.
+ */
+function resolveTellEffectivePolicy(
+  settings: TellPolicySettings,
+  projectId: string,
+  t: T,
+): Policy | null {
+  const rawPolicy = settings.rawPolicy ?? "";
+  const rawProjectConfigs = settings.rawProjectConfigs ?? "";
+  const globalLoad = parsePolicy(rawPolicy, undefined, undefined, t);
+  const parsed = parseProjectConfigs(rawProjectConfigs, globalLoad, {
+    globalRawText: rawPolicy,
+    t,
+    handoffPath: settings.handoffPath,
+    approvalMode: settings.approvalMode,
+    globalRoleTexts: settings.globalRoleTexts,
+  });
+
+  // Row 1: non-empty rawPolicy
+  if (rawPolicy.trim() !== "") {
+    const effLoad = resolveProjectPolicyFromParsed(parsed, projectId);
+    if (effLoad.policy) return effLoad.policy;
+    throw policyLoadRefusalError(effLoad, t);
+  }
+
+  // Row 2: empty rawPolicy + empty or "{}" projectConfigs
+  if (parsed.valid && !parsed.hasAnyLayer) {
+    return null;
+  }
+
+  // Row 3: empty rawPolicy + broken JSON or non-object projectConfigs
+  if (!parsed.valid && parsed.jsonError) {
+    throw policyLoadRefusalError(
+      {
+        errors: [parsed.jsonError],
+        projectId,
+        source: "project",
+      },
+      t,
+    );
+  }
+
+  const rawLayer = Object.prototype.hasOwnProperty.call(
+    parsed.rawDict,
+    projectId,
+  )
+    ? parsed.rawDict[projectId]
+    : undefined;
+
+  // Row 4: empty rawPolicy + no layer for callerProjectId
+  if (rawLayer === undefined) {
+    return null;
+  }
+
+  // Row 5: empty rawPolicy + non-object layer for callerProjectId (including null)
+  if (!isPlainRecord(rawLayer)) {
+    throw policyLoadRefusalError(
+      {
+        errors: [
+          {
+            path: `projectConfigs.${projectId}`,
+            message:
+              rawLayer === null
+                ? t("pol.projectNullNotAllowed")
+                : t("pol.notObject"),
+          },
+        ],
+        projectId,
+        source: "project",
+      },
+      t,
+    );
+  }
+
+  // Row 6: empty rawPolicy + empty `{}` layer for callerProjectId
+  if (Object.keys(rawLayer).length === 0) {
+    return null;
+  }
+
+  // Row 7: empty rawPolicy + non-empty layer for callerProjectId
+  throw policyLoadRefusalError(
+    {
+      errors: globalLoad.errors,
+      projectId,
+      source: "global",
+    },
+    t,
+  );
+}
+
+interface TellLaunchConfig {
+  environment: TellSpawnEnvironment;
+  providerId?: string;
+  model?: string;
+  reasoningLevel?: string;
+  serviceTier?: string;
+  permissionMode: TellPermissionMode;
+  instructions?: string;
+  presetName: string | null;
+}
+
 /**
  * §39: single entry point for MCP `orchestrator_tell` and CLI `bb orchestrator tell`.
  */
@@ -321,6 +474,7 @@ export async function runOrchestratorTell(
   // 5. Target resolution + lazy auto-creation (§39.2)
   let targetThreadId: string;
   let created = false;
+  let createdPreset: string | null | undefined;
 
   if (explicitTargetId) {
     let targetDto: TellThreadDto | null = null;
@@ -356,26 +510,221 @@ export async function runOrchestratorTell(
       const resolved = await withProjectCreateLock(
         locks,
         callerProjectId,
-        async (): Promise<{ targetThreadId: string; created: boolean }> => {
+        async (): Promise<{
+          targetThreadId: string;
+          created: boolean;
+          preset?: string | null;
+        }> => {
           const rechecked = await findLivePeerInProject();
           if (rechecked) {
             return { targetThreadId: rechecked, created: false };
           }
+
+          const policySettings = deps.readPolicySettings
+            ? deps.readPolicySettings()
+            : {};
+          const effectivePolicy = resolveTellEffectivePolicy(
+            policySettings,
+            callerProjectId,
+            t,
+          );
+
+          let launch: TellLaunchConfig;
+          if (effectivePolicy?.coordinatorPreset) {
+            // Branch A: configured coordinatorPreset (§39.2 п.2)
+            const presetName = canonicalPresetName(
+              effectivePolicy.coordinatorPreset,
+              effectivePolicy,
+            );
+            if (!deps.resolveCoordinatorPreset) {
+              throw new OrchestratorError(
+                "coordinator-preset-missing",
+                `coordinator preset "${presetName}" cannot be resolved: preset reader is unavailable`,
+              );
+            }
+            let preset: CoordinatorPresetData | null | undefined;
+            try {
+              preset = await deps.resolveCoordinatorPreset(
+                callerProjectId,
+                presetName,
+              );
+            } catch (e) {
+              const reason = e instanceof Error ? e.message : String(e);
+              throw new OrchestratorError(
+                "coordinator-preset-missing",
+                `coordinator preset "${presetName}" failed to load: ${reason}`,
+              );
+            }
+            if (!preset) {
+              throw new OrchestratorError(
+                "coordinator-preset-missing",
+                `coordinator preset "${presetName}" was not found`,
+              );
+            }
+            const providerId =
+              typeof preset.providerId === "string"
+                ? preset.providerId.trim()
+                : "";
+            if (!providerId) {
+              throw new OrchestratorError(
+                "coordinator-preset-missing",
+                `coordinator preset "${presetName}" has no providerId`,
+              );
+            }
+            const permissionMode = parseTellPermissionMode(
+              preset.permissionMode,
+            );
+            if (!permissionMode) {
+              throw new OrchestratorError(
+                "coordinator-preset-missing",
+                `coordinator preset "${presetName}" has unsupported permissionMode "${preset.permissionMode}"`,
+              );
+            }
+            const envKindRaw =
+              typeof preset.environmentKind === "string"
+                ? preset.environmentKind.trim()
+                : "";
+            if (
+              envKindRaw !== "" &&
+              envKindRaw !== "project-default" &&
+              envKindRaw !== "new-worktree" &&
+              envKindRaw !== "personal"
+            ) {
+              throw new OrchestratorError(
+                "coordinator-preset-missing",
+                `coordinator preset "${presetName}" has unsupported environmentKind "${envKindRaw}"`,
+              );
+            }
+            if (
+              !coordinatorFailoverTrusted(providerId, effectivePolicy.routes)
+            ) {
+              throw new OrchestratorError(
+                "coordinator-preset-untrusted",
+                `coordinator preset "${presetName}" uses public provider "${providerId}": coordinator on a public provider is forbidden`,
+              );
+            }
+
+            let environment: TellSpawnEnvironment;
+            if (!envKindRaw || envKindRaw === "project-default") {
+              environment = { type: "project-default" };
+            } else if (envKindRaw === "new-worktree") {
+              let hostId =
+                typeof preset.machineId === "string"
+                  ? preset.machineId.trim()
+                  : "";
+              if (!hostId && deps.primaryHostId) {
+                hostId =
+                  (await deps.primaryHostId().catch(() => ""))?.trim() || "";
+              }
+              const baseBranchName =
+                typeof preset.baseBranch === "string"
+                  ? preset.baseBranch.trim()
+                  : "";
+              environment = {
+                type: "host",
+                ...(hostId ? { hostId } : {}),
+                workspace: {
+                  type: "managed-worktree",
+                  baseBranch: baseBranchName
+                    ? { kind: "named", name: baseBranchName }
+                    : { kind: "default" },
+                },
+              };
+            } else {
+              const hostId =
+                typeof preset.machineId === "string"
+                  ? preset.machineId.trim()
+                  : "";
+              environment = {
+                type: "host",
+                ...(hostId ? { hostId } : {}),
+                workspace: { type: "personal" },
+              };
+            }
+
+            const model =
+              typeof preset.modelId === "string" && preset.modelId.trim()
+                ? preset.modelId.trim()
+                : undefined;
+            const reasoningLevel =
+              typeof preset.reasoningLevel === "string" &&
+              preset.reasoningLevel.trim()
+                ? preset.reasoningLevel.trim()
+                : undefined;
+            const serviceTier =
+              typeof preset.serviceTier === "string" &&
+              preset.serviceTier.trim()
+                ? preset.serviceTier.trim()
+                : undefined;
+            const instructions =
+              typeof preset.instructions === "string" &&
+              preset.instructions.trim()
+                ? preset.instructions.trim()
+                : undefined;
+
+            launch = {
+              environment,
+              providerId,
+              ...(model ? { model } : {}),
+              ...(reasoningLevel ? { reasoningLevel } : {}),
+              ...(serviceTier ? { serviceTier } : {}),
+              permissionMode,
+              ...(instructions ? { instructions } : {}),
+              presetName,
+            };
+          } else {
+            // Branch B: no coordinatorPreset (§39.2 п.2)
+            const callerProviderId = callerDto?.providerId?.trim() || "";
+            if (
+              callerProviderId &&
+              !coordinatorFailoverTrusted(
+                callerProviderId,
+                effectivePolicy?.routes ?? {},
+              )
+            ) {
+              throw new OrchestratorError(
+                "coordinator-preset-untrusted",
+                `caller provider "${callerProviderId}" is public and cannot be inherited for an auto-created coordinator; configure policy.coordinatorPreset with a trusted provider`,
+              );
+            }
+            const callerOpts = await deps.threads
+              .defaultExecutionOptions?.({ threadId: callerThreadId })
+              .catch(() => null);
+            const model =
+              typeof callerOpts?.model === "string" && callerOpts.model.trim()
+                ? callerOpts.model.trim()
+                : undefined;
+            const reasoningLevel =
+              typeof callerOpts?.reasoningLevel === "string" &&
+              callerOpts.reasoningLevel.trim()
+                ? callerOpts.reasoningLevel.trim()
+                : undefined;
+            launch = {
+              environment: { type: "project-default" },
+              ...(callerProviderId ? { providerId: callerProviderId } : {}),
+              ...(model ? { model } : {}),
+              ...(reasoningLevel ? { reasoningLevel } : {}),
+              permissionMode: "full",
+              presetName: null,
+            };
+          }
+
           const title = t("tell.coordinatorTitle");
-          const callerOpts = await deps.threads
-            .defaultExecutionOptions?.({ threadId: callerThreadId })
-            .catch(() => null);
           const spawned = await deps.threads.spawn({
             projectId: callerProjectId,
             title,
             visibility: "visible",
-            prompt: formattedMessage,
-            ...(callerDto?.providerId ? { providerId: callerDto.providerId } : {}),
-            ...(callerOpts?.model ? { model: callerOpts.model } : {}),
-            ...(callerOpts?.reasoningLevel
-              ? { reasoningLevel: callerOpts.reasoningLevel }
+            environment: launch.environment,
+            prompt: launch.instructions
+              ? `${formattedMessage}\n\n${launch.instructions}`
+              : formattedMessage,
+            ...(launch.providerId ? { providerId: launch.providerId } : {}),
+            ...(launch.model ? { model: launch.model } : {}),
+            ...(launch.reasoningLevel
+              ? { reasoningLevel: launch.reasoningLevel }
               : {}),
-            permissionMode: "full",
+            ...(launch.serviceTier ? { serviceTier: launch.serviceTier } : {}),
+            permissionMode: launch.permissionMode,
           });
           // §39.2 Trap B/C: source = "owner" satisfies SQLite CHECK without migration
           deps.store.setThreadRole(spawned.id, "orchestrator", "owner");
@@ -386,11 +735,16 @@ export async function runOrchestratorTell(
               set: { role: "orchestrator" },
             })
             .catch(() => {});
-          return { targetThreadId: spawned.id, created: true };
+          return {
+            targetThreadId: spawned.id,
+            created: true,
+            preset: launch.presetName,
+          };
         },
       );
       targetThreadId = resolved.targetThreadId;
       created = resolved.created;
+      createdPreset = resolved.preset;
     } else {
       throw new OrchestratorError(
         "target-not-found",
@@ -458,6 +812,7 @@ export async function runOrchestratorTell(
       targetRole: input.targetRole,
       projectId: callerProjectId,
       created,
+      ...(created ? { preset: createdPreset ?? null } : {}),
       status: finalStatus,
     },
     at,

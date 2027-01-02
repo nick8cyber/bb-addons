@@ -794,6 +794,10 @@ export const EN: Record<string, string> = {
 
   // ── policy.ts parse errors ──────────────────────────────────────────
   "pol.coordFailoverPublic": "provider {provider} is public: coordinator failover to a public provider is forbidden",
+  "pol.coordPresetMissing":
+    'coordinator-preset-missing: preset "{preset}" not found in bb tasks preset list',
+  "pol.coordPresetPublic":
+    'provider {provider} of preset "{preset}" is public: coordinator on a public provider is forbidden',
   "pol.coordFailoverUnknownKey": "unknown coordinator failover option",
   "pol.coordFailoverChain": "expected an array with {min}–8 candidates",
   "pol.coordFailoverProvider": "expected a provider name without whitespace",

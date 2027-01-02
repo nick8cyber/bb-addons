@@ -21,7 +21,9 @@ import {
   coordinatorCreateLocks,
   runOrchestratorTell,
   validateTellMessage,
+  type CoordinatorPresetData,
   type TellDeps,
+  type TellSpawnArgs,
   type TellThreadDto,
 } from "../src/tell.js";
 import {
@@ -38,11 +40,13 @@ import {
   type ExecutorProbes,
 } from "../src/agent-config.js";
 import {
+  isOwnerTurnRequest,
   isVisibleRootDto,
   type KeepAliveThreadDto,
 } from "../src/keepalive.js";
 import { EVENT_KINDS } from "../src/events.js";
 import { createT } from "../src/i18n/index.js";
+import { EMPTY_POLICY_MESSAGE } from "../src/policy.js";
 import type { BbCli } from "../src/bb-cli.js";
 
 function makeStore(): DelegationStore {
@@ -60,7 +64,9 @@ interface TellHarness {
     mode?: string;
     text: string;
   }>;
-  spawns: Array<Record<string, unknown>>;
+  spawns: TellSpawnArgs[];
+  defaultOptionsReads: string[];
+  presetReads: Array<{ projectId: string; presetName: string }>;
   metaUpdates: Array<{ threadId: string; pluginId?: string; set?: Record<string, unknown> }>;
   coordinatorActions: string[];
   deps: TellDeps;
@@ -71,14 +77,23 @@ function makeHarness(opts: {
   lang?: "ru" | "en";
   wakeOnSend?: (threadId: string, threads: Map<string, TellThreadDto>) => void;
   spawnDelayMs?: number;
-  onSpawn?: (args: Record<string, unknown>, id: string, store: DelegationStore) => void;
+  onSpawn?: (args: TellSpawnArgs, id: string, store: DelegationStore) => void;
   sendResponse?: unknown;
+  rawPolicy?: string;
+  rawProjectConfigs?: string;
+  resolveCoordinatorPreset?: (
+    projectId: string,
+    presetName: string,
+  ) => Promise<CoordinatorPresetData | null | undefined>;
+  primaryHostId?: () => Promise<string | null | undefined>;
 } = {}): TellHarness {
   const store = makeStore();
   const threads = new Map<string, TellThreadDto>();
   const options = new Map<string, { model?: string; reasoningLevel?: string }>();
   const sends: TellHarness["sends"] = [];
   const spawns: TellHarness["spawns"] = [];
+  const defaultOptionsReads: string[] = [];
+  const presetReads: TellHarness["presetReads"] = [];
   const metaUpdates: TellHarness["metaUpdates"] = [];
   const coordinatorActions: string[] = [];
   let spawnSeq = 0;
@@ -109,6 +124,19 @@ function makeHarness(opts: {
     sleep: async () => {},
     onCoordinatorAction: (tid) => coordinatorActions.push(tid),
     coordinatorCreateLocks: new Map(),
+    readPolicySettings: () => ({
+      rawPolicy: opts.rawPolicy ?? "",
+      rawProjectConfigs: opts.rawProjectConfigs ?? "",
+    }),
+    ...(opts.resolveCoordinatorPreset
+      ? {
+          resolveCoordinatorPreset: async (projectId, presetName) => {
+            presetReads.push({ projectId, presetName });
+            return opts.resolveCoordinatorPreset!(projectId, presetName);
+          },
+        }
+      : {}),
+    ...(opts.primaryHostId ? { primaryHostId: opts.primaryHostId } : {}),
     threads: {
       get: async ({ threadId }) => {
         const dto = threads.get(threadId);
@@ -130,6 +158,9 @@ function makeHarness(opts: {
         return opts.sendResponse ?? { ok: true, delivery: "sent" };
       },
       spawn: async (args) => {
+        if (!args.environment) {
+          throw new Error("HTTP 400: environment is required");
+        }
         spawns.push({ ...args });
         if (opts.spawnDelayMs) {
           await new Promise((r) => setTimeout(r, opts.spawnDelayMs));
@@ -142,10 +173,13 @@ function makeHarness(opts: {
           originPluginId: "orchestrator",
           providerId: args.providerId ?? null,
         });
-        opts.onSpawn?.(args as Record<string, unknown>, id, store);
+        opts.onSpawn?.(args, id, store);
         return { id };
       },
-      defaultExecutionOptions: async ({ threadId }) => options.get(threadId) ?? null,
+      defaultExecutionOptions: async ({ threadId }) => {
+        defaultOptionsReads.push(threadId);
+        return options.get(threadId) ?? null;
+      },
       updatePluginMetadata: async (args) => {
         metaUpdates.push(args);
         return {};
@@ -159,6 +193,8 @@ function makeHarness(opts: {
     options,
     sends,
     spawns,
+    defaultOptionsReads,
+    presetReads,
     metaUpdates,
     coordinatorActions,
     deps,
@@ -728,8 +764,14 @@ test("PLUG-510 (P3) lazily spawns single visible root coordinator with all 4 ori
   // 2. First orchestrator_tell from architect to orchestrator lazily spawns 1 visible root coordinator
   // Simulate Trap A hook firing INSIDE threads.spawn before spawn returns!
   let hookDecidedRole: string | null = null;
+  const provAlphaTrustedPolicy = JSON.stringify({
+    version: 1,
+    routes: { r1: { preset: "p1", provider: "prov-alpha", trust: "trusted-cloud" } },
+    levels: { simple: { chain: ["r1"] } },
+  });
   const hSpawn = makeHarness({
     lang: "ru",
+    rawPolicy: provAlphaTrustedPolicy,
     onSpawn: (args, id, store) => {
       const hookDecision = decideRole(
         {
@@ -924,7 +966,11 @@ test("PLUG-510 (P3) lazily spawns single visible root coordinator with all 4 ori
   );
 
   // 3. Concurrent calls in empty project serialize via coordinatorCreateLocks -> exactly 1 spawn
-  const hRace = makeHarness({ lang: "en", spawnDelayMs: 30 });
+  const hRace = makeHarness({
+    lang: "en",
+    spawnDelayMs: 30,
+    rawPolicy: provAlphaTrustedPolicy,
+  });
   hRace.addThread("t-arch", { projectId: "proj-race", providerId: "prov-alpha" });
   hRace.store.setThreadRole("t-arch", "architect", "owner");
   const [rA, rB] = await Promise.all([
@@ -1185,5 +1231,810 @@ test("PLUG-643 F24: a tell without a target skips an unconfirmed failover succes
     h.store.metaSet("coord_failover:t-demo-source", JSON.stringify({ ...lock, confirmedAt: 2 }));
     assert.equal((await tell()).targetThreadId, "t-demo-next");
     assert.equal(h.spawns.length, 0);
+  }
+});
+
+// ── PLUG-667: mandatory environment & coordinatorPreset (§39.2 п.2, §39.3 п.4) ──
+
+const BASE_VALID_POLICY = {
+  version: 1,
+  routes: {
+    r1: { preset: "p-worker", provider: "codex" },
+  },
+  levels: {
+    simple: { chain: ["r1"] },
+  },
+};
+
+test("PLUG-667 (T1.1–T1.3) branch B: mandatory project-default environment, empty policy variants, and parallel serialization", async () => {
+  // T1.1: valid policy without coordinatorPreset, trusted architect provider
+  const h1 = makeHarness({
+    rawPolicy: JSON.stringify(BASE_VALID_POLICY),
+  });
+  h1.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+  h1.options.set("t-arch", { model: "model-arch", reasoningLevel: "high" });
+  h1.store.setThreadRole("t-arch", "architect", "owner");
+
+  const res1 = await runOrchestratorTell(
+    { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Start wave 1" },
+    h1.deps,
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(res1.created, true);
+  assert.equal(h1.spawns.length, 1);
+  assert.deepEqual(h1.spawns[0]!.environment, { type: "project-default" });
+  assert.equal(h1.spawns[0]!.providerId, "codex");
+  assert.equal(h1.spawns[0]!.model, "model-arch");
+  assert.equal(h1.spawns[0]!.reasoningLevel, "high");
+  assert.equal(h1.spawns[0]!.permissionMode, "full");
+  const ev1 = JSON.parse(h1.store.listEvents("orchestrator.tell")[0]!.payload);
+  assert.equal(ev1.created, true);
+  assert.equal(ev1.preset, null);
+
+  // T1.2: empty policy ("" and whitespace) with empty, "{}", other-project layer, and "{}" own layer
+  for (const rawPolicy of ["", "   \n\t  "]) {
+    for (const rawProjectConfigs of [
+      "",
+      "{}",
+      JSON.stringify({ "proj-other": { approvalMode: "auto" } }),
+      JSON.stringify({ "proj-a": {} }),
+    ]) {
+      const h2 = makeHarness({ rawPolicy, rawProjectConfigs });
+      h2.addThread("t-arch", { projectId: "proj-a", providerId: "claude-code" });
+      h2.options.set("t-arch", { model: "model-a", reasoningLevel: "medium" });
+      h2.store.setThreadRole("t-arch", "architect", "owner");
+
+      const r = await runOrchestratorTell(
+        { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Kick off" },
+        h2.deps,
+      );
+      assert.equal(r.created, true);
+      assert.equal(h2.spawns.length, 1);
+      assert.deepEqual(h2.spawns[0]!.environment, { type: "project-default" });
+      assert.equal(h2.spawns[0]!.providerId, "claude-code");
+      assert.equal(h2.spawns[0]!.model, "model-a");
+      assert.equal(h2.spawns[0]!.reasoningLevel, "medium");
+      assert.equal(h2.spawns[0]!.permissionMode, "full");
+      const ev = JSON.parse(h2.store.listEvents("orchestrator.tell")[0]!.payload);
+      assert.equal(ev.preset, null);
+    }
+  }
+
+  // T1.3: two parallel calls -> one spawn, second gets created: false
+  const h3 = makeHarness({
+    spawnDelayMs: 25,
+    rawPolicy: JSON.stringify(BASE_VALID_POLICY),
+  });
+  h3.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+  h3.store.setThreadRole("t-arch", "architect", "owner");
+  const [pA, pB] = await Promise.all([
+    runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Parallel 1" },
+      h3.deps,
+    ),
+    runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Parallel 2" },
+      h3.deps,
+    ),
+  ]);
+  assert.equal(h3.spawns.length, 1);
+  assert.deepEqual(h3.spawns[0]!.environment, { type: "project-default" });
+  assert.equal(pA.targetThreadId, pB.targetThreadId);
+  assert.deepEqual([pA.created, pB.created].sort(), [false, true]);
+});
+
+test("PLUG-667 (T2.1–T2.6) branch A: global/project coordinatorPreset, aliases, environmentKind, instructions and empty optional fields", async () => {
+  // T2.1: global coordinatorPreset with all 5 execution fields distinct from architect
+  const h1 = makeHarness({
+    rawPolicy: JSON.stringify({
+      ...BASE_VALID_POLICY,
+      coordinatorPreset: "coord-global",
+    }),
+    resolveCoordinatorPreset: async (_pid, name) =>
+      name === "coord-global"
+        ? {
+            providerId: "claude-code",
+            modelId: "model-coord",
+            reasoningLevel: "max",
+            serviceTier: "priority",
+            permissionMode: "auto",
+            environmentKind: "project-default",
+          }
+        : undefined,
+  });
+  h1.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+  h1.options.set("t-arch", { model: "model-arch", reasoningLevel: "low" });
+  h1.store.setThreadRole("t-arch", "architect", "owner");
+
+  const r1 = await runOrchestratorTell(
+    { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Plan release" },
+    h1.deps,
+  );
+  assert.equal(r1.created, true);
+  assert.equal(h1.defaultOptionsReads.length, 0);
+  assert.equal(h1.spawns.length, 1);
+  assert.deepEqual(h1.spawns[0]!.environment, { type: "project-default" });
+  assert.equal(h1.spawns[0]!.providerId, "claude-code");
+  assert.equal(h1.spawns[0]!.model, "model-coord");
+  assert.equal(h1.spawns[0]!.reasoningLevel, "max");
+  assert.equal(h1.spawns[0]!.serviceTier, "priority");
+  assert.equal(h1.spawns[0]!.permissionMode, "auto");
+  const ev1 = JSON.parse(h1.store.listEvents("orchestrator.tell")[0]!.payload);
+  assert.equal(ev1.preset, "coord-global");
+
+  // T2.2: proj-b overrides coordinatorPreset; proj-a keeps global
+  const presetsByName: Record<string, CoordinatorPresetData> = {
+    "coord-global": {
+      providerId: "codex",
+      modelId: "model-global",
+      environmentKind: "project-default",
+    },
+    "coord-proj-b": {
+      providerId: "claude-code",
+      modelId: "model-proj-b",
+      environmentKind: "project-default",
+    },
+  };
+  const h2 = makeHarness({
+    rawPolicy: JSON.stringify({
+      ...BASE_VALID_POLICY,
+      coordinatorPreset: "coord-global",
+    }),
+    rawProjectConfigs: JSON.stringify({
+      "proj-b": { policy: { coordinatorPreset: "coord-proj-b" } },
+    }),
+    resolveCoordinatorPreset: async (_pid, name) => presetsByName[name],
+  });
+  h2.addThread("t-arch-a", { projectId: "proj-a", providerId: "codex" });
+  h2.addThread("t-arch-b", { projectId: "proj-b", providerId: "codex" });
+  h2.store.setThreadRole("t-arch-a", "architect", "owner");
+  h2.store.setThreadRole("t-arch-b", "architect", "owner");
+
+  await runOrchestratorTell(
+    { callerThreadId: "t-arch-a", targetRole: "orchestrator", message: "Project A" },
+    h2.deps,
+  );
+  await runOrchestratorTell(
+    { callerThreadId: "t-arch-b", targetRole: "orchestrator", message: "Project B" },
+    h2.deps,
+  );
+  assert.equal(h2.spawns[0]!.model, "model-global");
+  assert.equal(h2.spawns[1]!.model, "model-proj-b");
+  assert.deepEqual(
+    h2.presetReads.map((p) => p.presetName),
+    ["coord-global", "coord-proj-b"],
+  );
+
+  // T2.3: alias resolution (1) global value + global alias, (2) layer value + global alias, (3) layer value + layer alias
+  for (const variant of [
+    {
+      rawPolicy: JSON.stringify({
+        ...BASE_VALID_POLICY,
+        coordinatorPreset: "old-global",
+        presetAliases: { "old-global": "canon-global" },
+      }),
+      rawProjectConfigs: "",
+      expectedCanon: "canon-global",
+    },
+    {
+      rawPolicy: JSON.stringify({
+        ...BASE_VALID_POLICY,
+        presetAliases: { "old-shared": "canon-shared" },
+      }),
+      rawProjectConfigs: JSON.stringify({
+        "proj-a": { policy: { coordinatorPreset: "old-shared" } },
+      }),
+      expectedCanon: "canon-shared",
+    },
+    {
+      rawPolicy: JSON.stringify(BASE_VALID_POLICY),
+      rawProjectConfigs: JSON.stringify({
+        "proj-a": {
+          policy: {
+            coordinatorPreset: "old-layer",
+            presetAliases: { "old-layer": "canon-layer" },
+          },
+        },
+      }),
+      expectedCanon: "canon-layer",
+    },
+  ]) {
+    const hAlias = makeHarness({
+      rawPolicy: variant.rawPolicy,
+      rawProjectConfigs: variant.rawProjectConfigs,
+      resolveCoordinatorPreset: async (_pid, name) =>
+        name === variant.expectedCanon
+          ? { providerId: "codex", modelId: `m-${name}` }
+          : undefined,
+    });
+    hAlias.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+    hAlias.store.setThreadRole("t-arch", "architect", "owner");
+    const r = await runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Alias test" },
+      hAlias.deps,
+    );
+    assert.equal(r.created, true);
+    assert.deepEqual(
+      hAlias.presetReads.map((p) => p.presetName),
+      [variant.expectedCanon],
+    );
+    const ev = JSON.parse(hAlias.store.listEvents("orchestrator.tell")[0]!.payload);
+    assert.equal(ev.preset, variant.expectedCanon);
+  }
+
+  // T2.4: environmentKind mapping and omitted empty hostId
+  const envCases: Array<{
+    name: string;
+    preset: CoordinatorPresetData;
+    primaryHostId?: string;
+    expectedEnv: Record<string, unknown>;
+    expectHostIdKey: boolean;
+  }> = [
+    {
+      name: "project-default explicit",
+      preset: { providerId: "codex", environmentKind: "project-default" },
+      expectedEnv: { type: "project-default" },
+      expectHostIdKey: false,
+    },
+    {
+      name: "project-default empty string",
+      preset: { providerId: "codex", environmentKind: "" },
+      expectedEnv: { type: "project-default" },
+      expectHostIdKey: false,
+    },
+    {
+      name: "project-default omitted",
+      preset: { providerId: "codex" },
+      expectedEnv: { type: "project-default" },
+      expectHostIdKey: false,
+    },
+    {
+      name: "new-worktree with branch and machineId",
+      preset: {
+        providerId: "codex",
+        environmentKind: "new-worktree",
+        baseBranch: "release",
+        machineId: "host-a",
+      },
+      primaryHostId: "host-primary",
+      expectedEnv: {
+        type: "host",
+        hostId: "host-a",
+        workspace: {
+          type: "managed-worktree",
+          baseBranch: { kind: "named", name: "release" },
+        },
+      },
+      expectHostIdKey: true,
+    },
+    {
+      name: "new-worktree without branch, fallback to primaryHostId",
+      preset: {
+        providerId: "codex",
+        environmentKind: "new-worktree",
+      },
+      primaryHostId: "host-primary",
+      expectedEnv: {
+        type: "host",
+        hostId: "host-primary",
+        workspace: {
+          type: "managed-worktree",
+          baseBranch: { kind: "default" },
+        },
+      },
+      expectHostIdKey: true,
+    },
+    {
+      name: "new-worktree without machineId and empty primaryHostId omits hostId",
+      preset: {
+        providerId: "codex",
+        environmentKind: "new-worktree",
+      },
+      primaryHostId: "",
+      expectedEnv: {
+        type: "host",
+        workspace: {
+          type: "managed-worktree",
+          baseBranch: { kind: "default" },
+        },
+      },
+      expectHostIdKey: false,
+    },
+    {
+      name: "personal with machineId",
+      preset: {
+        providerId: "codex",
+        environmentKind: "personal",
+        machineId: "host-p",
+      },
+      primaryHostId: "host-primary",
+      expectedEnv: {
+        type: "host",
+        hostId: "host-p",
+        workspace: { type: "personal" },
+      },
+      expectHostIdKey: true,
+    },
+    {
+      name: "personal without machineId omits hostId even when primaryHostId is set",
+      preset: {
+        providerId: "codex",
+        environmentKind: "personal",
+      },
+      primaryHostId: "host-primary",
+      expectedEnv: {
+        type: "host",
+        workspace: { type: "personal" },
+      },
+      expectHostIdKey: false,
+    },
+  ];
+  for (const tc of envCases) {
+    const hEnv = makeHarness({
+      rawPolicy: JSON.stringify({
+        ...BASE_VALID_POLICY,
+        coordinatorPreset: "coord-env",
+      }),
+      resolveCoordinatorPreset: async () => tc.preset,
+      primaryHostId: async () => tc.primaryHostId ?? "",
+    });
+    hEnv.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+    hEnv.store.setThreadRole("t-arch", "architect", "owner");
+    await runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Env test" },
+      hEnv.deps,
+    );
+    const actualEnv = hEnv.spawns[0]!.environment;
+    assert.deepEqual(actualEnv, tc.expectedEnv, tc.name);
+    assert.equal(Object.hasOwn(actualEnv, "hostId"), tc.expectHostIdKey, tc.name);
+  }
+
+  // T2.5: instructions non-empty vs whitespace-only; prefix at index 0; isHumanTurnRequest === false
+  for (const [instructions, expectedSuffix] of [
+    ["  Follow release checklist  ", "\n\nFollow release checklist"],
+    ["   \n\t  ", ""],
+  ] as const) {
+    const hInstr = makeHarness({
+      rawPolicy: JSON.stringify({
+        ...BASE_VALID_POLICY,
+        coordinatorPreset: "coord-instr",
+      }),
+      resolveCoordinatorPreset: async () => ({
+        providerId: "codex",
+        instructions,
+      }),
+    });
+    hInstr.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+    hInstr.store.setThreadRole("t-arch", "architect", "owner");
+    await runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Run spec check" },
+      hInstr.deps,
+    );
+    const prompt = hInstr.spawns[0]!.prompt;
+    const basePrompt = "[orchestrator:tell from=@thread:t-arch role=architect]\n\nRun spec check";
+    assert.equal(prompt.startsWith("[orchestrator:tell from="), true);
+    assert.equal(prompt, `${basePrompt}${expectedSuffix}`);
+    assert.equal(
+      isOwnerTurnRequest(
+        {
+          seq: 1,
+          type: "client/turn/requested",
+          createdAt: 1,
+          data: {
+            initiator: "user",
+            input: [{ type: "text", text: prompt }],
+          },
+        },
+        { requireInitiator: false },
+      ),
+      false,
+    );
+  }
+
+  // T2.6: empty modelId, reasoningLevel, serviceTier, permissionMode -> first 3 omitted, permissionMode = "full"
+  const hEmpty = makeHarness({
+    rawPolicy: JSON.stringify({
+      ...BASE_VALID_POLICY,
+      coordinatorPreset: "coord-min",
+    }),
+    resolveCoordinatorPreset: async () => ({
+      providerId: "codex",
+      modelId: null,
+      reasoningLevel: "",
+      serviceTier: "   ",
+      permissionMode: "",
+    }),
+  });
+  hEmpty.addThread("t-arch", { projectId: "proj-a", providerId: "claude-code" });
+  hEmpty.options.set("t-arch", { model: "arch-model", reasoningLevel: "high" });
+  hEmpty.store.setThreadRole("t-arch", "architect", "owner");
+  await runOrchestratorTell(
+    { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Minimal preset" },
+    hEmpty.deps,
+  );
+  const minSpawn = hEmpty.spawns[0]!;
+  assert.equal(minSpawn.providerId, "codex");
+  assert.equal(Object.hasOwn(minSpawn, "model"), false);
+  assert.equal(Object.hasOwn(minSpawn, "reasoningLevel"), false);
+  assert.equal(Object.hasOwn(minSpawn, "serviceTier"), false);
+  assert.equal(minSpawn.permissionMode, "full");
+});
+
+test("PLUG-667 (T3.1–T3.4) refusals before spawn leave no thread, role or event", async () => {
+  const assertCleanRefusal = (h: TellHarness) => {
+    assert.equal(h.spawns.length, 0);
+    assert.equal(h.store.orchestratorThreadIds().length, 0);
+    assert.equal(h.store.listEvents("orchestrator.tell").length, 0);
+  };
+
+  // T3.1: missing preset, load error, missing providerId, unknown environmentKind, unsupported permissionMode -> coordinator-preset-missing; recovery works
+  let currentPreset: (() => Promise<CoordinatorPresetData | null | undefined>) = async () => undefined;
+  const h31 = makeHarness({
+    rawPolicy: JSON.stringify({
+      ...BASE_VALID_POLICY,
+      coordinatorPreset: "coord-broken",
+    }),
+    resolveCoordinatorPreset: async () => currentPreset(),
+  });
+  h31.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+  h31.store.setThreadRole("t-arch", "architect", "owner");
+
+  const brokenResolvers: Array<[string, () => Promise<CoordinatorPresetData | null | undefined>]> = [
+    ["not found", async () => undefined],
+    ["read threw", async () => { throw new Error("cli exit 1"); }],
+    ["missing providerId", async () => ({ providerId: "" })],
+    ["unknown environmentKind", async () => ({ providerId: "codex", environmentKind: "unmanaged" })],
+    ["unsupported permissionMode", async () => ({ providerId: "codex", permissionMode: "workspace-write" })],
+  ];
+  for (const [label, fn] of brokenResolvers) {
+    currentPreset = fn;
+    await assert.rejects(
+      runOrchestratorTell(
+        { callerThreadId: "t-arch", targetRole: "orchestrator", message: `Fail: ${label}` },
+        h31.deps,
+      ),
+      (e: unknown) =>
+        e instanceof OrchestratorError && e.code === "coordinator-preset-missing",
+      label,
+    );
+    assertCleanRefusal(h31);
+  }
+  // Fix preset -> subsequent call succeeds
+  currentPreset = async () => ({ providerId: "codex", modelId: "model-fixed" });
+  const recovered = await runOrchestratorTell(
+    { callerThreadId: "t-arch", targetRole: "orchestrator", message: "After fix" },
+    h31.deps,
+  );
+  assert.equal(recovered.created, true);
+  assert.equal(h31.spawns.length, 1);
+
+  // T3.2: preset with public provider -> coordinator-preset-untrusted (both before and after `policy validate` in full plugin host)
+  const tmp32 = makeTempDir("orch-tell-t32-");
+  const publicPresetPolicy = JSON.stringify({
+    ...BASE_VALID_POLICY,
+    coordinatorPreset: "coord-public",
+  });
+  const hostSpawns: unknown[] = [];
+  const host32 = createFakePluginHost({
+    pluginId: "orchestrator",
+    dataDir: tmp32,
+    settings: {
+      language: "ru",
+      policy: publicPresetPolicy,
+    },
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          if (threadId !== "t-arch") throw new Error("not found");
+          return {
+            id: "t-arch",
+            projectId: "proj-a",
+            status: "idle",
+            queuedMessageCount: 0,
+            archivedAt: null,
+            deletedAt: null,
+            visibility: "visible",
+            parentThreadId: null,
+            sourceThreadId: null,
+            originPluginId: null,
+            providerId: "codex",
+          };
+        },
+        spawn: async (args: unknown) => {
+          hostSpawns.push(args);
+          return { id: "unexpected" };
+        },
+        send: async () => ({ ok: true, delivery: "sent" }),
+        updatePluginMetadata: async () => ({}),
+      },
+    },
+  });
+  const cli32: BbCli = {
+    run: async (args) => {
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            presets: [
+              { id: "id-w", name: "p-worker", providerId: "codex", environmentKind: "new-worktree" },
+              { id: "id-c", name: "coord-public", providerId: "acp-opencode", environmentKind: "project-default" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tasks" && args[1] === "preset" && args[2] === "show" && args[3] === "coord-public") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            preset: {
+              providerId: "acp-opencode",
+              modelId: "public-model",
+              environmentKind: "project-default",
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "[]", stderr: "" };
+    },
+  };
+  await createPlugin(host32.bb, { bbCli: cli32 });
+  await host32.harness.callRpc("setThreadRole", { threadId: "t-arch", role: "architect" });
+  const store32 = new DelegationStore(host32.bb.storage.database());
+
+  // Before `policy validate`
+  const beforeRes = JSON.parse(
+    String(
+      await host32.harness.callAgentTool(
+        "orchestrator_tell",
+        { targetRole: "orchestrator", message: "Before validate" },
+        { threadId: "t-arch" },
+      ),
+    ),
+  );
+  assert.equal(beforeRes.error.code, "coordinator-preset-untrusted");
+  assert.equal(hostSpawns.length, 0);
+  assert.equal(store32.orchestratorThreadIds().length, 0);
+  assert.equal(store32.listEvents("orchestrator.tell").length, 0);
+
+  // Run `policy validate` (populates presetCheckedProjectConfigs with pol.coordPresetPublic)
+  const val32 = await host32.harness.runCli(["policy", "validate", "--json"]);
+  assert.notEqual(val32.exitCode, 0);
+
+  // After `policy validate` -> STILL coordinator-preset-untrusted (not policy-invalid!)
+  const afterRes = JSON.parse(
+    String(
+      await host32.harness.callAgentTool(
+        "orchestrator_tell",
+        { targetRole: "orchestrator", message: "After validate" },
+        { threadId: "t-arch" },
+      ),
+    ),
+  );
+  assert.equal(afterRes.error.code, "coordinator-preset-untrusted");
+  assert.equal(hostSpawns.length, 0);
+  assert.equal(store32.orchestratorThreadIds().length, 0);
+  assert.equal(store32.listEvents("orchestrator.tell").length, 0);
+
+  // T3.3: no coordinatorPreset, public architect provider -> coordinator-preset-untrusted; elevated trust in routes -> allowed
+  const h33Deny = makeHarness({ rawPolicy: JSON.stringify(BASE_VALID_POLICY) });
+  h33Deny.addThread("t-arch", { projectId: "proj-a", providerId: "acp-opencode" });
+  h33Deny.store.setThreadRole("t-arch", "architect", "owner");
+  await assert.rejects(
+    runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Public caller" },
+      h33Deny.deps,
+    ),
+    (e: unknown) =>
+      e instanceof OrchestratorError &&
+      e.code === "coordinator-preset-untrusted" &&
+      e.message.includes("coordinatorPreset"),
+  );
+  assertCleanRefusal(h33Deny);
+
+  const h33Allow = makeHarness({
+    rawPolicy: JSON.stringify({
+      version: 1,
+      routes: {
+        r1: { preset: "p-worker", provider: "acp-opencode", trust: "trusted-cloud" },
+      },
+      levels: { simple: { chain: ["r1"] } },
+    }),
+  });
+  h33Allow.addThread("t-arch", { projectId: "proj-a", providerId: "acp-opencode" });
+  h33Allow.store.setThreadRole("t-arch", "architect", "owner");
+  const r33 = await runOrchestratorTell(
+    { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Elevated caller" },
+    h33Allow.deps,
+  );
+  assert.equal(r33.created, true);
+  assert.equal(h33Allow.spawns.length, 1);
+  assert.equal(h33Allow.spawns[0]!.providerId, "acp-opencode");
+
+  // T3.4 cases а–е: broken policy / projectConfigs parse order table (§39.2 п.2)
+  const t34Cases: Array<{
+    label: string;
+    rawPolicy: string;
+    rawProjectConfigs: string;
+    expectedCode: string;
+    expectContains: string;
+    expectNotContains?: string;
+  }> = [
+    // а: non-empty invalid policy + empty or broken JSON projectConfigs -> policy-invalid (global error)
+    {
+      label: "T3.4-а (empty projectConfigs)",
+      rawPolicy: JSON.stringify({ version: 2 }),
+      rawProjectConfigs: "",
+      expectedCode: "policy-invalid",
+      expectContains: "version",
+    },
+    {
+      label: "T3.4-а (broken JSON projectConfigs)",
+      rawPolicy: "{not-json",
+      rawProjectConfigs: "{also-not-json",
+      expectedCode: "policy-invalid",
+      expectContains: "$:",
+    },
+    // б: valid policy + broken project layer -> project-policy-invalid with projectConfigs.<id>
+    {
+      label: "T3.4-б",
+      rawPolicy: JSON.stringify(BASE_VALID_POLICY),
+      rawProjectConfigs: JSON.stringify({
+        "proj-a": { unknownTopKey: true },
+      }),
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs.proj-a.unknownTopKey",
+    },
+    // в: valid policy + broken JSON / [] projectConfigs -> project-policy-invalid with projectConfigs
+    {
+      label: "T3.4-в (broken JSON)",
+      rawPolicy: JSON.stringify(BASE_VALID_POLICY),
+      rawProjectConfigs: "{broken",
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs",
+    },
+    {
+      label: "T3.4-в (array)",
+      rawPolicy: JSON.stringify(BASE_VALID_POLICY),
+      rawProjectConfigs: "[]",
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs",
+    },
+    // г: empty policy + broken JSON / [] projectConfigs -> project-policy-invalid (NOT pol.empty)
+    {
+      label: "T3.4-г (broken JSON)",
+      rawPolicy: "",
+      rawProjectConfigs: "{broken",
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs",
+      expectNotContains: EMPTY_POLICY_MESSAGE,
+    },
+    {
+      label: "T3.4-г (array, whitespace policy)",
+      rawPolicy: "   ",
+      rawProjectConfigs: "[]",
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs",
+      expectNotContains: EMPTY_POLICY_MESSAGE,
+    },
+    // д: empty policy + non-object layer for this project (null, string, array) -> project-policy-invalid with projectConfigs.<id>
+    {
+      label: "T3.4-д (null layer)",
+      rawPolicy: "",
+      rawProjectConfigs: JSON.stringify({ "proj-a": null }),
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs.proj-a",
+    },
+    {
+      label: "T3.4-д (string layer)",
+      rawPolicy: "",
+      rawProjectConfigs: JSON.stringify({ "proj-a": "oops" }),
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs.proj-a",
+    },
+    {
+      label: "T3.4-д (array layer)",
+      rawPolicy: "",
+      rawProjectConfigs: JSON.stringify({ "proj-a": [] }),
+      expectedCode: "project-policy-invalid",
+      expectContains: "projectConfigs.proj-a",
+    },
+    // е: empty policy + non-empty layer (policy.coordinatorPreset or only approvalMode) -> policy-invalid with pol.empty
+    {
+      label: "T3.4-е (coordinatorPreset in layer)",
+      rawPolicy: "",
+      rawProjectConfigs: JSON.stringify({
+        "proj-a": { policy: { coordinatorPreset: "coord-x" } },
+      }),
+      expectedCode: "policy-invalid",
+      expectContains: EMPTY_POLICY_MESSAGE,
+    },
+    {
+      label: "T3.4-е (approvalMode only in layer)",
+      rawPolicy: "  ",
+      rawProjectConfigs: JSON.stringify({
+        "proj-a": { approvalMode: "auto" },
+      }),
+      expectedCode: "policy-invalid",
+      expectContains: EMPTY_POLICY_MESSAGE,
+    },
+  ];
+  for (const tc of t34Cases) {
+    const h34 = makeHarness({
+      rawPolicy: tc.rawPolicy,
+      rawProjectConfigs: tc.rawProjectConfigs,
+    });
+    h34.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+    h34.store.setThreadRole("t-arch", "architect", "owner");
+    await assert.rejects(
+      runOrchestratorTell(
+        { callerThreadId: "t-arch", targetRole: "orchestrator", message: tc.label },
+        h34.deps,
+      ),
+      (e: unknown) => {
+        if (!(e instanceof OrchestratorError)) return false;
+        if (e.code !== tc.expectedCode) return false;
+        if (!e.message.includes(tc.expectContains)) return false;
+        if (tc.expectNotContains && e.message.includes(tc.expectNotContains)) return false;
+        return true;
+      },
+      tc.label,
+    );
+    assertCleanRefusal(h34);
+  }
+});
+
+test("PLUG-667 (T4.1–T4.2) existing live coordinator ignores coordinatorPreset and broken policy/preset", async () => {
+  // T4.1: live root orchestrator + configured coordinatorPreset -> 0 preset reads, 0 spawns, no preset in event
+  const h41 = makeHarness({
+    rawPolicy: JSON.stringify({
+      ...BASE_VALID_POLICY,
+      coordinatorPreset: "coord-global",
+    }),
+    resolveCoordinatorPreset: async () => ({ providerId: "codex" }),
+  });
+  h41.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+  h41.addThread("t-coord", { projectId: "proj-a", providerId: "codex" });
+  h41.store.setThreadRole("t-arch", "architect", "owner");
+  h41.store.setThreadRole("t-coord", "orchestrator", "owner");
+
+  const r41 = await runOrchestratorTell(
+    { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Existing peer" },
+    h41.deps,
+  );
+  assert.equal(r41.created, false);
+  assert.equal(r41.targetThreadId, "t-coord");
+  assert.equal(h41.sends.length, 1);
+  assert.equal(h41.spawns.length, 0);
+  assert.equal(h41.presetReads.length, 0);
+  const ev41 = JSON.parse(h41.store.listEvents("orchestrator.tell")[0]!.payload);
+  assert.equal(Object.hasOwn(ev41, "preset"), false);
+
+  // T4.2: live root orchestrator + broken policy or missing preset -> delivered, no error
+  for (const [rawPolicy, rawProjectConfigs] of [
+    ["{broken-policy", "{broken-pc"],
+    [JSON.stringify({ ...BASE_VALID_POLICY, coordinatorPreset: "missing-preset" }), ""],
+  ] as const) {
+    const h42 = makeHarness({
+      rawPolicy,
+      rawProjectConfigs,
+      resolveCoordinatorPreset: async () => {
+        throw new Error("should not be called");
+      },
+    });
+    h42.addThread("t-arch", { projectId: "proj-a", providerId: "codex" });
+    h42.addThread("t-coord", { projectId: "proj-a", providerId: "codex" });
+    h42.store.setThreadRole("t-arch", "architect", "owner");
+    h42.store.setThreadRole("t-coord", "orchestrator", "owner");
+
+    const r42 = await runOrchestratorTell(
+      { callerThreadId: "t-arch", targetRole: "orchestrator", message: "Still delivers" },
+      h42.deps,
+    );
+    assert.equal(r42.created, false);
+    assert.equal(h42.sends.length, 1);
+    assert.equal(h42.spawns.length, 0);
+    assert.equal(h42.presetReads.length, 0);
   }
 });

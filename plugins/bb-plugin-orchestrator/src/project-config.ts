@@ -23,6 +23,7 @@ import {
   type PolicyIssue,
   type PolicyLimits,
   type PolicyLoad,
+  type PresetDetail,
 } from "./policy.js";
 import {
   handoffPathError,
@@ -75,6 +76,7 @@ export const ALLOWED_POLICY_DELTA_KEYS = new Set<string>([
   "levels",
   "reviewByLevel",
   "coordinatorFailover",
+  "coordinatorPreset",
   "limits",
   "firstResponseSeconds",
   "firstResponseSecondsByProvider",
@@ -107,6 +109,7 @@ const SHALLOW_MERGE_POLICY_DICTS = [
 
 const LEAF_REPLACE_POLICY_KEYS = [
   "coordinatorFailover",
+  "coordinatorPreset",
   "firstResponseSeconds",
   "maxRunSeconds",
   "specBeforeCode",
@@ -182,10 +185,7 @@ export interface ResolveEffectivePolicyOptions {
   projectId: string;
   globalLoad?: PolicyLoad;
   knownPresets?: ReadonlySet<string>;
-  presetDetails?: ReadonlyMap<
-    string,
-    { environmentKind?: string | null; baseBranch?: string | null }
-  >;
+  presetDetails?: ReadonlyMap<string, PresetDetail>;
   t?: T;
   handoffPath?: string;
   approvalMode?: "auto" | "manual" | null;
@@ -197,10 +197,7 @@ export interface ResolveEffectivePolicyOptions {
 export interface ParseProjectConfigsOptions {
   globalRawText?: string;
   knownPresets?: ReadonlySet<string>;
-  presetDetails?: ReadonlyMap<
-    string,
-    { environmentKind?: string | null; baseBranch?: string | null }
-  >;
+  presetDetails?: ReadonlyMap<string, PresetDetail>;
   knownProjectIds?: ReadonlySet<string>;
   t?: T;
   handoffPath?: string;
@@ -683,11 +680,19 @@ export function resolveEffectivePolicy(
       );
       const globalPresetAliases = globalPolicy.presetAliases ?? {};
       const globalQuotaPresetNames = collectGlobalQuotaPresetNames(globalPolicy);
+      const globalCoordinatorPresetNames: string[] = [];
+      if (globalPolicy.coordinatorPreset) {
+        globalCoordinatorPresetNames.push(
+          globalPolicy.coordinatorPreset,
+          canonicalPresetName(globalPolicy.coordinatorPreset, globalPolicy),
+        );
+      }
       const globalPresetAliasForbidden = new Set<string>([
         ...globalPresetNames,
         ...Object.keys(globalPresetAliases),
         ...Object.values(globalPresetAliases),
         ...globalQuotaPresetNames,
+        ...globalCoordinatorPresetNames,
       ]);
 
       let mergedRouteAliases: Record<string, string> | undefined =

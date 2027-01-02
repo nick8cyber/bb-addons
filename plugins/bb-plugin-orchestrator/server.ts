@@ -52,6 +52,7 @@ import {
   type Policy,
   type PolicyIssue,
   type PolicyLoad,
+  type PresetDetail,
   canonicalQuotaGroup,
 } from "./src/policy.js";
 import { collectSpecPostCodeEvidence, findVerifiedCodeTip, gateTargetBranch, resolveRepoIdentity, resolveSpecAmendBaselineSha, synthesizeSpecEvidenceTask } from "./src/spec-gate.js";
@@ -166,6 +167,7 @@ import {
   assertCallerMayDelegate,
   type DelegatePlan,
   type DelegateThreads,
+  type PresetShowResponse,
 } from "./src/delegate.js";
 import {
   confirmTaskProjectOrThrow,
@@ -4870,10 +4872,7 @@ export async function createPlugin(
     globalLoad: PolicyLoad,
     opts?: {
       knownPresets?: ReadonlySet<string>;
-      presetDetails?: ReadonlyMap<
-        string,
-        { environmentKind?: string | null; baseBranch?: string | null }
-      >;
+      presetDetails?: ReadonlyMap<string, PresetDetail>;
       knownProjectIds?: ReadonlySet<string>;
       rawOverride?: string;
     },
@@ -5040,10 +5039,7 @@ export async function createPlugin(
 
   const readPresetCatalog = async (): Promise<{
     knownPresets?: Set<string>;
-    presetDetails?: Map<
-      string,
-      { environmentKind?: string | null; baseBranch?: string | null }
-    >;
+    presetDetails?: Map<string, PresetDetail>;
     presetWarning?: string;
   }> => {
     try {
@@ -5068,6 +5064,7 @@ export async function createPlugin(
                   {
                     environmentKind: p.environmentKind ?? null,
                     baseBranch: p.baseBranch ?? null,
+                    providerId: p.providerId ?? null,
                   },
                 ] as const,
             ),
@@ -10682,7 +10679,7 @@ export async function createPlugin(
       store,
       threads: {
         get: (a) => bb.sdk.threads.get(a) as Promise<never>,
-        spawn: (a) => bb.sdk.threads.spawn(a as never) as Promise<never>,
+        spawn: (a) => bb.sdk.threads.spawn(a),
         send: (a) => sendToThread(a) as Promise<never>,
         defaultExecutionOptions: (a) =>
           bb.sdk.threads.defaultExecutionOptions(a) as Promise<never>,
@@ -10693,7 +10690,23 @@ export async function createPlugin(
       isShadowProject: isShadowProjectId,
       onCoordinatorAction: (tid) => watchdog.markCoordinatorAction(tid),
       handoffReminder: (threadId: string, text: string) =>
-      keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
+        keepAliveServiceRef?.decorateHandoffReminder(threadId, text) ?? { text, accepted: () => {} },
+      readPolicySettings: () => ({
+        rawPolicy: currentSettings.policy ?? "",
+        rawProjectConfigs: currentSettings.projectConfigs ?? "",
+        handoffPath: globalHandoffPath(),
+        approvalMode: globalApprovalMode(),
+        globalRoleTexts: roleTextsLoad.texts,
+      }),
+      resolveCoordinatorPreset: async (_projectId, presetName) => {
+        const shown = await runJson<PresetShowResponse>(
+          bbCli,
+          ["tasks", "preset", "show", presetName, "--json"],
+          { timeoutMs: 15_000 },
+        );
+        return shown.preset;
+      },
+      primaryHostId,
     });
 
   // §39 (r34.43, PLUG-510): first-class architect ↔ orchestrator peer channel

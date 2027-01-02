@@ -19,9 +19,10 @@ import type { BbCli, BbCliResult } from "../src/bb-cli.js";
 import { createCmd, type CmdRunner } from "../src/cmd.js";
 import { runDelegate } from "../src/delegate.js";
 import { T_RU } from "../src/i18n/index.js";
+import { RU } from "../src/i18n/ru.js";
 import { runHelper } from "../src/helper.js";
 import { runMerge } from "../src/merge.js";
-import { parsePolicy } from "../src/policy.js";
+import { canonicalPresetName, parsePolicy } from "../src/policy.js";
 import {
   parseProjectConfigs,
   resolveProjectBehavior,
@@ -1660,4 +1661,191 @@ test("PLUG-533 (W7) shadowObserveStoreEvent uses policyForProject(task.project_i
   const showBody = JSON.parse(showRes.stdout);
   assert.deepEqual(showBody.inactiveFields, []);
   assert.equal("inactiveFieldsNote" in showBody, false);
+});
+
+// ── PLUG-667: coordinatorPreset in project layer (T2.2, T2.3, T2.7, T2.8, T3.6) ──
+
+test("PLUG-667 (T2.2, T2.3, T2.7, T2.8, T3.6) project layer coordinatorPreset override, validation, alias guard and public provider isolation", () => {
+  const knownPresets = new Set([
+    "complex",
+    "medium",
+    "simple",
+    "simple-alt",
+    "review",
+    "audit",
+    "coord-global",
+    "coord-canon",
+    "coord-proj-b",
+    "coord-layer-canon",
+    "coord-public",
+  ]);
+  const presetDetails = new Map([
+    ["complex", { environmentKind: "new-worktree", baseBranch: null, providerId: "claude-code" }],
+    ["medium", { environmentKind: "new-worktree", baseBranch: null, providerId: "codex" }],
+    ["simple", { environmentKind: "new-worktree", baseBranch: null, providerId: "acp-opencode" }],
+    ["simple-alt", { environmentKind: "new-worktree", baseBranch: null, providerId: "acp-opencode" }],
+    ["review", { environmentKind: "new-worktree", baseBranch: null, providerId: "claude-code" }],
+    ["audit", { environmentKind: "new-worktree", baseBranch: null, providerId: "claude-code" }],
+    ["coord-global", { environmentKind: "project-default", baseBranch: null, providerId: "codex" }],
+    ["coord-canon", { environmentKind: "project-default", baseBranch: null, providerId: "codex" }],
+    ["coord-proj-b", { environmentKind: "project-default", baseBranch: null, providerId: "claude-code" }],
+    ["coord-layer-canon", { environmentKind: "project-default", baseBranch: null, providerId: "codex" }],
+    ["coord-public", { environmentKind: "project-default", baseBranch: null, providerId: "acp-opencode" }],
+  ]);
+
+  // T2.2 + T2.3: project override & alias resolution (global alias + layer alias)
+  const gWithCoordRaw = JSON.stringify({
+    ...GLOBAL_POLICY_OBJ,
+    coordinatorPreset: "coord-global",
+    presetAliases: { "old-shared": "coord-canon" },
+  });
+  const gWithCoordLoad = parsePolicy(gWithCoordRaw, knownPresets, presetDetails, T_RU);
+  assert.deepEqual(gWithCoordLoad.errors, []);
+
+  const pOverride = parseProjectConfigs(
+    JSON.stringify({
+      proj_beta: { policy: { coordinatorPreset: "  coord-proj-b  " } },
+      proj_gamma: { policy: { coordinatorPreset: "old-shared" } },
+      proj_delta: {
+        policy: {
+          coordinatorPreset: "old-layer-coord",
+          presetAliases: { "old-layer-coord": "coord-layer-canon" },
+        },
+      },
+    }),
+    gWithCoordLoad,
+    {
+      globalRawText: gWithCoordRaw,
+      knownPresets,
+      presetDetails,
+      t: T_RU,
+    },
+  );
+  assert.deepEqual(pOverride.layerErrors, []);
+  const polAlpha = resolveProjectPolicyFromParsed(pOverride, "proj_alpha").policy!;
+  const polBeta = resolveProjectPolicyFromParsed(pOverride, "proj_beta").policy!;
+  const polGamma = resolveProjectPolicyFromParsed(pOverride, "proj_gamma").policy!;
+  const polDelta = resolveProjectPolicyFromParsed(pOverride, "proj_delta").policy!;
+  assert.equal(polAlpha.coordinatorPreset, "coord-global");
+  assert.equal(polBeta.coordinatorPreset, "coord-proj-b");
+  assert.equal(canonicalPresetName(polGamma.coordinatorPreset, polGamma), "coord-canon");
+  assert.equal(canonicalPresetName(polDelta.coordinatorPreset, polDelta), "coord-layer-canon");
+
+  // T2.7: layer coordinatorPreset invalid values ("", "  ", number -> pol.nonEmptyString; null -> pol.projectNullNotAllowed)
+  for (const bad of ["", "   ", 123]) {
+    const res = parseProjectConfigs(
+      JSON.stringify({ proj_alpha: { policy: { coordinatorPreset: bad } } }),
+      gWithCoordLoad,
+      { globalRawText: gWithCoordRaw, t: T_RU },
+    );
+    const loadA = resolveProjectPolicyFromParsed(res, "proj_alpha");
+    assert.equal(loadA.policy, null);
+    assert.ok(
+      loadA.errors.some(
+        (e) =>
+          e.path === "projectConfigs.proj_alpha.policy.coordinatorPreset" &&
+          e.message === RU["pol.nonEmptyString"],
+      ),
+      `bad=${JSON.stringify(bad)} errors=${JSON.stringify(loadA.errors)}`,
+    );
+  }
+  const nullLayer = parseProjectConfigs(
+    JSON.stringify({ proj_alpha: { policy: { coordinatorPreset: null } } }),
+    gWithCoordLoad,
+    { globalRawText: gWithCoordRaw, t: T_RU },
+  );
+  const nullLoadA = resolveProjectPolicyFromParsed(nullLayer, "proj_alpha");
+  assert.equal(nullLoadA.policy, null);
+  assert.ok(
+    nullLoadA.errors.some(
+      (e) =>
+        e.path === "projectConfigs.proj_alpha.policy.coordinatorPreset" &&
+        e.message === RU["pol.projectNullNotAllowed"],
+    ),
+    JSON.stringify(nullLoadA.errors),
+  );
+
+  // T2.8: layer presetAliases cannot hijack global coordinatorPreset OR its canonical name
+  // (preset not used by any route; tested both WITH and WITHOUT layer's own coordinatorPreset)
+  // Case A: global coordinatorPreset has no alias (raw === canonical, not in any route)
+  const gRawNoAlias = JSON.stringify({
+    ...GLOBAL_POLICY_OBJ,
+    coordinatorPreset: "coord-global",
+  });
+  const gLoadNoAlias = parsePolicy(gRawNoAlias, knownPresets, presetDetails, T_RU);
+  assert.deepEqual(gLoadNoAlias.errors, []);
+
+  // Case B: global coordinatorPreset points through global presetAliases to canonical (neither in any route)
+  const gRawAliased = JSON.stringify({
+    ...GLOBAL_POLICY_OBJ,
+    coordinatorPreset: "coord-old",
+    presetAliases: { "coord-old": "coord-canon" },
+  });
+  const gLoadAliased = parsePolicy(gRawAliased, knownPresets, presetDetails, T_RU);
+  assert.deepEqual(gLoadAliased.errors, []);
+
+  for (const [label, gRaw, gLoad, forbiddenKey, expectedGlobalCoord] of [
+    ["raw global coordinatorPreset (no alias)", gRawNoAlias, gLoadNoAlias, "coord-global", "coord-global"],
+    ["raw global coordinatorPreset (aliased)", gRawAliased, gLoadAliased, "coord-old", "coord-old"],
+    ["canonical of global coordinatorPreset", gRawAliased, gLoadAliased, "coord-canon", "coord-old"],
+  ] as const) {
+    for (const withOwnCoord of [false, true]) {
+      const layerPolicy: Record<string, unknown> = {
+        presetAliases: { [forbiddenKey]: "coord-proj-b" },
+        ...(withOwnCoord ? { coordinatorPreset: "coord-proj-b" } : {}),
+      };
+      const parsed = parseProjectConfigs(
+        JSON.stringify({
+          proj_alpha: { policy: layerPolicy },
+          proj_beta: { approvalMode: "auto" },
+        }),
+        gLoad,
+        { globalRawText: gRaw, knownPresets, presetDetails, t: T_RU },
+      );
+      const loadA = resolveProjectPolicyFromParsed(parsed, "proj_alpha");
+      assert.equal(loadA.policy, null, `${label} withOwn=${withOwnCoord}`);
+      assert.ok(
+        loadA.errors.some(
+          (e) =>
+            e.path === `projectConfigs.proj_alpha.policy.presetAliases.${forbiddenKey}` &&
+            e.message === RU["pol.projectQuotaShared"],
+        ),
+        `${label} withOwn=${withOwnCoord} errors=${JSON.stringify(loadA.errors)}`,
+      );
+      // Only proj_alpha is invalid; proj_beta keeps global coordinatorPreset
+      const loadB = resolveProjectPolicyFromParsed(parsed, "proj_beta");
+      assert.notEqual(loadB.policy, null, `${label} proj_beta valid`);
+      assert.equal(loadB.policy!.coordinatorPreset, expectedGlobalCoord);
+    }
+  }
+
+  // T3.6: public provider in coordinatorPreset ONLY in one project's layer -> only that project invalid with pol.coordPresetPublic
+  const pubLayerParsed = parseProjectConfigs(
+    JSON.stringify({
+      proj_alpha: { policy: { coordinatorPreset: "coord-public" } },
+      proj_beta: { policy: { coordinatorPreset: "coord-proj-b" } },
+    }),
+    gWithCoordLoad,
+    {
+      globalRawText: gWithCoordRaw,
+      knownPresets,
+      presetDetails,
+      t: T_RU,
+    },
+  );
+  const pubLoadA = resolveProjectPolicyFromParsed(pubLayerParsed, "proj_alpha");
+  const pubLoadB = resolveProjectPolicyFromParsed(pubLayerParsed, "proj_beta");
+  assert.equal(pubLoadA.policy, null);
+  assert.ok(
+    pubLoadA.errors.some(
+      (e) =>
+        e.path === "projectConfigs.proj_alpha.policy.coordinatorPreset" &&
+        e.message.includes("acp-opencode") &&
+        e.message.includes("coord-public"),
+    ),
+    JSON.stringify(pubLoadA.errors),
+  );
+  assert.notEqual(pubLoadB.policy, null);
+  assert.equal(pubLoadB.policy!.coordinatorPreset, "coord-proj-b");
+  assert.notEqual(pubLayerParsed.globalLoad.policy, null);
 });
