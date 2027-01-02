@@ -85,6 +85,7 @@ import { isCodePath, verifyReleaseDocumentsGate } from "./spec-gate.js";
 import { resolveGitWorktreeRoot, type GitWorktreeRoot } from "./repo-root.js";
 import type { WorkGraphMode } from "./workgraph.js";
 import {
+  abortSyncSafely,
   acquireCopyLock,
   assertLockOwned,
   clearLockSync,
@@ -95,6 +96,7 @@ import {
   recordLockSync,
   restoreReleaseCopyLock,
   rollbackSyncState,
+  switchToPinnedBranch,
   RELEASE_COPY_LOCK_PREFIX,
   RELEASE_EXEC_COPY_LOCK_PREFIX,
   COPY_BUSY_MARKERS,
@@ -1731,6 +1733,70 @@ async function finishHeaderMerge(
   return { ok: true, files: plan.files, oids };
 }
 
+async function unreviewedMovedHeadError(
+  deps: ReleaseDeps,
+  repo: string,
+  branch: string,
+  taskKey: string,
+  expectedSha: string,
+  actualSha: string,
+  t: T,
+): Promise<OrchestratorError> {
+  const extra = actualSha
+    ? (
+        await git(deps, repo, ["rev-list", `${expectedSha}..${actualSha}`], {
+          allowFail: true,
+        })
+      )
+        .split("\n")
+        .filter(Boolean)
+    : [];
+  return new OrchestratorError(
+    "unreviewed-commits",
+    extra.length
+      ? t("rel.syncCommitsExtra", {
+          taskKey,
+          branch,
+          sha7: expectedSha.slice(0, 7),
+          list: extra.map((x) => x.slice(0, 7)).join(", "),
+        })
+      : t("rel.syncCommitsHead", {
+          taskKey,
+          branch,
+          sha7: expectedSha.slice(0, 7),
+          head: actualSha ? actualSha.slice(0, 7) : "?",
+        }),
+    t("rel.syncCommitsHint"),
+  );
+}
+
+async function assertExpectedHead(
+  deps: ReleaseDeps,
+  repo: string,
+  branch: string,
+  taskKey: string,
+  expectedSha: string,
+  t: T,
+  verifyFlag = false,
+): Promise<void> {
+  const currentHead = await git(
+    deps,
+    repo,
+    verifyFlag ? ["rev-parse", "--verify", "HEAD"] : ["rev-parse", "HEAD"],
+  );
+  if (currentHead !== expectedSha) {
+    throw await unreviewedMovedHeadError(
+      deps,
+      repo,
+      branch,
+      taskKey,
+      expectedSha,
+      currentHead,
+      t,
+    );
+  }
+}
+
 async function syncBranch(
   deps: ReleaseDeps,
   repo: string,
@@ -1742,6 +1808,9 @@ async function syncBranch(
     /** §64.7 п.6: the project of the target's admission. */
     projectId: string | null;
     lock?: { lockPath: string; owner: string; gitDir: string };
+    /** Recorded if sync aborted on branch move so coordinator restore will not
+     * check out the moved published branch. */
+    onBranchMoved?: (sha: string) => void;
   },
 ): Promise<{
   baseSha: string;
@@ -1754,6 +1823,10 @@ async function syncBranch(
   pipelineShas: string[];
 }> {
   const t = deps.t ?? T_RU;
+  const mgit: MergeGit = (args, opts) =>
+    deps.cmd.run("git", ["-C", repo, ...args], {
+      timeoutMs: opts?.timeoutMs ?? 120_000,
+    });
   const dirty = await git(deps, repo, ["status", "--porcelain"]);
   if (dirty) {
     throw new OrchestratorError(
@@ -1767,34 +1840,7 @@ async function syncBranch(
   // between it and this fetch (the tasks show, the release row, up to
   // 180 s of network) a revived executor can land a commit no review
   // covers. Re-verify the tip BEFORE the pipeline mutates it.
-  const fetchedHead = await git(deps, repo, ["rev-parse", "HEAD"]);
-  if (fetchedHead !== ctx.expectedSha) {
-    const extra = (
-      await git(deps, repo, [
-        "rev-list",
-        `${ctx.expectedSha}..${fetchedHead}`,
-      ])
-    )
-      .split("\n")
-      .filter(Boolean);
-    throw new OrchestratorError(
-      "unreviewed-commits",
-      extra.length
-        ? t("rel.syncCommitsExtra", {
-            taskKey: ctx.taskKey,
-            branch,
-            sha7: ctx.expectedSha.slice(0, 7),
-            list: extra.map((x) => x.slice(0, 7)).join(", "),
-          })
-        : t("rel.syncCommitsHead", {
-            taskKey: ctx.taskKey,
-            branch,
-            sha7: ctx.expectedSha.slice(0, 7),
-            head: fetchedHead.slice(0, 7),
-          }),
-      t("rel.syncCommitsHint"),
-    );
-  }
+  await assertExpectedHead(deps, repo, branch, ctx.taskKey, ctx.expectedSha, t);
   const target = `origin/${project.target.branch}`;
   const remoteBaseSha = (await gitRefExists(deps, repo, target))
     ? await git(deps, repo, ["rev-parse", target])
@@ -1843,8 +1889,10 @@ async function syncBranch(
           preNoId.set(key, (preNoId.get(key) ?? 0) + 1);
         }
       }
+      if (ctx.lock) assertLockOwned(ctx.lock.lockPath, ctx.lock.owner, t);
+      // §64.7 п.6 (r34.97): final HEAD check immediately before `git rebase`.
+      await assertExpectedHead(deps, repo, branch, ctx.taskKey, ctx.expectedSha, t, true);
       if (ctx.lock) {
-        assertLockOwned(ctx.lock.lockPath, ctx.lock.owner, t);
         recordLockSync(ctx.lock.lockPath, ctx.lock.owner, ctx.lock.gitDir, {
           kind: "rebase",
           branch,
@@ -1857,9 +1905,32 @@ async function syncBranch(
         { timeoutMs: 300_000 },
       );
       if (res.exitCode !== 0) {
+        const curRef = await git(
+          deps,
+          repo,
+          ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+          { allowFail: true },
+        );
+        const branchMoved = curRef !== ctx.expectedSha;
         if (!ctx.lock || lockOwnedBy(ctx.lock.lockPath, ctx.lock.owner)) {
-          await git(deps, repo, ["rebase", "--abort"], { allowFail: true });
+          await abortSyncSafely(mgit, ctx.lock?.gitDir ?? null, {
+            kind: "rebase",
+            branch,
+            sha: ctx.expectedSha,
+          });
           if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+        }
+        if (branchMoved) {
+          ctx.onBranchMoved?.(ctx.expectedSha);
+          throw await unreviewedMovedHeadError(
+            deps,
+            repo,
+            branch,
+            ctx.taskKey,
+            ctx.expectedSha,
+            curRef,
+            t,
+          );
         }
         throw new OrchestratorError(
           "release-refused",
@@ -1911,8 +1982,10 @@ async function syncBranch(
     } else {
       // §16.6: an explicit `-m` — the default merge message embeds the
       // source and target branch names, which the leak scan must not see.
+      if (ctx.lock) assertLockOwned(ctx.lock.lockPath, ctx.lock.owner, t);
+      // §64.7 п.6 (r34.97): final HEAD check immediately before `git merge`.
+      await assertExpectedHead(deps, repo, branch, ctx.taskKey, ctx.expectedSha, t, true);
       if (ctx.lock) {
-        assertLockOwned(ctx.lock.lockPath, ctx.lock.owner, t);
         recordLockSync(ctx.lock.lockPath, ctx.lock.owner, ctx.lock.gitDir, {
           kind: "merge",
           branch,
@@ -1935,6 +2008,35 @@ async function syncBranch(
       if (res.exitCode !== 0) {
         const lockHeld = () =>
           !ctx.lock || lockOwnedBy(ctx.lock.lockPath, ctx.lock.owner);
+        // §64.7 п.6 (r34.97): if the published branch moved during `git merge`,
+        // detach HEAD to `expectedSha` before `merge --abort` so the moved tip
+        // is neither overwritten nor checked out.
+        const curRef = await git(
+          deps,
+          repo,
+          ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+          { allowFail: true },
+        );
+        if (curRef !== ctx.expectedSha) {
+          if (lockHeld()) {
+            await abortSyncSafely(mgit, ctx.lock?.gitDir ?? null, {
+              kind: "merge",
+              branch,
+              sha: ctx.expectedSha,
+            });
+            if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+          }
+          ctx.onBranchMoved?.(ctx.expectedSha);
+          throw await unreviewedMovedHeadError(
+            deps,
+            repo,
+            branch,
+            ctx.taskKey,
+            ctx.expectedSha,
+            curRef,
+            t,
+          );
+        }
         // §57.4 (PLUG-607): a conflict in document headers only is finished here.
         // A timed-out merge may still be half-written — nothing to build on.
         const attempt: ReleaseHeaderMerge =
@@ -1945,6 +2047,32 @@ async function syncBranch(
               })
             : { ok: false };
         if (!attempt.ok) {
+          const afterAttemptRef = await git(
+            deps,
+            repo,
+            ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`],
+            { allowFail: true },
+          );
+          if (afterAttemptRef !== ctx.expectedSha) {
+            if (lockHeld()) {
+              await abortSyncSafely(mgit, ctx.lock?.gitDir ?? null, {
+                kind: "merge",
+                branch,
+                sha: ctx.expectedSha,
+              });
+              if (ctx.lock) clearLockSync(ctx.lock.lockPath, ctx.lock.owner);
+            }
+            ctx.onBranchMoved?.(ctx.expectedSha);
+            throw await unreviewedMovedHeadError(
+              deps,
+              repo,
+              branch,
+              ctx.taskKey,
+              ctx.expectedSha,
+              afterAttemptRef,
+              t,
+            );
+          }
           // A commit that did land is undone by the release's own copy restore,
           // which needs the lock's `sync:` line.
           const head = await git(deps, repo, ["rev-parse", "HEAD"], { allowFail: true });
@@ -2116,6 +2244,7 @@ interface ReleaseCopyRestore {
 function restorePendingReleaseCopy(
   deps: ReleaseDeps,
   row: ReleaseRow,
+  restoreHeadOverride?: string | null,
 ): Promise<string | null> {
   const { restore_owner: owner, restore_branch: branch, restore_lock_path: lockPath } = row;
   if (owner === null || branch === null || lockPath === null) {
@@ -2135,7 +2264,7 @@ function restorePendingReleaseCopy(
         lockPath,
         owner,
         branch,
-        row.restore_head,
+        row.restore_head ?? restoreHeadOverride ?? null,
         deps.t ?? T_RU,
         {
           repo: row.repo_path,
@@ -4178,7 +4307,7 @@ export async function runRelease(
     t,
   });
   if (coordinatorCopy) inst.activeReleaseCopies.add(owner);
-  const releaseRef: { id?: number; reserved?: boolean } = {};
+  const releaseRef: { id?: number; reserved?: boolean; abortedBranchSha?: string } = {};
   let copyRestore: ReleaseCopyRestore | undefined;
   let disposedDuringRun = false;
   try {
@@ -4314,7 +4443,11 @@ export async function runRelease(
           );
         } else {
           try {
-            const error = await restorePendingReleaseCopy(deps, row);
+            const error = await restorePendingReleaseCopy(
+              deps,
+              row,
+              row.restore_branch === branch ? releaseRef.abortedBranchSha : null,
+            );
             if (error && row.status === "failed") {
               deps.log?.warn?.(`orchestrator release: restore copy ${repo}: ${error}`);
             } else if (error) {
@@ -5256,7 +5389,7 @@ async function runReleaseSteps(
   },
   input: ReleaseInput,
   deps: ReleaseDeps,
-  releaseRef: { id?: number; reserved?: boolean },
+  releaseRef: { id?: number; reserved?: boolean; abortedBranchSha?: string },
 ): Promise<ReleaseResult> {
   const t = deps.t ?? T_RU;
   const now = deps.now ?? (() => Date.now());
@@ -5267,10 +5400,16 @@ async function runReleaseSteps(
   // нужны для сверки «опубликовано», а отказ обходится секундами, а не
   // полным прогоном sync + проверок.
   await git(deps, repo, ["fetch", "origin"], { timeoutMs: 180_000 });
-  const preSyncSha = await git(deps, repo, ["rev-parse", branch]);
-  // §64.7 п.6: both sides of the coming sync, before the branch is switched,
-  // merged or checked.
-  for (const ref of [preSyncSha, `refs/remotes/origin/${project.target.branch}`]) {
+  // §64.7 п.6 (r34.97): full `refs/heads/<branch>` prevents a same-named tag
+  // from shadowing the published branch; admit the coordinator's original HEAD
+  // too when the copy will be switched.
+  const preSyncSha = await git(deps, repo, ["rev-parse", `refs/heads/${branch}`]);
+  const admissionRefs = [
+    preSyncSha,
+    `refs/remotes/origin/${project.target.branch}`,
+    ...(ctx.copyRestore?.head ? [ctx.copyRestore.head] : []),
+  ];
+  for (const ref of new Set(admissionRefs)) {
     await requirePublicAdmission({
       store: deps.store, repoRoot: repo, ref, projectId: ctx.delegationProjectId, t,
     });
@@ -5379,15 +5518,25 @@ async function runReleaseSteps(
       });
       releaseRef.reserved = true;
     }
-    const onBranch = await git(
-      deps,
-      repo,
-      ["symbolic-ref", "--quiet", "--short", "HEAD"],
-      { allowFail: true },
-    );
-    if (onBranch !== branch) {
-      assertLockOwned(ctx.lockCtx.lockPath, ctx.lockCtx.owner, t);
-      await git(deps, repo, ["switch", branch]);
+    const mgit: MergeGit = (args, opts) =>
+      deps.cmd.run("git", ["-C", repo, ...args], {
+        timeoutMs: opts?.timeoutMs ?? 120_000,
+      });
+    assertLockOwned(ctx.lockCtx.lockPath, ctx.lockCtx.owner, t);
+    const sw = await switchToPinnedBranch(mgit, branch, preSyncSha);
+    if (!sw.ok) {
+      if (sw.kind === "moved") {
+        throw await unreviewedMovedHeadError(
+          deps,
+          repo,
+          branch,
+          taskKey,
+          preSyncSha,
+          sw.actualSha ?? "",
+          t,
+        );
+      }
+      throw new OrchestratorError("git-failed", sw.error);
     }
 
     // §2 шаг 0.1 (r11.4) / orchestrator §24.2 (r33.5): в том же плагине
@@ -5449,7 +5598,15 @@ async function runReleaseSteps(
         executor.merge_status === "merged"
           ? { ...project, sync: "merge" }
           : project,
-        { taskKey, expectedSha: preSyncSha, projectId: ctx.delegationProjectId, lock: ctx.lockCtx },
+        {
+          taskKey,
+          expectedSha: preSyncSha,
+          projectId: ctx.delegationProjectId,
+          lock: ctx.lockCtx,
+          onBranchMoved: (sha) => {
+            releaseRef.abortedBranchSha = sha;
+          },
+        },
       );
     deps.store.addReleasePipelineShas(release.id, pipelineShas);
     clearLockSync(ctx.lockCtx.lockPath, ctx.lockCtx.owner);

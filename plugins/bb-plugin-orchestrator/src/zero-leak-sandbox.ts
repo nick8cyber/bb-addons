@@ -949,6 +949,8 @@ export interface CreateSandboxOptions {
    * `git init`. The tree then comes from a private Git copy, because `git
    * archive` runs the smudge filters of the configuration it finds. */
   redactFiles?: boolean | RedactSnapshotFilesOptions;
+  /** @internal Test seam overriding snapshot `mkdtemp`. */
+  mkdtemp?: (prefix: string) => Promise<string>;
 }
 
 export interface SandboxHandle {
@@ -1392,125 +1394,127 @@ export async function createSnapshotSandbox(opts: CreateSandboxOptions): Promise
   const baseDir = await assertNoSymlinkPath(opts.baseDir ?? "/tmp");
   // `PublicGitUnsafeError` is passed on as it is: no snapshot exists yet.
   const copy = opts.redactFiles ? await openPrivateGitCopy(opts.repoRoot, baseDir) : null;
-  const sourceRoot = copy?.workTree ?? opts.repoRoot;
-  const runId = safeIdPart(opts.runId ?? randomBytes(4).toString("hex"), "run");
-  const prefix = path.join(baseDir, `bb-sandbox-${safeIdPart(opts.taskKey, "task")}-${runId}-`);
-  const sandboxDir = await mkdtemp(prefix);
-  const partial: Pick<
-    SandboxHandle,
-    "sandboxDir" | "hostGitDir" | "emptyMaskPath" | "manifestPath" | "patchPath"
-  > = {
-    sandboxDir,
-    hostGitDir: `${sandboxDir}.git-ref`,
-    emptyMaskPath: `${sandboxDir}.empty`,
-    manifestPath: `${sandboxDir}.manifest.json`,
-    patchPath: `${sandboxDir}.patch.diff`,
-  };
   try {
-    await chmod(sandboxDir, 0o700);
-    const confidentialPaths = [...(opts.confidentialPaths ?? [])].map(normalizeGlob).filter(Boolean);
-    const baseTree = await resolveBaseTree(sourceRoot, opts.baseSha);
-    const treeFiles = await listTreeFiles(sourceRoot, baseTree);
-    const { mounts, matched } = resolveConfidentialMounts(treeFiles, confidentialPaths);
-
-    await exportArchive(
-      sourceRoot,
-      baseTree,
-      [
-        ...confidentialExcludeArgs(confidentialPaths),
-        ...LOCK_AND_MAP_EXCLUDES,
-        ...CACHE_EXCLUDES,
-        ...SECRET_ENV_EXCLUDES,
-      ],
+    const sourceRoot = copy?.workTree ?? opts.repoRoot;
+    const runId = safeIdPart(opts.runId ?? randomBytes(4).toString("hex"), "run");
+    const prefix = path.join(baseDir, `bb-sandbox-${safeIdPart(opts.taskKey, "task")}-${runId}-`);
+    const sandboxDir = await (opts.mkdtemp ?? mkdtemp)(prefix);
+    const partial: Pick<
+      SandboxHandle,
+      "sandboxDir" | "hostGitDir" | "emptyMaskPath" | "manifestPath" | "patchPath"
+    > = {
       sandboxDir,
-    );
-    await physicalCleanup(sandboxDir, confidentialPaths);
-    await redactPackageManagerConfigs(sandboxDir, opts.dlp);
-    let redactedExcludedFiles: RedactedExcludedFile[] | undefined;
-    if (opts.redactFiles) {
-      const redactOpts = typeof opts.redactFiles === "object" ? opts.redactFiles : {};
-      redactedExcludedFiles = await redactSnapshotFiles(sandboxDir, opts.dlp, redactOpts);
+      hostGitDir: `${sandboxDir}.git-ref`,
+      emptyMaskPath: `${sandboxDir}.empty`,
+      manifestPath: `${sandboxDir}.manifest.json`,
+      patchPath: `${sandboxDir}.patch.diff`,
+    };
+    try {
+      await chmod(sandboxDir, 0o700);
+      const confidentialPaths = [...(opts.confidentialPaths ?? [])].map(normalizeGlob).filter(Boolean);
+      const baseTree = await resolveBaseTree(sourceRoot, opts.baseSha);
+      const treeFiles = await listTreeFiles(sourceRoot, baseTree);
+      const { mounts, matched } = resolveConfidentialMounts(treeFiles, confidentialPaths);
+
+      await exportArchive(
+        sourceRoot,
+        baseTree,
+        [
+          ...confidentialExcludeArgs(confidentialPaths),
+          ...LOCK_AND_MAP_EXCLUDES,
+          ...CACHE_EXCLUDES,
+          ...SECRET_ENV_EXCLUDES,
+        ],
+        sandboxDir,
+      );
+      await physicalCleanup(sandboxDir, confidentialPaths);
+      await redactPackageManagerConfigs(sandboxDir, opts.dlp);
+      let redactedExcludedFiles: RedactedExcludedFile[] | undefined;
+      if (opts.redactFiles) {
+        const redactOpts = typeof opts.redactFiles === "object" ? opts.redactFiles : {};
+        redactedExcludedFiles = await redactSnapshotFiles(sandboxDir, opts.dlp, redactOpts);
+      }
+      await initSandboxGit(sandboxDir);
+      // Host-owned reference copy BEFORE placeholders exist (§3.2 п.2 шаг 5).
+      await cp(path.join(sandboxDir, ".git"), partial.hostGitDir, {
+        recursive: true,
+        errorOnExist: true,
+        force: false,
+        verbatimSymlinks: true,
+      });
+      await chmod(partial.hostGitDir, 0o700);
+      // §3.2 п.2 шаг 6: the empty read-only mask (reads give exit 0 and 0
+      // bytes — no `/dev/null` nodev EACCES — writes fail with EROFS).
+      await writeNewFileNoFollow(partial.emptyMaskPath, "");
+      await chmod(partial.emptyMaskPath, 0o444);
+      const placeholderRelPaths = await createPlaceholders(sandboxDir, mounts);
+
+      const manifest: SandboxManifest = {
+        version: "1.0",
+        taskKey: opts.taskKey,
+        baseSha: opts.baseSha,
+        trust: "public",
+        createdAt: NORMALIZED_MTIME,
+        files: await manifestFiles(sandboxDir, new Set(placeholderRelPaths)),
+        excludes: [
+          {
+            category: "confidentialPaths",
+            reason: "confidential-path",
+            patterns: confidentialPaths,
+            matchedPaths: matched,
+          },
+          {
+            category: "lockFiles",
+            reason: "build-artifact-leak-prevention",
+            patterns: [...LOCK_FILE_PATTERNS],
+            matchedPaths: treeFiles.filter((f) => isLockFile(f) && !matched.includes(f)),
+          },
+          {
+            category: "sourceMaps",
+            reason: "build-artifact-leak-prevention",
+            patterns: [...SOURCE_MAP_PATTERNS],
+            matchedPaths: treeFiles.filter((f) => isSourceMap(f) && !isLockFile(f) && !matched.includes(f)),
+          },
+          {
+            category: "caches",
+            reason: "build-cache-leak-prevention",
+            patterns: [...CACHE_DIR_PATTERNS],
+            matchedPaths: treeFiles.filter(
+              (f) => cacheMatch(f) && !isLockFile(f) && !isSourceMap(f) && !matched.includes(f),
+            ),
+          },
+          ...(redactedExcludedFiles
+            ? [
+                {
+                  category: "redactFiles" as const,
+                  reason: "snapshot-redaction-excluded" as const,
+                  patterns: ["closed-path", "binary", "invalid-utf8", ">2MiB", "residual-finding", "filename-finding"],
+                  matchedPaths: redactedExcludedFiles.map((e) => e.path),
+                },
+              ]
+            : []),
+        ],
+        noMountCaches: [...NO_MOUNT_CACHES],
+        ...(redactedExcludedFiles ? { redactedExcludedFiles } : {}),
+      };
+      await writeNewFileNoFollow(partial.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+      return {
+        sandboxId: path.basename(sandboxDir).slice("bb-sandbox-".length),
+        ...partial,
+        baseSha: opts.baseSha,
+        taskKey: opts.taskKey,
+        confidentialPaths,
+        placeholderRelPaths,
+        confidentialMounts: mounts,
+        manifest,
+        ...(redactedExcludedFiles ? { redactedExcludedFiles } : {}),
+      };
+    } catch (error) {
+      await destroySnapshotSandbox(partial);
+      if (error instanceof SandboxError) throw error;
+      throw new SandboxError("sandbox-create-failed", "snapshot could not be created");
     }
-    await initSandboxGit(sandboxDir);
-    // Host-owned reference copy BEFORE placeholders exist (§3.2 п.2 шаг 5).
-    await cp(path.join(sandboxDir, ".git"), partial.hostGitDir, {
-      recursive: true,
-      errorOnExist: true,
-      force: false,
-      verbatimSymlinks: true,
-    });
-    await chmod(partial.hostGitDir, 0o700);
-    // §3.2 п.2 шаг 6: the empty read-only mask (reads give exit 0 and 0
-    // bytes — no `/dev/null` nodev EACCES — writes fail with EROFS).
-    await writeNewFileNoFollow(partial.emptyMaskPath, "");
-    await chmod(partial.emptyMaskPath, 0o444);
-    const placeholderRelPaths = await createPlaceholders(sandboxDir, mounts);
-
-    const manifest: SandboxManifest = {
-      version: "1.0",
-      taskKey: opts.taskKey,
-      baseSha: opts.baseSha,
-      trust: "public",
-      createdAt: NORMALIZED_MTIME,
-      files: await manifestFiles(sandboxDir, new Set(placeholderRelPaths)),
-      excludes: [
-        {
-          category: "confidentialPaths",
-          reason: "confidential-path",
-          patterns: confidentialPaths,
-          matchedPaths: matched,
-        },
-        {
-          category: "lockFiles",
-          reason: "build-artifact-leak-prevention",
-          patterns: [...LOCK_FILE_PATTERNS],
-          matchedPaths: treeFiles.filter((f) => isLockFile(f) && !matched.includes(f)),
-        },
-        {
-          category: "sourceMaps",
-          reason: "build-artifact-leak-prevention",
-          patterns: [...SOURCE_MAP_PATTERNS],
-          matchedPaths: treeFiles.filter((f) => isSourceMap(f) && !isLockFile(f) && !matched.includes(f)),
-        },
-        {
-          category: "caches",
-          reason: "build-cache-leak-prevention",
-          patterns: [...CACHE_DIR_PATTERNS],
-          matchedPaths: treeFiles.filter(
-            (f) => cacheMatch(f) && !isLockFile(f) && !isSourceMap(f) && !matched.includes(f),
-          ),
-        },
-        ...(redactedExcludedFiles
-          ? [
-              {
-                category: "redactFiles" as const,
-                reason: "snapshot-redaction-excluded" as const,
-                patterns: ["closed-path", "binary", "invalid-utf8", ">2MiB", "residual-finding", "filename-finding"],
-                matchedPaths: redactedExcludedFiles.map((e) => e.path),
-              },
-            ]
-          : []),
-      ],
-      noMountCaches: [...NO_MOUNT_CACHES],
-      ...(redactedExcludedFiles ? { redactedExcludedFiles } : {}),
-    };
-    await writeNewFileNoFollow(partial.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-
-    return {
-      sandboxId: path.basename(sandboxDir).slice("bb-sandbox-".length),
-      ...partial,
-      baseSha: opts.baseSha,
-      taskKey: opts.taskKey,
-      confidentialPaths,
-      placeholderRelPaths,
-      confidentialMounts: mounts,
-      manifest,
-      ...(redactedExcludedFiles ? { redactedExcludedFiles } : {}),
-    };
-  } catch (error) {
-    await destroySnapshotSandbox(partial);
-    if (error instanceof SandboxError) throw error;
-    throw new SandboxError("sandbox-create-failed", "snapshot could not be created");
   } finally {
     await copy?.close().catch(() => undefined);
   }

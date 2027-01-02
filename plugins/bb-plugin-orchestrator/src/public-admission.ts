@@ -77,6 +77,8 @@ export async function publicAdmission(input: {
   /** Decides what an unreadable ref means: a project that has public rounds
    * is refused, a project that never had any is left alone. */
   projectId?: string | null;
+  /** @internal Test seam overriding project Git calls. */
+  git?: (args: readonly [string, ...string[]], lines?: readonly string[]) => Promise<string[]>;
 }): Promise<PublicAdmission> {
   const { store } = input;
   const ref = input.ref.trim();
@@ -91,9 +93,11 @@ export async function publicAdmission(input: {
   const ownRounds = input.projectId != null &&
     [...origins.values()].flat().some((row) => row.project_id === input.projectId);
   const repoRoot = typeof input.repoRoot === "function" ? await input.repoRoot() : input.repoRoot;
-  const git = async (args: readonly [string, ...string[]], lines: readonly string[] = []) =>
-    (await projectGit(repoRoot!, args, { input: lines.map((line) => `${line}\n`).join("") }))
-      .stdout.toString("utf8").split("\n").filter(Boolean);
+  const git =
+    input.git ??
+    (async (args: readonly [string, ...string[]], lines: readonly string[] = []) =>
+      (await projectGit(repoRoot!, args, { input: lines.map((line) => `${line}\n`).join("") }))
+        .stdout.toString("utf8").split("\n").filter(Boolean));
   const sha = repoRoot && ref && !ref.startsWith("-")
     ? (await git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]).catch(() => []))[0]
     : undefined;
@@ -113,6 +117,11 @@ export async function publicAdmission(input: {
     const objects = await git(["cat-file", "--batch-check"], [...origins.keys()]);
     if (objects.length !== origins.size) throw new Error("incomplete answer");
     if (objects.every((line) => line.endsWith(" missing"))) return { admitted: true, sha: ownRounds ? sha : null };
+    // §64.7 п.6 (r34.97): a foreign repository that holds a known public object
+    // cannot be walked safely while shallow — `rev-list` exits 0 at the cut.
+    if (!ownRounds && (await git(["rev-parse", "--is-shallow-repository"]))[0] !== "false") {
+      return { admitted: false, sha, base: null };
+    }
 
     /** Children before parents. */
     const order: string[] = [];

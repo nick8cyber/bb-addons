@@ -613,12 +613,18 @@ export async function runMerge(
       );
     }
   }
-  // §64.7 п.6: the result and the branch it goes into, before the lock, the
-  // switch and the merge commit's hooks.
+  // §64.7 п.6 (r34.97): check result_sha, the copy's original HEAD (restore
+  // target on conflict/failure), and the merge target BEFORE the lock,
+  // `--dry-run`, switch or any hooks.
   await requirePublicAdmission({ store, repoRoot: repo, ref: resultSha, projectId: rowProjectId, t });
-  const admittedTip = await requirePublicAdmission({
-    store, repoRoot: repo, ref: requestedInto ? `refs/heads/${requestedInto}` : "HEAD", projectId: rowProjectId, t,
+  const admittedHead = await requirePublicAdmission({
+    store, repoRoot: repo, ref: "HEAD", projectId: rowProjectId, t,
   });
+  const admittedTip = requestedInto
+    ? await requirePublicAdmission({
+        store, repoRoot: repo, ref: `refs/heads/${requestedInto}`, projectId: rowProjectId, t,
+      })
+    : admittedHead;
   // §41.6 п.2: When `projectConfigs` is non-empty, resolve the repository's
   // canonical bb project fail-closed (no silent fallback on git/list failure or
   // ambiguity; clean no-match falls back to delegation.project_id with warning).
@@ -804,9 +810,17 @@ export async function runMerge(
       }
     }
 
-    // The branch has moved off the tip admitted above: it is not known what
-    // stands there now.
-    if (admittedTip && (await gitText(["rev-parse", `refs/heads/${into}`])).trim() !== admittedTip) {
+    // §64.7 п.6 (r34.97): verify both the copy's original HEAD and the merge
+    // target against the commits admitted before the lock. If neither was
+    // pinned (stand without public rounds), pin the tips read under the lock.
+    if (admittedHead && originalHead !== admittedHead) {
+      throw publicResultNotAdmitted(t);
+    }
+    const pinnedTargetSha =
+      into === currentBranch
+        ? originalHead
+        : (await gitText(["rev-parse", `refs/heads/${into}`])).trim();
+    if (admittedTip && pinnedTargetSha !== admittedTip) {
       throw publicResultNotAdmitted(t);
     }
 
@@ -886,19 +900,35 @@ export async function runMerge(
       };
     }
 
-    // Move the clean copy onto the target branch — only now, so refused
-    // calls leave the copy untouched. `git switch` takes a branch name
-    // only — a tag or ref form cannot shadow `into`.
+    // §64.7 п.6 (r34.97): merge in detached HEAD at `pinnedTargetSha`, then
+    // advance `refs/heads/<into>` via CAS `git update-ref` and attach HEAD
+    // without checkout. Never check out a branch by name.
     let conflictFiles: string[] | null = null;
     let failure: OrchestratorError | null = null;
-    let targetTip = "";
+    const targetTip = pinnedTargetSha;
     let mergeSucceeded = false;
     try {
       if (into !== currentBranch) {
+        const wtCheck = await branchCheckedOutElsewhere(git, into);
+        if (wtCheck.error) {
+          throw new OrchestratorError("git-failed", wtCheck.error);
+        }
+        if (wtCheck.checkedOut) {
+          throw new OrchestratorError(
+            "git-failed",
+            `branch ${into} is already checked out in another worktree`,
+          );
+        }
+        const curRef = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${into}`]);
+        if (curRef.exitCode !== 0 || curRef.stdout.trim() !== pinnedTargetSha) {
+          throw mergeTargetMovedError(into, pinnedTargetSha, t);
+        }
         assertLockOwned(lockPath, lockOwner, t);
-        await gitText(["switch", into]);
+        await gitText(["switch", "--detach", pinnedTargetSha]);
+      } else {
+        assertLockOwned(lockPath, lockOwner, t);
+        await gitText(["update-ref", "--no-deref", "HEAD", pinnedTargetSha]);
       }
-      targetTip = (await gitText(["rev-parse", "HEAD"])).trim();
       // §16.6 `threadIds`: off → the merge message drops the task key
       // (`merge r<N> (<sha7>)`) so a public-facing release scan never
       // trips over the pipeline's own commit.
@@ -922,8 +952,41 @@ export async function runMerge(
       );
 
       if (mergeRes.exitCode === 0) {
-        mergeSucceeded = true;
         const mergedSha = (await gitText(["rev-parse", "HEAD"])).trim();
+        assertLockOwned(lockPath, lockOwner, t);
+        const upd = await git([
+          "update-ref",
+          `refs/heads/${into}`,
+          mergedSha,
+          pinnedTargetSha,
+        ]);
+        if (upd.exitCode !== 0) {
+          throw mergeTargetMovedError(into, pinnedTargetSha, t);
+        }
+        mergeSucceeded = true;
+
+        // Attach HEAD back to `refs/heads/<into>` without checkout; if the
+        // branch moved right after CAS, keep HEAD detached on `mergedSha` and
+        // return a warning (the merge itself already landed).
+        let attachWarning: string | undefined;
+        const afterRef = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${into}`]);
+        const wtAfter = await branchCheckedOutElsewhere(git, into);
+        if (
+          afterRef.exitCode !== 0 ||
+          afterRef.stdout.trim() !== mergedSha ||
+          wtAfter.error ||
+          wtAfter.checkedOut
+        ) {
+          attachWarning = t("mg.headNotAttached", { into, sha: sha7(mergedSha) });
+        } else {
+          const sym = await git(["symbolic-ref", "HEAD", `refs/heads/${into}`]);
+          const attachedHead = sym.exitCode === 0 ? await git(["rev-parse", "HEAD"]) : null;
+          if (sym.exitCode !== 0 || !attachedHead || attachedHead.exitCode !== 0 || attachedHead.stdout.trim() !== mergedSha) {
+            await git(["update-ref", "--no-deref", "HEAD", mergedSha]).catch(() => {});
+            attachWarning = t("mg.headNotAttached", { into, sha: sha7(mergedSha) });
+          }
+        }
+
         store.setMerged(row.id, { into, sha: mergedSha });
         // §24.2 (r33.5): the task's staged feature is in the target
         // branch now — it stops guarding releases.
@@ -937,6 +1000,7 @@ export async function runMerge(
           into,
           mergeStatus: "merged",
           mergedSha,
+          ...(attachWarning ? { warning: attachWarning } : {}),
         };
       }
 
@@ -957,17 +1021,16 @@ export async function runMerge(
       }
     } catch (e) {
       if (isPluginDisposedError(e)) {
-        // §48.4 п.2–4 / §48.6 п.12: база закрылась во время или после git merge.
-        // Если сам merge уже создал коммит на другой ветке (--into), возвращаем
-        // копию на исходную ветку (только пока замок наш), не трогая коммит
-        // слияния; если merge не завершён — снимаем незавершённый merge/switch.
+        // §48.4 п.2–4 / §48.6 п.12 / §64.7 п.6: база закрылась во время или
+        // после git merge. Переход и восстановление идут только по закреплённому
+        // originalHead, без checkout по имени ветки.
         if (lockOwnedBy(lockPath, lockOwner)) {
           if (mergeSucceeded) {
             if (into !== currentBranch) {
-              await git(["switch", currentBranch]).catch(() => {});
+              await switchToPinnedBranch(git, currentBranch, originalHead).catch(() => {});
             }
           } else {
-            await restoreCopy(git, currentBranch, null, t).catch(() => {});
+            await restoreCopy(git, currentBranch, originalHead, t).catch(() => {});
           }
         }
         throw e;
@@ -1100,13 +1163,148 @@ export async function runMerge(
   }
 }
 
+function mergeTargetMovedError(into: string, expectedSha: string, t: T): OrchestratorError {
+  return new OrchestratorError(
+    "merge-target-moved",
+    t("mg.targetMoved", { into, expected: sha7(expectedSha) }),
+    t("mg.targetMovedHint"),
+  );
+}
+
+/** Check via `git worktree list --porcelain` whether `refs/heads/<branch>` is
+ * checked out in any worktree (called only when the current copy is NOT on
+ * `branch`). */
+async function branchCheckedOutElsewhere(
+  git: Git,
+  branch: string,
+): Promise<{ checkedOut: boolean; error?: string }> {
+  const wt = await git(["worktree", "list", "--porcelain"]);
+  if (wt.exitCode !== 0) {
+    return {
+      checkedOut: false,
+      error: `git worktree list --porcelain: ${(wt.stderr || wt.stdout).trim() || "no output"}`,
+    };
+  }
+  const needle = `branch refs/heads/${branch}`;
+  const checkedOut = wt.stdout.split("\n").some((line) => line.trim() === needle);
+  return { checkedOut };
+}
+
+export type SwitchToPinnedBranchResult =
+  | { ok: true }
+  | { ok: false; kind: "moved"; actualSha: string | null; error: string }
+  | { ok: false; kind: "checked-out-elsewhere"; error: string }
+  | { ok: false; kind: "git-error"; error: string };
+
 /**
- * §14: the coordinator copy must come back to `branch` at `head` with a
- * clean `git status` after any failed merge. `head = null` skips the
- * tip check — §16.6 release: when the copy already sat on the published
- * branch, its tip legitimately advanced (the sync merge is real work),
- * so only the branch and a clean status are verified. Returns a
- * description of what is still wrong, or null when the copy is restored.
+ * §64.7 п.6 (r34.97): switch the copy onto `refs/heads/<branch>` ONLY at the
+ * pinned `sha`, never by branch name:
+ * 1. Already on `refs/heads/<branch>` → verify `HEAD === sha`, no checkout.
+ * 2. Otherwise verify the branch is not checked out elsewhere and
+ *    `refs/heads/<branch> === sha` before touching the copy.
+ * 3. `git switch --detach <sha>`, then `git symbolic-ref HEAD refs/heads/<branch>`.
+ * 4. Re-verify `HEAD === sha`; if the branch moved in between, detach HEAD back
+ *    to `<sha>` without checkout (`git update-ref --no-deref HEAD <sha>`).
+ */
+export async function switchToPinnedBranch(
+  git: Git,
+  branch: string,
+  sha: string,
+): Promise<SwitchToPinnedBranchResult> {
+  const fullRef = `refs/heads/${branch}`;
+  const sym = await git(["symbolic-ref", "HEAD"]);
+  const onRef = sym.exitCode === 0 ? sym.stdout.trim() : "";
+  if (onRef === fullRef) {
+    const tip = await git(["rev-parse", "HEAD"]);
+    if (tip.exitCode !== 0) {
+      return {
+        ok: false,
+        kind: "git-error",
+        error: `git rev-parse HEAD: ${(tip.stderr || tip.stdout).trim() || "no output"}`,
+      };
+    }
+    const actualSha = tip.stdout.trim();
+    if (actualSha !== sha) {
+      return {
+        ok: false,
+        kind: "moved",
+        actualSha: actualSha || null,
+        error: `HEAD ${actualSha ? sha7(actualSha) : "?"} ≠ ${sha7(sha)}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  const wt = await branchCheckedOutElsewhere(git, branch);
+  if (wt.error) return { ok: false, kind: "git-error", error: wt.error };
+  if (wt.checkedOut) {
+    return {
+      ok: false,
+      kind: "checked-out-elsewhere",
+      error: `branch ${branch} is already checked out in another worktree`,
+    };
+  }
+
+  const ref = await git(["rev-parse", "--verify", "--quiet", fullRef]);
+  if (ref.exitCode !== 0) {
+    return {
+      ok: false,
+      kind: "moved",
+      actualSha: null,
+      error: `branch ${fullRef} is missing`,
+    };
+  }
+  const refSha = ref.stdout.trim();
+  if (refSha !== sha) {
+    return {
+      ok: false,
+      kind: "moved",
+      actualSha: refSha || null,
+      error: `branch ${fullRef} moved: ${refSha ? sha7(refSha) : "?"} ≠ ${sha7(sha)}`,
+    };
+  }
+
+  const sw = await git(["switch", "--detach", sha]);
+  if (sw.exitCode !== 0) {
+    return {
+      ok: false,
+      kind: "git-error",
+      error: `git switch --detach ${sha7(sha)}: ${(sw.stderr || sw.stdout).trim() || "no output"}`,
+    };
+  }
+
+  const attach = await git(["symbolic-ref", "HEAD", fullRef]);
+  if (attach.exitCode !== 0) {
+    return {
+      ok: false,
+      kind: "git-error",
+      error: `git symbolic-ref HEAD ${fullRef}: ${(attach.stderr || attach.stdout).trim() || "no output"}`,
+    };
+  }
+
+  const after = await git(["rev-parse", "HEAD"]);
+  const afterSha = after.exitCode === 0 ? after.stdout.trim() : "";
+  if (after.exitCode !== 0 || afterSha !== sha) {
+    await git(["update-ref", "--no-deref", "HEAD", sha]).catch(() => {});
+    return {
+      ok: false,
+      kind: "moved",
+      actualSha: afterSha || null,
+      error: `branch ${fullRef} moved during attach: ${afterSha ? sha7(afterSha) : "?"} ≠ ${sha7(sha)}`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * §14 + §64.7 п.6 (r34.97): the coordinator copy must come back to `branch` at
+ * `head` with a clean `git status` after any failed merge. Switching always
+ * goes through `switchToPinnedBranch` (by SHA, never by branch name). When
+ * `head = null` (release started on the published branch, or legacy lock
+ * without SHA), the branch's current tip is pinned only if a switch is needed.
+ * If the original branch moved while `head !== null`, the copy stays detached
+ * at `head` without checking out the moved branch tip, and an error string is
+ * returned (`copy-not-restored`).
  */
 export async function restoreCopy(
   git: Git,
@@ -1116,6 +1314,15 @@ export async function restoreCopy(
 ): Promise<string | null> {
   const merging = await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
   if (merging.exitCode === 0) {
+    if (head !== null) {
+      const sym = await git(["symbolic-ref", "HEAD"]);
+      if (sym.exitCode === 0 && sym.stdout.trim() === `refs/heads/${branch}`) {
+        const curHead = await git(["rev-parse", "HEAD"]);
+        if (curHead.exitCode !== 0 || curHead.stdout.trim() !== head) {
+          await git(["update-ref", "--no-deref", "HEAD", head]);
+        }
+      }
+    }
     const abort = await git(["merge", "--abort"]);
     if (abort.exitCode !== 0) {
       return (
@@ -1126,16 +1333,28 @@ export async function restoreCopy(
   }
   const onBranch = await git(["symbolic-ref", "HEAD"]);
   const onName =
-    onBranch.exitCode === 0
-      ? onBranch.stdout.trim().replace(/^refs\/heads\//, "")
+    onBranch.exitCode === 0 && onBranch.stdout.trim().startsWith("refs/heads/")
+      ? onBranch.stdout.trim().slice("refs/heads/".length)
       : "";
   if (onName !== branch) {
-    const sw = await git(["switch", branch]);
-    if (sw.exitCode !== 0) {
-      return (
-        `git switch ${branch}: ` +
-        `${(sw.stderr || sw.stdout).trim() || "no output"}`
-      );
+    let targetSha = head;
+    if (targetSha === null) {
+      const ref = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+      if (ref.exitCode !== 0 || !ref.stdout.trim()) {
+        return `branch refs/heads/${branch} is missing`;
+      }
+      targetSha = ref.stdout.trim();
+    }
+    const sw = await switchToPinnedBranch(git, branch, targetSha);
+    if (!sw.ok) {
+      if (sw.kind === "moved" && head !== null) {
+        const curSym = await git(["symbolic-ref", "HEAD"]);
+        const curTip = await git(["rev-parse", "HEAD"]);
+        if (curSym.exitCode === 0 || curTip.exitCode !== 0 || curTip.stdout.trim() !== head) {
+          await git(["switch", "--detach", head]);
+        }
+      }
+      return sw.error;
     }
   }
   const status = await git(["status", "--porcelain"]);
@@ -1420,9 +1639,113 @@ export function clearLockSync(lockPath: string, owner: string): void {
 }
 
 /**
- * §48.2 п.5: отмена незаписанного коммита `release` по 7-й строке `sync:…`.
- * Вызывается снятием протухшего замка, `restoreReleaseCopyLock` и `finally`
- * прерванного конвейера. Возвращает текст ошибки или null при успехе.
+ * §64.7 п.6 (r34.97): abort an in-progress `merge` or `rebase` without ever
+ * overwriting a moved `refs/heads/<branch>` or checking out its moved tree.
+ * When `refs/heads/<branch> !== sync.sha`:
+ * - merge: detach HEAD to `sync.sha` via `update-ref --no-deref`, then `merge --abort`
+ *   (or `reset --merge <sha>` if MERGE_HEAD is absent);
+ * - rebase: `rebase --quit`, ensure HEAD is detached, then `reset --merge <sha>`.
+ */
+export async function abortSyncSafely(
+  git: Git,
+  gitDir: string | null,
+  sync: { kind: "merge" | "rebase"; branch: string; sha: string },
+): Promise<{ error: string | null; branchMoved: boolean }> {
+  const ref = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${sync.branch}`]);
+  const branchMoved = ref.exitCode !== 0 || ref.stdout.trim() !== sync.sha;
+
+  if (sync.kind === "merge") {
+    const hasMerge = gitDir
+      ? existsSync(join(gitDir, "MERGE_HEAD"))
+      : (await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"])).exitCode === 0;
+    if (branchMoved) {
+      const detach = await git(["update-ref", "--no-deref", "HEAD", sync.sha]);
+      if (detach.exitCode !== 0) {
+        return {
+          branchMoved: true,
+          error: `git update-ref --no-deref HEAD ${sha7(sync.sha)}: ${(detach.stderr || detach.stdout).trim() || "no output"}`,
+        };
+      }
+      if (hasMerge) {
+        const abort = await git(["merge", "--abort"]);
+        if (abort.exitCode !== 0) {
+          return {
+            branchMoved: true,
+            error: `git merge --abort: ${(abort.stderr || abort.stdout).trim() || "no output"}`,
+          };
+        }
+      } else {
+        const reset = await git(["reset", "--merge", sync.sha]);
+        if (reset.exitCode !== 0) {
+          return {
+            branchMoved: true,
+            error: `git reset --merge ${sha7(sync.sha)}: ${(reset.stderr || reset.stdout).trim() || "no output"}`,
+          };
+        }
+      }
+      return { error: null, branchMoved: true };
+    }
+    if (hasMerge) {
+      const abort = await git(["merge", "--abort"]);
+      if (abort.exitCode !== 0) {
+        return {
+          branchMoved: false,
+          error: `git merge --abort: ${(abort.stderr || abort.stdout).trim() || "no output"}`,
+        };
+      }
+    }
+    return { error: null, branchMoved: false };
+  }
+
+  // rebase
+  const hasRebase = gitDir
+    ? existsSync(join(gitDir, "rebase-merge")) || existsSync(join(gitDir, "rebase-apply"))
+    : true;
+  if (branchMoved) {
+    if (hasRebase) {
+      const quit = await git(["rebase", "--quit"]);
+      if (quit.exitCode !== 0) {
+        return {
+          branchMoved: true,
+          error: `git rebase --quit: ${(quit.stderr || quit.stdout).trim() || "no output"}`,
+        };
+      }
+    }
+    const sym = await git(["symbolic-ref", "HEAD"]);
+    if (sym.exitCode === 0) {
+      const detach = await git(["update-ref", "--no-deref", "HEAD", sync.sha]);
+      if (detach.exitCode !== 0) {
+        return {
+          branchMoved: true,
+          error: `git update-ref --no-deref HEAD ${sha7(sync.sha)}: ${(detach.stderr || detach.stdout).trim() || "no output"}`,
+        };
+      }
+    }
+    const reset = await git(["reset", "--merge", sync.sha]);
+    if (reset.exitCode !== 0) {
+      return {
+        branchMoved: true,
+        error: `git reset --merge ${sha7(sync.sha)}: ${(reset.stderr || reset.stdout).trim() || "no output"}`,
+      };
+    }
+    return { error: null, branchMoved: true };
+  }
+  if (hasRebase) {
+    const abort = await git(["rebase", "--abort"]);
+    if (abort.exitCode !== 0) {
+      return {
+        branchMoved: false,
+        error: `git rebase --abort: ${(abort.stderr || abort.stdout).trim() || "no output"}`,
+      };
+    }
+  }
+  return { error: null, branchMoved: false };
+}
+
+/**
+ * §48.2 п.5 + §64.7 п.6 (r34.97): отмена незаписанного коммита `release` по
+ * 7-й строке `sync:…`. При незавершённом merge/rebase не перезаписывает
+ * сдвинувшуюся ветку и не раскладывает её чужое дерево.
  */
 export async function rollbackSyncState(
   git: Git,
@@ -1435,24 +1758,12 @@ export async function rollbackSyncState(
     existsSync(join(gitDir, "rebase-merge")) ||
     existsSync(join(gitDir, "rebase-apply"));
   if (hasMerge) {
-    const abort = await git(["merge", "--abort"]);
-    if (abort.exitCode !== 0) {
-      return (
-        `git merge --abort: ` +
-        `${(abort.stderr || abort.stdout).trim() || "no output"}`
-      );
-    }
-    return null;
+    const res = await abortSyncSafely(git, gitDir, { kind: "merge", branch: sync.branch, sha: sync.sha });
+    return res.error;
   }
   if (hasRebase) {
-    const abort = await git(["rebase", "--abort"]);
-    if (abort.exitCode !== 0) {
-      return (
-        `git rebase --abort: ` +
-        `${(abort.stderr || abort.stdout).trim() || "no output"}`
-      );
-    }
-    return null;
+    const res = await abortSyncSafely(git, gitDir, { kind: "rebase", branch: sync.branch, sha: sync.sha });
+    return res.error;
   }
   const headRes = await git(["rev-parse", "HEAD"]);
   if (headRes.exitCode !== 0) {
@@ -2015,12 +2326,19 @@ export async function restoreReleaseCopyLock(
       }
     }
     // §48.2 п.5: для копии координатора первый шаг — отмена sync:…
+    let restoreHead = head;
     if (lock.sync) {
       const gitDir = opts?.gitDir ?? dirname(lockPath);
       const syncErr = await rollbackSyncState(git, gitDir, lock.sync, t);
       if (syncErr) return syncErr;
+      if (restoreHead === null && branch === lock.sync.branch) {
+        const ref = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${lock.sync.branch}`]);
+        if (ref.exitCode !== 0 || ref.stdout.trim() !== lock.sync.sha) {
+          restoreHead = lock.sync.sha;
+        }
+      }
     }
-    const error = await restoreCopy(git, branch, head, t);
+    const error = await restoreCopy(git, branch, restoreHead, t);
     if (error) return error;
     if (readFileSync(lockPath, "utf8") !== content) {
       return `copy lock changed: ${lockPath}`;
@@ -2184,8 +2502,10 @@ export async function acquireCopyLock(
           throw inProgress("live git check unavailable");
         }
       }
-      // §48.2 п.4: сначала отмена sync:…, затем restoreCopy без сверки HEAD.
+      // §48.2 п.4 + §64.7 п.6: сначала отмена sync:…, затем restoreCopy по SHA
+      // из замка (`info.head`), чтобы не раскладывать сдвинувшуюся ветку по имени.
       let restored = false;
+      let restoreHead = info.head;
       if (info.sync) {
         const gitDir = opts.gitDir ?? dirname(lockPath);
         const syncErr = await rollbackSyncState(git, gitDir, info.sync, t);
@@ -2200,10 +2520,16 @@ export async function acquireCopyLock(
             t("mg.manualFixHint", { repo }),
           );
         }
+        if (restoreHead === null && info.branch === info.sync.branch) {
+          const ref = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${info.sync.branch}`]);
+          if (ref.exitCode !== 0 || ref.stdout.trim() !== info.sync.sha) {
+            restoreHead = info.sync.sha;
+          }
+        }
         restored = true;
       }
       if (info.branch) {
-        const restoreError = await restoreCopy(git, info.branch, null, t);
+        const restoreError = await restoreCopy(git, info.branch, restoreHead, t);
         if (restoreError) {
           throw new OrchestratorError(
             "copy-not-restored",
