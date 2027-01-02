@@ -304,6 +304,7 @@ acpCheck("models/unoffered-fails-honestly",
 
 // Probe throttle (§2.3 п.1): m4's `agy models` prints nothing, so its poll
 // always fails — two catalog reads in a row must still spawn it only once.
+process.env.AGY_GLOBAL_PROBE_SPACING_MS = "0";
 {
   const cli = join(acpData, "accounts", "m4", ".gemini", "antigravity-cli");
   mkdirSync(cli, { recursive: true });

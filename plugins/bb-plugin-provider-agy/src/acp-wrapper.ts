@@ -53,6 +53,9 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ACCOUNT_MODELS_TTL_MS,
+  COLD_PROBE_SPACING_MS,
+  COOLDOWN_LIFT_PROBE_MIN_INTERVAL_MS,
+  GLOBAL_PROBE_SPACING_MS,
   TOS_DISABLED_COOLDOWN_UNTIL_MS,
   accountByLabel,
   accountModelState,
@@ -62,8 +65,8 @@ import {
   conversationAccount,
   checkIneligibleBreaker,
   clearAccountGroupQuotaCooldown,
-  clearAccountProbeFailure,
   effectiveCooldownUntilMs,
+  getLastGlobalProbeAtMs,
   soonestCooldownEndMs,
   hasVerificationRequest,
   ineligibleCooldownMs,
@@ -79,6 +82,8 @@ import {
   isLicenseRefusal,
   isModelRefusal,
   isProbeParkingLimitReached,
+  isProbeStateBackedOff,
+  isProbeStateInFlight,
   isQuotaCooldownOnly,
   isTosDisabled,
   isValidationRequired,
@@ -88,19 +93,28 @@ import {
   markAccountCooldown,
   markAccountIneligible,
   markAccountModelUnsupported,
+  markAccountObservedParked,
   markAccountQuotaCooldown,
   markAccountUse,
   pickAccount,
   recentAgyAuthNetworkError,
   reconcileAccountQuotaCooldown,
-  recordAccountProbeFailure,
+  recordAccountModelProbeHeldRefusal,
+  recordAccountModelProbeParked,
+  recordAccountModelProbeSuccess,
+  recordAccountModelProbeUnrecognizedFailure,
   rememberConversation,
-  saveAccountModelRecord,
+  rollbackAccountModelProbeClaim,
   saveLedger,
+  setAccountModelsWarnLogger,
+  syncObservedParkedAccounts,
+  tryClaimAccountModelProbe,
   type AccountHome,
   type AccountLedgerEntry,
   type AccountModelCatalog,
   type AccountsLedger,
+  type ProbeClaimKind,
+  type ProbeClaimSnapshot,
 } from "./accounts.js";
 import {
   ACCOUNT_OPTION_ID,
@@ -2365,24 +2379,70 @@ interface ModelCatalog {
 }
 
 let modelCatalog: ModelCatalog | null = null;
+let modelDiskCacheMtimeMs: number | null = null;
 const MODEL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const modelDiskCachePath = (): string => join(dataDir, "acp-models-cache.json");
 
-function modelCacheStale(): boolean {
-  return (
+function invalidateModelCatalogCache(): void {
+  modelCatalog = null;
+  modelDiskCacheMtimeMs = null;
+  if (dataDir !== "") {
+    try {
+      unlinkSync(modelDiskCachePath());
+    } catch {}
+  }
+}
+
+/**
+ * Determine whether the in-memory model catalog is stale (§2.3 п.21, рев. 43):
+ * - `"ttl"`: absent or past 6h TTL (full refresh allowed);
+ * - `"disk"`: `dataDir !== ""` and `acp-models-cache.json` is missing on disk
+ *   or its `mtimeMs` is newer than `modelCatalog.atMs` AND differs from the
+ *   `mtimeMs` remembered from this process's own last read/write (rebuild from
+ *   `accounts-models.json` only, zero Google calls);
+ * - `"none"`: fresh.
+ */
+function modelCacheStaleReason(): "none" | "ttl" | "disk" {
+  if (
     modelCatalog === null ||
     Date.now() - modelCatalog.atMs > MODEL_CACHE_TTL_MS
-  );
+  ) {
+    return "ttl";
+  }
+  if (dataDir !== "") {
+    try {
+      const st = statSync(modelDiskCachePath());
+      if (
+        st.mtimeMs > modelCatalog.atMs &&
+        st.mtimeMs !== modelDiskCacheMtimeMs
+      ) {
+        return "disk";
+      }
+    } catch {
+      return "disk";
+    }
+  }
+  return "none";
+}
+
+function modelCacheStale(): boolean {
+  return modelCacheStaleReason() !== "none";
 }
 
 function loadModelDiskCache(): boolean {
+  if (dataDir === "") {
+    return false;
+  }
   try {
-    const parsed = JSON.parse(readFileSync(modelDiskCachePath(), "utf8")) as {
+    const path = modelDiskCachePath();
+    const st = statSync(path);
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as {
       raw?: { id: string; displayName: string }[];
       atMs?: number;
     };
     if (Array.isArray(parsed.raw) && parsed.raw.length > 0) {
       modelCatalog = { raw: parsed.raw, atMs: parsed.atMs ?? 0 };
+      modelDiskCacheMtimeMs = st.mtimeMs;
       return true;
     }
   } catch {
@@ -2395,12 +2455,31 @@ function saveModelDiskCache(): void {
   if (modelCatalog === null || dataDir === "") {
     return;
   }
+  const path = modelDiskCachePath();
+  // §2.3 п.21: rewrite only when the file is absent or its `raw` differs from
+  // the newly assembled catalog — otherwise two processes would ping-pong
+  // cache mtimes indefinitely.
+  try {
+    const existing = JSON.parse(readFileSync(path, "utf8")) as {
+      raw?: unknown;
+    };
+    if (
+      Array.isArray(existing.raw) &&
+      JSON.stringify(existing.raw) === JSON.stringify(modelCatalog.raw)
+    ) {
+      modelDiskCacheMtimeMs = statSync(path).mtimeMs;
+      return;
+    }
+  } catch {
+    // Missing or unreadable cache file — write below.
+  }
   try {
     writeFileSync(
-      modelDiskCachePath(),
+      path,
       `${JSON.stringify({ raw: modelCatalog.raw, atMs: modelCatalog.atMs })}\n`,
       "utf8",
     );
+    modelDiskCacheMtimeMs = statSync(path).mtimeMs;
   } catch {
     // Cache is an optimization.
   }
@@ -3099,12 +3178,71 @@ function buildModelListResult(
   return { models, selectedOnlyModels: [] };
 }
 
+/**
+ * Per-label budget of cold ACP discovery calls (`queryAcpSessionModels`)
+ * earned by failed `agy models` probes actually executed by THIS process
+ * (§2.3 п.21, ревизия 43). When a probe claim was refused and this process
+ * ran no `agy models` probe for the label, cold ACP is skipped.
+ */
+const coldAcpBudgetByLabel = new Map<string, number>();
+
+function grantColdAcpBudget(label: string): void {
+  coldAcpBudgetByLabel.set(label, (coldAcpBudgetByLabel.get(label) ?? 0) + 1);
+}
+
+function clearColdAcpBudget(label: string): void {
+  coldAcpBudgetByLabel.delete(label);
+}
+
+function consumeColdAcpBudget(label: string): boolean {
+  const cur = coldAcpBudgetByLabel.get(label) ?? 0;
+  if (cur <= 0) {
+    return false;
+  }
+  if (cur === 1) {
+    coldAcpBudgetByLabel.delete(label);
+  } else {
+    coldAcpBudgetByLabel.set(label, cur - 1);
+  }
+  return true;
+}
+
 function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
   return new Promise((resolve) => {
     // §2.3 п.1 (ревизия 13.2): `agy models` takes no --gemini-dir — the
     // account is addressed through HOME, like the per-account probes.
     const { env, home, label, bin, blockReason } = maintenanceEnvAndArgs();
+    const isPoolAccount =
+      label !== null && dataDir !== "" && accountsEnabled(process.env);
+    let claimSnapshot: ProbeClaimSnapshot | null = null;
+    if (isPoolAccount) {
+      const ledger = loadLedger(dataDir);
+      const entry = ledger.accounts[label];
+      if (
+        accountPriority(entry) <= 0 ||
+        entry?.parkedReason !== undefined ||
+        !locallyAvailable(ledger, label)
+      ) {
+        log(`models query skipped for ${label}: excluded by ledger/install`);
+        resolve([]);
+        return;
+      }
+      const claim = tryClaimAccountModelProbe(dataDir, label, {
+        kind: "normal",
+        urgent: true,
+        spacingMs: COLD_PROBE_SPACING_MS,
+      });
+      if (!claim.claimed) {
+        log(`models query skipped for ${label}: claim refused (${claim.reason})`);
+        resolve([]);
+        return;
+      }
+      claimSnapshot = claim.snapshot;
+    }
     if (bin === null) {
+      if (isPoolAccount && claimSnapshot !== null) {
+        rollbackAccountModelProbeClaim(dataDir, label, claimSnapshot, log);
+      }
       log(`models query skipped: ${blockReason ?? "install unavailable"}`);
       resolve([]);
       return;
@@ -3126,6 +3264,9 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
       );
     } catch (err) {
       settled = true;
+      if (isPoolAccount) {
+        grantColdAcpBudget(label);
+      }
       handleFailedAgyModelsProbe({
         label,
         exitText: "spawn-error",
@@ -3154,6 +3295,9 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
       }
       settled = true;
       clearTimeout(timer);
+      if (isPoolAccount) {
+        grantColdAcpBudget(label);
+      }
       handleFailedAgyModelsProbe({
         label,
         exitText: "spawn-error",
@@ -3170,10 +3314,14 @@ function queryAgyModels(): Promise<{ id: string; displayName: string }[]> {
       clearTimeout(timer);
       const raw = parseAgyModelsOutput(stdout);
       if (raw.length > 0) {
-        if (label !== null && dataDir !== "" && accountsEnabled(process.env)) {
-          clearAccountProbeFailure(dataDir, label);
+        if (isPoolAccount) {
+          clearColdAcpBudget(label);
+          recordAccountModelProbeSuccess(dataDir, label, raw, Date.now(), log);
         }
       } else {
+        if (isPoolAccount) {
+          grantColdAcpBudget(label);
+        }
         handleFailedAgyModelsProbe({
           label,
           exitText: code !== null ? String(code) : "signal",
@@ -3196,6 +3344,15 @@ let modelsProbeSeq = 0;
 function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]> {
   return new Promise((resolve) => {
     const { env, args, label, bin, blockReason } = maintenanceEnvAndArgs();
+    if (label !== null && dataDir !== "" && accountsEnabled(process.env)) {
+      if (!consumeColdAcpBudget(label)) {
+        log(
+          `acp models query skipped for ${label}: no failed agy models probe in this process`,
+        );
+        resolve([]);
+        return;
+      }
+    }
     if (bin === null) {
       log(`acp models query skipped: ${blockReason ?? "install unavailable"}`);
       resolve([]);
@@ -3430,49 +3587,148 @@ function queryAcpSessionModels(): Promise<{ id: string; displayName: string }[]>
 // Per-account model catalog (spec §2.3, ADR-0030)
 // ---------------------------------------------------------------------------
 
-/** Never more than two `agy models` children at once (§2.3). */
-const MAX_MODEL_PROBES = 2;
-/**
- * One probe attempt per label per interval (§2.3 п.1): a failed or empty
- * poll must not respawn `agy models` on every catalog read.
- */
-const MODEL_PROBE_MIN_INTERVAL_MS = 30 * 60 * 1000;
-/**
- * Out-of-band clarifying probe throttle after a `#3501` license refusal
- * (§2.3 п.11, ревизия 35, PLUG-613): bypasses the 30m normal throttle, but
- * limits parallel threads on the same account to at most one probe per 5m.
- */
-const LICENSE_PROBE_MIN_INTERVAL_MS = 5 * 60 * 1000;
+/** At most one `agy models` probe runs at a time in this process (§2.3 п.21). */
+const MAX_MODEL_PROBES = 1;
 /** Rolling stderr tail buffer kept for `agy models` failure diagnosis (§2.3 п.1). */
 const PROBE_STDERR_BUFFER_CHARS = 16_384;
 /** Redacted stderr tail length written to the probe failure log line (§2.3 п.1). */
 const PROBE_STDERR_LOG_CHARS = 400;
-
-const modelProbeLastAtMs = new Map<string, number>();
-const licenseProbeLastAtMs = new Map<string, number>();
-const modelProbes = {
-  running: 0,
-  runningLabels: new Set<string>(),
-  queued: new Set<string>(),
-  waiters: [] as (() => void)[],
-};
+/** Polling interval while waiting on another process's `in-flight` probe (§2.3 п.21). */
+const FOREIGN_IN_FLIGHT_POLL_MS = 250;
 
 /**
- * Load the per-account catalog and lazily (re)poll eligible accounts whose
- * record is missing or stale. Records outlive the TTL for selection —
- * staleness only queues a probe. Never polled (§2.3 п.1): priority 0
- * accounts, parked accounts (any parkedReason), and accounts cooling down
- * past the record's whole TTL for EVERY quota group (a long 3p-only
- * cooldown still leaves Gemini open, so such an account is polled). A
- * failed probe does not requeue the label until
- * MODEL_PROBE_MIN_INTERVAL_MS has passed.
+ * Background spacing between different accounts' probes (§2.3 п.21, рев. 43).
+ * Overridable in offline harnesses via `AGY_GLOBAL_PROBE_SPACING_MS` (integer >= 0).
+ */
+function backgroundProbeSpacingMs(): number {
+  const raw = process.env.AGY_GLOBAL_PROBE_SPACING_MS?.trim();
+  if (raw !== undefined && /^\d+$/u.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return GLOBAL_PROBE_SPACING_MS;
+}
+
+/** Random jitter added when arming the background probe timer (0..spacing/4). */
+function backgroundProbeJitterMs(spacingMs: number): number {
+  if (spacingMs <= 0) {
+    return 0;
+  }
+  const maxJitter = Math.floor(spacingMs / 4);
+  return Math.floor(Math.random() * (maxJitter + 1));
+}
+
+const modelProbes = {
+  running: 0,
+  runningLabel: null as string | null,
+  runningUrgent: false,
+  urgentQueue: new Map<string, ProbeClaimKind>(),
+  bgQueue: new Map<string, ProbeClaimKind>(),
+  urgentTimer: null as ReturnType<typeof setTimeout> | null,
+  bgTimer: null as ReturnType<typeof setTimeout> | null,
+  urgentWaiters: [] as (() => void)[],
+  progressListeners: new Set<() => void>(),
+};
+
+function hasLocalUrgentWork(): boolean {
+  return (
+    modelProbes.urgentQueue.size > 0 ||
+    (modelProbes.running > 0 && modelProbes.runningUrgent)
+  );
+}
+
+function notifyUrgentWaitersIfIdle(): void {
+  if (!hasLocalUrgentWork()) {
+    for (const waiter of modelProbes.urgentWaiters.splice(0)) {
+      waiter();
+    }
+  }
+}
+
+function demoteUrgentProbesToBackground(labels: readonly string[]): void {
+  let moved = false;
+  for (const label of labels) {
+    const kind = modelProbes.urgentQueue.get(label);
+    if (kind !== undefined) {
+      modelProbes.urgentQueue.delete(label);
+      if (
+        kind === "normal" &&
+        !modelProbes.bgQueue.has(label) &&
+        modelProbes.runningLabel !== label
+      ) {
+        modelProbes.bgQueue.set(label, "normal");
+      }
+      moved = true;
+    }
+  }
+  if (moved) {
+    notifyUrgentWaitersIfIdle();
+  }
+}
+
+/**
+ * Reconcile `parkedReason` in the ledger against `probeState.observedParked`
+ * (§2.3 п.21): stamps `observedParked: true` once when parked, and clears +
+ * resets `nextEligibleAtMs = 0` / `consecutiveFailures = 0` + invalidates the
+ * merged cache when `parkedReason` is removed. Queues the highest-priority
+ * unparked account urgently and the rest in the background.
+ */
+function syncObservedParked(ledger: AccountsLedger): boolean {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return false;
+  }
+  const accounts = listAccounts(dataDir);
+  const { unparked } = syncObservedParkedAccounts(
+    dataDir,
+    ledger,
+    accounts,
+    log,
+  );
+  if (unparked.length === 0) {
+    return false;
+  }
+  invalidateModelCatalogCache();
+  const now = Date.now();
+  const eligible = unparked
+    .filter((label) => {
+      const entry = ledger.accounts[label];
+      return (
+        accountPriority(entry) > 0 &&
+        entry?.parkedReason === undefined &&
+        locallyAvailable(ledger, label) &&
+        soonestCooldownEndMs(entry) - now <= ACCOUNT_MODELS_TTL_MS
+      );
+    })
+    .sort(
+      (a, b) =>
+        accountPriority(ledger.accounts[b]) -
+          accountPriority(ledger.accounts[a]) || a.localeCompare(b),
+    );
+  for (let i = 0; i < eligible.length; i += 1) {
+    enqueueModelProbe(eligible[i], {
+      kind: "normal",
+      urgent: i === 0,
+    });
+  }
+  return true;
+}
+
+/**
+ * Load the per-account catalog and lazily queue background refreshes for
+ * eligible accounts whose record is missing, stale, or explicitly reset
+ * (`probeState.nextEligibleAtMs === 0`). Never polled (§2.3 п.1): priority 0,
+ * parked accounts (any `parkedReason`), unavailable installs, and accounts
+ * cooling down past the record's whole TTL for every quota group.
  */
 function accountModelCatalog(): AccountModelCatalog {
   if (dataDir === "" || !accountsEnabled(process.env)) {
     return {};
   }
-  const catalog = loadAccountModels(dataDir);
   const ledger = loadLedger(dataDir);
+  syncObservedParked(ledger);
+  const catalog = loadAccountModels(dataDir);
   const now = Date.now();
   for (const account of listAccounts(dataDir)) {
     const entry = ledger.accounts[account.label];
@@ -3492,55 +3748,73 @@ function accountModelCatalog(): AccountModelCatalog {
     const record = Object.hasOwn(catalog, account.label)
       ? catalog[account.label]
       : undefined;
-    if (record !== undefined && now - record.atMs <= ACCOUNT_MODELS_TTL_MS) {
+    const ps = record?.probeState;
+    const explicitReset = ps !== undefined && ps.nextEligibleAtMs === 0;
+    const isFresh =
+      record !== undefined &&
+      record.raw.length > 0 &&
+      record.atMs > 0 &&
+      now - record.atMs <= ACCOUNT_MODELS_TTL_MS;
+    if (isFresh && !explicitReset) {
       continue;
     }
-    const lastProbe = modelProbeLastAtMs.get(account.label) ?? 0;
-    if (now - lastProbe < MODEL_PROBE_MIN_INTERVAL_MS) {
+    if (isProbeStateInFlight(ps, now) || isProbeStateBackedOff(ps, now)) {
       continue;
     }
-    queueModelProbe(account);
+    enqueueModelProbe(account.label, { kind: "normal", urgent: false });
   }
   return catalog;
 }
 
-function queueModelProbe(
-  account: AccountHome,
-  options: { front?: boolean } = {},
+function enqueueModelProbe(
+  label: string,
+  options: { kind?: ProbeClaimKind; urgent?: boolean; front?: boolean } = {},
 ): void {
-  if (
-    modelProbes.runningLabels.has(account.label) ||
-    modelProbes.queued.has(account.label)
-  ) {
+  const kind: ProbeClaimKind = options.kind ?? "normal";
+  const urgent =
+    options.urgent === true || kind === "license" || kind === "cooldown-lift";
+  if (modelProbes.runningLabel === label) {
+    if (urgent) {
+      modelProbes.runningUrgent = true;
+    }
     return;
   }
-  if (options.front === true) {
-    modelProbes.queued = new Set([account.label, ...modelProbes.queued]);
+  if (urgent) {
+    modelProbes.bgQueue.delete(label);
+    const existing = modelProbes.urgentQueue.get(label);
+    const mergedKind: ProbeClaimKind =
+      existing !== undefined && existing !== "normal" && kind === "normal"
+        ? existing
+        : kind;
+    if (options.front === true) {
+      const next = new Map<string, ProbeClaimKind>();
+      next.set(label, mergedKind);
+      for (const [k, v] of modelProbes.urgentQueue) {
+        if (k !== label) {
+          next.set(k, v);
+        }
+      }
+      modelProbes.urgentQueue = next;
+    } else if (existing === undefined || existing !== mergedKind) {
+      modelProbes.urgentQueue.set(label, mergedKind);
+    }
   } else {
-    modelProbes.queued.add(account.label);
+    if (modelProbes.urgentQueue.has(label) || modelProbes.bgQueue.has(label)) {
+      return;
+    }
+    modelProbes.bgQueue.set(label, kind);
   }
   pumpModelProbes();
 }
 
 /**
- * Queue an immediate out-of-band `agy models` probe at the front of the queue
- * after an account is cooled on a `#3501` license refusal (§2.3 п.11, рев. 35).
- * Bypasses the 30-minute normal throttle, keeps the 5-minute license throttle
- * and all §2.3 п.1 exclusions (priority 0, parkedReason, unavailable install,
- * max 2 concurrent probes, no duplicate if already running/queued).
+ * Queue an immediate out-of-band `agy models` probe at the front of the urgent
+ * queue after an account is cooled on a `#3501` license refusal (§2.3 пп. 11, 21).
+ * The 5-minute throttle, in-flight check, held-refusal 6h silence, and 1.5s
+ * spacing are enforced atomically in `tryClaimAccountModelProbe`.
  */
 function scheduleLicenseRefusalProbe(label: string): void {
   if (dataDir === "" || !accountsEnabled(process.env)) {
-    return;
-  }
-  if (modelProbes.runningLabels.has(label) || modelProbes.queued.has(label)) {
-    return;
-  }
-  const now = Date.now();
-  if (
-    now - (licenseProbeLastAtMs.get(label) ?? 0) <
-    LICENSE_PROBE_MIN_INTERVAL_MS
-  ) {
     return;
   }
   const ledger = loadLedger(dataDir);
@@ -3551,37 +3825,159 @@ function scheduleLicenseRefusalProbe(label: string): void {
   if (!locallyAvailable(ledger, label)) {
     return;
   }
-  const account = accountByLabel(listAccounts(dataDir), label);
-  if (account === null) {
+  if (accountByLabel(listAccounts(dataDir), label) === null) {
     return;
   }
-  licenseProbeLastAtMs.set(label, now);
-  queueModelProbe(account, { front: true });
+  enqueueModelProbe(label, { kind: "license", urgent: true, front: true });
+}
+
+function launchClaimedModelProbe(
+  account: AccountHome,
+  claimSnapshot: ProbeClaimSnapshot,
+  urgent: boolean,
+): void {
+  modelProbes.running += 1;
+  modelProbes.runningLabel = account.label;
+  modelProbes.runningUrgent = urgent;
+  runModelProbe(account, claimSnapshot, () => {
+    modelProbes.running -= 1;
+    modelProbes.runningLabel = null;
+    modelProbes.runningUrgent = false;
+    // Notify progress listeners BEFORE pumping so model-refusal early-stop can
+    // demote remaining urgent siblings before the next probe starts (§2.3 п.21).
+    for (const listener of [...modelProbes.progressListeners]) {
+      listener();
+    }
+    pumpModelProbes();
+    notifyUrgentWaitersIfIdle();
+  });
 }
 
 function pumpModelProbes(): void {
-  while (modelProbes.running < MAX_MODEL_PROBES && modelProbes.queued.size > 0) {
-    const label = modelProbes.queued.values().next().value;
-    if (label === undefined) {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return;
+  }
+  if (modelProbes.running >= MAX_MODEL_PROBES) {
+    return;
+  }
+
+  // Priority 1: urgent queue (cold start, model refusal, license, cooldown-lift, unpark).
+  while (modelProbes.urgentQueue.size > 0) {
+    if (modelProbes.urgentTimer !== null) {
+      clearTimeout(modelProbes.urgentTimer);
+      modelProbes.urgentTimer = null;
+    }
+    const first = modelProbes.urgentQueue.entries().next().value as
+      | [string, ProbeClaimKind]
+      | undefined;
+    if (first === undefined) {
       break;
     }
-    modelProbes.queued.delete(label);
+    const [label, kind] = first;
+    const ledger = loadLedger(dataDir);
+    const entry = ledger.accounts[label];
     const account = accountByLabel(listAccounts(dataDir), label);
-    if (account === null) {
+    const now = Date.now();
+    if (
+      account === null ||
+      accountPriority(entry) <= 0 ||
+      entry?.parkedReason !== undefined ||
+      !locallyAvailable(ledger, label) ||
+      (kind === "normal" &&
+        soonestCooldownEndMs(entry) - now > ACCOUNT_MODELS_TTL_MS)
+    ) {
+      modelProbes.urgentQueue.delete(label);
       continue;
     }
-    modelProbes.running += 1;
-    modelProbes.runningLabels.add(label);
-    runModelProbe(account, () => {
-      modelProbes.running -= 1;
-      modelProbes.runningLabels.delete(label);
-      pumpModelProbes();
-      if (modelProbes.running === 0 && modelProbes.queued.size === 0) {
-        for (const waiter of modelProbes.waiters.splice(0)) {
-          waiter();
-        }
-      }
+    const claim = tryClaimAccountModelProbe(dataDir, label, {
+      kind,
+      urgent: true,
+      spacingMs: COLD_PROBE_SPACING_MS,
+      nowMs: now,
     });
+    if (claim.claimed) {
+      modelProbes.urgentQueue.delete(label);
+      launchClaimedModelProbe(account, claim.snapshot, true);
+      return;
+    }
+    if (claim.reason === "spacing") {
+      // Keep the label in the urgent queue until its spacing slot opens.
+      const waitMs = Math.max(10, claim.retryAfterMs ?? COLD_PROBE_SPACING_MS);
+      modelProbes.urgentTimer = setTimeout(() => {
+        modelProbes.urgentTimer = null;
+        pumpModelProbes();
+      }, waitMs);
+      modelProbes.urgentTimer.unref?.();
+      return;
+    }
+    // Any other refusal (lock-busy, in-flight, fresh, backoff, throttle) drops the label.
+    modelProbes.urgentQueue.delete(label);
+  }
+
+  notifyUrgentWaitersIfIdle();
+
+  // Priority 2: background queue — single unref timer spaced by `lastGlobalProbeAtMs`.
+  if (modelProbes.bgTimer !== null) {
+    return;
+  }
+  while (modelProbes.bgQueue.size > 0) {
+    const first = modelProbes.bgQueue.entries().next().value as
+      | [string, ProbeClaimKind]
+      | undefined;
+    if (first === undefined) {
+      break;
+    }
+    const [label, kind] = first;
+    const spacingMs = backgroundProbeSpacingMs();
+    const now = Date.now();
+    const lastGlobal = getLastGlobalProbeAtMs(dataDir, now);
+    if (spacingMs > 0 && lastGlobal > 0 && now - lastGlobal < spacingMs) {
+      const delayMs =
+        Math.max(10, spacingMs - (now - lastGlobal)) +
+        backgroundProbeJitterMs(spacingMs);
+      modelProbes.bgTimer = setTimeout(() => {
+        modelProbes.bgTimer = null;
+        pumpModelProbes();
+      }, delayMs);
+      modelProbes.bgTimer.unref?.();
+      return;
+    }
+    const ledger = loadLedger(dataDir);
+    const entry = ledger.accounts[label];
+    const account = accountByLabel(listAccounts(dataDir), label);
+    if (
+      account === null ||
+      accountPriority(entry) <= 0 ||
+      entry?.parkedReason !== undefined ||
+      !locallyAvailable(ledger, label) ||
+      soonestCooldownEndMs(entry) - now > ACCOUNT_MODELS_TTL_MS
+    ) {
+      modelProbes.bgQueue.delete(label);
+      continue;
+    }
+    const claim = tryClaimAccountModelProbe(dataDir, label, {
+      kind,
+      urgent: false,
+      spacingMs,
+      nowMs: now,
+    });
+    if (claim.claimed) {
+      modelProbes.bgQueue.delete(label);
+      launchClaimedModelProbe(account, claim.snapshot, false);
+      return;
+    }
+    if (claim.reason === "spacing") {
+      const delayMs =
+        Math.max(10, claim.retryAfterMs ?? spacingMs) +
+        backgroundProbeJitterMs(spacingMs);
+      modelProbes.bgTimer = setTimeout(() => {
+        modelProbes.bgTimer = null;
+        pumpModelProbes();
+      }, delayMs);
+      modelProbes.bgTimer.unref?.();
+      return;
+    }
+    modelProbes.bgQueue.delete(label);
   }
 }
 
@@ -3732,16 +4128,18 @@ function handleFailedAgyModelsProbe(args: {
     const now = Date.now();
     const ledger = loadLedger(dataDir);
     if (ledger.accounts[label]?.parkedReason !== undefined) {
-      clearAccountProbeFailure(dataDir, label);
+      recordAccountModelProbeParked(dataDir, label, cause, now, log);
       return;
     }
     if (checkIneligibleBreaker(ledger, now, label)) {
+      recordAccountModelProbeHeldRefusal(dataDir, label, cause, now, log);
       log(
         `models probe: ineligible breaker open; not parking ${label} (${cause})`,
       );
       return;
     }
     if (isProbeParkingLimitReached(ledger, now)) {
+      recordAccountModelProbeHeldRefusal(dataDir, label, cause, now, log);
       log(
         `models probe: parking limit reached; not parking ${label} (${cause})`,
       );
@@ -3752,7 +4150,7 @@ function handleFailedAgyModelsProbe(args: {
       cause,
       diagnostic || `agy models probe refused (${cause})`,
     );
-    clearAccountProbeFailure(dataDir, label);
+    recordAccountModelProbeParked(dataDir, label, cause, now, log);
     log(
       `models probe: account ${label} parked (${cause}) on agy models refusal` +
         (cause === "validation-required"
@@ -3761,10 +4159,11 @@ function handleFailedAgyModelsProbe(args: {
     );
     return;
   }
-  const { failure, shouldAlert } = recordAccountProbeFailure(
+  const { failure, shouldAlert } = recordAccountModelProbeUnrecognizedFailure(
     dataDir,
     label,
     Date.now(),
+    log,
   );
   if (shouldAlert) {
     log(
@@ -3774,11 +4173,14 @@ function handleFailedAgyModelsProbe(args: {
   }
 }
 
-function runModelProbe(account: AccountHome, done: () => void): void {
-  modelProbeLastAtMs.set(account.label, Date.now());
+function runModelProbe(
+  account: AccountHome,
+  claimSnapshot: ProbeClaimSnapshot,
+  done: () => void,
+): void {
   // §6 п.6: the probe runs the account's own install binary — never the
-  // default's — and an unavailable install does not spawn at all (§5 п.3)
-  // and does not count as a probe failure (§2.3 п.1, ревизия 35).
+  // default's — and an unavailable install rolls back the pre-spawn claim
+  // without incrementing failures (§2.3 п.21, ревизия 43).
   const resolution =
     dataDir !== ""
       ? resolveInstall(
@@ -3790,6 +4192,7 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     resolution.kind === "unavailable" ||
     resolution.kind === "broken"
   ) {
+    rollbackAccountModelProbeClaim(dataDir, account.label, claimSnapshot, log);
     noteInstallUnavailable(account.label, resolution.reason);
     done();
     return;
@@ -3829,6 +4232,7 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     );
   } catch (err) {
     settled = true;
+    grantColdAcpBudget(account.label);
     handleFailedAgyModelsProbe({
       label: account.label,
       exitText: "spawn-error",
@@ -3857,6 +4261,7 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     }
     settled = true;
     clearTimeout(timer);
+    grantColdAcpBudget(account.label);
     handleFailedAgyModelsProbe({
       label: account.label,
       exitText: "spawn-error",
@@ -3875,18 +4280,39 @@ function runModelProbe(account: AccountHome, done: () => void): void {
     // An empty or failed answer never overwrites a previous valid record.
     // A valid catalog never parks the account regardless of stderr (§2.3 п.1).
     if (raw.length > 0) {
-      saveAccountModelRecord(dataDir, account.label, raw);
-      if (
+      clearColdAcpBudget(account.label);
+      recordAccountModelProbeSuccess(
+        dataDir,
+        account.label,
+        raw,
+        Date.now(),
+        log,
+      );
+      const missingInMemory =
         modelCatalog !== null &&
-        raw.some((r) => !modelCatalog!.raw.some((m) => m.id === r.id))
-      ) {
-        modelCatalog = null;
+        raw.some((r) => !modelCatalog!.raw.some((m) => m.id === r.id));
+      let missingOnDisk = false;
+      if (!missingInMemory && dataDir !== "") {
         try {
-          unlinkSync(modelDiskCachePath());
-        } catch {}
+          const disk = JSON.parse(
+            readFileSync(modelDiskCachePath(), "utf8"),
+          ) as { raw?: { id?: string }[] };
+          if (
+            Array.isArray(disk.raw) &&
+            raw.some((r) => !disk.raw!.some((m) => m?.id === r.id))
+          ) {
+            missingOnDisk = true;
+          }
+        } catch {
+          // No disk cache file.
+        }
+      }
+      if (missingInMemory || missingOnDisk) {
+        invalidateModelCatalogCache();
       }
       log(`models catalog for ${account.label}: ${raw.length} entries`);
     } else {
+      grantColdAcpBudget(account.label);
       handleFailedAgyModelsProbe({
         label: account.label,
         exitText: code !== null ? String(code) : "signal",
@@ -3898,72 +4324,141 @@ function runModelProbe(account: AccountHome, done: () => void): void {
   });
 }
 
-/** Wait for the refresh round a caller triggered to land on disk. */
-function waitModelProbes(): Promise<void> {
-  if (modelProbes.running === 0 && modelProbes.queued.size === 0) {
+function hasForeignInFlightOnDisk(labels: readonly string[]): boolean {
+  if (labels.length === 0 || dataDir === "") {
+    return false;
+  }
+  const catalog = loadAccountModels(dataDir);
+  const now = Date.now();
+  return labels.some(
+    (label) =>
+      label !== modelProbes.runningLabel &&
+      isProbeStateInFlight(catalog[label]?.probeState, now),
+  );
+}
+
+/** §2.3 п.9: a cold-start or model-refusal pick waits on urgent probes at most this long. */
+const MODEL_PICK_PROBE_WAIT_MS = 30_000;
+
+/**
+ * Wait for local urgent probes and any watched foreign `in-flight` probes on
+ * disk (polled every 250 ms), capped at `MODEL_PICK_PROBE_WAIT_MS` (30 s) and
+ * optionally stopping early when `stopWhen` becomes true (§2.3 п.21). Never
+ * waits on the background queue.
+ */
+function waitModelProbesBounded(options: {
+  watchLabels?: readonly string[];
+  stopWhen?: () => boolean;
+  demoteOnFinish?: readonly string[];
+} = {}): Promise<void> {
+  const watchLabels = options.watchLabels ?? [];
+  const stopWhen = options.stopWhen;
+  const demoteOnFinish = options.demoteOnFinish ?? [];
+
+  const isDone = (): boolean => {
+    if (stopWhen?.() === true) {
+      return true;
+    }
+    return !hasLocalUrgentWork() && !hasForeignInFlightOnDisk(watchLabels);
+  };
+
+  if (isDone()) {
+    if (demoteOnFinish.length > 0) {
+      demoteUrgentProbesToBackground(demoteOnFinish);
+    }
     return Promise.resolve();
   }
-  return new Promise((resolve) => {
-    modelProbes.waiters.push(resolve);
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      modelProbes.progressListeners.delete(check);
+      const idx = modelProbes.urgentWaiters.indexOf(check);
+      if (idx >= 0) {
+        modelProbes.urgentWaiters.splice(idx, 1);
+      }
+      if (demoteOnFinish.length > 0) {
+        demoteUrgentProbesToBackground(demoteOnFinish);
+      }
+      resolve();
+    };
+
+    const check = (): void => {
+      if (isDone()) {
+        finish();
+      }
+    };
+
+    modelProbes.progressListeners.add(check);
+    modelProbes.urgentWaiters.push(check);
+
+    if (watchLabels.length > 0) {
+      pollTimer = setInterval(check, FOREIGN_IN_FLIGHT_POLL_MS);
+      pollTimer.unref?.();
+    }
+
+    deadlineTimer = setTimeout(finish, MODEL_PICK_PROBE_WAIT_MS);
+    deadlineTimer.unref?.();
   });
 }
 
-/** §2.3 п.9: a cold-start pick waits on catalog probes at most this long. */
-const MODEL_PICK_PROBE_WAIT_MS = 30_000;
-
-/** waitModelProbes with the §2.3 п.9 overall cap. */
-function waitModelProbesBounded(): Promise<void> {
-  return Promise.race([
-    waitModelProbes(),
-    new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, MODEL_PICK_PROBE_WAIT_MS);
-      timer.unref?.();
-    }),
-  ]).then(() => undefined);
-}
-
 /**
- * §2.3 пп. 9–10: queue an `agy models` probe for one account when the
- * per-label throttle allows — used for accounts a refusal just disproved
- * and for cold-start picks over record-less/empty catalogs. The §2.3 п.1
- * exclusions apply: never a parked account.
+ * §2.3 п.10: queue a background `agy models` probe for an account a refusal
+ * just disproved (subject to §2.3 п.1 exclusions and shared claim п.21).
  */
 function maybeProbeCatalog(label: string): void {
   if (dataDir === "" || !accountsEnabled(process.env)) {
     return;
   }
-  const now = Date.now();
-  if (now - (modelProbeLastAtMs.get(label) ?? 0) < MODEL_PROBE_MIN_INTERVAL_MS) {
-    return;
-  }
   const ledger = loadLedger(dataDir);
-  if (ledger.accounts[label]?.parkedReason !== undefined) {
+  const entry = ledger.accounts[label];
+  if (accountPriority(entry) <= 0 || entry?.parkedReason !== undefined) {
     return;
   }
   if (!locallyAvailable(ledger, label)) {
     return;
   }
-  const account = accountByLabel(listAccounts(dataDir), label);
-  if (account !== null) {
-    queueModelProbe(account);
+  if (soonestCooldownEndMs(entry) - Date.now() > ACCOUNT_MODELS_TTL_MS) {
+    return;
+  }
+  if (accountByLabel(listAccounts(dataDir), label) !== null) {
+    enqueueModelProbe(label, { kind: "normal", urgent: false });
   }
 }
 
 /**
- * §2.3 п.9 cold start: no probe-eligible account's record names the family
- * while at least one has no usable record (absent or families: []) — the
- * pick must wait for `agy models` answers instead of guessing. Returns
- * true when probes worth waiting on were queued.
+ * §2.3 п.9 / п.21 cold start: no eligible account's record names `family`
+ * while at least one has no usable record (`raw` empty). Enqueues those
+ * recordless accounts into the urgent queue (1.5 s spacing, one at a time)
+ * and returns the labels worth waiting on (including foreign `in-flight`).
  */
-function coldStartNeedsProbes(family: string): boolean {
+function coldStartNeedsProbes(family: string): {
+  needsWait: boolean;
+  watchLabels: string[];
+} {
   if (dataDir === "" || !accountsEnabled(process.env)) {
-    return false;
+    return { needsWait: false, watchLabels: [] };
   }
   const ledger = loadLedger(dataDir);
   const catalog = accountModelCatalog();
   const now = Date.now();
   let supporter = false;
-  let waitWorthy = false;
+  const unknownLabels: string[] = [];
   for (const account of listAccounts(dataDir)) {
     const entry = ledger.accounts[account.label];
     if (accountPriority(entry) <= 0) {
@@ -3985,37 +4480,129 @@ function coldStartNeedsProbes(family: string): boolean {
       supporter = true;
       continue;
     }
-    // A record with no families is "unknown" (e.g. refusal marks on a
-    // virgin account): it must be probed like a missing one — and the
-    // pick waits on its probe whether it is queued, already running, or
-    // just throttled out (§2.3 п.9, ревизия 13.1). waitModelProbes
-    // resolves instantly when nothing is actually in flight, so a
-    // throttled unknown costs no real wait.
     if (record === undefined || record.families.length === 0) {
-      waitWorthy = true;
-      if (now - (modelProbeLastAtMs.get(account.label) ?? 0) >= MODEL_PROBE_MIN_INTERVAL_MS) {
-        queueModelProbe(account);
-      }
+      unknownLabels.push(account.label);
     }
   }
-  return !supporter && waitWorthy;
+  if (supporter || unknownLabels.length === 0) {
+    return { needsWait: false, watchLabels: [] };
+  }
+  const watchLabels: string[] = [];
+  for (const label of unknownLabels) {
+    const ps = catalog[label]?.probeState;
+    if (isProbeStateInFlight(ps, now)) {
+      watchLabels.push(label);
+      if (modelProbes.runningLabel === label) {
+        modelProbes.runningUrgent = true;
+      }
+      continue;
+    }
+    if (isProbeStateBackedOff(ps, now)) {
+      continue;
+    }
+    watchLabels.push(label);
+    enqueueModelProbe(label, { kind: "normal", urgent: true });
+  }
+  const needsWait =
+    watchLabels.length > 0 &&
+    (hasLocalUrgentWork() || hasForeignInFlightOnDisk(watchLabels));
+  return { needsWait, watchLabels };
 }
 
 /**
- * The union of every eligible account's `raw` catalog — deduped by id,
- * first displayName wins (§2.3) — or null while no account catalog record
- * exists at all, which keeps the legacy cold fallback alive.
+ * §2.3 п.5 / п.21 model-refusal urgent queue: only accounts with a stale or
+ * empty catalog whose previous catalog names `family` (or `raw` is empty),
+ * without a fresh `unsupported` mark for `family`. Ordered by `priority` desc,
+ * then label asc.
  */
-async function mergedAccountCatalog(): Promise<
-  { id: string; displayName: string }[] | null
-> {
+function queueModelRefusalUrgentProbes(
+  family: string,
+  excludeLabel: string | null,
+): string[] {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return [];
+  }
+  const ledger = loadLedger(dataDir);
+  const catalog = loadAccountModels(dataDir);
+  const now = Date.now();
+  const candidates = listAccounts(dataDir)
+    .filter((a) => {
+      if (excludeLabel !== null && a.label === excludeLabel) {
+        return false;
+      }
+      const entry = ledger.accounts[a.label];
+      if (accountPriority(entry) <= 0 || entry?.parkedReason !== undefined) {
+        return false;
+      }
+      if (!locallyAvailable(ledger, a.label)) {
+        return false;
+      }
+      if (soonestCooldownEndMs(entry) - now > ACCOUNT_MODELS_TTL_MS) {
+        return false;
+      }
+      const record = Object.hasOwn(catalog, a.label)
+        ? catalog[a.label]
+        : undefined;
+      // Already fresh? Not a stale candidate.
+      const isFresh =
+        record !== undefined &&
+        record.raw.length > 0 &&
+        record.atMs > 0 &&
+        now - record.atMs <= ACCOUNT_MODELS_TTL_MS;
+      if (isFresh) {
+        return false;
+      }
+      // Fresh unsupported mark disqualifies.
+      const marked =
+        record !== undefined && Object.hasOwn(record.unsupported, family)
+          ? record.unsupported[family]
+          : undefined;
+      if (typeof marked === "number" && now - marked <= ACCOUNT_MODELS_TTL_MS) {
+        return false;
+      }
+      // Either previous catalog named the family or raw is empty.
+      return (
+        record === undefined ||
+        record.raw.length === 0 ||
+        record.families.includes(family)
+      );
+    })
+    .sort(
+      (a, b) =>
+        accountPriority(ledger.accounts[b.label]) -
+          accountPriority(ledger.accounts[a.label]) ||
+        a.label.localeCompare(b.label),
+    );
+
+  const watchLabels: string[] = [];
+  for (const account of candidates) {
+    const ps = catalog[account.label]?.probeState;
+    if (modelProbes.runningLabel === account.label) {
+      modelProbes.runningUrgent = true;
+      watchLabels.push(account.label);
+      continue;
+    }
+    if (isProbeStateInFlight(ps, now)) {
+      watchLabels.push(account.label);
+      continue;
+    }
+    if (isProbeStateBackedOff(ps, now)) {
+      continue;
+    }
+    watchLabels.push(account.label);
+    enqueueModelProbe(account.label, { kind: "normal", urgent: true });
+  }
+  return watchLabels;
+}
+
+/** Merge eligible per-account `raw` catalogs currently on disk (no probes). */
+function mergeAccountCatalogsFromDisk(
+  ledger: AccountsLedger,
+): { id: string; displayName: string }[] | null {
   if (dataDir === "" || !accountsEnabled(process.env)) {
     return null;
   }
-  accountModelCatalog(); // kick the lazy refresh
-  await waitModelProbes();
   const fresh = loadAccountModels(dataDir);
-  const ledger = loadLedger(dataDir);
   const eligible = listAccounts(dataDir)
     .filter(
       (a) =>
@@ -4044,6 +4631,64 @@ async function mergedAccountCatalog(): Promise<
 }
 
 /**
+ * The union of every eligible account's `raw` catalog (§2.3 п.2, п.21):
+ * - When at least one eligible account already has a non-empty `raw`, returns
+ *   immediately WITHOUT waiting for probes and kicks stale refreshes in the
+ *   background.
+ * - When NO eligible account has any `raw` yet (true cold start), queues
+ *   urgent probes (1.5 s spacing, one at a time) and waits bounded to 30 s
+ *   (including foreign `in-flight` probes polled every 250 ms).
+ */
+async function mergedAccountCatalog(): Promise<
+  { id: string; displayName: string }[] | null
+> {
+  if (dataDir === "" || !accountsEnabled(process.env)) {
+    return null;
+  }
+  const ledger = loadLedger(dataDir);
+  syncObservedParked(ledger);
+  const immediate = mergeAccountCatalogsFromDisk(ledger);
+  if (immediate !== null) {
+    accountModelCatalog(); // kick stale refreshes in background without waiting
+    return immediate;
+  }
+  // True cold start: no eligible account has non-empty `raw`.
+  const catalog = loadAccountModels(dataDir);
+  const now = Date.now();
+  const eligible = listAccounts(dataDir)
+    .filter(
+      (a) =>
+        accountPriority(ledger.accounts[a.label]) > 0 &&
+        ledger.accounts[a.label]?.parkedReason === undefined &&
+        locallyAvailable(ledger, a.label) &&
+        soonestCooldownEndMs(ledger.accounts[a.label]) - now <=
+          ACCOUNT_MODELS_TTL_MS,
+    )
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const watchLabels: string[] = [];
+  for (const account of eligible) {
+    const ps = catalog[account.label]?.probeState;
+    if (isProbeStateInFlight(ps, now)) {
+      watchLabels.push(account.label);
+      if (modelProbes.runningLabel === account.label) {
+        modelProbes.runningUrgent = true;
+      }
+      continue;
+    }
+    if (isProbeStateBackedOff(ps, now)) {
+      continue;
+    }
+    watchLabels.push(account.label);
+    enqueueModelProbe(account.label, { kind: "normal", urgent: true });
+  }
+  await waitModelProbesBounded({
+    watchLabels,
+    demoteOnFinish: watchLabels,
+  });
+  return mergeAccountCatalogsFromDisk(loadLedger(dataDir));
+}
+
+/**
  * Can any eligible account serve the family right now? Catalog-less
  * accounts count — only a fresh catalog that lacks the family (or a fresh
  * refusal mark) disqualifies.
@@ -4069,7 +4714,30 @@ function poolOffersModel(
 }
 
 function handleModelList(id: JsonRpcId): void {
-  if (!modelCacheStale()) {
+  // §2.3 п.21: check for manual unpark even on the fresh-cache path using a
+  // read-only ledger load; writes nothing when nothing changed.
+  if (dataDir !== "" && accountsEnabled(process.env)) {
+    syncObservedParked(loadLedger(dataDir, { readOnly: true }));
+  }
+  const staleReason = modelCacheStaleReason();
+  if (staleReason === "none") {
+    sendResult(id, buildModelListResult());
+    return;
+  }
+  if (staleReason === "disk") {
+    // §2.3 п.21: disk-cache deletion or external update only rebuilds from
+    // `accounts-models.json` without querying Google. In direct/relay mode
+    // (no account catalogs), the in-memory catalog stays intact.
+    if (dataDir !== "" && accountsEnabled(process.env)) {
+      const merged = mergeAccountCatalogsFromDisk(
+        loadLedger(dataDir, { readOnly: true }),
+      );
+      if (merged !== null) {
+        modelCatalog = { raw: merged, atMs: Date.now() };
+        saveModelDiskCache();
+        accountModelCatalog();
+      }
+    }
     sendResult(id, buildModelListResult());
     return;
   }
@@ -5078,12 +5746,16 @@ function reconcileCooledAccountViaUsage(label: string): Promise<boolean> {
           threePartyLifted
         ) {
           log(`quota probe for ${label}: cooldown lifted via live /usage`);
-          // Subscription upgrade may also unlock Ultra/3P models — allow a
-          // fresh catalog probe if the existing record predates the lift.
+          // Subscription upgrade may also unlock Ultra/3P models — allow an
+          // urgent `cooldown-lift` probe when the catalog predates the lift
+          // (§2.3 п.21, ревизия 43).
           const catalogRec = loadAccountModels(dataDir)[label];
-          if (catalogRec === undefined || finishNow - catalogRec.atMs > 60_000) {
-            modelProbeLastAtMs.delete(label);
-            maybeProbeCatalog(label);
+          if (
+            catalogRec === undefined ||
+            catalogRec.raw.length === 0 ||
+            finishNow - catalogRec.atMs >= COOLDOWN_LIFT_PROBE_MIN_INTERVAL_MS
+          ) {
+            enqueueModelProbe(label, { kind: "cooldown-lift", urgent: true });
           }
         } else {
           log(
@@ -5138,12 +5810,14 @@ function freeSibling(
   }
   const ledger = loadLedger(dataDir);
   let accounts = listAccounts(dataDir);
+  let modelsForPick: AccountModelCatalog | undefined;
   if (options.freshModelOnly === true && session.model !== undefined) {
     // §2.3 п.10: a move after a model refusal may land only on an account
     // whose FRESH catalog names the family — stale records and unpolled
     // accounts are exactly the guesses that chained the live incident.
     const now = Date.now();
     const catalog = loadAccountModels(dataDir);
+    modelsForPick = catalog;
     accounts = accounts.filter((a) => {
       const record = Object.hasOwn(catalog, a.label)
         ? catalog[a.label]
@@ -5160,7 +5834,7 @@ function freeSibling(
   // last resort behind known supporters.
   const candidate = pickAccount(ledger, accounts, exclude, {
     family: session.model ?? null,
-    models: accountModelCatalog(),
+    models: modelsForPick ?? accountModelCatalog(),
     locallyAvailable: (label) => locallyAvailable(ledger, label),
   });
   if (candidate === null) {
@@ -5194,6 +5868,7 @@ function parkAccountPermanently(
   markAccountCooldown(ledger, label, TOS_DISABLED_COOLDOWN_UNTIL_MS, message);
   markAccountIneligible(ledger, label, { parkedReason: cause });
   saveLedger(dataDir, ledger);
+  markAccountObservedParked(dataDir, label, log);
 }
 
 /**
@@ -8226,12 +8901,19 @@ function retryDaemonSession(
     const { account } = freeSibling(session, session.accountLabel, {
       freshModelOnly: true,
     });
-    if (
-      account !== null ||
-      probeWaitSpent ||
-      (modelProbes.running === 0 && modelProbes.queued.size === 0)
-    ) {
+    if (account !== null || probeWaitSpent || family === undefined) {
       then(account);
+      return;
+    }
+    const urgentCandidates = queueModelRefusalUrgentProbes(
+      family,
+      session.accountLabel,
+    );
+    if (
+      urgentCandidates.length === 0 ||
+      (!hasLocalUrgentWork() && !hasForeignInFlightOnDisk(urgentCandidates))
+    ) {
+      then(null);
       return;
     }
     probeWaitSpent = true;
@@ -8239,7 +8921,13 @@ function retryDaemonSession(
       `thread ${session.threadId}: no fresh-catalog sibling offers ${family ?? "?"}; waiting on agy models probes before refusing`,
     );
     session.pendingInitId = id;
-    void waitModelProbesBounded().then(() => {
+    void waitModelProbesBounded({
+      watchLabels: urgentCandidates,
+      demoteOnFinish: urgentCandidates,
+      stopWhen: () =>
+        freeSibling(session, session.accountLabel, { freshModelOnly: true })
+          .account !== null,
+    }).then(() => {
       if (sessions.get(session.threadId) !== session || session.stopped) {
         return;
       }
@@ -8592,21 +9280,27 @@ function handleThreadStart(id: JsonRpcId, params: Record<string, unknown>): void
   session.model = earlySelection.modelId ?? session.model;
   session.reasoningLevel =
     earlySelection.reasoningLevel ?? session.reasoningLevel;
-  if (session.model !== undefined && coldStartNeedsProbes(session.model)) {
-    // §2.3 п.9: catalogs first, pick second — the request waits on the
-    // probe round (≤30 s) instead of spraying sessions across guesses.
-    log(
-      `thread ${threadId}: cold start — no account catalog names ${session.model}; waiting on agy models probes`,
-    );
-    session.pendingInitId = id;
-    void waitModelProbesBounded().then(() => {
-      if (sessions.get(threadId) !== session || session.stopped) {
-        return;
-      }
-      session.pendingInitId = null;
-      finishThreadStart(session, id, params);
-    });
-    return;
+  if (session.model !== undefined) {
+    const cold = coldStartNeedsProbes(session.model);
+    if (cold.needsWait) {
+      // §2.3 п.9: catalogs first, pick second — the request waits on the
+      // urgent probe round (≤30 s) instead of spraying sessions across guesses.
+      log(
+        `thread ${threadId}: cold start — no account catalog names ${session.model}; waiting on agy models probes`,
+      );
+      session.pendingInitId = id;
+      void waitModelProbesBounded({
+        watchLabels: cold.watchLabels,
+        demoteOnFinish: cold.watchLabels,
+      }).then(() => {
+        if (sessions.get(threadId) !== session || session.stopped) {
+          return;
+        }
+        session.pendingInitId = null;
+        finishThreadStart(session, id, params);
+      });
+      return;
+    }
   }
   finishThreadStart(session, id, params);
 }
@@ -10426,6 +11120,7 @@ export const experimental_providerBridge = {
         eventsOffset = 0;
       }
     } catch {}
+    setAccountModelsWarnLogger(log);
     ensureStarted();
     loadModelDiskCache();
     log(`acp wrapper started (dataDir=${context.dataDir})`);
@@ -10454,6 +11149,14 @@ export const experimental_providerBridge = {
     if (eventsDrainTimer !== null) {
       clearInterval(eventsDrainTimer);
       eventsDrainTimer = null;
+    }
+    if (modelProbes.urgentTimer !== null) {
+      clearTimeout(modelProbes.urgentTimer);
+      modelProbes.urgentTimer = null;
+    }
+    if (modelProbes.bgTimer !== null) {
+      clearTimeout(modelProbes.bgTimer);
+      modelProbes.bgTimer = null;
     }
     stopOrphanWatchdog();
     for (const session of [...sessions.values(), ...stoppingSessions.values()]) {

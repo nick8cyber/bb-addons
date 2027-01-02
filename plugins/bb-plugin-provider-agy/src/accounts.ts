@@ -14,10 +14,12 @@
  * that created it) with cooldowns on quota failures; the ledger survives
  * bridge restarts in accounts-state.json.
  */
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
   fstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -25,7 +27,9 @@ import {
   readdirSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 
@@ -1954,9 +1958,24 @@ export function isModelRefusal(message: string): boolean {
 // ---------------------------------------------------------------------------
 
 const ACCOUNTS_MODELS_FILE = "accounts-models.json";
+const ACCOUNTS_MODELS_LOCK_FILE = "accounts-models.json.lock";
 
 /** Same lifetime as the merged provider model cache: six hours. */
 export const ACCOUNT_MODELS_TTL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Shared probe claim, backoff, and spacing constants (§2.3 п.21, ревизия 43,
+ * PLUG-663).
+ */
+export const MODEL_PROBE_BACKOFF_BASE_MS = 30 * 60 * 1000;
+export const MODEL_PROBE_BACKOFF_MAX_MS = ACCOUNT_MODELS_TTL_MS;
+export const MODEL_PROBE_IN_FLIGHT_TTL_MS = 60_000;
+export const LICENSE_PROBE_MIN_INTERVAL_MS = 5 * 60 * 1000;
+export const COOLDOWN_LIFT_PROBE_MIN_INTERVAL_MS = 60_000;
+export const GLOBAL_PROBE_SPACING_MS = 60_000;
+export const COLD_PROBE_SPACING_MS = 1_500;
+export const ACCOUNT_MODELS_LOCK_TIMEOUT_MS = 500;
+export const ACCOUNT_MODELS_LOCK_STALE_MS = 15_000;
 
 /**
  * Consecutive unrecognized `agy models` probe failure thresholds
@@ -1973,6 +1992,22 @@ export interface AccountProbeFailure {
   loggedAtMs?: number;
 }
 
+export type AccountProbeOutcome =
+  | "in-flight"
+  | "ok"
+  | "validation-required"
+  | "tos-disabled"
+  | "unrecognized";
+
+export interface AccountProbeState {
+  lastAttemptAtMs: number;
+  lastLicenseAttemptAtMs?: number;
+  consecutiveFailures: number;
+  nextEligibleAtMs: number;
+  lastOutcome?: AccountProbeOutcome;
+  observedParked?: boolean;
+}
+
 export interface AccountModelRecord {
   /** What `agy models` printed for this account. */
   raw: { id: string; displayName: string }[];
@@ -1984,7 +2019,47 @@ export interface AccountModelRecord {
   atMs: number;
   /** Consecutive unrecognized `agy models` probe failure streak (§2.3 п.1). */
   probeFailure?: AccountProbeFailure;
+  /** Cross-process `agy models` probe claim/backoff state (§2.3 п.21). */
+  probeState?: AccountProbeState;
 }
+
+export type ProbeClaimKind = "normal" | "license" | "cooldown-lift";
+
+export interface ProbeClaimOptions {
+  kind?: ProbeClaimKind;
+  urgent?: boolean;
+  spacingMs?: number;
+  nowMs?: number;
+}
+
+export interface ProbeClaimSnapshot {
+  hadRecord: boolean;
+  previousProbeState: AccountProbeState | undefined;
+  previousLastGlobalProbeAtMs: number | undefined;
+  claimedAtMs: number;
+}
+
+export type ProbeClaimResult =
+  | { claimed: true; snapshot: ProbeClaimSnapshot }
+  | {
+      claimed: false;
+      reason:
+        | "lock-busy"
+        | "in-flight"
+        | "fresh"
+        | "backoff"
+        | "throttle"
+        | "spacing";
+      retryAfterMs?: number;
+    };
+
+const VALID_PROBE_OUTCOMES = new Set<AccountProbeOutcome>([
+  "in-flight",
+  "ok",
+  "validation-required",
+  "tos-disabled",
+  "unrecognized",
+]);
 
 function parseProbeFailure(raw: unknown): AccountProbeFailure | undefined {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -2014,6 +2089,132 @@ function parseProbeFailure(raw: unknown): AccountProbeFailure | undefined {
   return { count: rec.count, sinceMs: rec.sinceMs };
 }
 
+function parseProbeState(raw: unknown): AccountProbeState | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.lastAttemptAtMs !== "number" ||
+    !Number.isFinite(rec.lastAttemptAtMs) ||
+    rec.lastAttemptAtMs < 0 ||
+    typeof rec.consecutiveFailures !== "number" ||
+    !Number.isInteger(rec.consecutiveFailures) ||
+    rec.consecutiveFailures < 0 ||
+    typeof rec.nextEligibleAtMs !== "number" ||
+    !Number.isFinite(rec.nextEligibleAtMs) ||
+    rec.nextEligibleAtMs < 0
+  ) {
+    return undefined;
+  }
+  let lastLicenseAttemptAtMs: number | undefined;
+  if (rec.lastLicenseAttemptAtMs !== undefined) {
+    if (
+      typeof rec.lastLicenseAttemptAtMs !== "number" ||
+      !Number.isFinite(rec.lastLicenseAttemptAtMs) ||
+      rec.lastLicenseAttemptAtMs < 0
+    ) {
+      return undefined;
+    }
+    lastLicenseAttemptAtMs = rec.lastLicenseAttemptAtMs;
+  }
+  let lastOutcome: AccountProbeOutcome | undefined;
+  if (rec.lastOutcome !== undefined) {
+    if (
+      typeof rec.lastOutcome !== "string" ||
+      !VALID_PROBE_OUTCOMES.has(rec.lastOutcome as AccountProbeOutcome)
+    ) {
+      return undefined;
+    }
+    lastOutcome = rec.lastOutcome as AccountProbeOutcome;
+  }
+  let observedParked: boolean | undefined;
+  if (rec.observedParked !== undefined) {
+    if (typeof rec.observedParked !== "boolean") {
+      return undefined;
+    }
+    observedParked = rec.observedParked;
+  }
+  return {
+    lastAttemptAtMs: rec.lastAttemptAtMs,
+    ...(lastLicenseAttemptAtMs !== undefined ? { lastLicenseAttemptAtMs } : {}),
+    consecutiveFailures: rec.consecutiveFailures,
+    nextEligibleAtMs: rec.nextEligibleAtMs,
+    ...(lastOutcome !== undefined ? { lastOutcome } : {}),
+    ...(observedParked !== undefined ? { observedParked } : {}),
+  };
+}
+
+function parseLastGlobalProbeAtMs(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return raw;
+  }
+  return undefined;
+}
+
+/** Clock-skew guard (§2.3 п.21): future `lastAttemptAtMs` does not act. */
+function effectiveLastAttemptAtMs(
+  ps: AccountProbeState | undefined,
+  nowMs: number,
+): number {
+  if (
+    ps !== undefined &&
+    ps.lastAttemptAtMs > 0 &&
+    ps.lastAttemptAtMs <= nowMs
+  ) {
+    return ps.lastAttemptAtMs;
+  }
+  return 0;
+}
+
+/** Clock-skew guard (§2.3 п.21): future `lastLicenseAttemptAtMs` does not act. */
+function effectiveLastLicenseAttemptAtMs(
+  ps: AccountProbeState | undefined,
+  nowMs: number,
+): number {
+  if (
+    ps?.lastLicenseAttemptAtMs !== undefined &&
+    ps.lastLicenseAttemptAtMs > 0 &&
+    ps.lastLicenseAttemptAtMs <= nowMs
+  ) {
+    return ps.lastLicenseAttemptAtMs;
+  }
+  return 0;
+}
+
+/** Clock-skew guard (§2.3 п.21): `nextEligibleAtMs > now + 6h` does not act. */
+function effectiveNextEligibleAtMs(
+  ps: AccountProbeState | undefined,
+  nowMs: number,
+): number | undefined {
+  if (ps === undefined) {
+    return undefined;
+  }
+  if (ps.nextEligibleAtMs > nowMs + ACCOUNT_MODELS_TTL_MS) {
+    return undefined;
+  }
+  return ps.nextEligibleAtMs;
+}
+
+export function isProbeStateInFlight(
+  ps: AccountProbeState | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (ps?.lastOutcome !== "in-flight") {
+    return false;
+  }
+  const attempt = effectiveLastAttemptAtMs(ps, nowMs);
+  return attempt > 0 && nowMs - attempt < MODEL_PROBE_IN_FLIGHT_TTL_MS;
+}
+
+export function isProbeStateBackedOff(
+  ps: AccountProbeState | undefined,
+  nowMs = Date.now(),
+): boolean {
+  const next = effectiveNextEligibleAtMs(ps, nowMs);
+  return next !== undefined && next > 0 && nowMs < next;
+}
+
 export type AccountModelCatalog = Record<string, AccountModelRecord>;
 
 export type AccountModelState = "supports" | "unsupported" | "unknown";
@@ -2027,6 +2228,384 @@ export function modelFamilyOf(model: string): string {
   return base.length > 0 ? base : model;
 }
 
+// ---------------------------------------------------------------------------
+// Inter-process lock for accounts-models.json (§2.3 п.21, ревизия 43).
+// ---------------------------------------------------------------------------
+
+let accountModelsWarnLogger: ((msg: string) => void) | null = null;
+
+export function setAccountModelsWarnLogger(
+  logger: ((msg: string) => void) | null,
+): void {
+  accountModelsWarnLogger = logger;
+}
+
+const modelsLockWaitCell = new Int32Array(new SharedArrayBuffer(4));
+
+interface LockFilePayload {
+  pid?: unknown;
+  atMs?: unknown;
+  token?: unknown;
+}
+
+function readLockPayload(path: string): LockFilePayload | null {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as LockFilePayload;
+    }
+  } catch {
+    // Empty, half-written, or corrupt lock file.
+  }
+  return null;
+}
+
+function isLockPayloadFresh(
+  payload: LockFilePayload | null,
+  mtimeMs: number,
+  nowMs: number,
+): boolean {
+  if (
+    payload !== null &&
+    typeof payload.atMs === "number" &&
+    Number.isFinite(payload.atMs) &&
+    payload.atMs > 0
+  ) {
+    if (payload.atMs > nowMs) {
+      return true;
+    }
+    return nowMs - payload.atMs <= ACCOUNT_MODELS_LOCK_STALE_MS;
+  }
+  return nowMs - mtimeMs <= ACCOUNT_MODELS_LOCK_STALE_MS;
+}
+
+function lockOwnedBy(lockPath: string, token: string): boolean {
+  const payload = readLockPayload(lockPath);
+  return payload !== null && payload.token === token;
+}
+
+function releaseAccountModelsLock(lockPath: string, token: string): void {
+  const relPath = `${lockPath}.rel.${process.pid}.${randomBytes(8).toString("hex")}`;
+  try {
+    renameSync(lockPath, relPath);
+  } catch {
+    return;
+  }
+  const payload = readLockPayload(relPath);
+  if (payload !== null && payload.token === token) {
+    try {
+      unlinkSync(relPath);
+    } catch {}
+    return;
+  }
+  // Not our lock — restore it before removing the temporary name.
+  try {
+    linkSync(relPath, lockPath);
+  } catch {}
+  try {
+    unlinkSync(relPath);
+  } catch {}
+}
+
+function acquireAccountModelsLock(
+  lockPath: string,
+): { acquired: true; token: string } | { acquired: false } {
+  const deadline = Date.now() + ACCOUNT_MODELS_LOCK_TIMEOUT_MS;
+  for (;;) {
+    const token = randomBytes(16).toString("hex");
+    let fd: number | null = null;
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      const body = `${JSON.stringify({ pid: process.pid, atMs: Date.now(), token })}\n`;
+      writeSync(fd, body, undefined, "utf8");
+      closeSync(fd);
+      fd = null;
+      return { acquired: true, token };
+    } catch (error) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {}
+        releaseAccountModelsLock(lockPath, token);
+      }
+      const code =
+        error !== null && typeof error === "object" && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      if (code !== "EEXIST") {
+        return { acquired: false };
+      }
+    }
+
+    // Lock exists — check whether it is stale (> 15s) and safely steal it.
+    let stoleStale = false;
+    try {
+      const stat = statSync(lockPath);
+      const payload = readLockPayload(lockPath);
+      const now = Date.now();
+      if (!isLockPayloadFresh(payload, stat.mtimeMs, now)) {
+        const observedToken =
+          payload !== null &&
+          typeof payload.token === "string" &&
+          payload.token.length > 0
+            ? payload.token
+            : null;
+        const stolenPath = `${lockPath}.stale.${process.pid}.${randomBytes(8).toString("hex")}`;
+        try {
+          renameSync(lockPath, stolenPath);
+          let isTarget = false;
+          try {
+            const stolenStat = statSync(stolenPath);
+            const stolenPayload = readLockPayload(stolenPath);
+            if (observedToken !== null) {
+              isTarget =
+                stolenPayload !== null && stolenPayload.token === observedToken;
+            } else {
+              isTarget = !isLockPayloadFresh(
+                stolenPayload,
+                stolenStat.mtimeMs,
+                Date.now(),
+              );
+            }
+          } catch {
+            isTarget = false;
+          }
+          if (isTarget) {
+            try {
+              unlinkSync(stolenPath);
+            } catch {}
+            stoleStale = true;
+          } else {
+            // Another process replaced the stale lock with a live one — restore it.
+            try {
+              linkSync(stolenPath, lockPath);
+            } catch {}
+            try {
+              unlinkSync(stolenPath);
+            } catch {}
+          }
+        } catch {
+          // ENOENT: another process already stole or released it.
+          stoleStale = true;
+        }
+      }
+    } catch {
+      // Lock vanished between EEXIST and stat — retry immediately.
+      stoleStale = true;
+    }
+
+    if (stoleStale) {
+      if (Date.now() <= deadline) {
+        continue;
+      }
+      return { acquired: false };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { acquired: false };
+    }
+    const waitMs = Math.min(remaining, 10 + Math.floor(Math.random() * 31));
+    Atomics.wait(modelsLockWaitCell, 0, 0, waitMs);
+  }
+}
+
+interface RawAccountModelsDoc {
+  accounts: Record<string, Record<string, unknown>>;
+  lastGlobalProbeAtMs?: number;
+}
+
+function readRawAccountModelsDoc(path: string): RawAccountModelsDoc {
+  const parsed = readJsonFile<Record<string, unknown>>(path);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { accounts: {} };
+  }
+  const accounts: Record<string, Record<string, unknown>> = {};
+  const rawAccounts = parsed.accounts;
+  if (
+    rawAccounts !== null &&
+    typeof rawAccounts === "object" &&
+    !Array.isArray(rawAccounts)
+  ) {
+    for (const [label, rec] of Object.entries(
+      rawAccounts as Record<string, unknown>,
+    )) {
+      if (rec !== null && typeof rec === "object" && !Array.isArray(rec)) {
+        setOwn(accounts, label, { ...(rec as Record<string, unknown>) });
+      }
+    }
+  }
+  const lastGlobalProbeAtMs = parseLastGlobalProbeAtMs(
+    parsed.lastGlobalProbeAtMs,
+  );
+  return {
+    accounts,
+    ...(lastGlobalProbeAtMs !== undefined ? { lastGlobalProbeAtMs } : {}),
+  };
+}
+
+function serializeAccountModelsDoc(
+  doc: RawAccountModelsDoc,
+): Record<string, unknown> {
+  return {
+    accounts: doc.accounts,
+    ...(doc.lastGlobalProbeAtMs !== undefined
+      ? { lastGlobalProbeAtMs: doc.lastGlobalProbeAtMs }
+      : {}),
+  };
+}
+
+function withAccountModelsWrite<T>(
+  dataDir: string,
+  options: { requireLock: boolean; onWarn?: (msg: string) => void },
+  mutate: (doc: RawAccountModelsDoc) => { write: boolean; result: T },
+): { ok: true; result: T } | { ok: false } {
+  const modelsPath = join(dataDir, ACCOUNTS_MODELS_FILE);
+  const lockPath = join(dataDir, ACCOUNTS_MODELS_LOCK_FILE);
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const lock = acquireAccountModelsLock(lockPath);
+    if (!lock.acquired) {
+      if (options.requireLock) {
+        return { ok: false };
+      }
+      const warn = options.onWarn ?? accountModelsWarnLogger;
+      warn?.(
+        `accounts-models.json lock busy after ${ACCOUNT_MODELS_LOCK_TIMEOUT_MS}ms; writing without lock`,
+      );
+      const doc = readRawAccountModelsDoc(modelsPath);
+      const { write, result } = mutate(doc);
+      if (write) {
+        try {
+          writeJsonAtomic(modelsPath, serializeAccountModelsDoc(doc));
+        } catch {
+          // Instance-local file: a write failure must never take the bridge down.
+        }
+      }
+      return { ok: true, result };
+    }
+
+    let retry = false;
+    try {
+      const doc = readRawAccountModelsDoc(modelsPath);
+      const { write, result } = mutate(doc);
+      if (!write) {
+        return { ok: true, result };
+      }
+      // §2.3 п.21: verify we still own the lock right before writing.
+      if (!lockOwnedBy(lockPath, lock.token)) {
+        retry = true;
+      } else {
+        try {
+          writeJsonAtomic(modelsPath, serializeAccountModelsDoc(doc));
+        } catch {
+          if (options.requireLock) {
+            return { ok: false };
+          }
+        }
+        return { ok: true, result };
+      }
+    } finally {
+      releaseAccountModelsLock(lockPath, lock.token);
+    }
+    if (!retry) {
+      break;
+    }
+  }
+  if (!options.requireLock) {
+    const warn = options.onWarn ?? accountModelsWarnLogger;
+    warn?.(
+      `accounts-models.json lock lost before write; writing without lock`,
+    );
+    const doc = readRawAccountModelsDoc(modelsPath);
+    const { write, result } = mutate(doc);
+    if (write) {
+      try {
+        writeJsonAtomic(modelsPath, serializeAccountModelsDoc(doc));
+      } catch {}
+    }
+    return { ok: true, result };
+  }
+  return { ok: false };
+}
+
+function baseModelRecord(
+  previous: Record<string, unknown> | undefined,
+): {
+  raw: { id: string; displayName: string }[];
+  families: string[];
+  unsupported: Record<string, number>;
+  atMs: number;
+  probeFailure?: AccountProbeFailure;
+  probeState?: AccountProbeState;
+} {
+  const raw = Array.isArray(previous?.raw)
+    ? (previous.raw as unknown[])
+        .filter(
+          (e): e is { id: string; displayName?: unknown } =>
+            typeof e === "object" &&
+            e !== null &&
+            typeof (e as { id?: unknown }).id === "string",
+        )
+        .map((e) => ({
+          id: e.id,
+          displayName:
+            typeof e.displayName === "string" ? e.displayName : e.id,
+        }))
+    : [];
+  const families = Array.isArray(previous?.families)
+    ? (previous.families as unknown[]).filter(
+        (f): f is string => typeof f === "string",
+      )
+    : [];
+  const unsupported: Record<string, number> = {};
+  if (
+    previous?.unsupported !== null &&
+    typeof previous?.unsupported === "object" &&
+    !Array.isArray(previous?.unsupported)
+  ) {
+    for (const [k, v] of Object.entries(
+      previous.unsupported as Record<string, unknown>,
+    )) {
+      if (typeof v === "number" && Number.isFinite(v)) {
+        setOwn(unsupported, k, v);
+      }
+    }
+  }
+  const atMs =
+    typeof previous?.atMs === "number" && Number.isFinite(previous.atMs)
+      ? previous.atMs
+      : 0;
+  const probeFailure = parseProbeFailure(previous?.probeFailure);
+  const probeState = parseProbeState(previous?.probeState);
+  return {
+    raw,
+    families,
+    unsupported,
+    atMs,
+    ...(probeFailure !== undefined ? { probeFailure } : {}),
+    ...(probeState !== undefined ? { probeState } : {}),
+  };
+}
+
+/**
+ * Effective `lastGlobalProbeAtMs` from `accounts-models.json` (§2.3 п.21).
+ * Absent, malformed, or future timestamps return 0 (do not act).
+ */
+export function getLastGlobalProbeAtMs(
+  dataDir: string,
+  nowMs = Date.now(),
+): number {
+  const parsed = readJsonFile<Record<string, unknown>>(
+    join(dataDir, ACCOUNTS_MODELS_FILE),
+  );
+  const raw = parseLastGlobalProbeAtMs(parsed?.lastGlobalProbeAtMs);
+  if (raw !== undefined && raw > 0 && raw <= nowMs) {
+    return raw;
+  }
+  return 0;
+}
+
 /**
  * Per-account model records keyed by label. A record older than the
  * six-hour TTL is STILL returned (§2.3 п.1): it stays valid for selection
@@ -2036,7 +2615,7 @@ export function modelFamilyOf(model: string): string {
  */
 export function loadAccountModels(dataDir: string): AccountModelCatalog {
   const parsed =
-    readJsonFile<{ accounts?: AccountModelCatalog }>(
+    readJsonFile<{ accounts?: Record<string, Record<string, unknown>> }>(
       join(dataDir, ACCOUNTS_MODELS_FILE),
     )?.accounts ?? {};
   const now = Date.now();
@@ -2052,116 +2631,391 @@ export function loadAccountModels(dataDir: string): AccountModelCatalog {
       continue;
     }
     const unsupported: Record<string, number> = {};
-    for (const [family, atMs] of Object.entries(rec.unsupported ?? {})) {
+    for (const [family, atMs] of Object.entries(
+      (rec.unsupported as Record<string, unknown>) ?? {},
+    )) {
       if (typeof atMs === "number" && now - atMs <= ACCOUNT_MODELS_TTL_MS) {
         setOwn(unsupported, family, atMs);
       }
     }
     const probeFailure = parseProbeFailure(rec.probeFailure);
+    const probeState = parseProbeState(rec.probeState);
     setOwn(out, label, {
-      raw: rec.raw.filter(
-        (e): e is { id: string; displayName: string } =>
-          typeof e === "object" && e !== null && typeof e.id === "string",
-      ).map((e) => ({
-        id: e.id,
-        displayName:
-          typeof e.displayName === "string" ? e.displayName : e.id,
-      })),
-      families: rec.families.filter((f): f is string => typeof f === "string"),
+      raw: (rec.raw as unknown[])
+        .filter(
+          (e): e is { id: string; displayName?: unknown } =>
+            typeof e === "object" &&
+            e !== null &&
+            typeof (e as { id?: unknown }).id === "string",
+        )
+        .map((e) => ({
+          id: e.id,
+          displayName:
+            typeof e.displayName === "string" ? e.displayName : e.id,
+        })),
+      families: (rec.families as unknown[]).filter(
+        (f): f is string => typeof f === "string",
+      ),
       unsupported,
       atMs: rec.atMs,
       ...(probeFailure !== undefined ? { probeFailure } : {}),
+      ...(probeState !== undefined ? { probeState } : {}),
     });
   }
   return out;
 }
 
-function writeAccountModels(
+/**
+ * Atomically claim an `agy models` probe for `label` BEFORE `spawn` under
+ * `accounts-models.json.lock` (§2.3 п.21, ревизия 43). Fail-closed: if the
+ * lock cannot be acquired or a filesystem error occurs, returns
+ * `{ claimed: false, reason: "lock-busy" }` and `agy models` must not run.
+ */
+export function tryClaimAccountModelProbe(
   dataDir: string,
-  mutate: (accounts: AccountModelCatalog) => void,
-): void {
-  const path = join(dataDir, ACCOUNTS_MODELS_FILE);
-  const accounts = { ...(readJsonFile<{ accounts?: AccountModelCatalog }>(path)?.accounts ?? {}) };
-  mutate(accounts);
-  try {
-    writeJsonAtomic(path, { accounts });
-  } catch {
-    // Instance-local file: a write failure must never take the bridge down.
+  label: string,
+  options: ProbeClaimOptions = {},
+): ProbeClaimResult {
+  const now = options.nowMs ?? Date.now();
+  const kind: ProbeClaimKind = options.kind ?? "normal";
+  const urgent =
+    options.urgent === true || kind === "license" || kind === "cooldown-lift";
+  const spacingMs =
+    options.spacingMs !== undefined
+      ? options.spacingMs
+      : urgent
+        ? COLD_PROBE_SPACING_MS
+        : GLOBAL_PROBE_SPACING_MS;
+
+  const outcome = withAccountModelsWrite<ProbeClaimResult>(
+    dataDir,
+    { requireLock: true },
+    (doc) => {
+      const prevRaw = Object.hasOwn(doc.accounts, label)
+        ? doc.accounts[label]
+        : undefined;
+      const base = baseModelRecord(prevRaw);
+      const ps = base.probeState;
+
+      // 1. In-flight check (all kinds): refuse if another probe is active < 60s.
+      const lastAttempt = effectiveLastAttemptAtMs(ps, now);
+      if (
+        ps?.lastOutcome === "in-flight" &&
+        lastAttempt > 0 &&
+        now - lastAttempt < MODEL_PROBE_IN_FLIGHT_TTL_MS
+      ) {
+        return {
+          write: false,
+          result: {
+            claimed: false,
+            reason: "in-flight",
+            retryAfterMs: MODEL_PROBE_IN_FLIGHT_TTL_MS - (now - lastAttempt),
+          },
+        };
+      }
+
+      // 2. Fresh catalog check.
+      const explicitReset = ps !== undefined && ps.nextEligibleAtMs === 0;
+      const hasRaw = base.raw.length > 0 && base.atMs > 0;
+      if (kind === "normal") {
+        if (
+          hasRaw &&
+          now - base.atMs <= ACCOUNT_MODELS_TTL_MS &&
+          !explicitReset
+        ) {
+          return {
+            write: false,
+            result: { claimed: false, reason: "fresh" },
+          };
+        }
+      } else if (kind === "cooldown-lift") {
+        if (
+          hasRaw &&
+          now - base.atMs < COOLDOWN_LIFT_PROBE_MIN_INTERVAL_MS
+        ) {
+          return {
+            write: false,
+            result: { claimed: false, reason: "fresh" },
+          };
+        }
+      }
+
+      // 3. Backoff check (`now < nextEligibleAtMs`).
+      const nextEligible = effectiveNextEligibleAtMs(ps, now);
+      if (kind === "normal") {
+        if (nextEligible !== undefined && nextEligible > 0 && now < nextEligible) {
+          return {
+            write: false,
+            result: {
+              claimed: false,
+              reason: "backoff",
+              retryAfterMs: nextEligible - now,
+            },
+          };
+        }
+      } else {
+        // license & cooldown-lift: refuse only when held on validation-required / tos-disabled.
+        if (
+          (ps?.lastOutcome === "validation-required" ||
+            ps?.lastOutcome === "tos-disabled") &&
+          nextEligible !== undefined &&
+          nextEligible > 0 &&
+          now < nextEligible
+        ) {
+          return {
+            write: false,
+            result: {
+              claimed: false,
+              reason: "backoff",
+              retryAfterMs: nextEligible - now,
+            },
+          };
+        }
+      }
+
+      // 4. Kind-specific own throttle.
+      if (kind === "license") {
+        const lastLicense = effectiveLastLicenseAttemptAtMs(ps, now);
+        if (
+          lastLicense > 0 &&
+          now - lastLicense < LICENSE_PROBE_MIN_INTERVAL_MS
+        ) {
+          return {
+            write: false,
+            result: {
+              claimed: false,
+              reason: "throttle",
+              retryAfterMs: LICENSE_PROBE_MIN_INTERVAL_MS - (now - lastLicense),
+            },
+          };
+        }
+      } else if (kind === "cooldown-lift") {
+        if (
+          lastAttempt > 0 &&
+          now - lastAttempt < COOLDOWN_LIFT_PROBE_MIN_INTERVAL_MS
+        ) {
+          return {
+            write: false,
+            result: {
+              claimed: false,
+              reason: "throttle",
+              retryAfterMs:
+                COOLDOWN_LIFT_PROBE_MIN_INTERVAL_MS - (now - lastAttempt),
+            },
+          };
+        }
+      }
+
+      // 5. Global spacing from `lastGlobalProbeAtMs`.
+      const lastGlobal =
+        doc.lastGlobalProbeAtMs !== undefined &&
+        doc.lastGlobalProbeAtMs > 0 &&
+        doc.lastGlobalProbeAtMs <= now
+          ? doc.lastGlobalProbeAtMs
+          : 0;
+      if (spacingMs > 0 && lastGlobal > 0 && now - lastGlobal < spacingMs) {
+        return {
+          write: false,
+          result: {
+            claimed: false,
+            reason: "spacing",
+            retryAfterMs: spacingMs - (now - lastGlobal),
+          },
+        };
+      }
+
+      // Claim granted: persist in-flight state BEFORE spawn.
+      const snapshot: ProbeClaimSnapshot = {
+        hadRecord: prevRaw !== undefined,
+        previousProbeState: ps !== undefined ? { ...ps } : undefined,
+        previousLastGlobalProbeAtMs: doc.lastGlobalProbeAtMs,
+        claimedAtMs: now,
+      };
+      const prevNext =
+        nextEligible !== undefined && nextEligible > 0 ? nextEligible : 0;
+      const nextProbeState: AccountProbeState = {
+        lastAttemptAtMs: now,
+        ...(kind === "license"
+          ? { lastLicenseAttemptAtMs: now }
+          : ps?.lastLicenseAttemptAtMs !== undefined
+            ? { lastLicenseAttemptAtMs: ps.lastLicenseAttemptAtMs }
+            : {}),
+        consecutiveFailures: ps?.consecutiveFailures ?? 0,
+        nextEligibleAtMs: Math.max(prevNext, now + MODEL_PROBE_BACKOFF_BASE_MS),
+        lastOutcome: "in-flight",
+        ...(ps?.observedParked !== undefined
+          ? { observedParked: ps.observedParked }
+          : {}),
+      };
+      setOwn(doc.accounts, label, {
+        ...base,
+        probeState: nextProbeState,
+      });
+      doc.lastGlobalProbeAtMs = now;
+      return {
+        write: true,
+        result: { claimed: true, snapshot },
+      };
+    },
+  );
+
+  if (!outcome.ok) {
+    return { claimed: false, reason: "lock-busy" };
   }
+  return outcome.result;
 }
 
 /**
- * Merge-on-save a fresh poll for one account: raw/families/atMs are
- * authoritative for the label, but the unsupported marks union with what
- * sits on disk — a parallel wrapper's in-flight refusal must survive.
- * Callers pass a non-empty raw only: an empty or failed poll never
- * overwrites a previous valid record.
+ * Roll back an `in-flight` claim when `resolveInstall` turns out unavailable
+ * or broken before `spawn` (§2.3 п.21). Only touches the file when the
+ * recorded `in-flight` claim still matches `snapshot.claimedAtMs`.
  */
-export function saveAccountModelRecord(
+export function rollbackAccountModelProbeClaim(
+  dataDir: string,
+  label: string,
+  snapshot: ProbeClaimSnapshot,
+  onWarn?: (msg: string) => void,
+): void {
+  withAccountModelsWrite<void>(
+    dataDir,
+    { requireLock: false, onWarn },
+    (doc) => {
+      const prevRaw = Object.hasOwn(doc.accounts, label)
+        ? doc.accounts[label]
+        : undefined;
+      if (prevRaw === undefined) {
+        return { write: false, result: undefined };
+      }
+      const base = baseModelRecord(prevRaw);
+      const curPs = base.probeState;
+      if (
+        curPs?.lastOutcome !== "in-flight" ||
+        curPs.lastAttemptAtMs !== snapshot.claimedAtMs
+      ) {
+        return { write: false, result: undefined };
+      }
+      if (snapshot.previousProbeState !== undefined) {
+        setOwn(doc.accounts, label, {
+          ...base,
+          probeState: { ...snapshot.previousProbeState },
+        });
+      } else if (
+        !snapshot.hadRecord &&
+        base.raw.length === 0 &&
+        base.families.length === 0 &&
+        Object.keys(base.unsupported).length === 0 &&
+        base.atMs === 0 &&
+        base.probeFailure === undefined
+      ) {
+        delete doc.accounts[label];
+      } else {
+        const { probeState: _removed, ...rest } = base;
+        setOwn(doc.accounts, label, rest);
+      }
+      if (doc.lastGlobalProbeAtMs === snapshot.claimedAtMs) {
+        if (snapshot.previousLastGlobalProbeAtMs !== undefined) {
+          doc.lastGlobalProbeAtMs = snapshot.previousLastGlobalProbeAtMs;
+        } else {
+          delete doc.lastGlobalProbeAtMs;
+        }
+      }
+      return { write: true, result: undefined };
+    },
+  );
+}
+
+/**
+ * Atomically record a successful `agy models` probe outcome (§2.3 п.21):
+ * updates `raw`/`families`/`atMs`, unions `unsupported`, clears `probeFailure`,
+ * resets `consecutiveFailures` to 0, sets `lastOutcome: "ok"`, and sets
+ * `nextEligibleAtMs = now + 6h`.
+ */
+export function recordAccountModelProbeSuccess(
   dataDir: string,
   label: string,
   raw: { id: string; displayName: string }[],
+  nowMs = Date.now(),
+  onWarn?: (msg: string) => void,
 ): void {
-  writeAccountModels(dataDir, (accounts) => {
-    const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
-    setOwn(accounts, label, {
-      raw,
-      families: [...new Set(raw.map((e) => modelFamilyOf(e.id)))],
-      unsupported: { ...(previous?.unsupported ?? {}) },
-      atMs: Date.now(),
-    });
-  });
+  withAccountModelsWrite<void>(
+    dataDir,
+    { requireLock: false, onWarn },
+    (doc) => {
+      const prevRaw = Object.hasOwn(doc.accounts, label)
+        ? doc.accounts[label]
+        : undefined;
+      const base = baseModelRecord(prevRaw);
+      const prevPs = base.probeState;
+      const nextProbeState: AccountProbeState = {
+        lastAttemptAtMs:
+          prevPs !== undefined && prevPs.lastAttemptAtMs > 0
+            ? prevPs.lastAttemptAtMs
+            : nowMs,
+        ...(prevPs?.lastLicenseAttemptAtMs !== undefined
+          ? { lastLicenseAttemptAtMs: prevPs.lastLicenseAttemptAtMs }
+          : {}),
+        consecutiveFailures: 0,
+        nextEligibleAtMs: nowMs + ACCOUNT_MODELS_TTL_MS,
+        lastOutcome: "ok",
+        ...(prevPs?.observedParked !== undefined
+          ? { observedParked: prevPs.observedParked }
+          : {}),
+      };
+      setOwn(doc.accounts, label, {
+        raw,
+        families: [...new Set(raw.map((e) => modelFamilyOf(e.id)))],
+        unsupported: { ...base.unsupported },
+        atMs: nowMs,
+        probeState: nextProbeState,
+      });
+      return { write: true, result: undefined };
+    },
+  );
 }
 
 /**
- * An in-flight refusal says this account does not serve the family —
- * persist it so the next pick (this rotation included) skips the account
- * for that family. The mark survives later poll writes
- * (saveAccountModelRecord unions it), and a never-polled account gets a
- * raw-empty record that still reads as "unknown" for every other family.
+ * Atomically record an unrecognized `agy models` probe failure (§2.3 пп. 1, 21):
+ * increments `probeState.consecutiveFailures`, sets exponential backoff
+ * (`30m → 1h → 2h → 4h → 6h`), and updates the `probeFailure` alert streak
+ * in ONE locked write.
  */
-export function markAccountModelUnsupported(
-  dataDir: string,
-  label: string,
-  family: string,
-): void {
-  writeAccountModels(dataDir, (accounts) => {
-    const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
-    const unsupported = { ...(previous?.unsupported ?? {}) };
-    setOwn(unsupported, family, Date.now());
-    const probeFailure = parseProbeFailure(previous?.probeFailure);
-    setOwn(accounts, label, {
-      raw: previous?.raw ?? [],
-      families: previous?.families ?? [],
-      unsupported,
-      // A refusal is negative knowledge, not a fresh poll: re-stamping
-      // Date.now() would validate a stale record for another TTL and
-      // silence the refresh queue. A never-polled account gets atMs 0 —
-      // stale on arrival, so the lazy probe still runs (§2.3 п.1).
-      atMs: previous?.atMs ?? 0,
-      ...(probeFailure !== undefined ? { probeFailure } : {}),
-    });
-  });
-}
-
-/**
- * Record one unrecognized `agy models` probe failure in the instance-local
- * `accounts-models.json` (§2.3 п.1, ревизия 35, PLUG-613). Never parks the
- * account. Returns the updated streak and whether a once-per-24h alert line
- * should be emitted (`count >= 3` and `nowMs - sinceMs >= 30m`).
- */
-export function recordAccountProbeFailure(
+export function recordAccountModelProbeUnrecognizedFailure(
   dataDir: string,
   label: string,
   nowMs = Date.now(),
+  onWarn?: (msg: string) => void,
 ): { failure: AccountProbeFailure; shouldAlert: boolean } {
-  let result: { failure: AccountProbeFailure; shouldAlert: boolean } = {
-    failure: { count: 1, sinceMs: nowMs },
-    shouldAlert: false,
-  };
-  writeAccountModels(dataDir, (accounts) => {
-    const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
-    const prevFailure = parseProbeFailure(previous?.probeFailure);
+  const outcome = withAccountModelsWrite<{
+    failure: AccountProbeFailure;
+    shouldAlert: boolean;
+  }>(dataDir, { requireLock: false, onWarn }, (doc) => {
+    const prevRaw = Object.hasOwn(doc.accounts, label)
+      ? doc.accounts[label]
+      : undefined;
+    const base = baseModelRecord(prevRaw);
+    const prevPs = base.probeState;
+    const nextConsecutive = (prevPs?.consecutiveFailures ?? 0) + 1;
+    const backoffMs = Math.min(
+      MODEL_PROBE_BACKOFF_MAX_MS,
+      MODEL_PROBE_BACKOFF_BASE_MS * Math.pow(2, nextConsecutive - 1),
+    );
+    const nextProbeState: AccountProbeState = {
+      lastAttemptAtMs:
+        prevPs !== undefined && prevPs.lastAttemptAtMs > 0
+          ? prevPs.lastAttemptAtMs
+          : nowMs,
+      ...(prevPs?.lastLicenseAttemptAtMs !== undefined
+        ? { lastLicenseAttemptAtMs: prevPs.lastLicenseAttemptAtMs }
+        : {}),
+      consecutiveFailures: nextConsecutive,
+      nextEligibleAtMs: nowMs + backoffMs,
+      lastOutcome: "unrecognized",
+      ...(prevPs?.observedParked !== undefined
+        ? { observedParked: prevPs.observedParked }
+        : {}),
+    };
+
+    const prevFailure = base.probeFailure;
     const count = (prevFailure?.count ?? 0) + 1;
     const sinceMs = prevFailure?.sinceMs ?? nowMs;
     let loggedAtMs = prevFailure?.loggedAtMs;
@@ -2178,39 +3032,398 @@ export function recordAccountProbeFailure(
       sinceMs,
       ...(loggedAtMs !== undefined ? { loggedAtMs } : {}),
     };
-    setOwn(accounts, label, {
-      raw: previous?.raw ?? [],
-      families: previous?.families ?? [],
-      unsupported: { ...(previous?.unsupported ?? {}) },
-      atMs: previous?.atMs ?? 0,
+    setOwn(doc.accounts, label, {
+      raw: base.raw,
+      families: base.families,
+      unsupported: { ...base.unsupported },
+      atMs: base.atMs,
+      probeFailure: nextFailure,
+      probeState: nextProbeState,
+    });
+    return {
+      write: true,
+      result: { failure: nextFailure, shouldAlert },
+    };
+  });
+  return outcome.ok
+    ? outcome.result
+    : { failure: { count: 1, sinceMs: nowMs }, shouldAlert: false };
+}
+
+/**
+ * Atomically record an explicit refusal (`validation-required` / `tos-disabled`)
+ * whose parking was held back by `PROBE_PARK_LIMIT` or `checkIneligibleBreaker`
+ * (§2.3 п.21): immediately sets `nextEligibleAtMs = now + 6h`, increments
+ * `consecutiveFailures`, sets `lastOutcome = cause`, leaves `probeFailure`
+ * unchanged.
+ */
+export function recordAccountModelProbeHeldRefusal(
+  dataDir: string,
+  label: string,
+  cause: "validation-required" | "tos-disabled",
+  nowMs = Date.now(),
+  onWarn?: (msg: string) => void,
+): void {
+  withAccountModelsWrite<void>(
+    dataDir,
+    { requireLock: false, onWarn },
+    (doc) => {
+      const prevRaw = Object.hasOwn(doc.accounts, label)
+        ? doc.accounts[label]
+        : undefined;
+      const base = baseModelRecord(prevRaw);
+      const prevPs = base.probeState;
+      const nextProbeState: AccountProbeState = {
+        lastAttemptAtMs:
+          prevPs !== undefined && prevPs.lastAttemptAtMs > 0
+            ? prevPs.lastAttemptAtMs
+            : nowMs,
+        ...(prevPs?.lastLicenseAttemptAtMs !== undefined
+          ? { lastLicenseAttemptAtMs: prevPs.lastLicenseAttemptAtMs }
+          : {}),
+        consecutiveFailures: (prevPs?.consecutiveFailures ?? 0) + 1,
+        nextEligibleAtMs: nowMs + ACCOUNT_MODELS_TTL_MS,
+        lastOutcome: cause,
+        ...(prevPs?.observedParked !== undefined
+          ? { observedParked: prevPs.observedParked }
+          : {}),
+      };
+      setOwn(doc.accounts, label, {
+        ...base,
+        probeState: nextProbeState,
+      });
+      return { write: true, result: undefined };
+    },
+  );
+}
+
+/**
+ * Atomically record a refusal (`validation-required` / `tos-disabled`) where
+ * the account was parked now or already parked (§2.3 п.21): resets
+ * `consecutiveFailures` to 0, keeps `nextEligibleAtMs`, sets `lastOutcome`
+ * and `observedParked: true`, removes `probeFailure`.
+ */
+export function recordAccountModelProbeParked(
+  dataDir: string,
+  label: string,
+  cause: "validation-required" | "tos-disabled",
+  nowMs = Date.now(),
+  onWarn?: (msg: string) => void,
+): void {
+  withAccountModelsWrite<void>(
+    dataDir,
+    { requireLock: false, onWarn },
+    (doc) => {
+      const prevRaw = Object.hasOwn(doc.accounts, label)
+        ? doc.accounts[label]
+        : undefined;
+      const base = baseModelRecord(prevRaw);
+      const prevPs = base.probeState;
+      const nextEligibleAtMs =
+        prevPs !== undefined
+          ? prevPs.nextEligibleAtMs
+          : base.raw.length > 0 && base.atMs > 0
+            ? base.atMs + ACCOUNT_MODELS_TTL_MS
+            : 1;
+      const nextProbeState: AccountProbeState = {
+        lastAttemptAtMs:
+          prevPs !== undefined && prevPs.lastAttemptAtMs > 0
+            ? prevPs.lastAttemptAtMs
+            : nowMs,
+        ...(prevPs?.lastLicenseAttemptAtMs !== undefined
+          ? { lastLicenseAttemptAtMs: prevPs.lastLicenseAttemptAtMs }
+          : {}),
+        consecutiveFailures: 0,
+        nextEligibleAtMs,
+        lastOutcome: cause,
+        observedParked: true,
+      };
+      const { probeFailure: _removed, ...rest } = base;
+      setOwn(doc.accounts, label, {
+        ...rest,
+        probeState: nextProbeState,
+      });
+      return { write: true, result: undefined };
+    },
+  );
+}
+
+/**
+ * Stamp `probeState.observedParked = true` immediately on permanent parking
+ * (§2.3 п.21). No-op if already stamped.
+ */
+export function markAccountObservedParked(
+  dataDir: string,
+  label: string,
+  onWarn?: (msg: string) => void,
+): void {
+  const existing = loadAccountModels(dataDir);
+  if (existing[label]?.probeState?.observedParked === true) {
+    return;
+  }
+  withAccountModelsWrite<void>(
+    dataDir,
+    { requireLock: false, onWarn },
+    (doc) => {
+      const prevRaw = Object.hasOwn(doc.accounts, label)
+        ? doc.accounts[label]
+        : undefined;
+      const base = baseModelRecord(prevRaw);
+      const prevPs = base.probeState;
+      if (prevPs?.observedParked === true) {
+        return { write: false, result: undefined };
+      }
+      const nextProbeState: AccountProbeState =
+        prevPs !== undefined
+          ? { ...prevPs, observedParked: true }
+          : {
+              lastAttemptAtMs: 0,
+              consecutiveFailures: 0,
+              nextEligibleAtMs:
+                base.raw.length > 0 && base.atMs > 0
+                  ? base.atMs + ACCOUNT_MODELS_TTL_MS
+                  : 1,
+              observedParked: true,
+            };
+      setOwn(doc.accounts, label, {
+        ...base,
+        probeState: nextProbeState,
+      });
+      return { write: true, result: undefined };
+    },
+  );
+}
+
+/**
+ * Reconcile `parkedReason` in the ledger against `probeState.observedParked`
+ * (§2.3 п.21):
+ * - parked without `observedParked` -> stamp `observedParked: true` once;
+ * - `observedParked: true` with `parkedReason` cleared -> remove
+ *   `observedParked`, reset `nextEligibleAtMs = 0` and `consecutiveFailures = 0`,
+ *   and return the label so the caller can invalidate cache and queue a probe.
+ * Does zero disk writes and takes no lock when nothing needs to change.
+ */
+export function syncObservedParkedAccounts(
+  dataDir: string,
+  ledger: AccountsLedger,
+  accounts: AccountHome[],
+  onWarn?: (msg: string) => void,
+): { unparked: string[] } {
+  const catalog = loadAccountModels(dataDir);
+  const toMarkParked: string[] = [];
+  const toUnpark: string[] = [];
+  for (const account of accounts) {
+    const label = account.label;
+    const isParked = ledger.accounts[label]?.parkedReason !== undefined;
+    const observed = catalog[label]?.probeState?.observedParked === true;
+    if (isParked && !observed) {
+      toMarkParked.push(label);
+    } else if (!isParked && observed) {
+      toUnpark.push(label);
+    }
+  }
+  if (toMarkParked.length === 0 && toUnpark.length === 0) {
+    return { unparked: [] };
+  }
+  const outcome = withAccountModelsWrite<string[]>(
+    dataDir,
+    { requireLock: false, onWarn },
+    (doc) => {
+      let mutated = false;
+      const actuallyUnparked: string[] = [];
+      for (const label of toMarkParked) {
+        const prevRaw = Object.hasOwn(doc.accounts, label)
+          ? doc.accounts[label]
+          : undefined;
+        const base = baseModelRecord(prevRaw);
+        const prevPs = base.probeState;
+        if (prevPs?.observedParked === true) {
+          continue;
+        }
+        const nextProbeState: AccountProbeState =
+          prevPs !== undefined
+            ? { ...prevPs, observedParked: true }
+            : {
+                lastAttemptAtMs: 0,
+                consecutiveFailures: 0,
+                nextEligibleAtMs:
+                  base.raw.length > 0 && base.atMs > 0
+                    ? base.atMs + ACCOUNT_MODELS_TTL_MS
+                    : 1,
+                observedParked: true,
+              };
+        setOwn(doc.accounts, label, {
+          ...base,
+          probeState: nextProbeState,
+        });
+        mutated = true;
+      }
+      for (const label of toUnpark) {
+        const prevRaw = Object.hasOwn(doc.accounts, label)
+          ? doc.accounts[label]
+          : undefined;
+        const base = baseModelRecord(prevRaw);
+        const prevPs = base.probeState;
+        if (prevPs?.observedParked !== true) {
+          continue;
+        }
+        const { observedParked: _removedParked, lastOutcome, ...restPs } =
+          prevPs;
+        const keepOutcome =
+          lastOutcome === "in-flight" ||
+          lastOutcome === "ok" ||
+          lastOutcome === "unrecognized"
+            ? lastOutcome
+            : undefined;
+        const nextProbeState: AccountProbeState = {
+          ...restPs,
+          consecutiveFailures: 0,
+          nextEligibleAtMs: 0,
+          ...(keepOutcome !== undefined ? { lastOutcome: keepOutcome } : {}),
+        };
+        setOwn(doc.accounts, label, {
+          ...base,
+          probeState: nextProbeState,
+        });
+        actuallyUnparked.push(label);
+        mutated = true;
+      }
+      return { write: mutated, result: actuallyUnparked };
+    },
+  );
+  return { unparked: outcome.ok ? outcome.result : [] };
+}
+
+/**
+ * Merge-on-save a fresh poll for one account: raw/families/atMs are
+ * authoritative for the label, while unsupported marks, probeFailure,
+ * probeState, root lastGlobalProbeAtMs, and neighbor records survive (§2.3 п.21).
+ */
+export function saveAccountModelRecord(
+  dataDir: string,
+  label: string,
+  raw: { id: string; displayName: string }[],
+): void {
+  withAccountModelsWrite<void>(dataDir, { requireLock: false }, (doc) => {
+    const prevRaw = Object.hasOwn(doc.accounts, label)
+      ? doc.accounts[label]
+      : undefined;
+    const base = baseModelRecord(prevRaw);
+    setOwn(doc.accounts, label, {
+      ...base,
+      raw,
+      families: [...new Set(raw.map((e) => modelFamilyOf(e.id)))],
+      unsupported: { ...base.unsupported },
+      atMs: Date.now(),
+    });
+    return { write: true, result: undefined };
+  });
+}
+
+/**
+ * An in-flight refusal says this account does not serve the family —
+ * persist it so the next pick (this rotation included) skips the account
+ * for that family. The mark survives later poll writes
+ * (saveAccountModelRecord unions it), and a never-polled account gets a
+ * raw-empty record that still reads as "unknown" for every other family.
+ * Preserves probeFailure, probeState, lastGlobalProbeAtMs, and neighbor records.
+ */
+export function markAccountModelUnsupported(
+  dataDir: string,
+  label: string,
+  family: string,
+): void {
+  withAccountModelsWrite<void>(dataDir, { requireLock: false }, (doc) => {
+    const prevRaw = Object.hasOwn(doc.accounts, label)
+      ? doc.accounts[label]
+      : undefined;
+    const base = baseModelRecord(prevRaw);
+    const unsupported = { ...base.unsupported };
+    setOwn(unsupported, family, Date.now());
+    setOwn(doc.accounts, label, {
+      ...base,
+      unsupported,
+      // A refusal is negative knowledge, not a fresh poll: re-stamping
+      // Date.now() would validate a stale record for another TTL and
+      // silence the refresh queue. A never-polled account gets atMs 0 —
+      // stale on arrival, so the lazy probe still runs (§2.3 п.1).
+      atMs: base.atMs,
+    });
+    return { write: true, result: undefined };
+  });
+}
+
+/**
+ * Record one unrecognized `agy models` probe failure in the instance-local
+ * `accounts-models.json` (§2.3 п.1, ревизия 35, PLUG-613). Never parks the
+ * account. Preserves probeState, lastGlobalProbeAtMs, and neighbor records.
+ */
+export function recordAccountProbeFailure(
+  dataDir: string,
+  label: string,
+  nowMs = Date.now(),
+): { failure: AccountProbeFailure; shouldAlert: boolean } {
+  const outcome = withAccountModelsWrite<{
+    failure: AccountProbeFailure;
+    shouldAlert: boolean;
+  }>(dataDir, { requireLock: false }, (doc) => {
+    const prevRaw = Object.hasOwn(doc.accounts, label)
+      ? doc.accounts[label]
+      : undefined;
+    const base = baseModelRecord(prevRaw);
+    const prevFailure = base.probeFailure;
+    const count = (prevFailure?.count ?? 0) + 1;
+    const sinceMs = prevFailure?.sinceMs ?? nowMs;
+    let loggedAtMs = prevFailure?.loggedAtMs;
+    const shouldAlert =
+      count >= PROBE_FAILURE_ALERT_COUNT &&
+      nowMs - sinceMs >= PROBE_FAILURE_ALERT_MIN_MS &&
+      (loggedAtMs === undefined ||
+        nowMs - loggedAtMs >= PROBE_FAILURE_ALERT_INTERVAL_MS);
+    if (shouldAlert) {
+      loggedAtMs = nowMs;
+    }
+    const nextFailure: AccountProbeFailure = {
+      count,
+      sinceMs,
+      ...(loggedAtMs !== undefined ? { loggedAtMs } : {}),
+    };
+    setOwn(doc.accounts, label, {
+      ...base,
       probeFailure: nextFailure,
     });
-    result = { failure: nextFailure, shouldAlert };
+    return { write: true, result: { failure: nextFailure, shouldAlert } };
   });
-  return result;
+  return outcome.ok
+    ? outcome.result
+    : { failure: { count: 1, sinceMs: nowMs }, shouldAlert: false };
 }
 
 /**
  * Clear any recorded `probeFailure` streak for `label` (after a successful
- * probe or a probe-driven permanent parking). Preserves catalog entries.
+ * probe or a probe-driven permanent parking). Preserves catalog entries,
+ * probeState, lastGlobalProbeAtMs, and neighbor records.
  */
 export function clearAccountProbeFailure(
   dataDir: string,
   label: string,
 ): void {
   const path = join(dataDir, ACCOUNTS_MODELS_FILE);
-  const existing = readJsonFile<{ accounts?: AccountModelCatalog }>(path)?.accounts;
+  const existing = readJsonFile<{ accounts?: Record<string, Record<string, unknown>> }>(path)?.accounts;
   const prev = existing && Object.hasOwn(existing, label) ? existing[label] : undefined;
   if (prev === undefined || !Object.hasOwn(prev, "probeFailure")) {
     return;
   }
-  writeAccountModels(dataDir, (accounts) => {
-    const previous = Object.hasOwn(accounts, label) ? accounts[label] : undefined;
-    if (previous === undefined || !Object.hasOwn(previous, "probeFailure")) {
-      return;
+  withAccountModelsWrite<void>(dataDir, { requireLock: false }, (doc) => {
+    const prevRaw = Object.hasOwn(doc.accounts, label)
+      ? doc.accounts[label]
+      : undefined;
+    if (prevRaw === undefined || !Object.hasOwn(prevRaw, "probeFailure")) {
+      return { write: false, result: undefined };
     }
-    const { probeFailure: _removed, ...rest } = previous;
-    setOwn(accounts, label, rest);
+    const { probeFailure: _removed, ...rest } = prevRaw;
+    setOwn(doc.accounts, label, rest);
+    return { write: true, result: undefined };
   });
 }
 

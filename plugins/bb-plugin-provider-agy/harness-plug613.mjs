@@ -1769,6 +1769,19 @@ for (const stage of ["summary", "seed"]) {
     if (existsSync(cachePath)) {
       unlinkSync(cachePath);
     }
+    const modelsPath = join(l9Dir, "accounts-models.json");
+    if (existsSync(modelsPath)) {
+      const m = JSON.parse(readFileSync(modelsPath, "utf8"));
+      delete m.lastGlobalProbeAtMs;
+      if (m.accounts && typeof m.accounts === "object") {
+        for (const rec of Object.values(m.accounts)) {
+          if (rec && typeof rec === "object") {
+            delete rec.probeState;
+          }
+        }
+      }
+      writeFileSync(modelsPath, JSON.stringify(m));
+    }
     writeFileSync(l9Ctl, JSON.stringify(ctlObj));
     process.env.AGY_TRANSPORT = "acp";
     process.env.AGY_PATH = acpShim;
@@ -1803,6 +1816,14 @@ for (const stage of ["summary", "seed"]) {
       bridge.start({ pluginId: "provider-agy", dataDir: l9Dir, tempDir: l9Dir });
       bridge.handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "model/list", params: {} }));
       await waitFor(() => msgs.some((m) => m.id === 1), 15_000, `l9-${tag} model/list`);
+      await waitFor(
+        () => {
+          const ps = loadAccountModels(l9Dir).a1?.probeState;
+          return ps !== undefined && ps.lastOutcome !== "in-flight";
+        },
+        15_000,
+        `l9-${tag} a1 probe outcome`,
+      );
     } finally {
       process.stdout.write = origWrite;
     }
@@ -2004,8 +2025,8 @@ for (const stage of ["summary", "seed"]) {
   );
   try {
     const mId = env2.send("model/list", {});
-    // Wait until a2 & a3 have started (occupying MAX_MODEL_PROBES=2) while a4 is queued
-    await waitFor(() => env2.probeCount("a2") >= 1 && env2.probeCount("a3") >= 1, 10_000, "L9a(2) a2/a3 active");
+    // Wait until a2 has started (occupying MAX_MODEL_PROBES=1) while a3/a4 are queued
+    await waitFor(() => env2.probeCount("a2") >= 1, 10_000, "L9a(2) a2 active");
     // Remove a4's binary before it is dequeued into runModelProbe -> hits unavailable inside runModelProbe!
     unlinkSync(vanishingBin);
     writeFileSync(l9a2Release, "go\n");
