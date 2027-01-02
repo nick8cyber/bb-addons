@@ -1213,8 +1213,8 @@ export async function switchToPinnedBranch(
 ): Promise<SwitchToPinnedBranchResult> {
   const fullRef = `refs/heads/${branch}`;
   const sym = await git(["symbolic-ref", "HEAD"]);
-  const onRef = sym.exitCode === 0 ? sym.stdout.trim() : "";
-  if (onRef === fullRef) {
+  const onName = sym.exitCode === 0 ? sym.stdout.trim().replace(/^refs\/heads\//, "") : "";
+  if (onName === branch) {
     const tip = await git(["rev-parse", "HEAD"]);
     if (tip.exitCode !== 0) {
       return {
@@ -1333,8 +1333,8 @@ export async function restoreCopy(
   }
   const onBranch = await git(["symbolic-ref", "HEAD"]);
   const onName =
-    onBranch.exitCode === 0 && onBranch.stdout.trim().startsWith("refs/heads/")
-      ? onBranch.stdout.trim().slice("refs/heads/".length)
+    onBranch.exitCode === 0
+      ? onBranch.stdout.trim().replace(/^refs\/heads\//, "")
       : "";
   if (onName !== branch) {
     let targetSha = head;
