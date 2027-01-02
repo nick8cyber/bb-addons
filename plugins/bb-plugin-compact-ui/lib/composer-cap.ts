@@ -33,22 +33,136 @@ function padY(el: Element): number {
   return (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
 }
 
+function borderY(el: Element): number {
+  const cs = getComputedStyle(el);
+  const top =
+    cs.borderTopStyle === "none" || cs.borderTopStyle === "hidden"
+      ? 0
+      : parseFloat(cs.borderTopWidth) || 0;
+  const bottom =
+    cs.borderBottomStyle === "none" || cs.borderBottomStyle === "hidden"
+      ? 0
+      : parseFloat(cs.borderBottomWidth) || 0;
+  return top + bottom;
+}
+
 function capPx(win: Window): number {
   return Math.max(120, Math.floor((win.innerHeight - OUTER_CHROME_PX) / 3));
 }
 
+const QUEUE_NON_SHADOW_SELF = `${QUEUE_SCROLL}, ul, li, [data-queued-message-row], ${INLINE_EDITOR}`;
+const QUEUE_NON_SHADOW_DESC = `${QUEUE_SCROLL}, [data-queued-message-row], ${INLINE_EDITOR}`;
+
+function isScrollShadowNode(node: Node): boolean {
+  if (node.nodeType !== 1) return true;
+  const el = node as Element;
+  if (el.matches(QUEUE_NON_SHADOW_SELF)) return false;
+  if (el.querySelector(QUEUE_NON_SHADOW_DESC)) return false;
+  return true;
+}
+
+function isFrameShadowOnlyMutation(rec: MutationRecord): boolean {
+  if (rec.type !== "childList") return false;
+  const target = rec.target;
+  if (target.nodeType !== 1 || !(target as Element).matches(QUEUE_FRAME)) return false;
+  const nodes = [...Array.from(rec.addedNodes), ...Array.from(rec.removedNodes)];
+  return nodes.length > 0 && nodes.every(isScrollShadowNode);
+}
+
+function isOrContainsCardOrQueuePanel(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const el = node as Element;
+  if (el.matches(`${PROMPTBOX}, ${QUEUE_SCROLL}, ${QUEUE_FRAME}`)) return true;
+  if (el.querySelector(`${PROMPTBOX}, ${QUEUE_SCROLL}, ${QUEUE_FRAME}`)) return true;
+  return false;
+}
+
+function collectExternalQueuePanelRoots(cards: Element[]): Element[] {
+  const roots: Element[] = [];
+  const seen = new Set<Element>();
+  for (const card of cards) {
+    const parent = card.parentElement;
+    if (!parent) continue;
+    for (const q of Array.from(parent.querySelectorAll(QUEUE_SCROLL))) {
+      if (card.contains(q)) continue;
+      const frame = q.closest(QUEUE_FRAME);
+      const sec = (frame ?? q).closest("section");
+      const root =
+        sec && sec !== parent && parent.contains(sec) && !sec.contains(card)
+          ? sec
+          : frame && parent.contains(frame) && !frame.contains(card)
+            ? frame
+            : q;
+      if (!seen.has(root)) {
+        seen.add(root);
+        roots.push(root);
+      }
+    }
+  }
+  return roots;
+}
+
+function shouldRescanForMutations(records: MutationRecord[], doc: Document): boolean {
+  const cards = Array.from(doc.querySelectorAll(PROMPTBOX));
+  const ancestors = new Set<Node>();
+  for (const card of cards) {
+    for (let p = card.parentNode; p; p = p.parentNode) {
+      ancestors.add(p);
+    }
+  }
+  const panelRoots = collectExternalQueuePanelRoots(cards);
+
+  for (const rec of records) {
+    if (isFrameShadowOnlyMutation(rec)) continue;
+    const target = rec.target;
+    if (cards.some((c) => c.contains(target))) return true;
+    if (panelRoots.some((r) => r.contains(target))) return true;
+    if (ancestors.has(target)) {
+      if (rec.type === "attributes") return true;
+      if (rec.type === "childList") {
+        for (const n of Array.from(rec.addedNodes)) {
+          if (isOrContainsCardOrQueuePanel(n)) return true;
+        }
+        for (const n of Array.from(rec.removedNodes)) {
+          if (isOrContainsCardOrQueuePanel(n)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+interface DebugSnapshot {
+  editor: string | null;
+  queueH: number | undefined;
+  rows: number | undefined;
+}
+interface DebugState {
+  runs: number;
+  queueSeen: number;
+  snap: DebugSnapshot | null;
+}
+
 let queueObserver: ((queue: Element) => void) | undefined;
-const pendingRetry = new WeakSet<Element>();
+const retryTimers = new Map<Element, ReturnType<typeof setTimeout>>();
 /* Ancestors we grew, with the value last applied — writes are idempotent:
    unchanged wants are not rewritten, so our own style mutations never
    retrigger enforce into a clear→set mutation loop. */
 const grownAncestors = new Map<HTMLElement, number>();
+/* Last applied queue cap + row count for 1px hysteresis (per scroll element). */
+const lastQueueCap = new WeakMap<HTMLElement, { max: number; rows: number }>();
+/* All queues we wrote styles to, so dispose() can clear every cap cleanly. */
+const styledQueues = new Map<HTMLElement, { frame: HTMLElement | null; section: HTMLElement | null }>();
+const debugStates = new WeakMap<Element, DebugState>();
 
 export function enforce(form: Element, win: Window, retry = true): void {
   const dbgEl = form.ownerDocument.documentElement;
-  const dbg = JSON.parse(dbgEl.dataset.capDebug || "{}");
-  dbg.runs = (dbg.runs ?? 0) + 1;
-  dbg.ts = Date.now();
+  let dbgState = debugStates.get(dbgEl);
+  if (!dbgState) {
+    dbgState = { runs: 0, queueSeen: 0, snap: null };
+    debugStates.set(dbgEl, dbgState);
+  }
+  dbgState.runs += 1;
   /* BB 0.49 no longer wraps the editor in div.overflow-y-auto — fall back to
      the ProseMirror's own scrollable ancestor, then the element itself. */
   /* The queued-message inline editor is a ProseMirror too and lives inside
@@ -69,8 +183,9 @@ export function enforce(form: Element, win: Window, retry = true): void {
   }
   const scroll = (Array.from(form.querySelectorAll(EDITOR_SCROLL))
     .find((el) => !inQueue(el)) ?? pmScroll ?? pm) as HTMLElement | null;
-  dbg.editor = scroll ? scroll.tagName + "." + (scroll.className?.toString?.().split(" ")[0] ?? "") : null;
-  dbgEl.dataset.capDebug = JSON.stringify(dbg);
+  const editorDbg = scroll
+    ? scroll.tagName + "." + (scroll.className?.toString?.().split(" ")[0] ?? "")
+    : null;
   const cap = capPx(win);
   /* The queue panel may sit outside the form element itself; look just past it.
      bb keeps detached/hidden composer copies mounted — a collapsed stale queue
@@ -83,20 +198,49 @@ export function enforce(form: Element, win: Window, retry = true): void {
     pick(Array.from(form.querySelectorAll(QUEUE_SCROLL))) ??
     pick(Array.from(form.parentElement?.querySelectorAll(QUEUE_SCROLL) ?? [])) ??
     null;
+
+  const queueRectH = queue ? queue.getBoundingClientRect().height : 0;
+  const rows = queue ? Array.from(queue.querySelectorAll(QUEUE_ITEM)) : [];
+  if (queue) dbgState.queueSeen += 1;
+
+  const snap: DebugSnapshot = {
+    editor: editorDbg,
+    queueH: queue ? Math.round(queueRectH) : undefined,
+    rows: queue ? rows.length : undefined,
+  };
+  const hasDbgAttr = dbgEl.hasAttribute("data-cap-debug");
+  const prevSnap = dbgState.snap;
+  const snapChanged =
+    !prevSnap ||
+    prevSnap.editor !== snap.editor ||
+    prevSnap.queueH !== snap.queueH ||
+    prevSnap.rows !== snap.rows;
+  if (!hasDbgAttr || snapChanged) {
+    const payload: Record<string, unknown> = {
+      runs: dbgState.runs,
+      ts: Date.now(),
+      editor: snap.editor,
+    };
+    if (queue) {
+      payload.queueSeen = dbgState.queueSeen;
+      payload.queueH = snap.queueH;
+      payload.rows = snap.rows;
+    }
+    dbgEl.dataset.capDebug = JSON.stringify(payload);
+    dbgState.snap = snap;
+  }
+
   if (queue) {
-    dbg.queueSeen = (dbg.queueSeen ?? 0) + 1;
-    dbgEl.dataset.capDebug = JSON.stringify(dbg);
+    const savedScrollTop = queue.scrollTop;
     queueObserver?.(queue);
-    const rows = Array.from(queue.querySelectorAll(QUEUE_ITEM));
-    const dbg2 = JSON.parse(dbgEl.dataset.capDebug || "{}");
-    dbg2.queueH = Math.round(queue.getBoundingClientRect().height);
-    dbg2.rows = rows.length;
-    dbgEl.dataset.capDebug = JSON.stringify(dbg2);
     /* Row text (markdown/async content) grows after mount; watching each row
        and re-measuring once on a timer keeps the clamp from freezing small. */
     rows.forEach((r) => queueObserver?.(r));
     for (const el of [...grownAncestors.keys()]) {
       if (!el.isConnected) grownAncestors.delete(el);
+    }
+    for (const q of [...styledQueues.keys()]) {
+      if (!q.isConnected) styledQueues.delete(q);
     }
     const frame = queue.closest(QUEUE_FRAME) as HTMLElement | null;
     const section = (frame ?? queue).closest("section") as HTMLElement | null;
@@ -109,13 +253,24 @@ export function enforce(form: Element, win: Window, retry = true): void {
     /* A collapsed panel stays mounted with a zero-height viewport — clamping it
        would resurrect it; an empty one has nothing to bound. An inline editor
        has all queue caps and section grants removed so the host can reserve space. */
-    if (queue.getBoundingClientRect().height === 0 || rows.length === 0 || hasInlineEditor) {
+    if (queueRectH === 0 || rows.length === 0 || hasInlineEditor) {
+      const prevStyled = styledQueues.get(queue);
+      if (prevStyled?.section && prevStyled.section !== targetSection) {
+        if (prevStyled.section.style.minHeight) prevStyled.section.style.minHeight = "";
+        if (prevStyled.section.style.maxHeight) prevStyled.section.style.maxHeight = "";
+      }
+      if (prevStyled?.frame && prevStyled.frame !== frame) {
+        if (prevStyled.frame.style.maxHeight) prevStyled.frame.style.maxHeight = "";
+      }
       for (const el of grownAncestors.keys()) el.style.minHeight = "";
       grownAncestors.clear();
       if (targetSection?.style.minHeight) targetSection.style.minHeight = "";
+      if (targetSection?.style.maxHeight) targetSection.style.maxHeight = "";
       if (queue.style.maxHeight) queue.style.maxHeight = "";
       if (frame?.style.maxHeight) frame.style.maxHeight = "";
-      if (hasInlineEditor && queue.getBoundingClientRect().height > 0) {
+      lastQueueCap.delete(queue);
+      styledQueues.delete(queue);
+      if (hasInlineEditor && queueRectH > 0) {
         /* The host pins the queue section to an explicit pixel height
            (expand/collapse transition + stored resize). While an inline
            editor is mounted a stale pin is dead space the host keeps
@@ -125,17 +280,13 @@ export function enforce(form: Element, win: Window, retry = true): void {
            oscillate; the host re-pins a measured value when it next
            updates. Expanded queue only: a collapsed panel's ~44px pin is
            its correct height and clearing it would expand the panel. */
-        /* Natural content must come from the <ul> — a scroll container's
-           scrollHeight is max(content, clientHeight), so a pin-stretched
-           scroll would report its own inflated height and the stale pin
-           would confirm itself (the same trap ADR-0019 §7 names for
-           min-height). The ul is plain content and never stretches, but
-           it also does not include the scroll's own padding — the host
-           gives the scroll pt-1 pb-3 = 16px, more than the 8px margin,
-           so padY(queue) must be added or a correct pin reads as stale.
-           No <ul> (or a zero one — not yet rendered): the honest measure
-           is unavailable, so pins stay untouched — fail-open. */
-        const ulH = (queue.firstElementChild as HTMLElement | null)?.scrollHeight || 0;
+        /* Natural content must come from the <ul> — the first child of the
+           host scroll container is a 1px sentinel, so firstElementChild is
+           only a fallback when <ul> is absent (null). If <ul> exists with
+           scrollHeight === 0, fail-open and leave host pins untouched. */
+        const ulH =
+          ((queue.querySelector("ul") ?? queue.firstElementChild) as HTMLElement | null)
+            ?.scrollHeight || 0;
         if (ulH > 0) {
           /* px pins only — parseFloat("100%") reads as 100 and would evict a
              legitimate percentage/auto height the host set on purpose. */
@@ -167,48 +318,58 @@ export function enforce(form: Element, win: Window, retry = true): void {
       }
     } else {
       /* Exact height of the first min(N,3) rows including inter-row gaps —
-         measured, not multiplied. The scroll element carries its own vertical
-         padding (host: pt-1 pb-3); omitting it clips the last visible row. */
-      /* Rows (the inline editor in particular) stretch to whatever
-         viewport they are granted — height:100%/flex children resolve
-         against the scroll's used height, which our own inline max-height
-         just set. Measuring in that state feeds the grant back into
-         itself and the surplus renders as dead space inside the row.
-         So clear OUR max-height grants on the scroll and frame first,
-         force one synchronous reflow, measure the now-natural content,
-         and restore — all inside the same task, so nothing paints the
-         unclamped state. scrollHeight then equals intrinsic content
-         (padding included) for short queues; for long ones we measure
-         the first-three-rows span off equally natural rects. */
-      const savedQueueMax = queue.style.maxHeight;
-      const savedFrameMax = frame ? frame.style.maxHeight : null;
-      queue.style.maxHeight = 'none';
-      if (frame) frame.style.maxHeight = 'none';
+         measured without lifting max-height (lifting it changes clientHeight,
+         clamps scrollTop, flips scroll shadows and creates a scroll loop). */
       const k = Math.min(rows.length, MAX_QUEUE_ROWS);
-      const rowSpan = rows[k - 1].getBoundingClientRect().bottom -
+      const rowSpan =
+        rows[k - 1].getBoundingClientRect().bottom -
         rows[0].getBoundingClientRect().top +
         padY(queue) +
         padY(rows[0].parentElement ?? queue);
-      /* Short queue: scrollHeight is the exact intrinsic content height;
-         keep the row span as a floor for environments where scrollHeight
-         is not laid out (tests) or under-reports during transitions. */
-      const measured = Math.ceil(
-        rows.length <= MAX_QUEUE_ROWS
-          ? Math.max(queue.scrollHeight, rowSpan)
-          : rowSpan,
-      );
-      queue.style.maxHeight = savedQueueMax;
-      if (frame) frame.style.maxHeight = savedFrameMax as string;
-      const queueMax = measured;
-      const roomBefore = queue.getBoundingClientRect().height;
+      let measured: number;
+      if (rows.length <= MAX_QUEUE_ROWS) {
+        /* Short queue: sum scrollHeight of direct in-flow children (<ul> + 1px
+           sentinels; skip fixed/absolute dnd-kit live regions) + padY(queue),
+           keeping rowSpan as a floor. Never read queue.scrollHeight — on a
+           host-stretched scroll container it equals clientHeight. */
+        let childrenIntrinsic = padY(queue);
+        for (const child of Array.from(queue.children)) {
+          const pos = getComputedStyle(child).position;
+          if (pos === "fixed" || pos === "absolute") continue;
+          childrenIntrinsic += (child as HTMLElement).scrollHeight || 0;
+        }
+        measured = Math.ceil(Math.max(childrenIntrinsic, rowSpan));
+      } else {
+        measured = Math.ceil(rowSpan);
+      }
+
+      /* 1px hysteresis against stored cap at the same row count to dampen
+         sub-pixel rounding without accumulating drift. */
+      const prevCap = lastQueueCap.get(queue);
+      let queueMax = measured;
+      if (
+        queue.style.maxHeight &&
+        prevCap &&
+        prevCap.rows === rows.length &&
+        Math.abs(measured - prevCap.max) <= 1
+      ) {
+        queueMax = prevCap.max;
+      } else {
+        lastQueueCap.set(queue, { max: queueMax, rows: rows.length });
+      }
+
+      const roomBefore = queueRectH;
+      const neededFrame = queueMax + (frame ? Math.ceil(padY(frame)) : 0);
       const qMax = `${queueMax}px`;
       if (queue.style.maxHeight !== qMax) queue.style.maxHeight = qMax;
-      const fMax = `${queueMax + Math.ceil(padY(frame ?? queue))}px`;
+      const fMax = `${neededFrame}px`;
       if (frame && frame.style.maxHeight !== fMax) frame.style.maxHeight = fMax;
+
       /* The frame is flex-1 inside the queue panel: when the panel's own
          height is host-budgeted, extra max-height on the scroll just clips.
-         Grow the queue's own <section> by the missing delta so the space is
-         actually granted — the flex column re-splits it onto the frame. */
+         Grow the queue's own <section> by the missing delta and bound it from
+         above (wantBorderBox) so host style.height (240–360px) does not leave
+         a dead band below the collapse chevron. */
       const delta = queueMax - roomBefore;
       /* Reconcile instead of clear→set: drop ancestors no longer needed,
          rewrite only those whose target changed — no self-mutation churn. */
@@ -220,7 +381,6 @@ export function enforce(form: Element, win: Window, retry = true): void {
          space and leaving a gap above/below the queue in idle. A section
          min-height sizes its own track exactly — no surplus anywhere. */
       if (targetSection) {
-        const neededFrame = queueMax + Math.ceil(padY(frame ?? queue));
         /* Slack = padding + REAL heights of the frame's siblings inside
            the section (header row, bottom chevron) — measured, so a
            vanished sibling can't freeze a stale floor. */
@@ -230,8 +390,12 @@ export function enforce(form: Element, win: Window, retry = true): void {
             slack += (sib as HTMLElement).getBoundingClientRect().height;
           }
         }
+        const sectionRectH = targetSection.getBoundingClientRect().height;
         const want = Math.ceil(neededFrame + slack);
-        if (targetSection.getBoundingClientRect().height < want - 1 || grownAncestors.has(targetSection)) {
+        const wantBorderBox = Math.ceil(neededFrame + slack + borderY(targetSection));
+        const sMax = `${wantBorderBox}px`;
+        if (targetSection.style.maxHeight !== sMax) targetSection.style.maxHeight = sMax;
+        if (sectionRectH < want - 1 || grownAncestors.has(targetSection)) {
           wanted.set(targetSection, want);
         }
       }
@@ -253,13 +417,17 @@ export function enforce(form: Element, win: Window, retry = true): void {
           }
         }
       }
-      if (retry && !pendingRetry.has(form)) {
-        pendingRetry.add(form);
-        setTimeout(() => {
-          pendingRetry.delete(form);
+      styledQueues.set(queue, { frame, section: targetSection });
+      if (retry && !retryTimers.has(form)) {
+        const timerId = setTimeout(() => {
+          retryTimers.delete(form);
           if (form.isConnected) enforce(form, win, false);
         }, 300);
+        retryTimers.set(form, timerId);
       }
+    }
+    if (savedScrollTop > 0 && queue.scrollTop !== savedScrollTop) {
+      queue.scrollTop = savedScrollTop;
     }
   }
   if (!scroll) return;
@@ -281,18 +449,24 @@ export function mountComposerCap(
   win: Window = window,
 ): () => void {
   if (signal?.aborted) return () => {};
-  doc.documentElement.dataset.capMounted = "v6";
+  doc.documentElement.dataset.capMounted = "v7";
+  let disposed = false;
   const forms = new Set<Element>();
   const track = (form: Element) => {
+    if (disposed) return;
     if (!forms.has(form)) {
       forms.add(form);
       ro?.observe(form);
     }
     enforce(form, win);
   };
-  const rescan = () => doc.querySelectorAll(PROMPTBOX).forEach(track);
+  const rescan = () => {
+    if (disposed) return;
+    doc.querySelectorAll(PROMPTBOX).forEach(track);
+  };
   const ro = typeof ResizeObserver === "function"
     ? new ResizeObserver((entries) => {
+        if (disposed) return;
         for (const entry of entries) {
           /* An observed queue scroll resizes on expand/collapse — enforce the
              card it lives in (or the first tracked card when it sits outside). */
@@ -310,11 +484,14 @@ export function mountComposerCap(
      space. `style` is deliberately NOT watched: the host mutates inline
      styles constantly (virtualization, transitions), each record meant a
      forced layout — that milled the page to a freeze. */
-  let moQueued = false;
-  const mo = new MutationObserver(() => {
-    if (moQueued) return;
-    moQueued = true;
-    win.setTimeout(() => { moQueued = false; rescan(); }, 0);
+  let moTimer: ReturnType<typeof win.setTimeout> | null = null;
+  const mo = new MutationObserver((records) => {
+    if (disposed || moTimer !== null) return;
+    if (!shouldRescanForMutations(records, doc)) return;
+    moTimer = win.setTimeout(() => {
+      moTimer = null;
+      if (!disposed) rescan();
+    }, 0);
   });
   mo.observe(doc.documentElement, {
     subtree: true,
@@ -324,15 +501,38 @@ export function mountComposerCap(
   });
   win.addEventListener("resize", rescan);
   rescan();
-  let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     queueObserver = undefined;
+    if (moTimer !== null) {
+      win.clearTimeout(moTimer);
+      moTimer = null;
+    }
+    for (const [form, timerId] of [...retryTimers.entries()]) {
+      if (form.ownerDocument === doc) {
+        clearTimeout(timerId);
+        retryTimers.delete(form);
+      }
+    }
     mo.disconnect();
     ro?.disconnect();
     win.removeEventListener("resize", rescan);
     signal?.removeEventListener("abort", dispose);
+    for (const [queue, refs] of [...styledQueues.entries()]) {
+      if (queue.ownerDocument !== doc) continue;
+      if (queue.style.maxHeight) queue.style.maxHeight = "";
+      if (refs.frame?.style.maxHeight) refs.frame.style.maxHeight = "";
+      if (refs.section?.style.minHeight) refs.section.style.minHeight = "";
+      if (refs.section?.style.maxHeight) refs.section.style.maxHeight = "";
+      lastQueueCap.delete(queue);
+      styledQueues.delete(queue);
+    }
+    for (const el of [...grownAncestors.keys()]) {
+      if (el.ownerDocument !== doc) continue;
+      if (el.style.minHeight) el.style.minHeight = "";
+      grownAncestors.delete(el);
+    }
   };
   signal?.addEventListener("abort", dispose, { once: true });
   return dispose;
