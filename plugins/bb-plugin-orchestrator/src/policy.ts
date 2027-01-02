@@ -119,9 +119,17 @@ export function coordinatorFailoverTrusted(provider: string, routes: Policy["rou
       route.trust !== undefined && effectiveRouteTrust(route).trust !== "public");
 }
 
+export interface PresetDetail {
+  environmentKind?: string | null;
+  baseBranch?: string | null;
+  providerId?: string | null;
+}
+
 export interface Policy {
   version: 1;
   coordinatorFailover?: CoordinatorFailoverConfig;
+  /** §2 rule 11 (r34.98, PLUG-667): preset for auto-creating a root coordinator in `orchestrator_tell`. */
+  coordinatorPreset?: string;
   limits?: PolicyLimits;
   firstResponseSeconds?: number;
   /** §17.2 (e2e 8): first-response window for `--preset` one-off routes
@@ -163,7 +171,7 @@ export interface Policy {
   publicEgress?: PolicyPublicEgress;
   /** Presets facts and base branches */
   presets?: Record<string, { baseBranch?: string | null; environmentKind?: string | null }>;
-  presetDetails?: ReadonlyMap<string, { environmentKind?: string | null; baseBranch?: string | null }>;
+  presetDetails?: ReadonlyMap<string, PresetDetail>;
 }
 
 /** §64.2 п.1: global-only configuration for untrusted `public` gateways
@@ -360,8 +368,8 @@ function parseCoordinatorFailover(
 export function parsePolicy(
   text: string | undefined,
   knownPresets?: ReadonlySet<string>,
-  /** §16.8: preset name/id → facts; used for the executor-worktree warning and base branch. */
-  presetDetails?: ReadonlyMap<string, { environmentKind?: string | null; baseBranch?: string | null }>,
+  /** §16.8: preset name/id → facts; used for the executor-worktree warning, base branch, and coordinatorPreset trust check. */
+  presetDetails?: ReadonlyMap<string, PresetDetail>,
   /** §18.1 (PLUG-247a): parse messages come from the language catalog. */
   t: T = T_RU,
 ): PolicyLoad {
@@ -1126,12 +1134,50 @@ export function parsePolicy(
     }
   }
 
+  // §2 rule 11 (r34.98, PLUG-667): optional coordinatorPreset for auto-creating
+  // a root coordinator in `orchestrator_tell` (§39.2 п.2).
+  let coordinatorPreset: string | undefined;
+  if (raw.coordinatorPreset !== undefined) {
+    if (!isNonEmptyString(raw.coordinatorPreset)) {
+      err("coordinatorPreset", t("pol.nonEmptyString"));
+    } else {
+      coordinatorPreset = raw.coordinatorPreset.trim();
+      const canonPreset = aliasChain(coordinatorPreset, presetAliases).names.at(-1)!;
+      if (knownPresets && !knownPresets.has(canonPreset)) {
+        warn(
+          "coordinatorPreset",
+          t("pol.coordPresetMissing", { preset: canonPreset }),
+        );
+      }
+      if (presetDetails) {
+        const detail = presetDetails.get(canonPreset);
+        const detailProvider =
+          typeof detail?.providerId === "string" && detail.providerId.trim()
+            ? detail.providerId.trim()
+            : undefined;
+        if (
+          detailProvider &&
+          !coordinatorFailoverTrusted(detailProvider, routes)
+        ) {
+          err(
+            "coordinatorPreset",
+            t("pol.coordPresetPublic", {
+              preset: canonPreset,
+              provider: detailProvider,
+            }),
+          );
+        }
+      }
+    }
+  }
+
   const coordinatorFailover = parseCoordinatorFailover(raw.coordinatorFailover, routes, err, t);
   if (errors.length > 0) return done();
   return {
     policy: {
       version: 1,
       ...(coordinatorFailover ? { coordinatorFailover } : {}),
+      ...(coordinatorPreset !== undefined ? { coordinatorPreset } : {}),
       ...(limits ? { limits } : {}),
       ...(reviewByLevel ? { reviewByLevel } : {}),
       ...(firstResponseSeconds !== undefined ? { firstResponseSeconds } : {}),

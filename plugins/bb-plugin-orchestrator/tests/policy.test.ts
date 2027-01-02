@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { RU } from "../src/i18n/ru.js";
+import { createT } from "../src/i18n/index.js";
 import test from "node:test";
 import {
   canonicalPresetName,
@@ -989,4 +990,133 @@ test("PLUG-643 F44–F46: per-role failover chains are validated like the common
   assert.deepEqual(read({ enabled: true, chain: [candidate], chains: both }).policy?.coordinatorFailover, {
     enabled: true, chain: [candidate], chains: both, cooldownMinutes: 30, maxFailoversPerHour: 2,
   });
+});
+
+test("PLUG-667 (T2.3, T2.7, T3.5–T3.7): coordinatorPreset parsing, aliases, missing warning, public error and no-catalog skip", () => {
+  const base = JSON.parse(VALID);
+  const catalogKnown = new Set(["complex", "complex-alt", "simple", "coord-trusted", "coord-public"]);
+  const catalogDetails = new Map([
+    ["complex", { environmentKind: "new-worktree", baseBranch: null, providerId: "acp-devin" }],
+    ["complex-alt", { environmentKind: "new-worktree", baseBranch: null, providerId: "agy" }],
+    ["simple", { environmentKind: "new-worktree", baseBranch: null, providerId: "acp-opencode" }],
+    ["coord-trusted", { environmentKind: "project-default", baseBranch: null, providerId: "codex" }],
+    ["coord-public", { environmentKind: "project-default", baseBranch: null, providerId: "acp-opencode" }],
+  ]);
+
+  // T2.7: trimming valid string; rejecting "", "   ", number, null with pol.nonEmptyString
+  const trimmed = parsePolicy(
+    JSON.stringify({ ...base, coordinatorPreset: "  coord-trusted  " }),
+    catalogKnown,
+    catalogDetails,
+  );
+  assert.deepEqual(trimmed.errors, []);
+  assert.deepEqual(trimmed.warnings, []);
+  assert.equal(trimmed.policy?.coordinatorPreset, "coord-trusted");
+
+  for (const bad of ["", "   ", 42, null]) {
+    const res = parsePolicy(JSON.stringify({ ...base, coordinatorPreset: bad }));
+    assert.equal(res.policy, null);
+    assert.ok(
+      res.errors.some(
+        (e) => e.path === "coordinatorPreset" && e.message === RU["pol.nonEmptyString"],
+      ),
+      `expected pol.nonEmptyString for ${JSON.stringify(bad)}, got ${JSON.stringify(res.errors)}`,
+    );
+  }
+
+  // T2.3: alias resolution against catalog (trusted canonical passes, public canonical fails, missing canonical warns with canonical name)
+  const aliasedOk = parsePolicy(
+    JSON.stringify({
+      ...base,
+      coordinatorPreset: "old-coord",
+      presetAliases: { "old-coord": "coord-trusted" },
+    }),
+    catalogKnown,
+    catalogDetails,
+  );
+  assert.deepEqual(aliasedOk.errors, []);
+  assert.deepEqual(aliasedOk.warnings, []);
+  assert.equal(canonicalPresetName(aliasedOk.policy!.coordinatorPreset, aliasedOk.policy), "coord-trusted");
+
+  const aliasedPublic = parsePolicy(
+    JSON.stringify({
+      ...base,
+      coordinatorPreset: "old-public",
+      presetAliases: { "old-public": "coord-public" },
+    }),
+    catalogKnown,
+    catalogDetails,
+  );
+  assert.equal(aliasedPublic.policy, null);
+  assert.ok(
+    aliasedPublic.errors.some(
+      (e) => e.path === "coordinatorPreset" && e.message.includes("coord-public") && e.message.includes("acp-opencode"),
+    ),
+    JSON.stringify(aliasedPublic.errors),
+  );
+
+  // T3.5: missing preset with catalog -> warning starting with coordinator-preset-missing (RU & EN), policy !== null, unavailableRoutes unchanged
+  for (const lang of ["ru", "en"] as const) {
+    const missingRes = parsePolicy(
+      JSON.stringify({
+        ...base,
+        coordinatorPreset: "old-missing",
+        presetAliases: { "old-missing": "canon-missing" },
+      }),
+      catalogKnown,
+      catalogDetails,
+      createT(lang),
+    );
+    assert.notEqual(missingRes.policy, null);
+    assert.deepEqual(missingRes.errors, []);
+    assert.deepEqual(missingRes.unavailableRoutes, []);
+    const warn = missingRes.warnings.find((w) => w.path === "coordinatorPreset");
+    assert.ok(warn, `missing warning for ${lang}`);
+    assert.ok(warn.message.startsWith("coordinator-preset-missing"), warn.message);
+    assert.ok(warn.message.includes("canon-missing"), warn.message);
+  }
+
+  // T3.6: public provider in global policy -> pol.coordPresetPublic error; elevated route trust allows it
+  const pubRes = parsePolicy(
+    JSON.stringify({ ...base, coordinatorPreset: "coord-public" }),
+    catalogKnown,
+    catalogDetails,
+  );
+  assert.equal(pubRes.policy, null);
+  assert.ok(
+    pubRes.errors.some(
+      (e) => e.path === "coordinatorPreset" && e.message.includes("acp-opencode"),
+    ),
+    JSON.stringify(pubRes.errors),
+  );
+
+  const elevatedRes = parsePolicy(
+    JSON.stringify({
+      ...base,
+      coordinatorPreset: "coord-public",
+      routes: {
+        ...base.routes,
+        simple: { ...base.routes.simple, trust: "trusted-cloud" },
+      },
+    }),
+    catalogKnown,
+    catalogDetails,
+  );
+  assert.notEqual(elevatedRes.policy, null);
+  assert.deepEqual(elevatedRes.errors, []);
+
+  // T3.7: without catalog -> neither missing warning nor public error
+  const noCatalogMissing = parsePolicy(
+    JSON.stringify({ ...base, coordinatorPreset: "nonexistent-preset" }),
+  );
+  assert.notEqual(noCatalogMissing.policy, null);
+  assert.deepEqual(noCatalogMissing.errors, []);
+  assert.deepEqual(noCatalogMissing.warnings, []);
+
+  const noCatalogPublic = parsePolicy(
+    JSON.stringify({ ...base, coordinatorPreset: "coord-public" }),
+  );
+  assert.notEqual(noCatalogPublic.policy, null);
+  assert.deepEqual(noCatalogPublic.errors, []);
+  assert.deepEqual(noCatalogPublic.warnings, []);
 });

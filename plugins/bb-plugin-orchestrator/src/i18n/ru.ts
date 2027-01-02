@@ -792,6 +792,10 @@ export const RU: Record<string, string> = {
 
   // ── policy.ts parse errors ──────────────────────────────────────────
   "pol.coordFailoverPublic": "провайдер {provider} — public: автоперевод координатора на public-провайдера запрещён",
+  "pol.coordPresetMissing":
+    'coordinator-preset-missing: пресет "{preset}" не найден в bb tasks preset list',
+  "pol.coordPresetPublic":
+    'провайдер {provider} пресета "{preset}" — public: координатор на public-провайдере запрещён',
   "pol.coordFailoverUnknownKey": "неизвестное поле автоперевода координатора",
   "pol.coordFailoverChain": "нужен массив из {min}–8 кандидатов",
   "pol.coordFailoverProvider": "нужно имя провайдера без пробелов",
